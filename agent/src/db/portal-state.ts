@@ -6,7 +6,7 @@ import type { Database as BunSqlite } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { sql, type Kysely } from "kysely";
 import { BadRequestError, isRecord, squash, trimLines } from "../errors.ts";
-import { publicationKey, SessionStore } from "./sessions.ts";
+import { publicationKey, sessionAccount, SessionStore } from "./sessions.ts";
 import type { AppDatabase } from "./database.ts";
 import type { ChatGroupRow, Database, SessionPrRow } from "./schemas.ts";
 
@@ -36,7 +36,7 @@ export type PortalStateOptions = {
 };
 
 const MIGRATION_KEY = "portal:migrated_from_portal_db_v1";
-const PRESETS_PREFIX = "portal:model_presets";
+const PRESETS_KEY = "portal:model_presets";
 const FAVORITES_KEY = "portal:model_favorites";
 
 const sliceChars = (s: string, max: number) => Array.from(s).slice(0, max).join("");
@@ -164,18 +164,16 @@ export class PortalStateStore {
     return this.#appDb.db;
   }
 
-  async profilesWithHistory() {
-    const rows = await this.db.selectFrom("sessions").select("profile_name").distinct()
-      .where(eb => eb.or([eb("source", "!=", "portal"), eb("chat_id", "is", null), eb("chat_id", "!=", "inbox"), eb("message_count", ">", 0)]))
-      .execute();
-    return new Set(rows.map(row => row.profile_name ?? "default"));
-  }
-
-  async contextChats(profile: string | null, search: string, before?: string) {
-    let query = this.db.selectFrom("sessions").select(["id", "title", "profile_name", "chat_id", "started_at", "parent_session_id"])
-      .where("source", "=", "portal").where("chat_id", "!=", "inbox").where("chat_id", "!=", "")
+  async contextChats(accountId: string | null, search: string, before?: string, matchingAccountIds: string[] = []) {
+    let query = this.db.selectFrom("sessions").select(["id", "title", "account_id", "chat_id", "started_at", "parent_session_id", "source", "user_id"])
+      .where("source", "=", "portal").where("chat_id", "!=", "inbox").where("chat_id", "!=", "").where("chat_id", "not like", "legacy-inbox-%")
       .where("ended_at", "is", null).where("hidden", "=", 0);
-    if (profile) query = query.where("profile_name", "=", profile).where("user_id", "=", "member");
+    if (accountId !== null) query = query.where(sessionAccount(accountId));
+    else query = query.where(eb => eb.or([
+      sessionAccount(),
+      eb.and([eb("account_id", "not in", ["default", ""]), eb("user_id", "=", "member"),
+        sql<boolean>`EXISTS (SELECT 1 FROM kv WHERE key = 'portal:role:' || sessions.account_id)`]),
+    ]));
     if (search) {
       const pattern = `%${search.toLowerCase().replaceAll(/[!%_]/g, "!$&")}%`;
       query = query.where(eb => eb.or([
@@ -183,7 +181,7 @@ export class PortalStateStore {
         eb.exists(eb.selectFrom("messages").select("id").whereRef("messages.session_id", "=", "sessions.id")
           .where("role", "=", "user").where("display_kind", "is", null)
           .where(sql<boolean>`coalesce(sender_type, 'user') = 'user' and lower(content) like ${pattern} escape '!'`)),
-        sql<boolean>`lower(coalesce(profile_name, 'default')) like ${pattern} escape '!'`,
+        ...(matchingAccountIds.length ? [eb("account_id", "in", matchingAccountIds)] : []),
         eb("id", "=", search),
       ]));
     }
@@ -199,16 +197,12 @@ export class PortalStateStore {
     const titles = await new SessionStore(this.#appDb).displayTitles(rows);
     const published = new Set(keys.map(row => row.key));
     return rows.map(row => ({
-      session: row.id, profile: row.profile_name ?? "default", title: titles.get(row.id)!,
+      session: row.id, account_id: row.account_id, title: titles.get(row.id)!,
       published: published.has(publicationKey(row)), started_at: Number(row.started_at),
     }));
   }
 
   // Model presets and favorites
-
-  #presetKey(profile = "default"): string {
-    return profile === "default" ? PRESETS_PREFIX : `${PRESETS_PREFIX}:${profile}`;
-  }
 
   async #kvList(key: string): Promise<unknown[]> {
     const row = await this.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirst();
@@ -226,36 +220,34 @@ export class PortalStateStore {
       .execute();
   }
 
-  async modelPicks(profile = "default"): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async modelPicks(): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const [presets, favorites] = await Promise.all([
-      this.#kvList(this.#presetKey(profile)),
+      this.#kvList(PRESETS_KEY),
       this.#kvList(FAVORITES_KEY),
     ]);
     return { presets, favorites };
   }
 
-  async putModelPreset(value: unknown, profile = "default"): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async putModelPreset(value: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const preset = modelPreset(value);
-    const key = this.#presetKey(profile);
-    const presets = await this.#kvList(key);
+    const presets = await this.#kvList(PRESETS_KEY);
     const at = presets.findIndex((p) => isRecord(p) && p.id === preset.id);
     if (at >= 0) presets[at] = preset;
     else if (presets.length >= MODEL_PICKS_MAX) throw new BadRequestError(`Keep it to ${MODEL_PICKS_MAX} presets`);
     else presets.push(preset);
-    await this.#setKv(key, presets);
-    return this.modelPicks(profile);
+    await this.#setKv(PRESETS_KEY, presets);
+    return this.modelPicks();
   }
 
-  async removeModelPreset(presetId: unknown, profile = "default"): Promise<{ presets: unknown[]; favorites: unknown[] }> {
-    const key = this.#presetKey(profile);
-    const presets = await this.#kvList(key);
-    await this.#setKv(key, presets.filter((p) => !(isRecord(p) && p.id === presetId)));
-    return this.modelPicks(profile);
+  async removeModelPreset(presetId: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+    const presets = await this.#kvList(PRESETS_KEY);
+    await this.#setKv(PRESETS_KEY, presets.filter((p) => !(isRecord(p) && p.id === presetId)));
+    return this.modelPicks();
   }
 
-  async findPreset(name: unknown, profile = "default"): Promise<ModelPreset> {
+  async findPreset(name: unknown): Promise<ModelPreset> {
     if (typeof name !== "string" || !name.trim()) throw new BadRequestError("Choose a preset by name");
-    const rows = (await this.modelPicks(profile)).presets;
+    const rows = (await this.modelPicks()).presets;
     const ids = rows.filter((p) => isRecord(p) && p.id === name);
     const needle = name.trim().toLowerCase();
     const matches = ids.length ? ids : rows.filter((p) => isRecord(p) && typeof p.name === "string" && p.name.toLowerCase() === needle);
@@ -263,18 +255,16 @@ export class PortalStateStore {
     return modelPreset(matches[0]);
   }
 
-  /** The profile a spawn names (the shown one when it names none) and the preset it picks there. */
-  async spawnPick(body: Record<string, unknown>, activeProfile = "default") {
-    const profile = typeof body.profile === "string" && body.profile ? body.profile : activeProfile;
-    const preset = await this.findPreset(body.preset, profile);
-    return { profile, pick: { ...preset.pick, presetId: preset.id } };
+  async spawnPick(body: Record<string, unknown>) {
+    const preset = await this.findPreset(body.preset);
+    return { pick: { ...preset.pick, presetId: preset.id } };
   }
 
   newPresetId(): string {
     return this.#tokenHex(16);
   }
 
-  async toggleModelFavorite(value: unknown, profile = "default"): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async toggleModelFavorite(value: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const favorite = modelRoute(value, isRecord(value) && Object.hasOwn(value, "effort"));
     const favorites = await this.#kvList(FAVORITES_KEY);
     const kept = favorites.filter((f) => !sameRoute(f, favorite));
@@ -283,7 +273,7 @@ export class PortalStateStore {
       kept.push(favorite);
     }
     await this.#setKv(FAVORITES_KEY, kept);
-    return this.modelPicks(profile);
+    return this.modelPicks();
   }
 
   // Chat groups
@@ -636,7 +626,7 @@ export class PortalStateStore {
     }
     for (let hops = 0; typeof parent === "string" && parent && hops < 100; hops++) {
       if (seen.has(parent)) break;
-      const found = await this.db.selectFrom("sessions").select(["parent_session_id", "end_reason"]).where("id", "=", parent).executeTakeFirst();
+      const found = await this.db.selectFrom("sessions").select(["parent_session_id", "end_reason"]).where(sessionAccount()).where("id", "=", parent).executeTakeFirst();
       if (!found || found.end_reason !== "handoff") break;
       seen.add(parent);
       chain.push(parent);
@@ -650,9 +640,10 @@ export class PortalStateStore {
     return this.db
       .selectFrom("sessions")
       .select([
-        "id", "chat_id", "title", "archived", "auto_archived", "pinned", "message_count",
+        "id", "account_id", "chat_id", "source", "user_id", "title", "archived", "auto_archived", "pinned", "message_count",
         "last_activity_at", "last_activity_description", "started_at", "git_branch", "cwd", "parent_session_id",
       ])
+      .where(sessionAccount())
       .where("chat_id", "in", [...chats])
       .where("source", "=", "portal")
       .where("ended_at", "is", null)

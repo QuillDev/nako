@@ -92,7 +92,6 @@ test("migratePortalStateFromSqlite copies legacy portal.db rows once and is idem
   expect(await state.groupChats("g1")).toEqual(["chat-a"]);
   expect((await state.threadMetaMap()).get("chat-a")?.summary).toBe("Checking logs");
   expect((await state.sessionPrs("chat-a"))[0]?.number).toBe(99);
-  expect((await state.modelPicks("default")).presets).toHaveLength(1);
-  expect((await state.modelPicks("work")).presets).toHaveLength(1);
-  expect((await state.modelPicks("default")).favorites).toHaveLength(1);
+  expect((await state.modelPicks()).presets).toMatchObject([{ name: "Daily" }]);
+  expect((await state.modelPicks()).favorites).toHaveLength(1);
 });

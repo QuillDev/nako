@@ -112,7 +112,6 @@ function echoFacade(): AgentRuntimeFacade {
 
 async function setup(facade: AgentRuntimeFacade = echoFacade()) {
   const root = mkdtempSync(join(tmpdir(), "nako-portal-link-"));
-  mkdirSync(join(root, "profiles", "personal"), { recursive: true });
   const portalDir = join(root, "nako-portal");
   mkdirSync(portalDir, { recursive: true });
   const portal = new MockPortal();
@@ -142,8 +141,6 @@ describe("PortalLink", () => {
 
   test("runs a portal thread end to end: new thread, inbound turn, hub calls, transcript", async () => {
     const { portal } = await setup();
-
-    expect(await portal.result("profiles")).toEqual({ profile: "default", profiles: ["default", "personal"] });
 
     const session = (await portal.result("new_thread", "chat-1", "First thread")) as string;
     const listed = (await portal.result("sessions")) as Array<{ id: string; chat_id: string; title: string }>;
@@ -177,24 +174,34 @@ describe("PortalLink", () => {
     expect(thread.messages[1]!.text).toBe("echo: hi there (1 file)");
   });
 
-  test("member messages stay in their own profile without switching the owner's, and stop on revocation", async () => {
-    const { portal, runtime } = await setup();
-    mkdirSync(join(runtime.rootHome, "profiles", "work"));
+  test("member messages stay in their own account and stop on revocation", async () => {
+    const { portal, runtime, link } = await setup();
     await runtime.store.setKv("portal:role:work", "admin");
-    const other = await runtime.ensureChat("portal", "elsewhere", { profile: "work", userId: "member", title: "Other chat" });
-    await runtime.ensureChat("portal", "private", { profile: "personal", title: "Not a member chat" });
+    const other = await runtime.ensureChat("portal", "elsewhere", { accountId: "work", userId: "member", title: "Other chat" });
+    const unmarked = await runtime.store.createSession({ source: "portal", chatId: "private", accountId: "personal" });
     await runtime.store.setKv("portal:role:personal", "user");
     const { session } = await portal.result("member_inbound", "personal", null, "hello") as { session: string };
     await portal.waitFor((c) => c.call === "turn_finished");
     expect(await portal.result("member_sessions", "personal")).toMatchObject([{ id: session, preview: "hello" }]);
-    expect(await portal.call("use_profile", "personal")).toMatchObject({ type: "value" });
-    expect(await portal.result("profiles")).toEqual({ profile: "default", profiles: ["default"] });
+    const chat = (await runtime.store.getSession(session))!.chat_id;
+    const owner = await portal.result("new_thread", chat, "Owner");
+    const event = portal.hubCalls.find(c => c.call === "turn_started")!;
+    expect(await portal.result("session_of", event.args[0])).toBe(session);
+    expect(await portal.result("session_of", chat)).toBe(owner);
+    expect(await portal.result("chat_of", session)).toBeNull();
+    expect(await portal.result("thread_status", session, 10, 0)).toBeNull();
+    await expect(link.post(session, "owner only")).rejects.toThrow();
     expect((await runtime.store.getMessages(session)).map(m => m.content)).toEqual(["hello", "echo: hello (0 files)"]);
 
+    expect(await portal.call("member_inbound", "personal", unmarked.id, "not mine")).toMatchObject({ type: "value" });
+    expect(await runtime.store.getMessages(unmarked.id)).toHaveLength(0);
     expect(await portal.call("member_inbound", "personal", other.id, "wrong thread")).toMatchObject({ type: "value" });
     expect(await runtime.store.getMessages(other.id)).toHaveLength(0);
     expect(await portal.call("member_edit", "personal", other.id, "title", "mine")).toMatchObject({ type: "value" });
     expect((await runtime.store.getSession(other.id))?.title).toBe("Other chat");
+    await portal.result("member_edit", "personal", session, "archive", true);
+    expect(await portal.result("is_archived", session)).toBe(true);
+    expect(await portal.result("is_archived", owner)).toBe(false);
     await runtime.store.setKv("portal:role:personal", "revoked");
     expect(await portal.call("member_inbound", "personal", session, "too late")).toMatchObject({ type: "value" });
     expect(await runtime.store.getMessages(session)).toHaveLength(2);
@@ -232,7 +239,7 @@ describe("PortalLink", () => {
     expect(portal.hubCalls.filter((c) => c.call === "turn_finished").map((c) => c.args)).toEqual([["chat-2", "cancelled"]]);
   });
 
-  test("keeps secrets in the shown profile's vault and refuses bad calls as value errors", async () => {
+  test("keeps secrets in the vault and refuses bad calls as value errors", async () => {
     const { portal } = await setup();
 
     expect(await portal.result("set_secret", "API_KEY", "s3cret-value", "for tests")).toBeNull();
@@ -245,15 +252,9 @@ describe("PortalLink", () => {
 
     expect(await portal.call("set_secret", "not a name", "x")).toMatchObject({ type: "value" });
     expect(await portal.call("no_such_method")).toMatchObject({ type: "value", error: "no such call: no_such_method" });
-    expect(await portal.call("use_profile", "ghost")).toMatchObject({ type: "value" });
-
-    await portal.result("use_profile", "personal");
-    expect(await portal.result("secrets")).toEqual([]);
-    expect(await portal.result("create_secret", "API_KEY", "personal-value")).toBe(true);
-    expect(await portal.result("secret", "API_KEY")).toBe("personal-value");
   });
 
-  test("links and refreshes shared accounts across profiles through the portal and keeps cancelled logins isolated", async () => {
+  test("links and refreshes provider accounts through the portal and keeps cancelled logins isolated", async () => {
     const facade = echoFacade();
     const { portal, runtime } = await setup(facade);
     const home = runtime.rootHome;
@@ -276,7 +277,7 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
       "claude-subscription": claude, "openai-codex": codex,
     });
     cleanups.push(() => facade.signIns?.shutdown());
-    const auth = new AuthLoader({ profileHome: home, env: {} });
+    const auth = new AuthLoader({ rootHome: home, env: {} });
     const start = async (provider: string) =>
       await portal.result("start_account_signin", provider, null) as { attempt: string; mode: string };
     const provider = "claude-subscription";
@@ -285,18 +286,14 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
     expect(await portal.call("finish_account_signin", provider, cancelled.attempt, "approved")).toMatchObject({ type: "value" });
     expect(auth.peek(provider)).toBeNull();
 
-    // Signing in from a non-default profile writes to the shared store and stays valid across profile switches.
-    await portal.result("use_profile", "personal");
     for (const outcome of ["added", "refreshed"]) {
       const prompt = await start(provider);
       expect(prompt.mode).toBe("paste");
-      await portal.result("use_profile", outcome === "added" ? "default" : "personal");
       expect(await portal.result("finish_account_signin", provider, prompt.attempt, "approved")).toMatchObject({ outcome, email: "claude@example.test" });
     }
     expect(accountSettings(home, provider).accounts).toHaveLength(1);
     expect(auth.peek(provider)).toMatchObject({ accessToken: "test-claude" });
 
-    await portal.result("use_profile", "personal");
     const prompt = await start("openai-codex");
     expect(prompt).toMatchObject({ mode: "code", user_code: "TEST-ABCDE" });
     let state;
@@ -314,7 +311,7 @@ echo '{"tokens":{"access_token":"test-openai","refresh_token":"refresh"}}' > "$C
     while (portal.handshakes.length < 2) await Bun.sleep(10);
     await link.waitConnected();
     expect(portal.handshakes[1]!.url.searchParams.get("backend")).toBe("bun");
-    expect(await portal.result("profiles")).toMatchObject({ profile: "default" });
+    expect(await portal.result("sessions")).toMatchObject([{ chat_id: "inbox" }]);
   });
 });
 

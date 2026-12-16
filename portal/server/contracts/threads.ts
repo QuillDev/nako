@@ -41,9 +41,9 @@ export const ThreadLinkInput = z.object({ label: text, url: text, kind: text.nul
 export const ThreadMetaUpdate = z.object({ task_state: text.nullish(), summary: text.nullish(), links: ThreadLinkInput.array().nullish() });
 export const ThreadMeta = z.object({ session: id, task_state: GroupStatus.nullable(), summary: text, links: AttachedLink.array() });
 
-export const GroupSpawn = z.object({
+export const GroupSpawn = z.strictObject({
   text, title: text.nullish(), inherit_goal: flag.optional(), dry_run: flag.optional(), from: text.nullish(),
-  preset: text.optional(), profile: text.optional(),
+  preset: text.optional(),
 });
 export const GroupSpawnPreview = z.object({ dry_run: flag, read_only: flag, group: ChatGroup, title: text.nullable(), composed_text: text });
 const spawn = { dry_run: flag, read_only: flag, group: ChatGroup };

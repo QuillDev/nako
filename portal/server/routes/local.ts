@@ -1,19 +1,24 @@
 /** Loopback API (port+1): agent gateway link, thread spawning/steering, group tools, and presets. */
+import { z } from "zod";
 import { LinkConnectionError, ValueError } from "../../protocol/portal-peer.ts";
 import { ChatRefs, chatRefsForHub } from "../chat-refs.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import type { LocationTracker } from "../location.ts";
 import { parsePrRef } from "../pr-ref.ts";
-import { HttpError, compile, find, json, jsonObject as object, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
+import { HttpError, compile, find, json, jsonObject as object, readBody, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
-import type { Store } from "../store/store.ts";
 import { ringFrom, type WakeAlarm } from "../wake.ts";
 import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { store: Store; stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm };
+export type LocalDeps = { stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm };
+
+const Spawn = z.strictObject({
+  text: z.string(), preset: z.string(), title: z.string().nullish(), cwd: z.string().nullish(),
+  yolo: z.boolean().optional(), archived: z.boolean().optional(), from: z.string().nullish(),
+});
 
 async function brief(request: Request) {
   const body = object(await readJson(request));
@@ -34,36 +39,35 @@ function cut(value: unknown, n: number) {
   return "";
 }
 
-function sessionRoutes({ store, stateDb, hub, groups, chatRefs, location }: LocalDeps): Record<string, Handler> {
+function sessionRoutes({ stateDb, hub, groups, chatRefs, location }: LocalDeps): Record<string, Handler> {
   const refs = chatRefs ?? chatRefsForHub(hub);
-  const activeProfile = () => String(store.meta("profile", "default") || "default");
   return {
-    "GET /profiles/{profile}/presets": async (_request, params) => json((await (await stateDb.portalState()).modelPicks(params.profile)).presets),
-    "POST /profiles/{profile}/presets": async (request, { profile }) => {
+    "GET /presets": async () => json((await (await stateDb.portalState()).modelPicks()).presets),
+    "POST /presets": async (request) => {
       const portalState = await stateDb.portalState();
       const body = object(await readJson(request));
       const action = body.action;
       let value: Record<string, unknown>;
       if (action === "create") value = { id: portalState.newPresetId(), name: body.name, pick: body.pick };
       else if (action === "edit" || action === "remove") {
-        const preset = await portalState.findPreset(body.preset, profile);
-        if (action === "remove") return json((await portalState.removeModelPreset(preset.id, profile)).presets);
+        const preset = await portalState.findPreset(body.preset);
+        if (action === "remove") return json((await portalState.removeModelPreset(preset.id)).presets);
         value = { ...preset };
         if (Object.hasOwn(body, "pick") && isRecord(body.pick)) value.pick = { ...preset.pick, ...body.pick };
       } else {
         throw new BadRequestError("Choose create, edit or remove");
       }
       for (const key of ["name", "icon", "instructions"]) if (Object.hasOwn(body, key)) value[key] = body[key];
-      return json((await portalState.putModelPreset(value, profile)).presets);
+      return json((await portalState.putModelPreset(value)).presets);
     },
     "POST /sessions": async (request) => {
       const portalState = await stateDb.portalState();
-      const { body, text } = await brief(request);
+      const body = await readBody(request, Spawn);
+      if (!body.text.trim()) throw new BadRequestError("Write something first");
       const live = connected(hub);
-      const { profile, pick } = await portalState.spawnPick(body, activeProfile());
+      const { pick } = await portalState.spawnPick(body);
       return json(await live.create(
-        text, [], (body.title as string | null) || null, (body.cwd as string | null) || null,
-        Boolean(body.yolo), Boolean(body.archived), body.from || null, pick, profile,
+        body.text, [], body.title || null, body.cwd || null, body.yolo, body.archived, body.from || null, pick,
       ));
     },
     "GET /sessions/{session}": async (request, params) => {

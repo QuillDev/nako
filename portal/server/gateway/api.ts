@@ -23,15 +23,10 @@ export type ApiOptions = {
   webhook?: (module: string, path: string, request: Request) => Promise<Response>;
 };
 
-const SessionsQuery = z.object({
+const SessionsQuery = z.strictObject({
   source: z.string().min(1).optional(),
-  profile: z.string().min(1).optional(),
   archived: z.enum(["true", "false"]).optional(),
   limit: z.coerce.number().int().min(1).max(500).default(100),
-});
-
-const SecretsQuery = z.object({
-  profile: z.string().min(1).optional(),
 });
 
 function sameToken(given: string | null, expected: string): boolean {
@@ -43,11 +38,6 @@ function sameToken(given: string | null, expected: string): boolean {
 export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
   const token = options.token ?? null;
   const live = options.status ?? {};
-  const profileOrDefault = (profile: string | undefined) => {
-    const name = profile ?? runtime.profile;
-    if (!runtime.profiles().includes(name)) throw new Error(`There is no profile named "${name}"`);
-    return name;
-  };
 
   return new Elysia()
     .onError(({ code, error, status }) => {
@@ -64,8 +54,6 @@ export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
     })
     .get("/api/status", () => ({
       version: API_VERSION,
-      profile: runtime.profile,
-      profiles: runtime.profiles(),
       database: runtime.database.kind,
       transports: {
         portal: live.portal?.() ?? false,
@@ -79,7 +67,6 @@ export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
       async ({ query }) => {
         const rows = await runtime.store.listSessions({
           source: query.source,
-          profileName: profileOrDefault(query.profile),
           archived: query.archived === "true" ? true : undefined,
           includeArchived: false,
           limit: query.limit,
@@ -89,7 +76,6 @@ export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
           source: r.source,
           chatId: r.chat_id,
           title: r.title,
-          profile: r.profile_name ?? "default",
           startedAt: r.started_at,
           lastActiveAt: r.last_activity_at,
           messageCount: r.message_count,
@@ -99,19 +85,13 @@ export function createApi(runtime: NakoRuntime, options: ApiOptions = {}) {
       },
       { query: SessionsQuery },
     )
-    .get("/api/profiles", () => ({ profile: runtime.profile, profiles: runtime.profiles() }))
-    .get(
-      "/api/secrets",
-      ({ query }) =>
-        runtime.vault(profileOrDefault(query.profile)).list().map((s) => ({
-          name: s.name,
-          note: s.note,
-          origin: s.origin,
-          createdAt: s.created_at,
-          updatedAt: s.updated_at,
-        })),
-      { query: SecretsQuery },
-    );
+    .get("/api/secrets", () => runtime.vault().list().map((s) => ({
+      name: s.name,
+      note: s.note,
+      origin: s.origin,
+      createdAt: s.created_at,
+      updatedAt: s.updated_at,
+    })), { query: z.strictObject({}) });
 }
 
 export type App = ReturnType<typeof createApi>;

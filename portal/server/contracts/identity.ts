@@ -50,18 +50,18 @@ export const DesktopSessionQuery = z.object({ code: text, verifier: text });
 
 export const MemberRole = z.enum(["admin", "user"]);
 export const AccountStatus = z.enum(["active", "invited", "revoked"]);
-export const PortalUser = z.object({ profile: id, name: text, role: PortalRole, status: AccountStatus });
-export const PortalUsers = z.object({ users: PortalUser.array(), profiles: text.array() });
-export const InviteUser = z.object({ profile: id, role: MemberRole });
+export const PortalUser = z.object({ account_id: id, name: text, role: PortalRole, status: AccountStatus });
+export const PortalUsers = z.object({ users: PortalUser.array() });
+export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional() });
 export const InviteLink = z.object({ url: id });
 export const ChangeRole = z.object({ role: MemberRole });
 export const Publication = z.object({ published: z.boolean() });
 export const ContextQuery = z.object({ q: text.optional(), before: text.optional() });
-export const ContextItem = z.object({ session: id, title: text, profile: id, published: z.boolean(), started_at: time });
+export const ContextItem = z.object({ session: id, title: text, name: text, published: z.boolean(), started_at: time });
 
 export const SnapshotSource = z.enum(["doc", "slack"]);
 export const SnapshotQuery = z.object({ q: text.optional() });
-export const ShareSnapshot = z.object({ source: SnapshotSource, profile: id, channel: text, id, published: z.boolean() });
+export const ShareSnapshot = z.strictObject({ source: SnapshotSource, channel: text, id, published: z.boolean() });
 export const SnapshotItem = ShareSnapshot.extend({ title: text });
 
 export const endpoints = {
@@ -69,8 +69,8 @@ export const endpoints = {
   "POST /api/snapshots": { name: "share_snapshot", body: ShareSnapshot, response: Publication },
   "GET /api/users": { name: "list_users", response: PortalUsers },
   "POST /api/users/invite": { name: "invite_user", body: InviteUser, response: InviteLink },
-  "POST /api/users/{profile}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },
-  "POST /api/users/{profile}/revoke": { name: "revoke_user", response: Acknowledged },
+  "POST /api/users/{account_id}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },
+  "POST /api/users/{account_id}/revoke": { name: "revoke_user", response: Acknowledged },
   "POST /api/me/publishing": { name: "set_publish_default", body: Publication, response: Publication },
   "GET /api/context": { name: "list_context", query: ContextQuery, response: ContextItem.array() },
   "POST /api/context/{session}": { name: "publish_context", body: Publication, response: Publication },

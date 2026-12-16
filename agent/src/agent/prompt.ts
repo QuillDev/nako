@@ -1,11 +1,11 @@
-/** Builds the system prompt: the profile instructions, skills index and platform instructions for a new conversation. */
+/** Builds the system prompt: the assistant instructions, skills index and platform instructions for a new conversation. */
 import { loadSoulPrompt } from "../config/index.ts";
 import type { SkillsStore } from "../skills/store.ts";
 
 export type BuildSystemPromptOptions = {
-  profileHome: string;
+  rootHome: string;
   skills?: SkillsStore;
-  /** Defaults to SOUL.md in the profile home. */
+  /** Defaults to SOUL.md in the root home. */
   soul?: string;
   /** Appended verbatim after everything else (platform hints, caller additions). */
   extra?: string;
@@ -35,7 +35,7 @@ function skillsIndex(skills: SkillsStore): string {
 
 export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
   const sections: string[] = [];
-  const soul = opts.soul ?? loadSoulPrompt(opts.profileHome);
+  const soul = opts.soul ?? loadSoulPrompt(opts.rootHome);
   if (soul) sections.push(soul);
 
   if (opts.skills) {

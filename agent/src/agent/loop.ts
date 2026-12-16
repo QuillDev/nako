@@ -515,7 +515,7 @@ class TurnRunner {
     // A pre-upgrade pending upload has only its saved path. Snapshot it once when first sent.
     const latest = conversation.findLast(row => row.role === "user");
     if (!this.#opts.toolContext.restricted && latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
-      const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.profileHome, "attachments"));
+      const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.rootHome, "attachments"));
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
     }

@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { createCoreAgent } from "../../../../agent/src/agent/facade.ts";
 import { CoreRuntime } from "../../../../agent/src/agent/runtime.ts";
 import { createAgentFacade } from "../facade.ts";
-import { ensureProfileDirs, getProfileHome } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { PortalLink } from "../transports/portal-link.ts";
@@ -40,7 +40,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
   test("executes multi-round tool calls, streams Portal events, persists transcript without duplicates, and handles models/providers/secrets/mcp", async () => {
     const root = makeTempDir("nako-wired-");
     const workdir = makeTempDir("nako-work-");
-    ensureProfileDirs(root);
+    ensureRootDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
     writeFileSync(join(root, "SOUL.md"), "You are Nako.", "utf8");
 
@@ -85,8 +85,8 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     };
 
     const db = await openDatabase(":memory:");
-    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    const runtime = new NakoRuntime({ rootHome: root, database: db });
+    await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     const preset = { id: "coding", name: "Daily coding", instructions: "Run the copper check.", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "high", speed: "" } };
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null, portalApiCall: async () => [preset] });
     cleanups.push(() => runtime.close());
@@ -172,7 +172,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
   test("routes secret_request tool through Portal ask/resolve and saves into vault", async () => {
     const root = makeTempDir("nako-secret-");
-    ensureProfileDirs(root);
+    ensureRootDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
 
     let callNum = 0;
@@ -212,8 +212,8 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
     };
 
     const db = await openDatabase(":memory:");
-    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    const runtime = new NakoRuntime({ rootHome: root, database: db });
+    await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
     cleanups.push(() => runtime.close());
 
@@ -239,14 +239,13 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
 
 test.each(["user", "admin"])("Portal %s gets context search but cannot use owner instructions, files or commands", async role => {
   const root = makeTempDir("nako-member-");
-  const home = getProfileHome("work", root);
-  ensureProfileDirs(home);
+  ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  writeFileSync(join(home, "SOUL.md"), "Private owner notes");
+  writeFileSync(join(root, "SOUL.md"), "Private owner notes");
   const path = join(root, "blocked.txt");
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   cleanups.push(() => runtime.close());
-  await runtime.config.set("work", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
   await runtime.store.setKv("portal:role:work", role);
   let wire = "";
   runtime.facade = createAgentFacade(runtime, { agyCommand: null, fetch: async (_url, init) => {
@@ -261,7 +260,7 @@ test.each(["user", "admin"])("Portal %s gets context search but cannot use owner
       { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
     ]);
   } });
-  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat", title: "named", profile: "work", userId: "member", text });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat", title: "named", accountId: "work", userId: "member", text });
   expect((await say("write it")).text).toBe("ok");
   expect(wire).toContain("write_file");
   expect(existsSync(path)).toBe(false);
@@ -277,7 +276,7 @@ test.each(["user", "admin"])("Portal %s gets context search but cannot use owner
 describe("Skills named in a message", () => {
   test.each(["local", "portal"])("%s loads named skills and advertises only the tools it provides", async platform => {
     const root = makeTempDir("nako-skill-ref-");
-    ensureProfileDirs(root);
+    ensureRootDirs(root);
     writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
     mkdirSync(join(root, "skills", "tea-brewing"), { recursive: true });
     writeFileSync(join(root, "skills", "tea-brewing", "SKILL.md"), "---\nname: tea-brewing\ndescription: Brew tea.\n---\n\nSteep oolong at 90C.\n", "utf8");
@@ -298,7 +297,7 @@ describe("Skills named in a message", () => {
     const options = { connectMcp: false, fetch: mockFetch as never, agyCommand: null };
     const init = { rootHome: root, database: db };
     const runtime = platform === "local" ? new CoreRuntime(init) : new NakoRuntime(init);
-    await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
     runtime.facade = runtime instanceof NakoRuntime ? createAgentFacade(runtime, options) : createCoreAgent(runtime, options);
     cleanups.push(() => runtime.close());
 
@@ -317,25 +316,27 @@ describe("Skills named in a message", () => {
 
 const jwt = (claims: object) => `x.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.y`;
 
-test("Portal and chats use the provider catalog for six hours, refresh on demand and keep the last good options during an outage", async () => {
+test("Portal and chats use a refreshable six-hour catalog, keep it during outages and never send member text to an unselected provider", async () => {
   const root = makeTempDir("nako-catalog-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   const signIn = (account: string) => {
     const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: account } });
     writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token } } } }));
   };
   signIn("first");
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   const model = "gpt-new";
   const provider = "openai-codex";
-  await runtime.config.set("default", { model: { provider, default: model, service_tier: "priority" } });
+  await runtime.config.set({ model: { provider, default: model, service_tier: "priority" } });
   let tier: string | undefined;
+  const sent: string[] = [];
   let limit = 123_456;
   const start = Date.now();
   setSystemTime(start);
   cleanups.push(() => { setSystemTime(); }, () => runtime.close());
   const connect = () => createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
     if (String(url).endsWith("/responses")) {
+      sent.push(String(init?.body));
       tier = JSON.parse(String(init?.body)).service_tier;
       return sse([
         { event: "response.output_text.delta", data: { type: "response.output_text.delta", delta: "ok" } },
@@ -358,7 +359,7 @@ test("Portal and chats use the provider catalog for six hours, refresh on demand
   expect(await options("codex", model)).toMatchObject(advertised);
   expect(await methods.model()).toMatchObject(advertised);
   const chat = await runtime.ensureChat("portal", "catalog");
-  expect(await runtime.facade.sessionModel("default", chat.id)).toMatchObject(advertised);
+  expect(await runtime.facade.sessionModel(chat.id)).toMatchObject(advertised);
   await runtime.handleInbound({ platform: "portal", chatId: "catalog", text: "hello" });
   expect(tier).toBe("priority");
 
@@ -371,13 +372,27 @@ test("Portal and chats use the provider catalog for six hours, refresh on demand
   await runtime.facade.shutdown?.();
   runtime.facade = connect();
   expect(await options(provider, model)).toMatchObject({ contextWindow: 345_678 });
+  // A connected ChatGPT account isn't permission to send it a member's text when only a CLI is configured.
+  await runtime.store.setKv("portal:role:guest", "user");
+  const ask = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "catalog", accountId: "guest", userId: "member", text });
+  expect((await ask("use ChatGPT")).text).toBe("ok");
+  expect(sent.at(-1)).toContain("use ChatGPT");
+  await runtime.config.set({ model: { provider: "antigravity", default: "gemini-test" } });
+  expect((await ask("private question")).outcome).toBe("failure");
+  expect(sent.join("")).not.toContain("private question");
+  const memberModel = methods.member_model as (id: string) => Promise<unknown>;
+  expect(await memberModel("guest")).toMatchObject({ model: "", provider: "" });
+  await runtime.config.set({ model: { provider: "antigravity", default: "gemini-test" }, fallback_model: { model, provider } });
+  expect(await memberModel("guest")).toMatchObject({ model, provider });
+  expect((await ask("use the fallback")).text).toBe("ok");
+
   signIn("second");
   expect((await codex())?.models).not.toContain(model);
 });
 
 test("Portal connects Antigravity only after Google sign-in succeeds in the host CLI", async () => {
   const root = makeTempDir("nako-agy-login-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   const agy = join(root, "agy");
   writeFileSync(agy, `#!/bin/sh
 if [ "$2" = --status ]; then
@@ -422,7 +437,7 @@ touch "$0.connected"
 describe("Plan usage over the Portal link", () => {
   test("reports ChatGPT and Antigravity usage independently and shows when Antigravity needs sign-in", async () => {
     const root = makeTempDir("nako-usage-");
-    ensureProfileDirs(root);
+    ensureRootDirs(root);
     const token = jwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-1" } });
     writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: token, refresh_token: "r" } } } }));
     const seen: Array<{ url: string; account: string | null }> = [];
@@ -461,7 +476,7 @@ await Bun.sleep(12000);
 `, { mode: 0o700 });
 
     const db = await openDatabase(":memory:");
-    const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+    const runtime = new NakoRuntime({ rootHome: root, database: db });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: agy });
     cleanups.push(() => runtime.close());
 
@@ -503,7 +518,7 @@ await Bun.sleep(12000);
 
 test("the Portal sends the selected Claude organization and grant to the reset service", async () => {
   const root = makeTempDir("nako-reset-link-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   const credsDir = join(root, "claude-logins", "selected");
   mkdirSync(credsDir, { recursive: true });
   writeFileSync(join(credsDir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "selected-token" } }));
@@ -519,7 +534,7 @@ test("the Portal sends the selected Claude organization and grant to the reset s
     }
     return Response.json({ cedar_ember: { eligible: true, grants: [{ id: "weekly-grant", usable_now: true, resets_left: 1, type: "weekly" }] } });
   };
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fetchReset });
   cleanups.push(() => runtime.close());
   const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean, grant: string) => Promise<unknown>;
@@ -532,7 +547,7 @@ test("the Portal sends the selected Claude organization and grant to the reset s
 test("only the selected queued message reaches live agy, once, and only exact thread reads repeat", async () => {
   const root = makeTempDir("nako-agy-queue-");
   const workdir = makeTempDir("nako-agy-files-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   writeFileSync(join(workdir, "notes.txt"), "example");
   const log = join(root, "prompts");
   const agy = join(root, "agy");
@@ -576,8 +591,8 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
 }
 `, { mode: 0o700 });
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-  await runtime.config.set("default", { model: { provider: "antigravity", default: "gemini-test" } });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  await runtime.config.set({ model: { provider: "antigravity", default: "gemini-test" } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
   const chat = { platform: "portal", chatId: "queue-demo", title: "named", userId: "owner", workdir };
   const first = Promise.withResolvers<string>();
@@ -641,10 +656,10 @@ for await (const line of createInterface({ input: process.stdin })) {
   ]);
 });
 
-test("reuses one warm Antigravity session across turns in a chat and closes it on shutdown", async () => {
+test("runs Antigravity only for the owner, reuses a warm session and closes it on shutdown", async () => {
   const root = makeTempDir("nako-agy-reuse-");
   const workdir = makeTempDir("nako-agy-work-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
 
   const log = join(root, "agy.jsonl");
   const agy = join(root, "agy");
@@ -678,13 +693,18 @@ for await (const line of createInterface({ input: process.stdin })) {
   );
 
   const db = await openDatabase(":memory:");
-  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
-  await runtime.config.set("default", { model: { provider: "antigravity", default: "gemini-test" } });
+  const runtime = new NakoRuntime({ rootHome: root, database: db });
+  await runtime.config.set({ model: { provider: "antigravity", default: "gemini-test" } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: agy });
   let closed = false;
   cleanups.push(async () => {
     if (!closed) await runtime.close();
   });
+
+  await runtime.store.setKv("portal:role:guest", "admin");
+  const restricted = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", accountId: "guest", userId: "member", text: "private question" });
+  expect(restricted.outcome).toBe("failure");
+  expect(existsSync(log)).toBe(false);
 
   const first = await runtime.handleInbound({ platform: "portal", chatId: "chat-agy", title: "named", text: "first question", workdir });
   expect(first).toMatchObject({ outcome: "success", text: "reply 1" });
@@ -710,7 +730,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   expect(() => process.kill(warmPid, 0)).toThrow();
 });
 
-test("shares model auth across profiles while keeping prompts, settings, and vault secrets per profile", async () => {
+test("members use the shared API key but never receive the owner prompt", async () => {
   const prevAnthropicKey = process.env.ANTHROPIC_API_KEY;
   delete process.env.ANTHROPIC_API_KEY;
   cleanups.push(() => {
@@ -718,14 +738,8 @@ test("shares model auth across profiles while keeping prompts, settings, and vau
     else process.env.ANTHROPIC_API_KEY = prevAnthropicKey;
   });
   const root = makeTempDir("nako-shared-auth-");
-  const workHome = getProfileHome("work", root);
-  ensureProfileDirs(root);
-  ensureProfileDirs(workHome);
-  writeFileSync(join(root, "SOUL.md"), "You are Default Nako.\n", { mode: 0o600 });
-  writeFileSync(join(workHome, "SOUL.md"), "You are Work Nako.\n", { mode: 0o600 });
-  // A stale key in a profile's own .env must not override or linger after the shared key is removed.
-  writeFileSync(join(workHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-stale-work\n", { mode: 0o600 });
-
+  ensureRootDirs(root);
+  writeFileSync(join(root, "SOUL.md"), "Private owner notes\n", { mode: 0o600 });
   const claudeDir = join(root, "claude-logins", "shared-acct");
   mkdirSync(claudeDir, { recursive: true });
   writeFileSync(join(claudeDir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "shared@example.test", accountUuid: "u-shared" } }));
@@ -748,46 +762,37 @@ test("shares model auth across profiles while keeping prompts, settings, and vau
     ]);
   };
 
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
-  await runtime.config.set("work", { model: { provider: "anthropic", default: "claude-haiku-5-5" } });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.store.setKv("portal:role:guest", "user");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: mockFetch as never, agyCommand: null });
   cleanups.push(() => runtime.close());
 
-  const bySlug = async (profile: string, slug: string) =>
-    ((await runtime.facade.providers(profile)) as Array<Record<string, unknown>>).find((p) => p.slug === slug);
+  const bySlug = async (slug: string) =>
+    ((await runtime.facade.providers()) as Array<Record<string, unknown>>).find((p) => p.slug === slug);
+  expect(await bySlug("claude-subscription")).toMatchObject({ connected: true, accounts: [{ email: "shared@example.test" }] });
+  expect(await bySlug("anthropic")).toMatchObject({ connected: false });
+  await runtime.facade.setProviderKey!("anthropic", "sk-ant-shared-key");
+  expect(await bySlug("anthropic")).toMatchObject({ connected: true });
 
-  // Shared Claude account is visible from both profiles; stale profile-local Anthropic key is ignored.
-  expect(await bySlug("work", "claude-subscription")).toMatchObject({ connected: true, accounts: [{ email: "shared@example.test" }] });
-  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
-
-  // Saving an API key from "work" makes it available to both "default" and "work", while each keeps its own SOUL.md.
-  await runtime.facade.setProviderKey!("work", "anthropic", "sk-ant-shared-key");
-  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: true });
-  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: true });
-
-  await runtime.handleInbound({ platform: "portal", chatId: "c-def", title: "named", text: "hi", profile: "default" });
-  await runtime.handleInbound({ platform: "portal", chatId: "c-work", title: "named", text: "hi", profile: "work" });
+  await runtime.handleInbound({ platform: "portal", chatId: "chat", title: "named", text: "hi" });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat", accountId: "guest", userId: "member", text });
+  expect((await say("hi")).text).toBe("ok");
   expect(seenRequests.map((r) => r.key)).toEqual(["sk-ant-shared-key", "sk-ant-shared-key"]);
-  expect(seenRequests[0]!.system).toContain("You are Default Nako.");
-  expect(seenRequests[1]!.system).toContain("You are Work Nako.");
+  expect(seenRequests[0]!.system).toContain("Private owner notes");
+  expect(seenRequests[1]!.system).not.toContain("Private owner notes");
 
-  // ElevenLabs stays in each profile's vault.
-  await runtime.facade.setProviderKey!("work", "elevenlabs", "el-work-only");
-  expect(await bySlug("work", "elevenlabs")).toMatchObject({ connected: true });
-  expect(await bySlug("default", "elevenlabs")).toMatchObject({ connected: false });
-
-  // Removing the shared model key from "default" disconnects "work" too.
-  await runtime.facade.removeProviderKey!("default", "anthropic");
-  expect(await bySlug("default", "anthropic")).toMatchObject({ connected: false });
-  expect(await bySlug("work", "anthropic")).toMatchObject({ connected: false });
+  await runtime.facade.setProviderKey!("elevenlabs", "el-test");
+  expect(await bySlug("elevenlabs")).toMatchObject({ connected: true });
+  await runtime.facade.removeProviderKey!("anthropic");
+  expect(await bySlug("anthropic")).toMatchObject({ connected: false });
 });
 
 test("Portal discovers a custom provider's models and chats with its own credentials, including keyless endpoints", async () => {
   const root = makeTempDir("nako-compatible-");
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=not-for-custom-endpoints\n");
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   cleanups.push(() => runtime.close());
   const base = "https://gateway.example.test/v1";
   const local = "http://localhost:1234/v1";
@@ -816,7 +821,7 @@ test("Portal discovers a custom provider's models and chats with its own credent
   available = false;
   expect(await offered()).toMatchObject({ models: ["team/chat"], catalog: [{ contextWindow: 8192 }] });
   const chat = async (model: string) => {
-    await runtime.facade.setModelOptions!("default", { provider: slug, model });
+    await runtime.facade.setModelOptions!({ provider: slug, model });
     await runtime.handleInbound({ platform: "portal", chatId: model, title: "named", text: "hi" });
   };
   await chat("team/chat");
@@ -830,6 +835,6 @@ test("Portal discovers a custom provider's models and chats with its own credent
     { url: `${base}/chat/completions`, auth: "Bearer private-key", model: "team/chat" },
     { url: `${local}/chat/completions`, auth: null, model: "local-chat" },
   ]);
-  await runtime.facade.removeProviderKey!("default", slug);
+  await runtime.facade.removeProviderKey!(slug);
   expect(await offered()).toBeUndefined();
 });

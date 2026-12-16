@@ -77,29 +77,29 @@ async function setup() {
   return { runtime, slack, host, prompts };
 }
 
-test("Slack connects only while the profile has it on, --no-slack keeps it off, and turning it back on opens one connection", async () => {
+test("Slack connects only while enabled, --no-slack keeps it off, and turning it back on opens one connection", async () => {
   const { runtime, slack, host } = await setup();
   const live = host();
   live.start();
   await Bun.sleep(100);
   expect(slack.opened()).toBe(0);
 
-  await live.set("default", "slack", { enabled: true });
+  await live.set("slack", { enabled: true });
   await until(() => slack.sockets.length === 1);
   slack.say("D1", "1.0", "hi");
   await until(() => slack.posts.length === 1);
 
-  await runtime.store.createSession({ source: "slack", chatId: "D2", profileName: "other", userId: "U2", chatType: "dm" });
+  await runtime.store.createSession({ source: "slack", chatId: "D2", accountId: "other", userId: "U2", chatType: "dm" });
   await runtime.store.createSession({ source: "slack", chatId: "C1", userId: "U3", chatType: "channel" });
-  const targets = async () => (await live.view("default")).find((m) => m.name === "drive_sync")!.fields.find((f) => f.key === "alert_target")!.destinations;
+  const targets = async () => (await live.view()).find((m) => m.name === "drive_sync")!.fields.find((f) => f.key === "alert_target")!.destinations;
   expect((await targets())?.map((d) => d.target)).toEqual(["slack:D1"]);
-  await live.set("default", "slack", { enabled: false });
+  await live.set("slack", { enabled: false });
   expect(await targets()).toEqual([]);
   await until(() => slack.sockets.length === 0);
   expect(live.platforms()).toEqual([]);
-  expect(() => live.deliver("slack", "default", { chatId: "C1" }, "nowhere")).toThrow("slack isn't connected");
+  expect(() => live.deliver("slack", { chatId: "C1" }, "nowhere")).toThrow("slack isn't connected");
 
-  await live.set("default", "slack", { enabled: true });
+  await live.set("slack", { enabled: true });
   await until(() => slack.sockets.length === 1);
   slack.say("D1", "2.0", "again");
   await until(() => slack.posts.length === 2);
@@ -108,7 +108,7 @@ test("Slack connects only while the profile has it on, --no-slack keeps it off, 
   live.stop();
   await until(() => slack.sockets.length === 0);
 
-  await runtime.config.set("default", { modules: { slack: { enabled: true } } });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   const flagged = host(["slack"]);
   flagged.start();
   await Bun.sleep(100);
@@ -117,7 +117,7 @@ test("Slack connects only while the profile has it on, --no-slack keeps it off, 
 
 test("after a handover each message is answered once by the new Nako, the old one still posts without reconnecting, and old thread links still route", async () => {
   const { runtime, slack, host } = await setup();
-  await runtime.config.set("default", { modules: { slack: { enabled: true } } });
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
   // A thread the bot replied in before Slack was a module, linked to the chat it continues.
   await runtime.store.setKv("slack-reply:default:C1:9.0", "C1:8.0");
   const old = host();
@@ -126,7 +126,7 @@ test("after a handover each message is answered once by the new Nako, the old on
   slack.say("C1", "10.0", "follow-up", "9.0");
   await until(() => slack.posts.length === 1);
   expect(slack.posts[0]).toEqual({ channel: "C1", text: "reply 1", thread_ts: "9.0" });
-  expect(await runtime.findChat("slack", "C1:8.0", "default")).not.toBeNull();
+  expect(await runtime.findChat("slack", "C1:8.0")).not.toBeNull();
 
   const handed = old.suspend();
   await until(() => slack.sockets.length === 0);
@@ -137,8 +137,8 @@ test("after a handover each message is answered once by the new Nako, the old on
   await until(() => slack.posts.length === 2);
 
   // send_message from a turn the old Nako is finishing, and a cron post from the new one.
-  expect(await old.deliver("slack", "default", { chatId: "C1", threadId: "9.0" }, "from the old one")).toEqual(["3.0"]);
-  expect(await next.deliver("slack", "default", { chatId: "C2" }, "from cron")).toEqual(["4.0"]);
+  expect(await old.deliver("slack", { chatId: "C1", threadId: "9.0" }, "from the old one")).toEqual(["3.0"]);
+  expect(await next.deliver("slack", { chatId: "C2" }, "from cron")).toEqual(["4.0"]);
   await Bun.sleep(100);
   expect(slack.posts.slice(1)).toEqual([
     { channel: "D1", text: "reply 2" },
@@ -149,31 +149,31 @@ test("after a handover each message is answered once by the new Nako, the old on
   expect(slack.opened()).toBe(2);
 });
 
-test("my Slack account comes from this profile, and a failed lookup leaves DM me pointed at the saved user", async () => {
+test("my Slack account comes from owner chats, and a failed lookup leaves DM me pointed at the saved user", async () => {
   const { runtime, slack, host } = await setup();
   const live = host();
   live.start();
   await runtime.store.createSession({ source: "slack", chatId: "D1", userId: "U123", displayName: "Alex" });
-  await runtime.store.createSession({ source: "slack", chatId: "D2", userId: "U456", profileName: "other", displayName: "Alex" });
-  const accounts = (await live.view("default")).find((m) => m.name === "slack")!.fields[0]!.accounts!;
+  await runtime.store.createSession({ source: "slack", chatId: "D2", userId: "U456", accountId: "other", displayName: "Alex" });
+  const accounts = (await live.view()).find((m) => m.name === "slack")!.fields[0]!.accounts!;
   expect(accounts.map((a) => a.id)).toEqual(["U123"]);
-  await live.set("default", "slack", { enabled: true, settings: { my_account: accounts[0]!.id } });
-  await expect(live.set("default", "slack", { settings: { my_account: "U999" } })).rejects.toThrow();
-  await live.deliver("slack", "default", { chatId: "me" }, "private");
+  await live.set("slack", { enabled: true, settings: { my_account: accounts[0]!.id } });
+  await expect(live.set("slack", { settings: { my_account: "U999" } })).rejects.toThrow();
+  await live.deliver("slack", { chatId: "me" }, "private");
   expect(slack.posts).toEqual([{ channel: "D9", text: "private" }]);
 });
 
 test("Slack identifies the linked account, not an admin with the same display name", async () => {
   const { runtime, slack, host, prompts } = await setup();
-  await runtime.access.add("default", "slack-admins", ["U456"]);
+  await runtime.access.add("slack-admins", ["U456"]);
   const live = host();
   live.start();
-  await live.set("default", "slack", { enabled: true, settings: { my_account: "U123" } });
+  await live.set("slack", { enabled: true, settings: { my_account: "U123" } });
   await until(() => slack.sockets.length === 1);
   slack.say("D1", "1.0", "hello");
   await until(() => slack.posts.length === 1);
   slack.say("D2", "2.0", "hello", undefined, "U456");
   await until(() => slack.posts.length === 2);
-  expect(prompts[0]).toContain("<@U123>, the profile owner (sky)");
+  expect(prompts[0]).toContain("<@U123>, the owner (sky)");
   expect(prompts[1]).toContain("<@U456> (sky)");
 });

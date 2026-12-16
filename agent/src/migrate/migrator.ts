@@ -6,6 +6,7 @@
  * their transcript replaced only when the source's changed.
  */
 import { constants as sqliteFlags, Database as BunSqlite } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -23,7 +24,7 @@ import {
 import { dirname, join, resolve } from "node:path";
 import type { Transaction } from "kysely";
 import YAML from "yaml";
-import { ensureProfileDirs, getProfileHome, pickActiveConfig, validateProfileName } from "../config/index.ts";
+import { ensureRootDirs, pickActiveConfig } from "../config/index.ts";
 import { ConfigStore } from "../db/config.ts";
 import { type AppDatabase, openDatabase } from "../db/database.ts";
 import type { Database, SessionRow, SessionUsageRow } from "../db/schemas.ts";
@@ -31,12 +32,12 @@ import { SessionStore } from "../db/sessions.ts";
 import { Fernet } from "../vault/fernet.ts";
 import { SecretsVault } from "../vault/vault.ts";
 
-const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+const LEGACY_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const DAY_SECONDS = 86_400;
 const INSERT_BATCH = 500;
 
 /** Copied as they are; `secret` ones land 0600. */
-const PROFILE_FILES: Array<{ path: string; secret?: boolean }> = [
+const HOME_FILES: Array<{ path: string; secret?: boolean }> = [
   { path: "SOUL.md" },
   { path: "memories/MEMORY.md" },
   { path: "memories/USER.md" },
@@ -44,7 +45,7 @@ const PROFILE_FILES: Array<{ path: string; secret?: boolean }> = [
   { path: "auth.json", secret: true },
   { path: ".env", secret: true },
 ];
-const PROFILE_DIRS: Array<{ path: string; secret?: boolean }> = [
+const HOME_DIRS: Array<{ path: string; secret?: boolean }> = [
   { path: "skills" },
   { path: "scripts" },
   { path: "cron/output", secret: true },
@@ -65,8 +66,8 @@ export type MigrateOptions = {
   log?: (line: string) => void;
 };
 
-export type ProfileReport = {
-  profile: string;
+export type SourceReport = {
+  source: string;
   files: string[];
   secrets: number;
   sessions: number;
@@ -79,15 +80,15 @@ export type MigrateReport = {
   from: string;
   to: string;
   db: string;
-  profiles: ProfileReport[];
+  sources: SourceReport[];
 };
 
-export function discoverProfiles(from: string): Array<{ name: string; home: string }> {
+export function legacyHomes(from: string): Array<{ name: string; home: string }> {
   const out = [{ name: "default", home: from }];
   const dir = join(from, "profiles");
   if (!existsSync(dir)) return out;
   for (const entry of readdirSync(dir, { withFileTypes: true }).toSorted((a, b) => a.name.localeCompare(b.name))) {
-    if (entry.isDirectory() && PROFILE_NAME_RE.test(entry.name) && entry.name !== "default") {
+    if (entry.isDirectory() && LEGACY_NAME_RE.test(entry.name) && entry.name !== "default") {
       out.push({ name: entry.name, home: join(dir, entry.name) });
     }
   }
@@ -149,16 +150,17 @@ function isLink(path: string): boolean {
 
 type SecretRow = { name: string; value: Uint8Array; note: string; origin: string; created_at: number; updated_at: number };
 
-/** Merges the source vault into the target's: a name missing there, or newer here, is written. */
-function migrateVault(srcHome: string, dstHome: string): number {
+/** Only a repeat import of the original root can refresh a value. A named source never replaces one. */
+export function migrateVault(srcHome: string, dstHome: string, legacy?: string): number {
   const srcDir = join(srcHome, "agent-secrets");
   const srcDb = join(srcDir, "vault.db");
   const srcKeyPath = join(srcDir, "vault.key");
-  if (!existsSync(srcDb) || !existsSync(srcKeyPath)) return 0;
+  if (!existsSync(srcDb)) return 0;
   const dstDir = join(dstHome, "agent-secrets");
   const dstKeyPath = join(dstDir, "vault.key");
   const srcKey = readFileSync(srcKeyPath);
-  if (!existsSync(dstKeyPath) || !existsSync(join(dstDir, "vault.db"))) {
+  if (!existsSync(dstKeyPath) && existsSync(join(dstDir, "vault.db"))) throw new Error("Existing vault is missing its key");
+  if (!legacy && !existsSync(dstKeyPath)) {
     // A fresh target vault takes the source's key, so its values copy as they are.
     writeAtomic(dstKeyPath, srcKey, 0o600);
   }
@@ -174,31 +176,37 @@ function migrateVault(srcHome: string, dstHome: string): number {
   let written = 0;
   try {
     const rows = source.query<SecretRow, []>("SELECT name, value, note, origin, created_at, updated_at FROM secrets").all();
-    const existing = new Map(
-      target.query<{ name: string; updated_at: number }, []>("SELECT name, updated_at FROM secrets").all().map((r) => [r.name, r.updated_at]),
-    );
-    const upsert = target.query(
+    const lookup = target.query<{ value: Uint8Array }, [string]>("SELECT value FROM secrets WHERE name = ?");
+    const insert = target.query(
       `INSERT INTO secrets (name, value, note, origin, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)
        ON CONFLICT(name) DO UPDATE SET value = excluded.value, note = excluded.note, origin = excluded.origin,
-         created_at = excluded.created_at, updated_at = excluded.updated_at`,
+         created_at = excluded.created_at, updated_at = excluded.updated_at WHERE ? AND excluded.updated_at > secrets.updated_at`,
     );
     target.transaction(() => {
       for (const row of rows) {
-        const have = existing.get(row.name);
-        if (have !== undefined && have >= row.updated_at) continue;
-        const value = sameKey ? Buffer.from(row.value) : dstFernet.encrypt(srcFernet.decrypt(Buffer.from(row.value)));
-        upsert.run(row.name, value, row.note, row.origin, row.created_at, row.updated_at);
-        written += 1;
+        let name = row.name;
+        const plain = srcFernet.decrypt(Buffer.from(row.value));
+        if (legacy) {
+          // Keep both on a name collision. Stable suffixes make a retry safe, even with long names.
+          let n = 0;
+          let existing = lookup.get(name);
+          while (existing && !dstFernet.decrypt(Buffer.from(existing.value)).equals(plain)) {
+            const suffix = createHash("sha256").update(`${legacy}:${row.name}:${n++}`).digest("hex").slice(0, 12);
+            name = `${row.name.slice(0, 51)}_${suffix}`;
+            existing = lookup.get(name);
+          }
+          if (existing) continue;
+        }
+        const value = sameKey ? row.value : dstFernet.encrypt(plain);
+        written += insert.run(name, value, row.note, row.origin, row.created_at, row.updated_at, legacy ? 0 : 1).changes;
       }
-    })();
+    }).immediate();
   } finally {
     source.close();
     target.close();
   }
   chmodSync(join(dstDir, "vault.db"), 0o600);
-  const revision = join(srcDir, "revision");
-  if (existsSync(revision)) copyFile(revision, join(dstDir, "revision"), true);
-  if (written > 0 && !existsSync(revision)) writeAtomic(join(dstDir, "revision"), `${Date.now() / 1000}\n`, 0o600);
+  if (written > 0) writeAtomic(join(dstDir, "revision"), `${Date.now() / 1000}\n`, 0o600);
   return written;
 }
 
@@ -254,7 +262,7 @@ function sessionSelect(cols: Set<string>): string {
   ].join(", ");
 }
 
-type SourceSession = Omit<SessionRow, "profile_name">;
+type SourceSession = Omit<SessionRow, "account_id">;
 
 type SourceMessage = {
   role: string;
@@ -304,12 +312,28 @@ function asText(value: unknown, postgres: boolean): string | null {
   return postgres ? text.replaceAll("\u0000", "") : text;
 }
 
+async function importedAddresses(target: AppDatabase, sourceName: string, sessions: SourceSession[]) {
+  // An in-place upgrade might already have reassigned the address of a whole chat.
+  // Reuse it on refresh, including for new continuations of an imported thread.
+  const addresses = new Map<string, string>();
+  if (sourceName !== "default") {
+    const originals = new Map(sessions.map(row => [row.id, row.chat_id]));
+    const previous = await target.db.selectFrom("sessions").select(["id", "source", "chat_id"])
+      .where("account_id", "=", "default").where("profile_name", "=", sourceName).execute();
+    for (const row of previous) {
+      const chat = originals.get(row.id);
+      if (chat && row.chat_id) addresses.set(`${row.source}:${chat}`, row.chat_id);
+    }
+  }
+  return addresses;
+}
+
 async function migrateSessions(
   srcHome: string,
-  profile: string,
+  sourceName: string,
   target: AppDatabase,
   options: { all: boolean; since: number },
-  report: ProfileReport,
+  report: SourceReport,
 ): Promise<void> {
   const statePath = join(srcHome, "state.db");
   if (!existsSync(statePath)) return;
@@ -348,6 +372,7 @@ async function migrateSessions(
              FROM session_model_usage WHERE session_id = ? AND model IS NOT NULL GROUP BY session_id, model, COALESCE(${usageProvider}, '')`,
           );
 
+    const addresses = await importedAddresses(target, sourceName, sessions);
     for (const src of sessions) {
       const row: SessionRow = {
         ...src,
@@ -358,18 +383,29 @@ async function migrateSessions(
         started_at: Number(src.started_at) || 0,
         ended_at: src.ended_at === null ? null : Number(src.ended_at),
         last_activity_at: src.last_activity_at === null ? null : Number(src.last_activity_at),
-        profile_name: profile,
+        account_id: "default",
+        chat_id: sourceName === "default" || !src.chat_id ? src.chat_id
+          : addresses.get(`${src.source}:${src.chat_id}`) ?? `legacy-${src.chat_id === "inbox" ? "inbox" : "chat"}-${sourceName}:${src.chat_id}`,
       };
       const fp = fingerprintQuery.get(src.id)!;
       const fingerprint = `${fp.n}:${fp.last}:${fp.live}`;
       const usage = usageQuery?.all(src.id) ?? [];
 
       await target.db.transaction().execute(async (trx) => {
-        const { id: _id, ...update } = row;
-        await trx.insertInto("sessions").values(row).onConflict((oc) => oc.column("id").doUpdateSet(update)).execute();
-
         const key = `migrate:messages:${src.id}`;
         const seen = await trx.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirst();
+        const existing = await trx.selectFrom("sessions").select(["account_id", "user_id", "profile_name"])
+          .where("id", "=", src.id).executeTakeFirst();
+        if (existing) {
+          // Only a previous import from this same home can be refreshed.
+          if (!seen || existing.account_id !== "default" || existing.user_id === "member" || (existing.profile_name ?? "default") !== sourceName) {
+            throw new Error(`Session ${src.id} already exists in a different history`);
+          }
+          const { id: _id, ...update } = row;
+          await trx.updateTable("sessions").set(update).where("id", "=", src.id).execute();
+        } else {
+          await trx.insertInto("sessions").values({ ...row, profile_name: sourceName }).execute();
+        }
         if (seen?.value !== fingerprint) {
           await trx.deleteFrom("messages").where("session_id", "=", src.id).execute();
           const messages = messageQuery.all(src.id);
@@ -426,6 +462,42 @@ async function upsertKv(trx: Transaction<Database>, key: string, value: string):
     .execute();
 }
 
+function importSources(from: string) {
+  // This importer is for the old, single-user homes. Account databases upgrade in place.
+  const sources = legacyHomes(from);
+  for (const { home } of sources) {
+    const path = join(home, "state.db");
+    if (!existsSync(path)) continue;
+    const source = openSourceSqlite(path);
+    try {
+      const columns = columnsOf(source, "sessions");
+      if (columns.has("account_id") || (columns.has("user_id") && source.query("SELECT 1 FROM sessions WHERE user_id='member' LIMIT 1").get())
+        || (columnsOf(source, "kv").has("key") && source.query("SELECT 1 FROM kv WHERE key LIKE 'portal:role:%' LIMIT 1").get())) {
+        throw new Error("Cannot import a multi-user installation. Upgrade it in place instead.");
+      }
+    } finally {
+      source.close();
+    }
+  }
+  return sources;
+}
+
+function copyHomeFiles(home: string, dstHome: string, report: SourceReport) {
+  for (const file of HOME_FILES) {
+    const src = join(home, file.path);
+    if (existsSync(src) && statSync(src).isFile()) {
+      copyFile(src, join(dstHome, file.path), file.secret ?? false);
+      report.files.push(file.path);
+    }
+  }
+  for (const dir of HOME_DIRS) {
+    const src = join(home, dir.path);
+    if (existsSync(src) && statSync(src).isDirectory()) {
+      copyTree(src, join(dstHome, dir.path), dir.secret ?? false, report.files, dir.path);
+    }
+  }
+}
+
 export async function migrate(options: MigrateOptions): Promise<MigrateReport> {
   const from = resolve(options.from);
   const to = resolve(options.to);
@@ -436,39 +508,29 @@ export async function migrate(options: MigrateOptions): Promise<MigrateReport> {
   const since = now.getTime() / 1000 - (options.days ?? 30) * DAY_SECONDS;
   const dbTarget = options.db ?? join(to, "state.db");
 
+  const sources = importSources(from);
   mkdirSync(to, { recursive: true, mode: 0o700 });
   const target = await openDatabase(dbTarget);
   const configStore = new ConfigStore(new SessionStore(target));
-  const reports: ProfileReport[] = [];
+  const reports: SourceReport[] = [];
   try {
-    for (const { name, home } of discoverProfiles(from)) {
-      const profile = validateProfileName(name);
-      const dstHome = getProfileHome(profile, to);
-      ensureProfileDirs(dstHome);
-      const report: ProfileReport = { profile, files: [], secrets: 0, sessions: 0, transcripts: 0, messages: 0, usageRows: 0 };
+    for (const { name, home } of sources) {
+      // Preserve old non-root settings for recovery without activating credentials, jobs or integrations.
+      const legacy = name !== "default";
+      const dstHome = legacy ? join(to, "legacy", name) : to;
+      if (!legacy) ensureRootDirs(to);
+      const report: SourceReport = { source: name, files: [], secrets: 0, sessions: 0, transcripts: 0, messages: 0, usageRows: 0 };
 
-      for (const file of PROFILE_FILES) {
-        const src = join(home, file.path);
-        if (existsSync(src) && statSync(src).isFile()) {
-          copyFile(src, join(dstHome, file.path), file.secret ?? false);
-          report.files.push(file.path);
-        }
-      }
+      copyHomeFiles(home, dstHome, report);
       const cfgPath = join(home, "config.yaml");
-      if (existsSync(cfgPath) && statSync(cfgPath).isFile()) {
+      if (!legacy && existsSync(cfgPath) && statSync(cfgPath).isFile()) {
         const parsed = YAML.parse(readFileSync(cfgPath, "utf8")) as unknown;
-        await configStore.set(profile, pickActiveConfig(parsed));
+        await configStore.set(pickActiveConfig(parsed));
       }
-      for (const dir of PROFILE_DIRS) {
-        const src = join(home, dir.path);
-        if (existsSync(src) && statSync(src).isDirectory()) {
-          copyTree(src, join(dstHome, dir.path), dir.secret ?? false, report.files, dir.path);
-        }
-      }
-      report.secrets = migrateVault(home, dstHome);
-      await migrateSessions(home, profile, target, { all: options.all ?? false, since }, report);
+      report.secrets = migrateVault(home, to, legacy ? name : undefined);
+      await migrateSessions(home, name, target, { all: options.all ?? false, since }, report);
       log(
-        `${profile}: ${report.files.length} files, ${report.secrets} secrets, ${report.sessions} sessions ` +
+        `${name}: ${report.files.length} files, ${report.secrets} secrets, ${report.sessions} sessions ` +
           `(${report.transcripts} transcripts, ${report.messages} messages copied)`,
       );
       reports.push(report);
@@ -476,7 +538,7 @@ export async function migrate(options: MigrateOptions): Promise<MigrateReport> {
   } finally {
     await target.close();
   }
-  return { from, to, db: dbTarget, profiles: reports };
+  return { from, to, db: dbTarget, sources: reports };
 }
 
 /** Postgres passwords stay out of what migrate prints. */

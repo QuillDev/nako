@@ -1,4 +1,4 @@
-/** Dedicated member handlers. Never use the owner's selected profile or expand linked resources. */
+/** Dedicated member handlers. Never expand linked resources. */
 import { publicationKey } from "../../../agent/src/state.ts";
 import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
@@ -14,10 +14,10 @@ import { memberChat } from "./users.ts";
 
 export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: StateDbPool): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
-  const profileOf = (request: Request) => store.account(requireLogin(store, request, cookie)).profile;
+  const accountOf = (request: Request) => store.account(requireLogin(store, request, cookie)).account_id;
 
   async function model(request: Request, session?: string) {
-    const current = await hub.backend("member_model", profileOf(request), session);
+    const current = await hub.backend("member_model", accountOf(request), session);
     const schema = session ? SessionModel : DefaultModel;
     return json(schema.parse(current));
   }
@@ -26,12 +26,12 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
     const { text, clientId, modelRaw, files } = await readMessageForm(request);
     if (!text.trim()) throw new BadRequestError("Write something first");
     if (files.length || modelRaw !== null || /^(?:\/|!model(?:\s|$))/.test(text.trim())) throw httpError(403, "Send text only");
-    const sent = await hub.memberSend(profileOf(request), session, text, clientId);
+    const sent = await hub.memberSend(accountOf(request), session, text, clientId);
     return json(session ? Delivery.parse(sent) : sent);
   }
 
   async function edit(request: Request, session: string, key: "archive" | "pin" | "title", value: string | boolean) {
-    const id = await hub.backend("member_edit", profileOf(request), session, key, value);
+    const id = await hub.backend("member_edit", accountOf(request), session, key, value);
     if (typeof id !== "string") throw httpError(404);
     if (key === "title") hub.titles.set(id, String(value));
     if (key === "archive" && value) hub.unread.delete(id);
@@ -40,25 +40,21 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
   }
 
   return {
-    "GET /api/profile": request => {
-      const profile = profileOf(request);
-      return json({ profile, profiles: [profile] });
-    },
     "GET /api/model": request => model(request),
     "GET /api/sessions/{session}/model": (request, { session }) => model(request, session),
     "GET /api/sessions": async request => {
-      const profile = profileOf(request);
+      const accountId = accountOf(request);
       const query = new URL(request.url).searchParams;
-      if (query.get("archived") === "only") return json(ArchivedSession.array().parse(await hub.archived(profile)));
+      if (query.get("archived") === "only") return json(ArchivedSession.array().parse(await hub.archived(accountId)));
       if (query.get("snoozed") === "only") return json([]);
-      const rows = await hub.sessions(profile);
+      const rows = await hub.sessions(accountId);
       return json(SessionRow.array().parse(rows.map(row => ({ ...row, group: null, unread: false }))));
     },
     "GET /api/sessions/{session}": async (request, { session }) => {
-      const profile = profileOf(request);
+      const accountId = accountOf(request);
       const db = await stateDb.sessions();
       const row = await db.getSession(session!);
-      if (!row || !memberChat(row, profile)) throw httpError(404);
+      if (!row || !memberChat(row, accountId)) throw httpError(404);
       const { before, since } = pageBounds(request);
       const page = await db.threadPage(row, before, since);
       const id = page.moved_to ?? row.id;
@@ -74,7 +70,7 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
     "POST /api/sessions": request => send(request, null),
     "POST /api/sessions/{session}/messages": (request, { session }) => send(request, session!),
     "POST /api/sessions/{session}/stop": async (request, { session }) => {
-      await hub.backend("member_inbound", profileOf(request), session, "/stop");
+      await hub.backend("member_inbound", accountOf(request), session, "/stop");
       return json({ ok: true });
     },
     "POST /api/sessions/{session}/archive": async (request, { session }) =>

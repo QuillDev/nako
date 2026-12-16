@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createApi } from "../api.ts";
 import type { DriveComment } from "../docs/google.ts";
@@ -21,7 +21,7 @@ const FILE = "1XyNjqM7wggwMBzRTMUxj0L7EHCPWdQzx5NgLwWGUcMw";
 /** The module over a fake Drive file that already has `existing` comments when watching starts, with a home thread whose messages are read back from the database. */
 async function world(existing: DriveComment[] = [], settings = {}) {
   const rootHome = mkdtempSync(join(tmpdir(), "nako-comment-watch-"));
-  ensureProfileDirs(rootHome);
+  ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
   const { store } = runtime;
   const home = await store.createSession({ source: "portal", chatId: "homechat", title: "home" });
@@ -58,19 +58,19 @@ async function world(existing: DriveComment[] = [], settings = {}) {
       if (drive.loseAck) throw new Error("connection reset after delivery");
       return {};
     },
-    judge: async (_profile, { text }) => ({ respond: !/thanks/i.test(text), reason: "test judge" }),
-    post: async (_profile, target, content) => {
+    judge: async ({ text }) => ({ respond: !/thanks/i.test(text), reason: "test judge" }),
+    post: async (target, content) => {
       if (drive.failSend) throw new Error("portal is down");
       await store.appendMessage({ sessionId: target.slice("portal:".length), role: "assistant", content });
     },
-    notify: async (_profile, text) => {
+    notify: async (text) => {
       if (drive.failNotify) throw new Error("inbox is down");
       inbox.push(text);
     },
     now: () => clock.now,
   });
   host.start();
-  await host.set("default", "drive_comments", { enabled: true, settings });
+  await host.set("drive_comments", { enabled: true, settings });
   const ctx = got.ctx!;
   const watched = new WatchedFiles(ctx);
   const tick = () => checkFiles(got.ctx!, source);
@@ -118,13 +118,13 @@ test("a new Drive mention and its follow-ups share one chat and appear once in t
   expect((await w.watched.list()).map((f) => f.id)).toEqual([FILE]);
 
   const view = w.runtime.gatewayView;
-  const { rows } = await view.stream("default", { platform: "drive" });
+  const { rows } = await view.stream({ platform: "drive" });
   expect(rows.map((r) => [r.channel_name, r.text, r.nako, r.session])).toEqual([
     ["Financials", "what about the subtitle?", false, chat.id],
     ["Financials", "Pip here, checked", true, chat.id],
     ["Financials", "@pIP, check the title?", false, chat.id],
   ]);
-  const addressed = await view.stream("default", { platform: "drive", to: true });
+  const addressed = await view.stream({ platform: "drive", to: true });
   expect(addressed.rows.map((r) => r.message_id)).toEqual(["next", "ask"]);
 });
 
@@ -136,10 +136,10 @@ test("assigning a home overrides the file chat until removed, without replaying 
   ask("first");
   await check();
   const chat = (await w.store.listSessions({ source: "portal" })).find((s) => s.id !== w.home.id)!;
-  await w.host.call("default", "drive_comments", "add", FILE, w.home.id);
+  await w.host.call("drive_comments", "add", FILE, w.home.id);
   ask("assigned");
   await check();
-  await w.host.call("default", "drive_comments", "remove", FILE);
+  await w.host.call("drive_comments", "remove", FILE);
   ask("last");
   await check();
   expect(await w.homeMessages()).toEqual([expect.stringContaining("check assigned?")]);
@@ -379,30 +379,30 @@ test("reassigning a home skips old mentions and delivers new ones", async () => 
   expect(sent[0]).toContain("after re-adding");
 });
 
-test("a profile that used Drive before the modules keeps both on, its watched files come along, and turning one off sticks", async () => {
+test("prior Drive usage enables both modules and brings watched files along, and turning one off sticks", async () => {
   const w = await world();
-  await w.runtime.config.set("default", { docs: { sync_interval_seconds: 300, alert_target: "slack:D123" } });
+  await w.runtime.config.set({ docs: { sync_interval_seconds: 300, alert_target: "slack:D123" } });
   await w.store.setKv("comment_watch:default:files", JSON.stringify([{ id: FILE, name: "Old sheet", mime_type: SHEET_MIME, home: w.home.id, added_at: 1 }]));
-  mkdirSync(join(w.runtime.profileHome("default"), "doc-store"), { recursive: true });
-  writeFileSync(join(w.runtime.profileHome("default"), "doc-store", "index.sqlite"), "");
+  mkdirSync(join(w.runtime.rootHome, "doc-store"), { recursive: true });
+  writeFileSync(join(w.runtime.rootHome, "doc-store", "index.sqlite"), "");
 
   await upgrade(w.runtime, {});
-  const { modules } = await w.runtime.config.get("default");
+  const { modules } = await w.runtime.config.get();
   expect(modules).toEqual({ drive_comments: { enabled: true, settings: {} }, drive_sync: { enabled: true, settings: { interval_seconds: 300, alert_target: "slack:D123" } } });
-  expect(await w.host.call("default", "drive_comments", "list")).toMatchObject([{ id: FILE, name: "Old sheet", home: w.home.id }]);
+  expect(await w.host.call("drive_comments", "list")).toMatchObject([{ id: FILE, name: "Old sheet", home: w.home.id }]);
 
-  await w.host.set("default", "drive_comments", { enabled: false });
+  await w.host.set("drive_comments", { enabled: false });
   await upgrade(w.runtime, {});
-  expect((await w.runtime.config.get("default")).modules?.drive_comments?.enabled).toBe(false);
-  await expect(w.host.call("default", "drive_comments", "list")).rejects.toThrow("is off");
+  expect((await w.runtime.config.get()).modules?.drive_comments?.enabled).toBe(false);
+  await expect(w.host.call("drive_comments", "list")).rejects.toThrow("is off");
 });
 
-test("a profile that never used Drive gets neither module", async () => {
+test("neither module turns on without prior Drive usage", async () => {
   const w = await world();
   await w.watched.remove(FILE);
-  await w.runtime.config.set("default", {});
+  await w.runtime.config.set({});
   await upgrade(w.runtime, {});
-  expect((await w.runtime.config.get("default")).modules).toBeUndefined();
+  expect((await w.runtime.config.get()).modules).toBeUndefined();
 });
 
 test("an event arriving during a poll delivers the later ask without waiting for another poll or repeating it", async () => {
@@ -429,9 +429,9 @@ test("an event arriving during a poll delivers the later ask without waiting for
 
 test("a failed Drive read leaves the event pending; a retry, duplicate and backup poll deliver one ask", async () => {
   const w = await world();
-  writeFileSync(join(w.ctx.profileHome, "google_token.json"), JSON.stringify({ token: "test" }));
+  writeFileSync(join(w.ctx.rootHome, "google_token.json"), JSON.stringify({ token: "test" }));
   const acked: string[] = [];
-  const client = new RealGoogleBackend(w.ctx.profileHome, null, { fetch: async (url, init) => {
+  const client = new RealGoogleBackend(w.ctx.rootHome, null, { fetch: async (url, init) => {
     if (String(url).endsWith(":pull")) return Response.json({ receivedMessages: [
       { ackId: "a", message: { attributes: { "ce-type": "google.workspace.drive.reply.v3.created" },
         data: Buffer.from(JSON.stringify({ reply: { file_id: FILE, id: "r" } })).toString("base64") } },
@@ -455,7 +455,7 @@ test("a failed Drive read leaves the event pending; a retry, duplicate and backu
 
 test("Drive watches omitted from the list renew before expiry and removing a file leaves other topics alone", async () => {
   const { ctx, source } = await world();
-  const root = ctx.profileHome;
+  const root = ctx.rootHome;
   writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
   const topic = "projects/sample/topics/comments";
   const soon = new Date(Date.now() + 3600_000).toISOString();
@@ -559,7 +559,7 @@ test("a verified Drive wake-up covers new My Drive items and delivers a new shar
   const targets = [`//drive.googleapis.com/files/${FILE}`];
   const initialRead = Promise.withResolvers<void>();
   const delivered = Promise.withResolvers<void>();
-  const root = w.ctx.profileHome;
+  const root = w.ctx.rootHome;
   writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
   const shared = { id: "new-share", sharedWithMeTime: createdTime, mimeType: SHEET_MIME };
   const loose = { id: "new-file", parents: ["my-drive"], mimeType: SHEET_MIME };
@@ -595,7 +595,7 @@ test("a verified Drive wake-up covers new My Drive items and delivers a new shar
   w.backend.eventRequest = google.eventRequest.bind(google);
   w.backend.sharedWithMe = google.sharedWithMe.bind(google);
   w.backend.listChanges = google.listChanges.bind(google);
-  await w.host.set("default", "drive_comments", { enabled: true, settings: { changes_url: address, events_topic: topic } });
+  await w.host.set("drive_comments", { enabled: true, settings: { changes_url: address, events_topic: topic } });
   const api = createApi(w.runtime, { token: "local-test", webhook: (module, path, request) => w.host.webhook(module, path, request) });
   const { id, token } = await channel.promise;
   await initialRead.promise;

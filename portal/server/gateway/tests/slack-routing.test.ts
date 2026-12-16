@@ -49,7 +49,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
     send("d", "D1", "4.0", "3.0"); await until(() => posts.length >= 4);
     send("other", "C2", "5.0", "1", "unrelated", "UOTHER");
     send("under-reply", "C1", "6.0", "1", "follow-up"); await until(() => posts.length >= 5);
-    const original = await runtime.findChat("slack", "C1:1.0", "default");
+    const original = await runtime.findChat("slack", "C1:1.0");
     expect((await runtime.store.getMessages(original!.id)).filter(r => r.role === "user").map(r => r.content?.split("\n").at(-1))).toEqual(["1.0", "2.0", "follow-up"]);
     send("older-reply", "C1", "7.0", "old-parent", "old thread", "UBOT"); await until(() => posts.length >= 6);
     expect(seen.has("retry")).toBe(true);
@@ -191,7 +191,7 @@ test("an untagged reply joins a thread the bot posted in, even when someone else
     reply("b", "200.1", "200.3", "what is that row?"); await until(() => prompts.length === 1);
     await Bun.sleep(50);
     expect(prompts).toEqual(["what is that row?"]);
-    expect(await runtime.findChat("slack", "C1:300.1", "default")).toBeNull();
+    expect(await runtime.findChat("slack", "C1:300.1")).toBeNull();
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

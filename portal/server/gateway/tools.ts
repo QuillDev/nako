@@ -66,20 +66,20 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
   };
   return [
     ...createBrowserTools({
-      profileHome: core.profileHome,
+      rootHome: core.rootHome,
       vault: core.vault,
       sessions: browserSessions,
       endpoint: typeof browserCfg.cdp_url === "string" ? browserCfg.cdp_url : undefined,
       chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
       desktopEndpoint,
     }),
-    ...createComputerUseTools({ profileHome: core.profileHome }),
-    ...createImageGenTools({ profileHome: core.profileHome, env, providerKey: core.providerKey, config: core.config?.image_gen }),
+    ...createComputerUseTools({ rootHome: core.rootHome }),
+    ...createImageGenTools({ rootHome: core.rootHome, env, providerKey: core.providerKey, config: core.config?.image_gen }),
   ];
 }
 
 function portalTools(portal: PortalToolDeps, core: CoreToolDeps): RegisteredTool[] {
-  const out: RegisteredTool[] = [...createCronTools({ profileHome: core.profileHome, runJob: portal.runCronJob, listPresets: core.listPresets })];
+  const out: RegisteredTool[] = [...createCronTools({ rootHome: core.rootHome, runJob: portal.runCronJob, listPresets: core.listPresets })];
   const { sessions } = core;
   if (sessions) out.push(...createMessageLogTools(sessions, portal.slackHistory));
   if (portal.access && sessions) out.push(...createAccessTools({ access: portal.access, sessions }));

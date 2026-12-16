@@ -23,10 +23,10 @@ export class CdpBrowser {
   readonly #waiters = new Map<string, Set<() => void>>();
   #launched: ReturnType<typeof Bun.spawn> | null = null;
 
-  constructor(options: { endpoint?: string; profileHome: string; chromePath?: string; desktop?: boolean }) {
+  constructor(options: { endpoint?: string; rootHome: string; chromePath?: string; desktop?: boolean }) {
     this.#desktop = Boolean(options.desktop);
     this.#endpoint = (options.endpoint ?? "http://127.0.0.1:9222").replace(/\/$/, "");
-    this.#profileDir = join(options.profileHome, "browser", "chrome-profile");
+    this.#profileDir = join(options.rootHome, "browser", "chrome-profile");
     this.#chromePath = options.chromePath;
   }
 
@@ -222,7 +222,7 @@ const HELPER_PARAMS: Record<string, string[]> = {
 };
 
 export type BrowserDeps = {
-  profileHome: string;
+  rootHome: string;
   vault?: SecretsVault;
   endpoint?: string;
   chromePath?: string;
@@ -247,13 +247,13 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
   const browsers = sessions.browsers;
   const pool = sessions.pool;
   const screenshots = new Map<string, string[]>();
-  const workspace = join(deps.profileHome, "browser", "workspace");
+  const workspace = join(deps.rootHome, "browser", "workspace");
   const desktopSessions = new Map<string, string>();
   const browserFor = (session: string, endpoint?: string) => {
     const key = endpoint ? `desktop:${session}` : `browser:${session}`;
     let b = browsers.get(key);
     if (!b) {
-      b = new CdpBrowser({ desktop: Boolean(endpoint), endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, profileHome: deps.profileHome, chromePath: deps.chromePath });
+      b = new CdpBrowser({ desktop: Boolean(endpoint), endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, rootHome: deps.rootHome, chromePath: deps.chromePath });
       browsers.set(key, b);
     }
     return b;
@@ -304,7 +304,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       if (!worker) {
         worker = new CodeWorker({
           language,
-          profileHome: deps.profileHome,
+          rootHome: deps.rootHome,
           cwd: dir,
           params: HELPER_PARAMS,
           globals: Object.keys(HELPER_PARAMS),

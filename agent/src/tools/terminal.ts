@@ -35,7 +35,7 @@ type BackgroundProcess = {
 };
 
 /** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
-export type ProcessExit = { sessionId: string; processId: string; profile: string; platform?: string; chatId?: string; text: string };
+export type ProcessExit = { sessionId: string; processId: string; accountId: string; platform?: string; chatId?: string; text: string };
 
 const NOTICE_OUTPUT_LIMIT = 4_000;
 
@@ -69,7 +69,7 @@ async function pump(stream: ReadableStream<Uint8Array> | null | undefined, onTex
  * directory and exported environment between foreground commands.
  */
 export class TerminalManager {
-  readonly #profileHome: string;
+  readonly #rootHome: string;
   readonly #vault: SecretsVault | undefined;
   readonly #defaultCwd: string | undefined;
   readonly #shells = new Map<string, ShellState>();
@@ -77,9 +77,9 @@ export class TerminalManager {
   readonly #onExit: ((exit: ProcessExit) => void) | undefined;
   #nextId = 1;
 
-  constructor(options: { profileHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
+  constructor(options: { rootHome: string; vault?: SecretsVault; defaultCwd?: string; onExit?: (exit: ProcessExit) => void }) {
     this.#onExit = options.onExit;
-    this.#profileHome = options.profileHome;
+    this.#rootHome = options.rootHome;
     this.#vault = options.vault;
     this.#defaultCwd = options.defaultCwd;
   }
@@ -108,7 +108,7 @@ export class TerminalManager {
     // The EXIT trap records cwd and env even when the command itself calls `exit`.
     const script = `trap '__nako_s=$?; pwd -P > "$NAKO_TERM_STATE/cwd"; env -0 > "$NAKO_TERM_STATE/env"; exit $__nako_s' EXIT\n${command}`;
     const argv = which("setsid") ? ["setsid", "bash", "-c", script] : [bashPath(), "-c", script];
-    const stateDir = mkdtempSync(join(scratchDir(this.#profileHome), "term-"));
+    const stateDir = mkdtempSync(join(scratchDir(this.#rootHome), "term-"));
     const proc = Bun.spawn(argv, {
       cwd,
       env: {
@@ -116,8 +116,8 @@ export class TerminalManager {
         "NAKO_TERM_STATE": stateDir,
         "NAKO_SESSION_ID": ctx.sessionId,
         HERMES_SESSION_ID: ctx.sessionId,
-        "NAKO_HOME": this.#profileHome,
-        HERMES_HOME: this.#profileHome,
+        "NAKO_HOME": this.#rootHome,
+        HERMES_HOME: this.#rootHome,
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -155,7 +155,7 @@ export class TerminalManager {
     const clean = this.redact(output);
     const result: Record<string, unknown> = { exit_code: timedOut ? 124 : proc.exitCode, cwd: state.cwd };
     if (clean.length > INLINE_LIMIT) {
-      const path = spill(this.#profileHome, "terminal", clean);
+      const path = spill(this.#rootHome, "terminal", clean);
       result.output = headTail(clean, INLINE_LIMIT, `\n[full output saved to ${path}]`).text;
       result.output_file = path;
     } else {
@@ -235,7 +235,7 @@ export class TerminalManager {
       `Command: ${this.redact(entry.command).slice(0, 300)}`,
       output ? `Last output:\n${output}` : "It printed nothing new.",
     ].join("\n") + "]";
-    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, profile: ctx.profileName, platform: ctx.platform, chatId: ctx.chatId, text });
+    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, accountId: ctx.accountId, platform: ctx.platform, chatId: ctx.chatId, text });
   }
 
   get(id: string): BackgroundProcess | undefined {

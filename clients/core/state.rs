@@ -15,7 +15,7 @@ use crate::model::{
     GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
     LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
     ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue, OpenSession, OutboxDelivery,
-    OutboxItem, Passkey, PortalRequest, ProfilesState, ProviderAccount, ProviderInfo,
+    OutboxItem, Passkey, PortalRequest, ProviderAccount, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
     ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
     UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
@@ -272,7 +272,6 @@ pub enum ActivePopover {
     DefaultModelPicker,
     SlackJudgePicker,
     DictationModelPicker,
-    ProfilePicker,
     VoicePicker,
     VoiceSpeedPicker,
     VersionDetails,
@@ -402,8 +401,6 @@ pub struct SettingsState {
     pub passkeys: Vec<Passkey>,
     pub passkeys_loaded: bool,
     // Nako / Models
-    pub profiles: Option<ProfilesState>,
-    switching_profile: bool,
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
     /// The preset whose trash was pressed and now shows Delete / Cancel.
@@ -480,7 +477,6 @@ pub struct SettingsState {
     pub new_secret_revealed: bool,
     // Modules
     pub modules: Option<Vec<ModuleInfo>>,
-    pub modules_generation: u64,
     pub modules_unavailable: bool,
     pub module_form: ModuleForm,
     account_request: u64,
@@ -1618,7 +1614,6 @@ impl AppState {
         let enabled = form.turn_on.then_some(true);
         self.send_cmd(BackendCmd::SetModule {
             form: Some(self.settings.form),
-            generation: self.settings.modules_generation,
             name,
             enabled,
             settings: Some(settings),
@@ -2150,23 +2145,12 @@ impl AppState {
         }
     }
 
-    fn clear_usage(&mut self) {
+    fn reload_usage(&mut self) {
         self.settings.usage_generation += 1;
         self.settings.usage = None;
         self.settings.usage_error = None;
         self.settings.usage_resetting = None;
         self.settings.feedback.retain(|key, _| !matches!(key, Setting::Reset(..)));
-    }
-
-    pub fn switch_profile(&mut self, profile: String) {
-        self.clear_usage();
-        self.reset_modules();
-        self.settings.switching_profile = true;
-        self.send_cmd(BackendCmd::SetProfile { profile });
-    }
-
-    fn reload_usage_for_profile(&mut self) {
-        self.clear_usage();
         if self.route == ActiveRoute::Settings(SettingsPage::Usage) {
             self.load_settings_page(SettingsPage::Usage, false);
         }
@@ -2258,7 +2242,6 @@ impl AppState {
                 self.load_context(false);
             }
             SettingsPage::Models => {
-                self.send_cmd(BackendCmd::LoadProfiles);
                 self.send_cmd(BackendCmd::LoadSlackJudge);
                 self.send_cmd(BackendCmd::LoadDefaultModel {
                     force_refresh: manual,
@@ -2281,7 +2264,7 @@ impl AppState {
                 self.load_timings(None);
             }
             SettingsPage::Usage => {
-                if self.settings.usage_resetting.is_none() && !self.settings.switching_profile {
+                if self.settings.usage_resetting.is_none() {
                     self.settings.usage_generation += 1;
                     self.settings.usage_error = None;
                     self.send_cmd(BackendCmd::LoadUsage {
@@ -2669,33 +2652,9 @@ impl AppState {
         }
     }
 
-    fn reset_modules(&mut self) {
-        self.settings.log_generation += 1;
-        self.settings.log_sources.clear();
-        self.settings.log_platform.clear();
-        self.settings.log_picker = ComboboxState::default();
-        self.settings.log_rows.clear();
-        self.settings.log_before = None;
-        self.settings.modules_generation += 1;
-        self.settings.modules = None;
-        self.settings.modules_unavailable = false;
-        self.desktops = DesktopsState {
-            generation: self.desktops.generation + 1,
-            ..Default::default()
-        };
-        if matches!(self.popover, ActivePopover::DesktopActions(_)) {
-            self.close_popovers();
-        }
-        if matches!(self.modal, ActiveModal::ModuleSetup { .. }) {
-            self.modal = ActiveModal::None;
-        } else if matches!(self.modal, ActiveModal::CreateDesktop | ActiveModal::ConfirmPurgeDesktop { .. } | ActiveModal::ModuleSettings { .. }) {
-            self.close_modal();
-        }
-    }
-
     fn load_modules(&self) {
-        if self.owner() && !self.settings.switching_profile {
-            self.send_cmd(BackendCmd::LoadModules(self.settings.modules_generation));
+        if self.owner() {
+            self.send_cmd(BackendCmd::LoadModules);
         }
     }
 
@@ -2768,7 +2727,6 @@ impl AppState {
             self.desktops.generation += 1;
             self.desktops.loading = false;
             self.send_cmd(BackendCmd::DesktopAction {
-                generation: self.settings.modules_generation,
                 name,
                 action,
             });
@@ -3684,7 +3642,7 @@ impl AppState {
             BackendEvent::MeLoaded { origin, me } => {
                 if let Some(old) = &self.me
                     && old.signed_in
-                    && (!me.signed_in || old.role != me.role || old.profile != me.profile
+                    && (!me.signed_in || old.role != me.role || old.account_id != me.account_id
                         || self.origin_str() != origin)
                 {
                     let cookie = self.config.cookie.take();
@@ -3714,7 +3672,7 @@ impl AppState {
                     if let Some(link) = self.start_link.take() {
                         self.open_address(&link, tx);
                     } else if self.route == ActiveRoute::Settings(SettingsPage::Usage) {
-                        self.reload_usage_for_profile();
+                        self.reload_usage();
                     }
                 } else {
                     self.screen = Screen::SignIn;
@@ -4377,16 +4335,6 @@ impl AppState {
                 entry.error = Some(error);
             }
             BackendEvent::RemoteInvalidated(kind) => match kind {
-                "profile" => {
-                    self.reload_usage_for_profile();
-                    self.send_cmd(BackendCmd::RefreshSessions);
-                    self.send_cmd(BackendCmd::LoadProfiles);
-                    self.reset_modules();
-                    self.load_modules();
-                    if self.route == ActiveRoute::Settings(SettingsPage::Logs) {
-                        self.trigger_gateway_log_load(None);
-                    }
-                }
                 "secrets" => self.send_cmd(BackendCmd::LoadSecrets),
                 "providers" => self.send_cmd(BackendCmd::LoadProviders),
                 "mcp" => self.send_cmd(BackendCmd::LoadMcp),
@@ -4402,21 +4350,6 @@ impl AppState {
             BackendEvent::PasskeysLoaded(keys) => {
                 self.settings.passkeys = keys;
                 self.settings.passkeys_loaded = true;
-            }
-            BackendEvent::ProfileSwitched(result) => {
-                self.settings.switching_profile = false;
-                self.load_modules();
-                match result {
-                    Ok(p) => self.settings.profiles = Some(p),
-                    Err(error) => self.settings.page_error = Some(error),
-                }
-                self.reload_usage_for_profile();
-                if self.route == ActiveRoute::Settings(SettingsPage::Logs) {
-                    self.trigger_gateway_log_load(None);
-                }
-            }
-            BackendEvent::ProfilesLoaded(p) => {
-                self.settings.profiles = Some(p);
             }
             BackendEvent::SlackJudgeLoaded(choice) => {
                 self.settings.slack_judge = choice;
@@ -4590,7 +4523,7 @@ impl AppState {
                         self.confirm("Signed in", tx);
                         self.send_cmd(BackendCmd::LoadProviders);
                         self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
-                        self.reload_usage_for_profile();
+                        self.reload_usage();
                     }
                     Ok(AccountSigninState::Error { error }) | Err(error) => self.account_signin_failed(error),
                     Ok(AccountSigninState::Pending) => step.schedule_poll(tx),
@@ -4644,10 +4577,7 @@ impl AppState {
                     self.revealed_secrets.insert(name, value);
                 }
             }
-            BackendEvent::ModulesLoaded(generation, result) => {
-                if generation != self.settings.modules_generation {
-                    return;
-                }
+            BackendEvent::ModulesLoaded(result) => {
                 match result {
                     Ok(list) => {
                         self.settings.modules_unavailable = list.is_none();
@@ -4682,18 +4612,15 @@ impl AppState {
                     form.account_lookup = None;
                 }
             }
-            BackendEvent::ModuleSaved { form, generation, name, list } => {
-                if generation != self.settings.modules_generation {
-                    return;
-                }
+            BackendEvent::ModuleSaved { form, name, list } => {
                 self.settings.modules = Some(list);
                 if form == self.settings.form && self.editing_module(&name) {
                     self.settings.module_form.saving = false;
                     self.confirm("Settings saved", tx);
                 }
             }
-            BackendEvent::ModuleSaveFailed { form, generation, name, turning_on, error } => {
-                if generation != self.settings.modules_generation || form.is_some_and(|id| id != self.settings.form) {
+            BackendEvent::ModuleSaveFailed { form, name, turning_on, error } => {
+                if form.is_some_and(|id| id != self.settings.form) {
                     return;
                 }
                 if self.editing_module(&name) {
@@ -4735,10 +4662,7 @@ impl AppState {
                     }
                 }
             }
-            BackendEvent::DesktopActionDone { generation, name, action, result } => {
-                if generation != self.settings.modules_generation {
-                    return;
-                }
+            BackendEvent::DesktopActionDone { name, action, result } => {
                 self.desktops.busy.remove(&name);
                 if let Err(error) = result {
                     if action == DesktopAction::Create {
@@ -5018,7 +4942,7 @@ impl AppState {
             name: Some("Alex".into()),
             environments: Some(true),
             machine_load: Some(true),
-            profile: Some("default".into()),
+            account_id: Some("default".into()),
             role: Some(contracts::PortalRole::Owner),
             publish_default: Some(false),
         });
@@ -5255,10 +5179,6 @@ impl AppState {
                 skill: true,
             },
         ];
-        self.settings.profiles = Some(ProfilesState {
-            profile: "default".into(),
-            profiles: vec!["default".into(), "work".into()],
-        });
         self.settings.voice = Some(VoiceSettings {
             active: Some("voice-demo".into()),
             speed: 1.0,

@@ -648,8 +648,6 @@ pub use crate::contracts::SearchHit;
 
 // ── Settings data models ─────────────────────────────────────────────────────
 
-pub use crate::contracts::ProfilesState;
-
 pub use crate::contracts::Passkey;
 
 pub use crate::contracts::SecretInfo;

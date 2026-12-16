@@ -25,9 +25,7 @@ const DEFERRED = new Set([
 ]);
 
 export type CoreToolDeps = {
-  profileHome: string;
-  /** The Nako root desktops live under; defaults to $NAKO_BUN_HOME. */
-  rootHome?: string;
+  rootHome: string;
   config?: AppConfig;
   liveConfig?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
@@ -40,7 +38,7 @@ export type CoreToolDeps = {
   vault?: SecretsVault;
   onSecretRequest?: (req: SecretRequest, ctx: ToolContext) => void | Promise<void>;
   mcpSignIn?: McpSignInHost;
-  listPresets?: (profile: string) => Promise<{ id: string; name: string }[]>;
+  listPresets?: () => Promise<{ id: string; name: string }[]>;
   onProcessExit?: (exit: ProcessExit) => void;
 };
 
@@ -69,7 +67,7 @@ function optionalTools(deps: CoreToolDeps): RegisteredTool[] {
 export function createCoreTools(deps: CoreToolDeps): BuiltinTools {
   const registry = new ToolRegistry();
   const env = deps.env ?? process.env;
-  const terminal = new TerminalManager({ profileHome: deps.profileHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd, onExit: deps.onProcessExit });
+  const terminal = new TerminalManager({ rootHome: deps.rootHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd, onExit: deps.onProcessExit });
   const pool = new CodeWorkerPool();
 
   registerBuiltinTools(
@@ -77,10 +75,10 @@ export function createCoreTools(deps: CoreToolDeps): BuiltinTools {
     [
       ...createFileTools(),
       ...createTerminalTools(terminal, deps.skills),
-      ...createWebTools({ profileHome: deps.profileHome, env }),
+      ...createWebTools({ rootHome: deps.rootHome, env }),
       ...createVisionTools(),
-      ...createExecuteCodeTools({ registry, profileHome: deps.profileHome, pool }),
-      ...createCoreContextTools({ profileHome: deps.profileHome, env, path: deps.historyPath, policy: deps.contextPolicy }),
+      ...createExecuteCodeTools({ registry, rootHome: deps.rootHome, pool }),
+      ...createCoreContextTools({ rootHome: deps.rootHome, env, path: deps.historyPath, policy: deps.contextPolicy }),
       ...createTodoTools(),
       ...optionalTools(deps),
     ],

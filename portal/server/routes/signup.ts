@@ -26,25 +26,26 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
   return {
     "POST /api/register/options": async (request) => {
       const { setup } = await readBody(request, RegisterOptionsRequest);
-      const profile = setup == null ? store.account(requireLogin(store, request, cookie)).profile : store.setupProfile(setup);
-      if (!profile) throw httpError(403, "This setup link is invalid or used up.");
-      const key = profile === "default" ? "user_id" : `user_id:${profile}`;
+      const accountId = setup == null ? store.account(requireLogin(store, request, cookie)).account_id : store.setupAccountId(setup);
+      if (!accountId) throw httpError(403, "This setup link is invalid or used up.");
+      const name = accountId === "default" ? "owner" : store.accounts().find(user => user.account_id === accountId)!.name;
+      const key = accountId === "default" ? "user_id" : `user_id:${accountId}`;
       let userId = store.meta(key);
       if (userId === null) {
         userId = b64url(randomBytes(16));
         store.setMeta(key, userId);
       }
-      const { id, challenge } = ceremonies.start("register", setup == null ? { profile, login: login(request) } : { profile, setup });
+      const { id, challenge } = ceremonies.start("register", setup == null ? { accountId, login: login(request) } : { accountId, setup });
       return json({
         challenge_id: id,
         publicKey: {
           challenge: b64url(challenge),
           rp: { id: origin.hostname, name: "Nako" },
-          user: { id: userId, name: profile === "default" ? "owner" : profile, displayName: profile === "default" ? "Nako" : `Nako (${profile})` },
+          user: { id: userId, name, displayName: accountId === "default" ? "Nako" : `Nako (${name})` },
           pubKeyCredParams: [{ type: "public-key", alg: ES256 }, { type: "public-key", alg: RS256 }],
           authenticatorSelection: { residentKey: "required", userVerification: "required" },
           attestation: "none",
-          excludeCredentials: store.credentials(profile).map((c) => ({ type: "public-key", id: b64url(c.id) })),
+          excludeCredentials: store.credentials(accountId).map((c) => ({ type: "public-key", id: b64url(c.id) })),
           timeout: CHALLENGE_TTL * 1000,
         },
       });
@@ -64,13 +65,13 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
       });
       const label = Array.from(body.label || "passkey").slice(0, LABEL_MAX).join("");
       const token = store.transaction(() => {
-        const { profile } = registration;
+        const { accountId } = registration;
         if ("setup" in registration) {
-          if (!store.useSetupLink(registration.setup, profile)) throw httpError(403, "This setup link is invalid or used up.");
+          if (!store.useSetupLink(registration.setup, accountId)) throw httpError(403, "This setup link is invalid or used up.");
         } else if (login(request) !== registration.login || !store.login(registration.login)) {
           throw httpError(403);
         }
-        store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label, profile);
+        store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label, accountId);
         return store.startLogin(registered.credentialId);
       });
       const response = json({ ok: true });

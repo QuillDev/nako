@@ -26,7 +26,6 @@ export type McpCallbackOutcome = "ok" | "failed" | "rejected" | "expired";
 
 type Flow = {
   id: string;
-  profile: string;
   name: string;
   store: McpTokenStore;
   createdAt: number;
@@ -76,9 +75,9 @@ export class McpSignIns {
    * server may only accept addresses on this machine); otherwise a new client is registered with
    * the Portal's callback.
    */
-  async start(profile: string, name: string, serverUrl: string, store: McpTokenStore, portalRedirect: string): Promise<McpSignInSnapshot> {
+  async start(name: string, serverUrl: string, store: McpTokenStore, portalRedirect: string): Promise<McpSignInSnapshot> {
     this.#expire();
-    if ([...this.#flows.values()].some((f) => f.profile === profile && f.name === name && f.status === "authorization_required")) {
+    if ([...this.#flows.values()].some((f) => f.name === name && f.status === "authorization_required")) {
       throw new Error(`A sign-in for ${name} is already open`);
     }
     const info = await discoverOAuthServerInfo(serverUrl, { fetchFn: this.#fetch });
@@ -114,7 +113,6 @@ export class McpSignIns {
     });
     const flow: Flow = {
       id: randomBytes(18).toString("base64url"),
-      profile,
       name,
       store,
       createdAt: Date.now(),
@@ -149,7 +147,7 @@ export class McpSignIns {
   async callback(
     name: string,
     params: { code?: string | null; state?: string | null; error?: string | null; iss?: string | null },
-  ): Promise<{ outcome: McpCallbackOutcome; flow?: { profile: string; name: string } }> {
+  ): Promise<{ outcome: McpCallbackOutcome; flow?: { name: string } }> {
     this.#expire();
     const state = params.state ?? "";
     const flow = state ? [...this.#flows.values()].find((f) => f.name === name && sameSecret(f.state, state)) : undefined;
@@ -180,7 +178,7 @@ export class McpSignIns {
       return fail(errorText(err));
     }
     flow.status = "approved";
-    return { outcome: "ok", flow: { profile: flow.profile, name: flow.name } };
+    return { outcome: "ok", flow: { name: flow.name } };
   }
 
   #snapshot(flow: Flow): McpSignInSnapshot {

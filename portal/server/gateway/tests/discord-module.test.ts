@@ -3,7 +3,7 @@ import type { ServerWebSocket } from "bun";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { migrateSessionAccounts, openDatabase } from "../../../../agent/src/db/database.ts";
 import { createDiscord } from "../modules/discord/index.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
@@ -80,7 +80,7 @@ async function setup() {
 
 test("a handover resumes Discord's session in the new Nako, each message is answered once, and the old Nako can still send while it finishes", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set("default", { modules: { discord: { enabled: true } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } } });
   const old = host();
   old.start();
   await until(() => discord.opened.length === 1);
@@ -99,38 +99,38 @@ test("a handover resumes Discord's session in the new Nako, each message is answ
   await until(() => discord.posts.length === 2);
   await Bun.sleep(100);
   expect(discord.posts).toEqual([{ channel: "DM1", content: "reply 1" }, { channel: "DM1", content: "reply 2" }]);
-  await next.deliver("discord", "default", { chatId: "G1" }, "from cron");
-  await old.deliver("discord", "default", { chatId: "G1" }, "from a turn the old one finishes");
+  await next.deliver("discord", { chatId: "G1" }, "from cron");
+  await old.deliver("discord", { chatId: "G1" }, "from a turn the old one finishes");
   expect(discord.posts.slice(2)).toEqual([{ channel: "G1", content: "from cron" }, { channel: "G1", content: "from a turn the old one finishes" }]);
   // Still one gateway connection: sending never reconnected the old Nako.
   expect(discord.sockets).toHaveLength(1);
   expect(discord.opened).toEqual(["identify", "resume"]);
 });
 
-test("Discord connects only while the profile has it on, and --no-discord keeps it off", async () => {
+test("Discord connects only while enabled, and --no-discord keeps it off", async () => {
   const { runtime, discord, host } = await setup();
   const live = host();
   live.start();
   await Bun.sleep(100);
   expect(discord.opened).toEqual([]);
 
-  await live.set("default", "discord", { enabled: true });
+  await live.set("discord", { enabled: true });
   await until(() => discord.sockets.length === 1);
   expect(live.platforms()).toEqual(["discord"]);
   await runtime.store.createSession({ source: "discord", chatId: "DM1:U1", userId: "U1", chatType: "dm", displayName: "Sam" });
   await runtime.store.createSession({ source: "discord", chatId: "G1:U1", userId: "U1", chatType: "channel", displayName: "Sam" });
-  const erpSettings = async () => (await live.view("default")).find((m) => m.name === "erp")!;
+  const erpSettings = async () => (await live.view()).find((m) => m.name === "erp")!;
   const targets = async () => (await erpSettings()).fields.find((f) => f.key === "alert_target")!.destinations;
   expect(await targets()).toEqual([{ target: "discord:DM1", label: "Discord · Sam" }]);
-  await live.set("default", "erp", { settings: { alert_target: "discord:DM1" } });
-  await live.set("default", "discord", { enabled: false });
+  await live.set("erp", { settings: { alert_target: "discord:DM1" } });
+  await live.set("discord", { enabled: false });
   await until(() => discord.sockets.length === 0);
   expect(live.platforms()).toEqual([]);
   expect(discord.closed).toEqual([1000]);
   expect(await targets()).toEqual([]);
   expect((await erpSettings()).settings.alert_target).toBe("discord:DM1");
 
-  await runtime.config.set("default", { modules: { discord: { enabled: true } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } } });
   const flagged = new ModuleHost({ runtime, modules: [createDiscord(discord.connection)], off: ["discord"], portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
   cleanups.push(() => flagged.stop());
   flagged.start();
@@ -138,22 +138,41 @@ test("Discord connects only while the profile has it on, and --no-discord keeps 
   expect(discord.opened).toEqual(["identify"]);
 });
 
+test("imported Discord history offers no account, DM destination or way to send a reply", async () => {
+  const { runtime, discord, host } = await setup();
+  const { store } = runtime;
+  const old = await store.createSession({ source: "discord", chatId: "DM2", userId: "123456789012345678", chatType: "dm" });
+  await store.db.updateTable("sessions").set({ profile_name: "other", account_id: "" }).where("id", "=", old.id).execute();
+  await migrateSessionAccounts(store.db, store.kind);
+  const chatId = (await store.getSession(old.id))!.chat_id!;
+  const live = host();
+  live.start();
+  const settings = await live.set("discord", { enabled: true });
+  await until(() => discord.opened.length === 1);
+  expect(settings.find((m) => m.name === "discord")!.fields.find((f) => f.key === "my_account")!.accounts).toEqual([]);
+  expect(settings.find((m) => m.name === "erp")!.fields.find((f) => f.key === "alert_target")!.destinations).toEqual([]);
+  expect(live.sink("discord", chatId)).toBeUndefined();
+  const send = async () => live.deliver("discord", { chatId }, "private");
+  await expect(send()).rejects.toThrow();
+  expect(discord.posts).toEqual([]);
+});
+
 test("a verified Discord account receives DM me without becoming an owner, and clearing it cannot send to the home channel", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.access.add("default", "discord-owners", ["OWNER"]);
+  await runtime.access.add("discord-owners", ["OWNER"]);
   const live = host();
   live.start();
   const id = "123456789012345678";
-  const account = await live.account("default", "discord", id);
+  const account = await live.account("discord", id);
   expect(account.label).toContain("@sky");
   expect(account.label).toContain("Alex");
-  const saved = await live.set("default", "discord", { enabled: true, settings: { my_account: id } });
+  const saved = await live.set("discord", { enabled: true, settings: { my_account: id } });
   expect(saved.find((m) => m.name === "discord")!.fields[0]!.accounts).toContainEqual(account);
   const me = saved.find((m) => m.name === "erp")!.fields.find((f) => f.key === "alert_target")!.destinations![0]!;
   expect(me.target).toBe("discord:me");
-  await live.deliver("discord", "default", { chatId: "me" }, "private");
-  expect(await runtime.access.get("default", "discord-owners")).toEqual(["OWNER"]);
-  await live.set("default", "discord", { settings: { my_account: "" } });
-  await expect(live.deliver("discord", "default", { chatId: "me" }, "not for home")).rejects.toThrow();
+  await live.deliver("discord", { chatId: "me" }, "private");
+  expect(await runtime.access.get("discord-owners")).toEqual(["OWNER"]);
+  await live.set("discord", { settings: { my_account: "" } });
+  await expect(live.deliver("discord", { chatId: "me" }, "not for home")).rejects.toThrow();
   expect(discord.posts).toEqual([{ channel: "DM9", content: "private" }]);
 });

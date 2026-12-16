@@ -44,7 +44,7 @@ export function pageBounds(request: Request) {
 }
 
 // User text alone cannot authorize a path. Only accept the agent's upload markers,
-// and check the file against the active profile again on each read, even on cache hits.
+// and check the file against the attachments directory again on each read, even on cache hits.
 function uploadedFiles(text: unknown): string[] {
   if (typeof text !== "string" || !text.includes("[attached: ")) return [];
   const uploads: string[] = [];
@@ -60,7 +60,7 @@ function uploadedFiles(text: unknown): string[] {
 
 export class ShownFiles {
   #shown = new Map<string, Map<number, { files: Set<string>; uploads: Set<string>; until: number }>>();
-  constructor(private readonly clock: () => number, private readonly uploadDir?: () => string) {}
+  constructor(private readonly clock: () => number, private readonly uploadDir?: () => string, private readonly legacyUploads?: (id: string) => Promise<string | null>) {}
 
   async page<T extends FilePage>(hub: FileHub<T>, session: string, before: number | null, since: number | null) {
     const cache = this.#shown;
@@ -90,12 +90,13 @@ export class ShownFiles {
     return page;
   }
 
-  has(session: string, path: string) {
+  async has(session: string, path: string) {
     const now = this.clock();
     for (const grant of this.#shown.get(session)?.values() ?? []) {
       if (grant.until < now) continue;
       if (grant.files.has(path)) return true;
-      if (grant.uploads.has(path) && this.uploadDir && dirname(path) === this.uploadDir()) {
+      if (grant.uploads.has(path) && this.uploadDir) {
+        if (dirname(path) !== this.uploadDir() && dirname(path) !== await this.legacyUploads?.(session)) continue;
         try {
           if (realpathSync(path) === path) return true;
         } catch {
@@ -177,7 +178,7 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const liveSession = page.moved_to ?? session;
       const db = await stateDb.sessions();
       const row = await db.getSession(liveSession);
-      const opened = row?.source === "portal" && row.chat_id && row.chat_id !== "inbox"
+      const opened = row?.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-")
         ? { ...page, published: await db.getKv(publicationKey(row)) === "1" } : page;
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(liveSession))) {
         const listed = (await hub.sessions()).find((row) => row.id === liveSession);
@@ -429,9 +430,9 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
       const path = expandedPath(raw);
       const row = query.row ?? null;
       const before = row === null ? null : Math.min(Number.MAX_SAFE_INTEGER, parseIndex(row) + 1);
-      if (!shown.has(session, raw)) {
+      if (!await shown.has(session, raw)) {
         await shown.page(hub, session, before, null);
-        if (!shown.has(session, raw)) throw httpError(404);
+        if (!await shown.has(session, raw)) throw httpError(404);
       }
       const download = query.download === "1";
       if (!readable(path, download)) throw httpError(404);

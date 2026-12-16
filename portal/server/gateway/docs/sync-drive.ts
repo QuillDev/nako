@@ -899,10 +899,10 @@ export async function syncGoogleAccount(
   return stats;
 }
 
-function driveConfigured(profileHome: string, env: Record<string, string | undefined>): boolean {
-  if (existsSync(join(resolveDocStoreRoot(profileHome, env), "config.json"))) return true;
-  if (existsSync(join(profileHome, "google_token.json"))) return true;
-  const gdir = join(profileHome, "google_tokens");
+function driveConfigured(rootHome: string, env: Record<string, string | undefined>): boolean {
+  if (existsSync(join(resolveDocStoreRoot(rootHome, env), "config.json"))) return true;
+  if (existsSync(join(rootHome, "google_token.json"))) return true;
+  const gdir = join(rootHome, "google_tokens");
   if (existsSync(gdir)) {
     try {
       if (readdirSync(gdir).some((f) => f.endsWith(".json") && !f.endsWith(".client.json") && !f.endsWith(".pending.json"))) {
@@ -916,26 +916,26 @@ function driveConfigured(profileHome: string, env: Record<string, string | undef
 }
 
 export function driveProvider(
-  profileHome: string,
+  rootHome: string,
   env: Record<string, string | undefined>,
   options: { account?: string; bootstrap?: boolean } = {},
 ): DocumentProvider<DriveSyncStats[]> {
   return {
     source: "gdrive",
     label: "Google Drive",
-    configured: driveConfigured(profileHome, env),
+    configured: driveConfigured(rootHome, env),
     async sync(store, { warnings, errors }) {
       const accounts = options.account ? [options.account] : Object.keys(store.loadConfig().accounts);
       const results: DriveSyncStats[] = [];
       for (const acct of accounts) {
         try {
           const account = acct === "default" ? null : acct;
-          const token = googleTokenPath(profileHome, account);
+          const token = googleTokenPath(rootHome, account);
           if (!existsSync(token)) {
             warnings.push(`${acct}: missing token file at ${token}`);
             continue;
           }
-          const res = await syncGoogleAccount(store, new RealGoogleBackend(profileHome, account), acct, options);
+          const res = await syncGoogleAccount(store, new RealGoogleBackend(rootHome, account), acct, options);
           results.push(res);
           if (res.dirty_skipped.length) warnings.push(`${acct}: ${res.dirty_skipped.length} dirty doc(s) skipped`);
           if (res.errors.length) errors.push(`${acct}: ${res.errors.length} file error(s), first=${res.errors[0]?.error.slice(0, 120)}`);

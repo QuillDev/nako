@@ -13,8 +13,8 @@ const ALIASES: Record<string, string> = {
   move: "move_cursor",
 };
 
-function findManagedCuaDriver(profileHome: string): string | null {
-  const roots = [join(profileHome, "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")];
+function findManagedCuaDriver(rootHome: string): string | null {
+  const roots = [join(rootHome, "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")];
   for (const root of roots) {
     if (!existsSync(root)) continue;
     for (const entry of readdirSync(root).toSorted().toReversed()) {
@@ -26,8 +26,8 @@ function findManagedCuaDriver(profileHome: string): string | null {
   return null;
 }
 
-export function createComputerUseTools(deps: { profileHome: string; binary?: string; socket?: string }): RegisteredTool[] {
-  const binary = () => deps.binary ?? process.env.CUA_DRIVER_PATH ?? which("cua-driver") ?? findManagedCuaDriver(deps.profileHome);
+export function createComputerUseTools(deps: { rootHome: string; binary?: string; socket?: string }): RegisteredTool[] {
+  const binary = () => deps.binary ?? process.env.CUA_DRIVER_PATH ?? which("cua-driver") ?? findManagedCuaDriver(deps.rootHome);
   return [
     defineTool({
       name: "computer_use",
@@ -50,7 +50,7 @@ export function createComputerUseTools(deps: { profileHome: string; binary?: str
           return res.exitCode === 0 ? { description: res.stdout.trim() } : { error: res.stderr.trim() || res.stdout.trim() };
         }
         const tool = ALIASES[action] ?? action;
-        const shot = join(scratchDir(deps.profileHome), `cua-${Date.now()}.png`);
+        const shot = join(scratchDir(deps.rootHome), `cua-${Date.now()}.png`);
         const res = await run([bin, "call", ...socket, tool, JSON.stringify(args), "--screenshot-out-file", shot], { timeoutMs: 120_000 });
         const text = (res.stdout.trim() || res.stderr.trim()).replaceAll(/\n?Cua Driver sends content-free.*$/gm, "");
         if (res.exitCode !== 0) {

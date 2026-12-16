@@ -330,7 +330,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
         );
         if is_active {
             heading = heading.child(
-                text("Profile default")
+                text("Default")
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             );

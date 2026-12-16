@@ -22,17 +22,17 @@ const denied = { all: false, userId: null } as const;
 
 function memberReader(ctx: ToolContext, session: SessionRow | null, role: string | null): ContextReader {
   if ((role !== "admin" && role !== "user") || ctx.platform !== "portal" || session?.source !== "portal"
-    || ctx.profileName === "default" || session.user_id !== "member" || !session.chat_id || session.chat_id === "inbox"
-    || session.hidden || session.ended_at !== null) return denied;
+    || !ctx.accountId || ctx.accountId === "default" || session.user_id !== "member" || !session.chat_id || session.chat_id === "inbox"
+    || session.chat_id.startsWith("legacy-inbox-") || session.hidden || session.ended_at !== null) return denied;
   return { all: false, portal: role };
 }
 
 /** A restricted turn never inherits owner access, even if its role was removed mid-turn. */
 async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: AccessStore): Promise<ContextReader> {
   const session = await sessions.getSession(ctx.sessionId);
-  if (session && (session.profile_name ?? "default") !== ctx.profileName) return denied;
-  const role = await sessions.getKv(`portal:role:${ctx.profileName}`);
-  if (role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) return memberReader(ctx, session, role);
+  if (session && session.account_id !== ctx.accountId) return denied;
+  const role = await sessions.getKv(`portal:role:${ctx.accountId}`);
+  if (ctx.accountId !== "default" || role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) return memberReader(ctx, session, role);
   if (ctx.platform === "portal") return session?.source === "portal" ? { all: true, portal: "owner" } : denied;
   if (ctx.platform === "cron" || ctx.platform === undefined) return { all: true };
   if (!access) return denied;
@@ -41,13 +41,13 @@ async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: Acces
 
 async function integrationReader(ctx: ToolContext, sessions: SessionStore, access: AccessStore, session: SessionRow | null): Promise<ContextReader> {
   if (ctx.platform === "discord") {
-    const owners = await access.get(ctx.profileName, "discord-owners");
+    const owners = await access.get("discord-owners");
     const userId = session?.user_id ?? null;
     return owners.length === 0 || (userId !== null && owners.includes(userId)) ? { all: true } : { all: false, userId };
   }
   const last = (await sessions.getMessages(ctx.sessionId, { activeOnly: true })).findLast((m) => m.role === "user" && m.sender_type === "user");
   const userId = last?.sender_id ?? session?.user_id ?? null;
-  if (ctx.platform === "slack" && userId && (await access.get(ctx.profileName, "slack-admins")).includes(userId)) return { all: true };
+  if (ctx.platform === "slack" && userId && (await access.get("slack-admins")).includes(userId)) return { all: true };
   return { all: false, userId };
 }
 
@@ -60,7 +60,7 @@ export function portalContextPolicy(sessions?: SessionStore, access?: AccessStor
 }
 
 export type ContextDeps = {
-  profileHome: string;
+  rootHome: string;
   env?: Record<string, string | undefined>;
   /** The SQLite file chats are kept in; without it only docs are searched. */
   path?: string;
@@ -70,5 +70,5 @@ export type ContextDeps = {
 
 /** search_context as Portal runs it: core search over chats and docs plus Slack, Discord and GitHub, scoped to who asked. */
 export function createContextTools(deps: ContextDeps): RegisteredTool[] {
-  return createCoreContextTools({ profileHome: deps.profileHome, env: deps.env, path: deps.path, policy: portalContextPolicy(deps.sessions, deps.access) });
+  return createCoreContextTools({ rootHome: deps.rootHome, env: deps.env, path: deps.path, policy: portalContextPolicy(deps.sessions, deps.access) });
 }

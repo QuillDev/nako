@@ -38,8 +38,8 @@ export class SecretsVault {
   readonly #fernet: Fernet;
   readonly #db: Database;
 
-  constructor(profileHome: string) {
-    this.dir = join(profileHome, "agent-secrets");
+  constructor(rootHome: string) {
+    this.dir = join(rootHome, "agent-secrets");
     mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     chmodSync(this.dir, 0o700);
     this.dbPath = join(this.dir, "vault.db");

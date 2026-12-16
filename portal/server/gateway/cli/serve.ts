@@ -7,9 +7,9 @@ import { parseArgs } from "node:util";
 import { z } from "zod";
 import { createAgentFacade } from "../facade.ts";
 import { nextServiceRelease, readBuildInfo } from "../../../../agent/src/build-info.ts";
-import { ensureProfileDirs, getProfileHome, getRootHome, loadProfileEnv, validateProfileName } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs, getRootHome, loadEnv } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { callEndpoint, type Endpoint, lockSupervisor, serveControl } from "../control.ts";
+import { callEndpoint, lockSupervisor, serveControl } from "../control.ts";
 import { Handover } from "../handover.ts";
 import type { HandedOver } from "../modules/host.ts";
 import { startRouter } from "../router.ts";
@@ -33,16 +33,16 @@ function forceStop(runtime: NakoRuntime): void {
 }
 
 /** A retiring Nako still runs the tools of the turns it kept, so their processes are read there. */
-function readProcessesFromOwner(facade: AgentRuntimeFacade, ownerOf: (session: string) => Endpoint | null): AgentRuntimeFacade {
+function readProcessesFromOwner(facade: AgentRuntimeFacade, ownerOf: Handover["ownerOf"]): AgentRuntimeFacade {
   const processes = facade.processes?.bind(facade);
   const processLog = facade.processLog?.bind(facade);
-  facade.processes = async (profile, session) => {
+  facade.processes = async (session) => {
     const owner = ownerOf(session);
-    return owner ? (await callEndpoint(owner, "processes", profile, session)) as unknown[] : (processes?.(profile, session) ?? []);
+    return owner ? (await callEndpoint(owner, "processes", ...(owner.legacy ? [owner.legacy] : []), session)) as unknown[] : (processes?.(session) ?? []);
   };
-  facade.processLog = async (profile, session, proc, lines) => {
+  facade.processLog = async (session, proc, lines) => {
     const owner = ownerOf(session);
-    return owner ? callEndpoint(owner, "processLog", profile, session, proc, lines) : (processLog?.(profile, session, proc, lines) ?? null);
+    return owner ? callEndpoint(owner, "processLog", ...(owner.legacy ? [owner.legacy] : []), session, proc, lines) : (processLog?.(session, proc, lines) ?? null);
   };
   return facade;
 }
@@ -51,7 +51,6 @@ function serveOptions(argv: string[]) {
   const { values } = parseArgs({
     args: argv,
     options: {
-      profile: { type: "string" },
       port: { type: "string" },
       "no-portal": { type: "boolean" },
       "no-cron": { type: "boolean" },
@@ -85,15 +84,13 @@ export function startService(argv: string[], entryPath: string, agentDir: string
 async function serve(argv: string[], agentDir: string) {
   const values = serveOptions(argv);
   const root = getRootHome();
-  const profile = validateProfileName(values.profile ?? "default");
   const port = z.coerce.number().int().min(0).max(65535).parse(values.port ?? "8650");
-  ensureProfileDirs(getProfileHome(profile, root));
+  ensureRootDirs(root);
   const portalDir = values["portal-dir"] ? resolve(values["portal-dir"]) : join(root, "nako-portal");
   const routed = Boolean(process.env.NAKO_ROUTER_URL);
   recordDatabaseTarget(root);
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)), profile });
-  const profileHome = runtime.profileHome(profile);
-  const env: Record<string, string | undefined> = { ...loadProfileEnv(profileHome), ...process.env };
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(databaseTarget(root)) });
+  const env: Record<string, string | undefined> = { ...loadEnv(root), ...process.env };
   await upgrade(runtime, env);
   const directory = agentDir;
   const build = readBuildInfo();
@@ -145,7 +142,7 @@ async function serve(argv: string[], agentDir: string) {
   });
 
   const host = createPortalHost(runtime, {
-    values, env, profile, portalDir,
+    values, env, portalDir,
     gateway: {
       retired: () => handover.retired,
       state: () => handover.state(),

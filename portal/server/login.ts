@@ -8,7 +8,7 @@ import { b64url, unb64url, verifyAssertion } from "./webauthn.ts";
 
 export const CHALLENGE_TTL = 300;
 
-type Registration = { profile: string } & ({ setup: string } | { login: string });
+type Registration = { accountId: string } & ({ setup: string } | { login: string });
 
 export type Ceremony = { kind: "login" | "register"; challenge: Uint8Array; expires: number; registration?: Registration };
 

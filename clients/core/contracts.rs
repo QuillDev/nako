@@ -367,8 +367,7 @@ pub struct ContextItem {
     #[serde(deserialize_with = "nonempty")]
     pub session: String,
     pub title: String,
-    #[serde(deserialize_with = "nonempty")]
-    pub profile: String,
+    pub name: String,
     pub published: bool,
     pub started_at: f64,
 }
@@ -960,10 +959,6 @@ pub enum Frame {
         #[serde(deserialize_with = "nonempty")]
         to: String,
     },
-    #[serde(rename = "profile.changed")]
-    ProfileChanged {
-        profile: String,
-    },
     #[serde(rename = "hub.connected")]
     HubConnected {
         #[serde(deserialize_with = "required")]
@@ -1303,6 +1298,7 @@ pub struct GroupOverviewData {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct GroupSpawn {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1315,8 +1311,6 @@ pub struct GroupSpawn {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub preset: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub profile: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -1525,10 +1519,13 @@ pub struct InviteLink {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct InviteUser {
     #[serde(deserialize_with = "nonempty")]
-    pub profile: String,
+    pub name: String,
     pub role: MemberRole,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub account_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
@@ -1823,7 +1820,7 @@ pub struct Me {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub machine_load: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub profile: Option<String>,
+    pub account_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub role: Option<PortalRole>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -2270,7 +2267,7 @@ impl PortalRole {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PortalUser {
     #[serde(deserialize_with = "nonempty")]
-    pub profile: String,
+    pub account_id: String,
     pub name: String,
     pub role: PortalRole,
     pub status: AccountStatus,
@@ -2279,7 +2276,6 @@ pub struct PortalUser {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PortalUsers {
     pub users: Vec<PortalUser>,
-    pub profiles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2293,12 +2289,6 @@ pub struct ProcessLog {
     pub lines: String,
     #[serde(deserialize_with = "integer")]
     pub total_chars: i64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct ProfilesState {
-    pub profile: String,
-    pub profiles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2643,7 +2633,6 @@ pub struct RetiringThread {
     pub id: String,
     pub title: String,
     pub platform: String,
-    pub profile: String,
     pub tools: Vec<String>,
 }
 
@@ -2888,10 +2877,9 @@ pub struct SetSessionGroup {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct ShareSnapshot {
     pub source: SnapshotSource,
-    #[serde(deserialize_with = "nonempty")]
-    pub profile: String,
     pub channel: String,
     #[serde(deserialize_with = "nonempty")]
     pub id: String,
@@ -2921,10 +2909,9 @@ pub struct SlackNames {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SnapshotItem {
     pub source: SnapshotSource,
-    #[serde(deserialize_with = "nonempty")]
-    pub profile: String,
     pub channel: String,
     #[serde(deserialize_with = "nonempty")]
     pub id: String,
@@ -3252,11 +3239,6 @@ pub struct UsageWindow {
     pub used_percent: f64,
     #[serde(deserialize_with = "required")]
     pub resets_at: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct UseProfile {
-    pub profile: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

@@ -13,7 +13,7 @@ export function claudeAccountId(dir: string): string | undefined {
   return undefined;
 }
 
-/** Prefer profile-owned copies of migrated logins, including when the machine login is the same account. */
+/** Prefer Nako-owned copies of migrated logins, including when the machine login is the same account. */
 export function claudeDirectories(home: string, config: AppConfig): string[] {
   const root = join(home, "claude-logins");
   const local = existsSync(root) ? readdirSync(root, { withFileTypes: true })

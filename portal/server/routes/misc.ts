@@ -1,4 +1,4 @@
-/** Profile model controls, machine load, and voice generation routes. */
+/** Model controls, machine load, and voice generation routes. */
 import { isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import type { MachineLoad } from "../machine/machine_load.ts";

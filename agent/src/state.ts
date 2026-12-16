@@ -5,7 +5,7 @@
  */
 import type { Database as BunSqlite } from "bun:sqlite";
 import { join } from "node:path";
-import { getProfileHome, resolveDatabaseTarget } from "./config/index.ts";
+import { resolveDatabaseTarget } from "./config/index.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
@@ -26,6 +26,7 @@ export type SessionReads = Pick<
   SessionStore,
   "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
 > & {
+  legacyUploads(id: string, rootHome: string): Promise<string | null>;
   /** A transcript page of the chat's live session, with `moved_to` when the session was handed off. */
   threadPage(row: SessionRow, before: number | null, since: number | null): Promise<Awaited<ReturnType<typeof readThreadPage>> & { moved_to?: string }>;
   /** Live turn status of the chat's live session. */
@@ -49,13 +50,21 @@ export function stateTarget(rootHome: string): string {
   return resolveDatabaseTarget(rootHome);
 }
 
-/** The profile's attachments folder under the root home. */
-export function attachmentsDir(profile: string, rootHome: string): string {
-  return join(getProfileHome(profile, rootHome), "attachments");
+export function attachmentsDir(rootHome: string): string {
+  return join(rootHome, "attachments");
 }
 
 function sessionReads(store: SessionStore): SessionReads {
   return {
+    legacyUploads: async (id, rootHome) => {
+      // Old upload markers still name files under the original home. Never take that home from the message.
+      const row = await store.db.selectFrom("sessions").select("profile_name").where("id", "=", id)
+        .where("account_id", "=", "default").where("source", "=", "portal")
+        .where(eb => eb.or([eb("user_id", "is", null), eb("user_id", "!=", "member")])).executeTakeFirst();
+      const name = row?.profile_name;
+      if (!name || name === "default" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) return null;
+      return join(rootHome, "profiles", name, "attachments");
+    },
     getKv: (key) => store.getKv(key),
     setKv: (key, value) => store.setKv(key, value),
     getSession: (id) => store.getSession(id),
@@ -64,7 +73,7 @@ function sessionReads(store: SessionStore): SessionReads {
     liveSessionsOf: (refs, options) => store.liveSessionsOf(refs, options),
     displayTitle: (row) => store.displayTitle(row),
     displayTitles: (rows) => store.displayTitles(rows),
-    searchPortalSessions: (query, profileName, limit) => store.searchPortalSessions(query, profileName, limit),
+    searchPortalSessions: (query, accountId, limit) => store.searchPortalSessions(query, accountId, limit),
     threadPage: async (row, before, since) => {
       const target = (await store.liveSession(row)) ?? row;
       const page = await readThreadPage(store, target, before, since);

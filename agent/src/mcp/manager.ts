@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { z } from "zod";
-import { loadProfileEnv, type McpServerConfig } from "../config/index.ts";
+import { loadEnv, type McpServerConfig } from "../config/index.ts";
 import { defineTool, type ToolRegistry } from "../tools/registry.ts";
 import { McpConnection, type McpToolInfo, transportKind } from "./client.ts";
 import { McpTokenStore, refreshIfNeeded } from "./oauth.ts";
@@ -51,13 +51,13 @@ function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
 }
 
 /**
- * Connects the MCP servers from profile config `mcp_servers`, registers their tools into the
+ * Connects the MCP servers from config `mcp_servers`, registers their tools into the
  * ToolRegistry (deferred by default, named mcp__<server>__<tool>), and serves the Portal's
  * status / list / test / enable / disable / tools actions.
  */
 export class McpManager {
   readonly #registry: ToolRegistry;
-  readonly #profileHome: string;
+  readonly #rootHome: string;
   readonly #onSaveEnabled: ((name: string, enabled: boolean) => Promise<void> | void) | undefined;
   readonly #env: Record<string, string | undefined> | undefined;
   readonly #fetch: FetchLike | undefined;
@@ -67,7 +67,7 @@ export class McpManager {
 
   constructor(options: {
     registry: ToolRegistry;
-    profileHome: string;
+    rootHome: string;
     servers?: Record<string, McpServerConfig>;
     modules?: ModuleMcpServer[];
     onSaveEnabled?: (name: string, enabled: boolean) => Promise<void> | void;
@@ -75,7 +75,7 @@ export class McpManager {
     fetch?: FetchLike;
   }) {
     this.#registry = options.registry;
-    this.#profileHome = options.profileHome;
+    this.#rootHome = options.rootHome;
     this.#onSaveEnabled = options.onSaveEnabled;
     this.#env = options.env;
     this.#fetch = options.fetch;
@@ -115,12 +115,12 @@ export class McpManager {
   }
 
   get #tokenDir(): string {
-    return join(this.#profileHome, "mcp-tokens");
+    return join(this.#rootHome, "mcp-tokens");
   }
 
-  /** Read on every connect, so a token rewritten in the profile's .env works without a restart. */
+  /** Read on every connect, so a token rewritten in the root .env works without a restart. */
   #currentEnv(): Record<string, string | undefined> {
-    return { ...(this.#env ?? process.env), ...loadProfileEnv(this.#profileHome) };
+    return { ...(this.#env ?? process.env), ...loadEnv(this.#rootHome) };
   }
 
   #entry(name: string): ServerEntry {

@@ -17,6 +17,7 @@ import { z } from "zod";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import { UNTITLED } from "../../../../agent/src/db/sessions.ts";
 import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
+import { activeMember } from "../policy.ts";
 import type { GatewayState } from "../handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import type { DesktopStatus } from "../desktops/manager.ts";
@@ -67,8 +68,18 @@ export type PortalLinkOptions = {
 
 export type PortalFile = { filename: string; content_type?: string; data: string };
 
+function ownerSession(row: SessionRow | null): row is SessionRow {
+  return row?.account_id === "default" && row.user_id !== "member";
+}
+
+// The hub keys live events by chat, not session (a handoff changes the session).
+// Namespace member streams so a duplicate chat id can never redirect their text.
+function streamKey(chat: string, accountId: string) {
+  return accountId === "default" ? chat : `\0${accountId}:${chat}`;
+}
+
 function memberThread(row: SessionRow) {
-  return row.source === "portal" && row.user_id === "member" && !!row.chat_id
+  return row.source === "portal" && !!row.account_id && row.account_id !== "default" && row.user_id === "member" && !!row.chat_id
     && row.chat_id !== HOME_CHANNEL && !row.hidden && row.ended_at === null;
 }
 
@@ -158,7 +169,7 @@ export class PortalLink {
   constructor(runtime: NakoRuntime, options: PortalLinkOptions = {}) {
     this.runtime = runtime;
     this.#options = options;
-    this.#portalDir = options.portalDir ?? join(runtime.profileHome("default"), "nako-portal");
+    this.#portalDir = options.portalDir ?? join(runtime.rootHome, "nako-portal");
   }
 
   get connected(): boolean {
@@ -167,7 +178,7 @@ export class PortalLink {
 
   /** Where this link dials, with the token it sends, or null while the portal isn't set up. */
   target(): { url: string; token: string } | null {
-    return portalTarget(this.#portalDir, this.runtime.profileHome("default"), this.#options.gatewayState?.() ?? this.#booted, this.#options);
+    return portalTarget(this.#portalDir, this.runtime.rootHome, this.#options.gatewayState?.() ?? this.#booted, this.#options);
   }
 
   start(): void {
@@ -281,15 +292,14 @@ export class PortalLink {
     }
     if (!this.connected || this.#relay) return;
     try {
-      const profile = this.runtime.profile;
-      const woken = await this.runtime.store.wakeDueSnoozes(Date.now() / 1000, profile);
+      const woken = await this.runtime.store.wakeDueSnoozes(Date.now() / 1000);
       if (woken.length) {
         const titles = await this.runtime.store.displayTitles(woken);
         for (const row of woken) {
           this.tell("snooze_woke", row.id, titles.get(row.id)!);
         }
       }
-      const next = await this.runtime.store.nextSnoozeAt(profile);
+      const next = await this.runtime.store.nextSnoozeAt();
       if (next !== null && this.connected && !this.#relay) {
         const delayMs = Math.min(Math.max(Math.ceil((next - Date.now() / 1000) * 1000), 250), 30_000);
         this.#snoozeTimer = setTimeout(() => {
@@ -314,7 +324,15 @@ export class PortalLink {
   }
 
   async #activeTurns(): Promise<ActiveTurnSnapshot[]> {
-    return this.#options.activeTurns ? await this.#options.activeTurns() : this.runtime.activePortalTurns();
+    const turns = this.#options.activeTurns ? await this.#options.activeTurns() : this.runtime.activePortalTurns();
+    const active: ActiveTurnSnapshot[] = [];
+    for (const turn of turns) {
+      const row = await this.runtime.store.getSession(turn.session);
+      if (!row?.chat_id || row.source !== "portal") continue;
+      if (!ownerSession(row) && !memberThread(row)) continue;
+      active.push({ ...turn, chat: streamKey(row.chat_id, row.account_id) });
+    }
+    return active;
   }
 
   async #syncActiveTurns(): Promise<void> {
@@ -328,9 +346,7 @@ export class PortalLink {
 
   async #openHomeChannels(): Promise<void> {
     try {
-      for (const profile of this.runtime.profiles()) {
-        await this.runtime.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL], profile });
-      }
+      await this.runtime.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
     } catch (error) {
       console.error("portal: couldn't open the Notifications thread", error);
     }
@@ -370,7 +386,8 @@ export class PortalLink {
   }
 
   /** What a turn in a portal thread tells the hub. */
-  sinkFor(chat: string): TurnSink {
+  sinkFor(chatId: string, accountId = "default"): TurnSink {
+    const chat = streamKey(chatId, accountId);
     let messageId = randomUUID().replaceAll("-", "");
     return {
       started: () => this.#inOrder(chat, "turn_started", chat),
@@ -388,69 +405,49 @@ export class PortalLink {
     };
   }
 
-  /**
-   * Posts a message into a portal thread outside a turn (cron, another platform); returns the chat.
-   * `profile` is the sender's: `inbox` and `new` open in it, and a session id reaches its thread whatever Portal shows.
-   */
-  async post(chat: string, text: string, profile = this.runtime.profile): Promise<string> {
+  /** Posts into the owner's Portal outside a turn (cron, another platform). */
+  async post(chat: string, text: string): Promise<string> {
     const target = chat || HOME_CHANNEL;
     let session: SessionRow | null;
     if (target === NEW_THREAD) {
       const chatId = randomUUID().replaceAll("-", "").slice(0, 16);
       const title = (text.trim().split("\n")[0] || "new thread").slice(0, 80);
-      session = await this.runtime.ensureChat("portal", chatId, { title, profile });
+      session = await this.runtime.ensureChat("portal", chatId, { title });
     } else if (target === HOME_CHANNEL) {
-      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target], profile });
+      session = await this.runtime.ensureChat("portal", target, { title: CHANNELS[target] });
     } else {
       const row = await this.runtime.store.getSession(target);
       if (row) {
-        if (row.source !== "portal") throw new ValueError(`Portal thread not found: ${target}`);
+        if (!ownerSession(row) || row.source !== "portal") throw new ValueError(`Portal thread not found: ${target}`);
         const live = await this.runtime.store.liveSession(row);
         if (!live || live.ended_at !== null) throw new ValueError(`Portal thread not found: ${target}`);
         session = live;
       } else {
-        session = await this.runtime.findChat("portal", target, profile);
+        session = await this.runtime.findChat("portal", target);
       }
     }
-    if (!session?.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
+    if (!ownerSession(session) || !session.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
-    // Every profile has an inbox, and the hub reads that chat as the shown profile's.
-    if (session.chat_id !== HOME_CHANNEL || (session.profile_name ?? "default") === this.runtime.profile) {
-      this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
-    }
+    this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
     this.tell("sessions_changed");
     return session.chat_id;
   }
 
-  /** A session of the profile Portal shows, for what the owner browses there. */
   async #portalSession(id: string): Promise<SessionRow | null> {
     const row = await this.runtime.store.getSession(id);
-    return row && (row.profile_name ?? "default") === this.runtime.profile ? row : null;
+    return ownerSession(row) ? row : null;
   }
 
   async #livePortalSession(id: string): Promise<SessionRow | null> {
     const row = await this.#portalSession(id);
-    return row ? this.runtime.store.liveSession(row) : null;
+    const live = row && await this.runtime.store.liveSession(row);
+    return ownerSession(live) ? live : null;
   }
 
-  /** A session addressed by its id, in whichever profile owns it. */
-  async #addressedSession(id: string): Promise<SessionRow | null> {
-    const row = await this.runtime.store.getSession(id);
-    return row ? this.runtime.store.liveSession(row) : null;
-  }
-
-  /** The profile that owns a session, or the shown one when there is no such session. */
-  async #profileOf(session: string): Promise<string> {
-    return (await this.runtime.store.getSession(session))?.profile_name ?? this.runtime.profile;
-  }
-
-  /** The profile a portal chat belongs to: the shown one's first, else the one that has it, else the shown one. */
-  async #chatProfile(chat: string): Promise<string> {
-    if (await this.runtime.findChat("portal", chat, this.runtime.profile)) return this.runtime.profile;
-    for (const profile of this.runtime.profiles()) {
-      if (await this.runtime.findChat("portal", chat, profile)) return profile;
-    }
-    return this.runtime.profile;
+  async #requireOwnerSession(id: string) {
+    const session = await this.#livePortalSession(id);
+    if (!session) throw new ValueError("No chat with that id");
+    return session;
   }
 
   async #listRows(rows: readonly SessionRow[]): Promise<Record<string, unknown>[]> {
@@ -470,17 +467,16 @@ export class PortalLink {
     }));
   }
 
-  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, memberProfile?: string): Promise<Record<string, unknown>> {
-    const profile = memberProfile ?? await this.#chatProfile(chat);
-    const existing = await this.runtime.findChat("portal", chat, profile);
+  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, accountId = "default"): Promise<Record<string, unknown>> {
+    const existing = await this.runtime.findChat("portal", chat, accountId);
     if (existing?.snoozed_until !== null && existing?.snoozed_until !== undefined) {
       await this.runtime.store.setSnoozedUntil(existing.id, null);
       this.tell("sessions_changed");
       void this.#checkSnoozes();
     }
     const { accepted, done } = await this.runtime.acceptInbound(
-      { platform: "portal", chatId: chat, text, id, files, profile, userId: memberProfile ? "member" : "owner", displayName: "you", sender },
-      this.sinkFor(chat),
+      { platform: "portal", chatId: chat, text, id, files, accountId, userId: accountId === "default" ? "owner" : "member", displayName: "you", sender },
+      this.sinkFor(chat, accountId),
     );
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
     return {
@@ -500,10 +496,10 @@ export class PortalLink {
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
-      agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors(rt.profile, before ?? null, includeShell ?? true),
-      // Recent turns of one chat, or of the whole profile, each with where its time went.
+      agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors("default", before ?? null, includeShell ?? true),
+      // Recent turns of one chat, or of all owner chats, each with where its time went.
       turn_timings: async (session?: string | null, before?: number | null) => {
-        const page = await store.listTraces({ profile: rt.profile, sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
+        const page = await store.listTraces({ accountId: "default", sessionId: session || undefined, before: before ?? undefined, limit: TIMINGS_PAGE });
         const turns = timedTurns(page);
         const spans = groupBy(await store.traceSpans(turns.map((t) => t.id)), (s) => s.turn_id);
         const ids = [...new Set(turns.map((t) => t.session_id))];
@@ -515,83 +511,88 @@ export class PortalLink {
         };
       },
       turn_timeline: async (id: number) => {
-        const turn = await db.selectFrom("turn_traces").selectAll().where("id", "=", Number(id)).where("profile", "=", rt.profile).executeTakeFirst();
+        const turn = await db.selectFrom("turn_traces").selectAll().where("id", "=", Number(id)).where("profile", "=", "default").executeTakeFirst();
         if (!turn) return null;
-        const session = await store.getSession(turn.session_id);
+        const session = await this.#portalSession(turn.session_id);
+        if (!session) return null;
         return { id: Number(turn.id), session: turn.session_id, title: session?.title ?? null, at: Number(turn.started_at), ms: Number(turn.duration_ms),
           model: turn.model, rounds: Number(turn.rounds), outcome: turn.outcome, error: turn.error, steps: turnSteps(await store.traceSpans([Number(turn.id)])) };
       },
-      search_sessions: async (query: string) => store.searchPortalSessions(String(query ?? ""), rt.profile),
+      search_sessions: async (query: string) => store.searchPortalSessions(String(query ?? "")),
       sessions: async () =>
-        this.#listRows(await store.listSessions({ source: "portal", profileName: rt.profile, limit: 300 })),
+        this.#listRows(await store.listSessions({ source: "portal", limit: 300 })),
       archived_sessions: async () =>
-        this.#listRows(await store.listSessions({ source: "portal", archived: true, profileName: rt.profile, limit: 300 })),
+        this.#listRows(await store.listSessions({ source: "portal", archived: true, limit: 300 })),
       snoozed_sessions: async () =>
-        this.#listRows(await store.listSessions({ source: "portal", snoozed: true, profileName: rt.profile, limit: 300 })),
+        this.#listRows(await store.listSessions({ source: "portal", snoozed: true, limit: 300 })),
       thread_page: async (session: string, before: number | null, since: number | null) => {
         const row = await this.#portalSession(String(session));
         if (!row || row.source === "tool") return null;
         // A link to a thread that was handed off opens the chat where it continues.
         const live = await store.liveSession(row);
-        if (live && live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
+        if (!ownerSession(live)) return null;
+        if (live.id !== row.id) return { ...(await readThreadPage(store, live, before, since)), moved_to: live.id };
         return readThreadPage(store, row, before, since);
       },
       thread_status: async (session: string, last: number, tools: number) => {
-        const row = await this.#addressedSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
       chat_of: async (session: string) => {
-        const row = await rt.store.getSession(String(session));
+        const row = await this.#portalSession(String(session));
         return row?.source === "portal" ? row.chat_id : null;
       },
       chats_of: async (sessions: unknown) => Object.fromEntries(await store.chatsOf(strs(sessions), { source: "portal" })),
       title_of: async (session: string) => {
-        const row = await this.#addressedSession(String(session));
+        const row = await this.#livePortalSession(String(session));
         return row ? store.displayTitle(row) : null;
       },
       session_of: async (chat: string) => {
-        const own = await rt.findChat("portal", String(chat), rt.profile);
-        if (own) return own.id;
-        for (const profile of rt.profiles()) {
-          const other = await rt.findChat("portal", String(chat), profile);
-          if (other) return other.id;
+        if (chat.startsWith("\0")) {
+          const split = chat.indexOf(":");
+          const accountId = chat.slice(1, split);
+          if (split < 2 || !activeMember(accountId, await store.getKv(`portal:role:${accountId}`))) return null;
+          const row = await rt.findChat("portal", chat.slice(split + 1), accountId);
+          return row && memberThread(row) ? row.id : null;
         }
-        return null;
+        const row = await rt.findChat("portal", chat);
+        return ownerSession(row) ? row.id : null;
       },
-      sessions_of: async (chats: unknown) => Object.fromEntries(await store.liveSessionsOf(strs(chats), { source: "portal", preferProfile: rt.profile })),
+      sessions_of: async (chats: unknown) => Object.fromEntries(await store.liveSessionsOf(strs(chats), { source: "portal" })),
       set_title: async (session: string, title: string) => {
-        const live = await this.#livePortalSession(String(session));
-        await store.setTitle(live?.id ?? String(session), String(title));
+        const live = await this.#requireOwnerSession(String(session));
+        await store.setTitle(live.id, String(title));
       },
       set_archived: async (session: string, archived: boolean) => {
-        const live = await this.#addressedSession(String(session));
-        await store.setArchived(live?.id ?? String(session), Boolean(archived));
-        if (archived && live) rt.emitThread({ event: "session_archived", profile: live.profile_name ?? "default", session: live.id });
+        const live = await this.#requireOwnerSession(String(session));
+        await store.setArchived(live.id, Boolean(archived));
+        if (archived) rt.emitThread({ event: "session_archived", accountId: live.account_id, session: live.id });
       },
+      // The hub checks these flags before notifying either an owner or a member.
       is_archived: async (session: string) => {
-        const row = await this.#addressedSession(String(session));
+        const row = await store.liveSession(String(session));
         return row?.source === "portal" && row.archived !== 0;
       },
       set_pinned: async (session: string, pinned: boolean) => {
-        const live = await this.#livePortalSession(String(session));
-        await store.setPinned(live?.id ?? String(session), Boolean(pinned));
+        const live = await this.#requireOwnerSession(String(session));
+        await store.setPinned(live.id, Boolean(pinned));
       },
       set_snooze: async (session: string, until: number | null) => {
-        const live = await this.#addressedSession(String(session));
-        await store.setSnoozedUntil(live?.id ?? String(session), until === null || until === undefined ? null : Number(until));
+        const live = await this.#requireOwnerSession(String(session));
+        await store.setSnoozedUntil(live.id, until === null || until === undefined ? null : Number(until));
         void this.#checkSnoozes();
       },
       is_snoozed: async (session: string) => {
-        const row = await this.#addressedSession(String(session));
+        const row = await store.liveSession(String(session));
         return row?.source === "portal" && row.snoozed_until !== null && row.snoozed_until !== undefined;
       },
       set_yolo: async (chat: string) => {
-        await store.setKv(`yolo:portal:${await this.#chatProfile(String(chat))}:${String(chat)}`, "1");
+        await store.setKv(`yolo:portal:default:${String(chat)}`, "1");
       },
-      commands: () => rt.facade.commands(rt.profile),
-      processes: (session: string) => (rt.facade.processes ? rt.facade.processes(rt.profile, String(session)) : []),
-      process_log: (session: string, procId: string, lines?: number) =>
-        rt.facade.processLog ? rt.facade.processLog(rt.profile, String(session), String(procId), Number(lines) || 200) : null,
+      commands: () => rt.facade.commands(),
+      processes: async (session: string) => rt.facade.processes?.((await this.#requireOwnerSession(session)).id) ?? [],
+      process_log: async (session: string, procId: string, lines?: number) =>
+        rt.facade.processLog?.((await this.#requireOwnerSession(session)).id, String(procId), Number(lines) || 200) ?? null,
       ...this.#settingsMethods(),
       restart_work: () => {
         const state = this.#options.gatewayState?.();
@@ -603,7 +604,8 @@ export class PortalLink {
         return this.#options.handoff();
       },
       restart_thread: () => "Needs review",
-      new_thread: async (chat: string, title?: string | null, cwd?: string | null, profile?: string | null) => {
+      new_thread: async (chat: string, title?: string | null, cwd?: string | null, ...extra: unknown[]) => {
+        if (extra.length) throw new ValueError("Unexpected thread options");
         let directory: string | null = null;
         if (cwd) {
           directory = resolve(String(cwd).replace(/^~(?=\/|$)/, process.env.HOME ?? "~"));
@@ -611,7 +613,7 @@ export class PortalLink {
             throw new ValueError("Working directory does not exist");
           }
         }
-        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory, profile: profile ? String(profile) : undefined });
+        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory });
         return session.id;
       },
       adopt: async (chat: string, session: string) => {
@@ -643,7 +645,7 @@ export class PortalLink {
         return null;
       },
       set_session_model: (session: string, body: unknown) =>
-        refusing(async () => rt.facade.setSessionModel(await this.#profileOf(String(session)), String(session), body)),
+        refusing(async () => rt.facade.setSessionModel((await this.#requireOwnerSession(session)).id, body)),
       active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
       ...this.#memberMethods(),
@@ -654,58 +656,57 @@ export class PortalLink {
   // Separate calls keep older gateways from silently accepting member input as the owner.
   #memberMethods() {
     const rt = this.runtime;
-    const check = async (profile: string) => {
-      const role = await rt.store.getKv(`portal:role:${profile}`);
-      if ((role !== "user" && role !== "admin") || profile === "default" || !rt.profiles().includes(profile)) {
-        throw new ValueError("Member profile unavailable");
+    const check = async (accountId: string) => {
+      const role = await rt.store.getKv(`portal:role:${accountId}`);
+      if (!activeMember(accountId, role)) {
+        throw new ValueError("Member account unavailable");
       }
     };
-    const thread = async (profile: string, id: string) => {
+    const thread = async (accountId: string, id: string) => {
       const row = await rt.store.liveSession(id);
-      if (!row || row.profile_name !== profile || !memberThread(row)) {
+      if (!row || row.account_id !== accountId || !memberThread(row)) {
         throw new ValueError("No such chat");
       }
       return row;
     };
     return {
-      member_profiles: () => ({ profile: rt.profile, profiles: rt.profiles() }),
-      member_sessions: async (profile: string, archived = false) => {
-        await check(profile);
-        const rows = await rt.store.listSessions({ source: "portal", profileName: profile, archived, limit: 300 });
+      member_sessions: async (accountId: string, archived = false) => {
+        await check(accountId);
+        const rows = await rt.store.listSessions({ source: "portal", accountId, archived, limit: 300 });
         return this.#listRows(rows.filter(memberThread));
       },
-      member_model: async (profile: string, session?: string) => {
-        await check(profile);
+      member_model: async (accountId: string, session?: string) => {
+        await check(accountId);
         // Model discovery can start local provider CLIs. Show only the configured route.
-        const row = session ? await thread(profile, session) : null;
-        const config = (await rt.config.get(profile)).model;
-        const model = row?.model ?? config?.default ?? "";
+        if (session) await thread(accountId, session);
+        const config = (await rt.config.get()).model;
+        const route = await rt.facade.memberModel?.();
+        const model = route?.model ?? "";
         return {
-          model, provider: row?.provider ?? config?.provider ?? "", effort: config?.reasoning_effort,
-          speed: config?.service_tier === "priority" ? "fast" : config?.service_tier ?? "",
-          overridden: Boolean(row?.provider || row?.model), contextWindow: contextWindowFor(model),
+          model, provider: route?.provider ?? "", effort: config?.reasoning_effort, speed: "",
+          overridden: false, contextWindow: contextWindowFor(model),
           efforts: [], speeds: [], providers: [], cacheRates6h: [],
         };
       },
-      member_edit: async (profile: string, session: string, key: string, value: unknown) => {
-        await check(profile);
-        const { id } = await thread(profile, session);
+      member_edit: async (accountId: string, session: string, key: string, value: unknown) => {
+        await check(accountId);
+        const { id } = await thread(accountId, session);
         if (key === "title" && typeof value === "string") await rt.store.setTitle(id, value);
         else if (key === "pin" && typeof value === "boolean") await rt.store.setPinned(id, value);
         else if (key === "archive" && typeof value === "boolean") {
           await rt.store.setArchived(id, value);
-          if (value) rt.emitThread({ event: "session_archived", profile, session: id });
+          if (value) rt.emitThread({ event: "session_archived", accountId, session: id });
         } else throw new ValueError("Invalid chat update");
         return id;
       },
-      member_inbound: async (profile: string, session: string | null, text: string, clientId?: string) => {
-        await check(profile);
+      member_inbound: async (accountId: string, session: string | null, text: string, clientId?: string) => {
+        await check(accountId);
         const body = text.trim();
         if (!body || (/^(?:\/|!model(?:\s|$))/.test(body) && !(session && body === "/stop"))) throw new ValueError("Send text only");
         const row = session === null
-          ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { profile, userId: "member" })
-          : await thread(profile, session);
-        return this.#startTurn(row.chat_id!, body, [], clientId, undefined, profile);
+          ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { accountId, userId: "member" })
+          : await thread(accountId, session);
+        return this.#startTurn(row.chat_id!, body, [], clientId, undefined, accountId);
       },
     };
   }
@@ -717,37 +718,36 @@ export class PortalLink {
     return {
       gateway_log: async (filters?: Record<string, unknown> | null) => {
         const f = filters ?? {};
-        const profile = rt.profile;
-        const page = await rt.gatewayView.stream(profile, { platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
+        const page = await rt.gatewayView.stream({ platform: strs(f.platform), channel: str(f.channel), user: strs(f.user), kind: str(f.kind),
           text: str(f.text), to: f.to === true, before: typeof f.before === "number" ? f.before : null });
-        return { ...page, sources: this.#options.modules?.logSources(profile) ?? [] };
+        return { ...page, sources: this.#options.modules?.logSources() ?? [] };
       },
-      gateway_filters: () => rt.gatewayView.filters(rt.profile),
+      gateway_filters: () => rt.gatewayView.filters(),
       gateway_message: async (platform: string, channel: string, messageId: string) => {
-        const found = await rt.gatewayView.message(rt.profile, String(platform), String(channel), String(messageId));
+        const found = await rt.gatewayView.message(String(platform), String(channel), String(messageId));
         if (!found) throw new ValueError("No message with that id");
         return found;
       },
       gateway_context: async (platform: string, channel: string, messageId: string, dir?: string | null) => {
         const direction = dir === "older" || dir === "newer" ? dir : "around";
-        const found = await rt.gatewayView.context(rt.profile, String(platform), String(channel), String(messageId), direction);
+        const found = await rt.gatewayView.context(String(platform), String(channel), String(messageId), direction);
         if (!found) throw new ValueError("No message with that id");
         return found;
       },
-      docs_list: () => listCachedDocs(rt.profileHome(rt.profile)),
+      docs_list: () => listCachedDocs(rt.rootHome),
       docs_read: (docId: string, tab?: string | null) => {
         try {
-          return readCachedDocContent(rt.profileHome(rt.profile), String(docId ?? ""), str(tab));
+          return readCachedDocContent(rt.rootHome, String(docId ?? ""), str(tab));
         } catch (error) {
           if (error instanceof DocNotFoundError) throw new ValueError(error.message);
           throw error;
         }
       },
       docs_search: (query: string, limit?: number | null) =>
-        searchCachedDocs(rt.profileHome(rt.profile), String(query ?? ""), typeof limit === "number" ? limit : 30),
+        searchCachedDocs(rt.rootHome, String(query ?? ""), typeof limit === "number" ? limit : 30),
       docs_asset: (docId: string, name: string) => {
         try {
-          return resolveCachedDocAsset(rt.profileHome(rt.profile), String(docId ?? ""), String(name ?? ""));
+          return resolveCachedDocAsset(rt.rootHome, String(docId ?? ""), String(name ?? ""));
         } catch (error) {
           if (error instanceof DocNotFoundError) throw new ValueError(error.message);
           throw error;
@@ -755,11 +755,11 @@ export class PortalLink {
       },
       desktops: () => this.#listDesktops(),
       desktop_open: async (name: string, createOnly?: boolean) => {
-        const { state, since, viewer, cdp, owner } = await this.#desktop(rt.profile, "open", name, Boolean(createOnly)) as DesktopStatus;
+        const { state, since, viewer, cdp, owner } = await this.#desktop("open", name, Boolean(createOnly)) as DesktopStatus;
         return { name, state, since, viewer, cdp, owner };
       },
-      desktop_stop: (name: string) => this.#desktop(rt.profile, "stop", name),
-      desktop_purge: (name: string) => this.#desktop(rt.profile, "purge", name),
+      desktop_stop: (name: string) => this.#desktop("stop", name),
+      desktop_purge: (name: string) => this.#desktop("purge", name),
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};
@@ -773,7 +773,7 @@ export class PortalLink {
         if (!reply) throw new ValueError("No reply with that id in this chat");
         if (vote === 1 || vote === -1) {
           await rt.votes.cast({ platform: "portal", channel: row.id, messageId: String(reply.id), voter: "owner", voterName: "You",
-            profile: rt.profile, vote, text: reply.content, reply: { sessionId: row.id, rowId: Number(reply.id) } });
+            vote, text: reply.content, reply: { sessionId: row.id, rowId: Number(reply.id) } });
         } else {
           await rt.votes.retract("portal", row.id, String(reply.id), "owner");
         }
@@ -782,56 +782,41 @@ export class PortalLink {
     };
   }
 
-  #desktop(profile: string, method: string, ...args: unknown[]) {
+  #desktop(method: string, ...args: unknown[]) {
     return refusing(() => {
       if (!this.#options.modules) throw new ValueError("Modules aren't available here");
-      return this.#options.modules.call(profile, "desktops", method, ...args);
+      return this.#options.modules.call("desktops", method, ...args);
     });
   }
 
   async #listDesktops() {
-    const profile = this.runtime.profile;
-    const rows = await this.#desktop(profile, "list") as DesktopStatus[];
+    const rows = await this.#desktop("list") as DesktopStatus[];
     const result = [];
     // Limit simultaneous screen captures. A missing screenshot must not hide the desktop controls.
     for (let i = 0; i < rows.length; i += 4) {
       const batch = rows.slice(i, i + 4);
       result.push(...await Promise.all(batch.map(async ({ name, state, since, viewer, cdp, owner, task, stack }) => {
         const live = owner ? await this.#livePortalSession(owner) : null;
-        const preview = state === "running" ? await this.#desktop(profile, "preview", name).catch(() => null) : null;
+        const preview = state === "running" ? await this.#desktop("preview", name).catch(() => null) : null;
         return { name, state, since, viewer, cdp, owner, owner_chat: live?.source === "portal" ? live.id : null,
           task: task ?? undefined, stack: stack ?? undefined, preview: preview ?? undefined };
       })));
     }
-    if (this.runtime.profile !== profile) throw new ValueError("Profile changed while listing desktops");
     return result;
   }
 
   #settingsMethods() {
     const rt = this.runtime;
-    const ownerProfiles = async () => {
-      const profiles = rt.profiles();
-      const roles = await Promise.all(profiles.map(name => rt.store.getKv(`portal:role:${name}`)));
-      return { profile: rt.profile, profiles: profiles.filter((_, i) => roles[i] === null) };
-    };
     const signIns = () => {
       if (!rt.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
       return rt.facade.signIns;
     };
     return {
-      profiles: ownerProfiles,
-      use_profile: async (name: string) => {
-        if (await rt.store.getKv(`portal:role:${name}`) !== null) throw new ValueError("This profile belongs to a member");
-        await refusing(() => rt.useProfile(String(name)));
-        await rt.ensureChat("portal", HOME_CHANNEL, { title: CHANNELS[HOME_CHANNEL] });
-        void this.#checkSnoozes();
-        return ownerProfiles();
-      },
-      models: (forceRefresh?: boolean) => rt.facade.models(rt.profile, forceRefresh === true),
-      model: () => rt.facade.model(rt.profile),
-      usage: (provider?: string) => rt.facade.usage?.(rt.profile, provider) ?? null,
+      models: (forceRefresh?: boolean) => rt.facade.models(forceRefresh === true),
+      model: () => rt.facade.model(),
+      usage: (provider?: string) => rt.facade.usage?.(provider) ?? null,
       use_reset: (provider: string, account = "", force = false, grant = "") =>
-        refusing(() => rt.facade.useReset?.(rt.profile, provider, account, force === true, grant) ?? null),
+        refusing(() => rt.facade.useReset?.(provider, account, force === true, grant) ?? null),
       secrets: () => rt.vault().list(),
       secret: (name: string) => refusing(() => rt.vault().get(String(name))),
       set_secret: (name: string, value: string, note?: string | null) =>
@@ -841,20 +826,20 @@ export class PortalLink {
       create_secret: (name: string, value: string, note?: string | null) =>
         refusing(() => rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you", createOnly: true }) !== null),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
-      providers: () => rt.facade.providers(rt.profile),
+      providers: () => rt.facade.providers(),
       set_custom_provider: (body: unknown) => refusing(() => {
         if (!rt.facade.setCustomProvider) throw new ValueError("Saving custom providers isn't available here");
-        return rt.facade.setCustomProvider(rt.profile, body);
+        return rt.facade.setCustomProvider(body);
       }),
       set_provider_key: (slug: string, value: string) =>
         refusing(() => {
           if (!rt.facade.setProviderKey) throw new ValueError("Saving provider keys isn't available here");
-          return rt.facade.setProviderKey(rt.profile, String(slug), String(value ?? ""));
+          return rt.facade.setProviderKey(String(slug), String(value ?? ""));
         }),
       remove_provider_key: (slug: string) =>
         refusing(() => {
           if (!rt.facade.removeProviderKey) throw new ValueError("Removing provider keys isn't available here");
-          return rt.facade.removeProviderKey(rt.profile, String(slug));
+          return rt.facade.removeProviderKey(String(slug));
         }),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
@@ -873,38 +858,38 @@ export class PortalLink {
       account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.rootHome, slug, attempt)),
       cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.rootHome, slug, attempt)),
       remove_account: unsupported("Removing accounts"),
-      mcp_servers: () => rt.facade.mcpServers(rt.profile),
+      mcp_servers: () => rt.facade.mcpServers(),
       mcp_catalog: () => [],
       mcp_install: unsupported("Installing MCP servers"),
       mcp_add: (body: unknown) =>
         refusing(() => {
           if (!rt.facade.mcpAdd) throw new ValueError("Adding MCP servers isn't available here");
-          return rt.facade.mcpAdd(rt.profile, body);
+          return rt.facade.mcpAdd(body);
         }),
       mcp_set_enabled: (name: string, enabled: boolean) =>
         refusing(() => {
           if (!rt.facade.mcpSetEnabled) throw new ValueError("Turning MCP servers on and off isn't available here");
-          return rt.facade.mcpSetEnabled(rt.profile, String(name), Boolean(enabled));
+          return rt.facade.mcpSetEnabled(String(name), Boolean(enabled));
         }),
       mcp_remove: (name: string) =>
         refusing(() => {
           if (!rt.facade.mcpRemove) throw new ValueError("Removing MCP servers isn't available here");
-          return rt.facade.mcpRemove(rt.profile, String(name));
+          return rt.facade.mcpRemove(String(name));
         }),
       mcp_test: (name: string) =>
         refusing(() => {
           if (!rt.facade.mcpTest) throw new ValueError("Testing MCP servers isn't available here");
-          return rt.facade.mcpTest(rt.profile, String(name));
+          return rt.facade.mcpTest(String(name));
         }),
       mcp_set_tools: (name: string, tools: string[], on: string[]) =>
         refusing(() => {
           if (!rt.facade.mcpSetTools) throw new ValueError("Choosing MCP tools isn't available here");
-          return rt.facade.mcpSetTools(rt.profile, String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
+          return rt.facade.mcpSetTools(String(name), Array.isArray(tools) ? tools.map(String) : [], Array.isArray(on) ? on.map(String) : []);
         }),
       mcp_start_signin: (name: string, redirectUri: string) =>
         refusing(() => {
           if (!rt.facade.mcpStartSignin) throw new ValueError("MCP sign-in isn't available here");
-          return rt.facade.mcpStartSignin(rt.profile, String(name), String(redirectUri));
+          return rt.facade.mcpStartSignin(String(name), String(redirectUri));
         }),
       mcp_signin: (flow: string) =>
         refusing(() => {
@@ -924,35 +909,35 @@ export class PortalLink {
       model_options: (provider: string, model: string) =>
         refusing(() => {
           if (!rt.facade.modelOptions) throw new ValueError("Model options aren't available here");
-          return rt.facade.modelOptions(rt.profile, String(provider), String(model));
+          return rt.facade.modelOptions(String(provider), String(model));
         }),
       set_model_options: (body: unknown) =>
         refusing(() => {
           if (!rt.facade.setModelOptions) throw new ValueError("Model options aren't available here");
-          return rt.facade.setModelOptions(rt.profile, body);
+          return rt.facade.setModelOptions(body);
         }),
-      session_model: async (session: string) => rt.facade.sessionModel(await this.#profileOf(String(session)), String(session)),
-      slack_judge: () => rt.facade.slackJudge?.(rt.profile) ?? null,
+      session_model: async (session: string) => rt.facade.sessionModel((await this.#requireOwnerSession(session)).id),
+      slack_judge: () => rt.facade.slackJudge?.() ?? null,
       set_slack_judge: (body: unknown) =>
         refusing(() => {
           if (!rt.facade.setSlackJudge) throw new ValueError("The Slack judge isn't available here");
-          return rt.facade.setSlackJudge(rt.profile, body);
+          return rt.facade.setSlackJudge(body);
         }),
-      comment_judge: () => rt.facade.commentJudge?.(rt.profile) ?? null,
+      comment_judge: () => rt.facade.commentJudge?.() ?? null,
       set_comment_judge: (body: unknown) =>
         refusing(() => {
           if (!rt.facade.setCommentJudge) throw new ValueError("The comment judge isn't available here");
-          return rt.facade.setCommentJudge(rt.profile, body);
+          return rt.facade.setCommentJudge(body);
         }),
-      modules: () => this.#options.modules?.view(rt.profile) ?? null,
+      modules: () => this.#options.modules?.view() ?? null,
       module_account: (name: string, id: string) => refusing(() => {
         if (!this.#options.modules) throw new ValueError("Modules aren't available here");
-        return this.#options.modules.account(rt.profile, name, id);
+        return this.#options.modules.account(name, id);
       }),
       set_module: (name: string, change: unknown) =>
         refusing(() => {
           if (!this.#options.modules) throw new ValueError("Modules aren't available here");
-          return this.#options.modules.set(rt.profile, String(name), ModuleChangeSchema.parse(change));
+          return this.#options.modules.set(String(name), ModuleChangeSchema.parse(change));
         }),
       comment_watch_list: () => this.#driveComments("list"),
       comment_watch_add: (file: unknown, home: unknown) => this.#driveComments("add", file, home),
@@ -963,7 +948,7 @@ export class PortalLink {
   #driveComments(method: string, ...args: unknown[]) {
     return refusing(() => {
       if (!this.#options.modules) throw new ValueError("Modules aren't available here");
-      return this.#options.modules.call(this.runtime.profile, "drive_comments", method, ...args);
+      return this.#options.modules.call("drive_comments", method, ...args);
     });
   }
 }

@@ -64,8 +64,8 @@ export function nextRunAt(schedule: CronSchedule, from: Date, timeZone?: string)
 export class CronJobStore {
   readonly path: string;
 
-  constructor(profileHome: string) {
-    const dir = join(profileHome, "cron");
+  constructor(rootHome: string) {
+    const dir = join(rootHome, "cron");
     mkdirSync(dir, { recursive: true });
     this.path = join(dir, "jobs.json");
   }
@@ -135,7 +135,6 @@ function jobOrigin(ctx: ToolContext) {
     platform: ctx.platform ?? "local",
     chat_id: ctx.chatId ?? ctx.sessionId,
     session_id: ctx.sessionId,
-    profile: ctx.profileName,
   };
 }
 
@@ -215,19 +214,19 @@ function editJob(job: CronJob, args: CronArgs, at: Date): void {
 }
 
 export function createCronTools(deps: {
-  profileHome: string;
+  rootHome: string;
   /** Runs a job now (the scheduler). Without it, `run` makes the job due immediately. */
   runJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
-  /** Lists the profile's presets, so a bad preset fails at create time instead of at run time. */
-  listPresets?: (profile: string) => Promise<{ id: string; name: string }[]>;
+  /** Lists presets, so a bad preset fails at create time instead of at run time. */
+  listPresets?: () => Promise<{ id: string; name: string }[]>;
   now?: () => Date;
 }): RegisteredTool[] {
-  const store = new CronJobStore(deps.profileHome);
+  const store = new CronJobStore(deps.rootHome);
   const now = deps.now ?? (() => new Date());
   // Same match rule the scheduler uses when the job runs (facade #turnPreset): id, or name ignoring case.
-  const checkPreset = async (preset: string | undefined, ctx: ToolContext): Promise<void> => {
+  const checkPreset = async (preset: string | undefined): Promise<void> => {
     if (!preset || !deps.listPresets) return;
-    const presets = await deps.listPresets(ctx.profileName ?? "default");
+    const presets = await deps.listPresets();
     const matches = presets.filter((p) => p.id === preset || p.name.toLowerCase() === preset.toLowerCase());
     if (matches.length === 1) return;
     const names = presets.map((p) => p.name).join(", ") || "none";
@@ -242,7 +241,7 @@ export function createCronTools(deps: {
       execute: async (args, ctx) => {
         const file = store.read();
         if (args.action === "list") return { jobs: file.jobs.map(summary) };
-        await checkPreset(args.preset, ctx);
+        await checkPreset(args.preset);
 
         if (args.action === "create") {
           if (!args.no_agent && !args.preset) return { error: "Choose a named preset for the scheduled agent" };

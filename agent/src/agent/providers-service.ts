@@ -11,7 +11,7 @@ import { agyAccount } from "../providers/signin.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
-import type { AgentFacadeOptions, ContextAccess } from "./profile-context.ts";
+import type { AgentFacadeOptions, ContextAccess } from "./agent-context.ts";
 
 const PROVIDER_META: Record<
   string,
@@ -83,7 +83,7 @@ const PROVIDER_META: Record<
   },
 };
 
-/** ElevenLabs reads replies aloud; its key lives in the profile's vault, where the portal's voice reads it. */
+/** ElevenLabs reads replies aloud; its key lives in the vault, where the portal's voice reads it. */
 const ELEVENLABS = {
   slug: "elevenlabs",
   label: "ElevenLabs",
@@ -125,8 +125,8 @@ export class ProvidersService {
   }
 
   /** List configured sections without probing them, read one section, or serve the full page to older clients. */
-  async usage(profile: string, requested?: string) {
-    const ctx = await this.#access.getContext(profile);
+  async usage(requested?: string) {
+    const ctx = await this.#access.getContext();
     const { fetch: fetchImpl = fetch, baseUrls } = this.#options;
     const sections: { provider: string; label: string; load: () => Promise<UsageAccount[]> }[] = [];
     const claude = ctx.auth.claudeCredentials();
@@ -159,7 +159,7 @@ export class ProvidersService {
     if (routerKey) sections.push({
       provider: "openrouter", label: "OpenRouter", load: async () => [await openRouterUsage(routerKey, fetchImpl, baseUrls?.openrouter)],
     });
-    const voiceKey = this.#runtime.vault(profile).get(ELEVENLABS.env_var);
+    const voiceKey = this.#runtime.vault().get(ELEVENLABS.env_var);
     if (voiceKey) sections.push({
       provider: "elevenlabs", label: "ElevenLabs", load: async () => [await elevenLabsUsage(voiceKey, fetchImpl, baseUrls?.elevenlabs)],
     });
@@ -171,12 +171,12 @@ export class ProvidersService {
     }));
   }
 
-  async useReset(profile: string, provider: string, account: string, force: boolean, grant: string) {
+  async useReset(provider: string, account: string, force: boolean, grant: string) {
     const key = JSON.stringify([provider, account]);
     if (this.#pendingResets.has(key)) throw new Error("A reset request is already in progress for this account");
     this.#pendingResets.add(key);
     try {
-      const ctx = await this.#access.getContext(profile);
+      const ctx = await this.#access.getContext();
       if (provider === "openai-codex") {
         const credential = await ctx.auth.resolve(provider);
         if (credential.kind !== "oauth" || codexResetAccount(credential) !== account || grant) throw new Error("Refresh usage and select the current ChatGPT account");
@@ -194,9 +194,9 @@ export class ProvidersService {
     }
   }
 
-  async providers(profile: string): Promise<unknown[]> {
-    const ctx = await this.#access.getContext(profile);
-    const voice = this.#runtime.vault(profile).about(ELEVENLABS.env_var) !== null;
+  async providers(): Promise<unknown[]> {
+    const ctx = await this.#access.getContext();
+    const voice = this.#runtime.vault().about(ELEVENLABS.env_var) !== null;
     const agy = ctx.auth.peek("antigravity");
     const account = agy?.kind === "cli" ? await agyAccount(agy.command) : null;
     return [
@@ -224,11 +224,11 @@ export class ProvidersService {
     ];
   }
 
-  async setCustomProvider(profile: string, body: unknown) {
+  async setCustomProvider(body: unknown) {
     const parsed = CustomProviderInput.safeParse(body);
     if (!parsed.success) throw new Error("Check the provider name, HTTP(S) base URL, API key, model IDs and PNG icon.");
     const { slug, api_key, ...fields } = parsed.data;
-    const ctx = await this.#access.getContext(profile);
+    const ctx = await this.#access.getContext();
     const old = slug ? ctx.registry.custom(slug) : undefined;
     if (slug && !old) throw new Error("Provider not found");
     if (old?.key_id && old.base_url !== fields.base_url && api_key === undefined) {
@@ -240,10 +240,10 @@ export class ProvidersService {
     };
     const key = api_key ?? ctx.registry.customKey(next);
     await this.catalog.discover(ctx, next, key);
-    const vault = this.#runtime.vault(profile);
+    const vault = this.#runtime.vault();
     if (api_key) vault.put(providerSecret(next), api_key, { note: `API key for ${next.label}`, origin: "you" });
     try {
-      await this.#runtime.config.update(profile, draft => {
+      await this.#runtime.config.update(draft => {
         const providers = draft.custom_providers ??= [];
         const index = providers.findIndex(p => p.slug === next.slug);
         if (JSON.stringify(providers[index]) !== JSON.stringify(old)) throw new Error("Provider changed. Reload and try again.");
@@ -258,10 +258,10 @@ export class ProvidersService {
     this.#runtime.emit("providers_changed");
   }
 
-  async setProviderKey(profile: string, slug: string, value: string): Promise<void> {
+  async setProviderKey(slug: string, value: string): Promise<void> {
     if (slug === ELEVENLABS.slug) {
       if (!value.trim()) throw new Error("API key cannot be empty");
-      this.#runtime.vault(profile).put(ELEVENLABS.env_var, value.trim(), { note: "ElevenLabs key for reading replies aloud", origin: "you" });
+      this.#runtime.vault().put(ELEVENLABS.env_var, value.trim(), { note: "ElevenLabs key for reading replies aloud", origin: "you" });
       this.#runtime.emit("secrets_changed");
       this.#runtime.emit("providers_changed");
       return;
@@ -277,10 +277,10 @@ export class ProvidersService {
     this.#runtime.emit("providers_changed");
   }
 
-  async removeProviderKey(profile: string, slug: string): Promise<void> {
+  async removeProviderKey(slug: string): Promise<void> {
     if (customSlug.test(slug)) {
       let removed: CustomProvider | undefined;
-      await this.#runtime.config.update(profile, draft => {
+      await this.#runtime.config.update(draft => {
         removed = draft.custom_providers?.find(p => p.slug === slug);
         if (!removed) throw new Error("Provider not found");
         draft.custom_providers = draft.custom_providers?.filter(p => p.slug !== slug);
@@ -289,12 +289,12 @@ export class ProvidersService {
           delete draft.model.default;
         }
       });
-      if (removed?.key_id) this.#runtime.vault(profile).remove(providerSecret(removed));
+      if (removed?.key_id) this.#runtime.vault().remove(providerSecret(removed));
       this.#runtime.emit("providers_changed");
       return;
     }
     if (slug === ELEVENLABS.slug) {
-      this.#runtime.vault(profile).remove(ELEVENLABS.env_var);
+      this.#runtime.vault().remove(ELEVENLABS.env_var);
       this.#runtime.emit("secrets_changed");
       this.#runtime.emit("providers_changed");
       return;

@@ -1,4 +1,4 @@
-/** Model catalog, preset resolution, per-profile/per-session model options, and model-switch handoff tracking. */
+/** Model catalog, preset resolution, default and per-session model options, and model-switch handoff tracking. */
 import { ModelCatalog } from "./model-catalog.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS } from "../providers/registry.ts";
 import type { CoreRuntime, TurnRequest } from "./runtime.ts";
@@ -8,9 +8,9 @@ import {
   ModelBodySchema,
   type PresetEntry,
   PresetsSchema,
-  type ProfileContext,
+  type ModelContext,
   SwitchSchema,
-} from "./profile-context.ts";
+} from "./agent-context.ts";
 
 export class ModelService {
   readonly #runtime: CoreRuntime;
@@ -25,7 +25,7 @@ export class ModelService {
     this.catalog = new ModelCatalog(runtime.store, options.baseUrls);
   }
 
-  resolveRoutes(ctx: ProfileContext, overrideProvider?: string | null, overrideModel?: string | null): ModelRoute[] {
+  resolveRoutes(ctx: ModelContext, overrideProvider?: string | null, overrideModel?: string | null): ModelRoute[] {
     const base = ctx.registry.routes();
     const out: ModelRoute[] = [];
     if (overrideModel) {
@@ -35,7 +35,7 @@ export class ModelService {
         try {
           out.push({ provider: canonical, model: overrideModel, client: ctx.registry.client(canonical) });
         } catch {
-          // Fall back to profile routes below if override provider is unavailable.
+          // Fall back to default routes below if override provider is unavailable.
         }
       }
     }
@@ -50,7 +50,7 @@ export class ModelService {
     return out;
   }
 
-  defaultModelOf(ctx: ProfileContext): { provider: string; model: string } {
+  defaultModelOf(ctx: ModelContext): { provider: string; model: string } {
     const route = this.resolveRoutes(ctx)[0];
     if (route) return { provider: route.provider, model: route.model };
     const provider = canonicalProviderId(ctx.config.model?.provider || ctx.registry.autoProvider() || "anthropic");
@@ -58,13 +58,13 @@ export class ModelService {
   }
 
   /** The model a chat runs on now, for spotting a switch. */
-  chatModel(ctx: ProfileContext, session: { provider: string | null; model: string | null }) {
+  chatModel(ctx: ModelContext, session: { provider: string | null; model: string | null }) {
     const def = this.defaultModelOf(ctx);
     return { provider: session.provider ?? def.provider, model: session.model ?? def.model };
   }
 
   /** The turn's model: the request's, else the chat's, else the application default for this conversation. */
-  turnModel(request: Pick<TurnRequest, "provider" | "model"> & { session: Pick<TurnRequest["session"], "source" | "chat_id" | "provider" | "model"> }, ctx: ProfileContext) {
+  turnModel(request: Pick<TurnRequest, "provider" | "model"> & { session: Pick<TurnRequest["session"], "source" | "chat_id" | "provider" | "model"> }, ctx: ModelContext) {
     const { session } = request;
     const pinned = !session.model && !session.provider
       ? this.#options.channelModel?.(session, ctx.config)
@@ -77,7 +77,7 @@ export class ModelService {
     };
   }
 
-  async resolveEffort(request: Pick<TurnRequest, "session" | "reasoningEffort">, ctx: ProfileContext, channelEffort?: string): Promise<string | undefined> {
+  async resolveEffort(request: Pick<TurnRequest, "session" | "reasoningEffort">, ctx: ModelContext, channelEffort?: string): Promise<string | undefined> {
     if (request.reasoningEffort) return request.reasoningEffort;
     const saved = await this.#runtime.store.getKv(`session_effort:${request.session.id}`);
     if (saved) return saved;
@@ -86,16 +86,16 @@ export class ModelService {
     return typeof configured === "string" && configured ? configured : undefined;
   }
 
-  profileSpeed(ctx: ProfileContext): string {
+  defaultSpeed(ctx: ModelContext): string {
     const tier = ctx.config.model?.service_tier;
     return tier === "priority" ? "fast" : typeof tier === "string" ? tier : "";
   }
 
-  async sessionSpeed(ctx: ProfileContext, sessionId: string, channelSpeed?: string) {
-    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || channelSpeed || this.profileSpeed(ctx);
+  async sessionSpeed(ctx: ModelContext, sessionId: string, channelSpeed?: string) {
+    return await this.#runtime.store.getKv(`session_speed:${sessionId}`) || channelSpeed || this.defaultSpeed(ctx);
   }
 
-  async applyRouteOptions(ctx: ProfileContext, routes: ModelRoute[], speed: string) {
+  async applyRouteOptions(ctx: ModelContext, routes: ModelRoute[], speed: string) {
     await Promise.all(routes.map(async route => {
       const options = await this.catalog.options(ctx, route.provider, route.model);
       route.contextWindow = options.contextWindow;
@@ -103,42 +103,42 @@ export class ModelService {
     }));
   }
 
-  async presets(profile: string): Promise<PresetEntry[]> {
-    return this.#options.presets ? PresetsSchema.parse(await this.#options.presets(profile)) : [];
+  async presets(): Promise<PresetEntry[]> {
+    return this.#options.presets ? PresetsSchema.parse(await this.#options.presets()) : [];
   }
 
-  async presetSelection(profile: string, body: unknown) {
+  async presetSelection(body: unknown) {
     const parsed = ModelBodySchema.parse(body ?? {});
     if (!parsed.presetId) return parsed;
-    const preset = (await this.presets(profile)).find(p => p.id === parsed.presetId);
+    const preset = (await this.presets()).find(p => p.id === parsed.presetId);
     if (!preset) throw new Error("No preset with that ID");
     return ModelBodySchema.parse({ ...preset.pick, presetId: preset.id });
   }
 
-  async presetId(profile: string, sessionId: string, overridden: boolean) {
-    return await this.#runtime.store.getKv(`session_preset:${sessionId}`) || (!overridden && await this.#runtime.store.getKv(`profile_preset:${profile}`)) || undefined;
+  async presetId(sessionId: string, overridden: boolean) {
+    return await this.#runtime.store.getKv(`session_preset:${sessionId}`) || (!overridden && await this.#runtime.store.getKv("profile_preset:default")) || undefined;
   }
 
   instructionsFor(preset: PresetEntry | undefined, route: ModelRoute) {
     return preset && canonicalProviderId(preset.pick.provider) === route.provider && preset.pick.model === route.model ? preset.instructions : undefined;
   }
 
-  async turnPreset(request: TurnRequest, ctx: ProfileContext, isGuest: boolean) {
+  async turnPreset(request: TurnRequest, ctx: ModelContext, isGuest: boolean) {
     const pick = this.turnModel(request, ctx);
     if (isGuest) return { pick };
     if (request.preset) {
-      const presets = await this.presets(request.profile);
+      const presets = await this.presets();
       const matches = presets.filter(p => p.id === request.preset || p.name.toLowerCase() === request.preset!.toLowerCase());
       if (matches.length !== 1) throw new Error(`Unknown or ambiguous preset: ${request.preset}`);
       const preset = matches[0]!;
       return { pick: preset.pick, preset };
     }
-    const id = await this.presetId(request.profile, request.session.id, Boolean(pick.model || pick.provider));
-    return { pick, preset: id ? (await this.presets(request.profile)).find(p => p.id === id) : undefined };
+    const id = await this.presetId(request.session.id, Boolean(pick.model || pick.provider));
+    return { pick, preset: id ? (await this.presets()).find(p => p.id === id) : undefined };
   }
 
-  async models(profile: string, forceRefresh = false) {
-    const ctx = await this.#access.getContext(profile);
+  async models(forceRefresh = false) {
+    const ctx = await this.#access.getContext();
     const configured: { id: string; label: string; icon?: string }[] = [
       ...ctx.registry.status().filter(p => p.configured),
       ...(ctx.config.custom_providers ?? []).map(p => ({ id: p.slug, label: p.label, icon: p.icon })),
@@ -150,32 +150,32 @@ export class ModelService {
     return rows.filter(row => row.models.length > 0);
   }
 
-  async model(profile: string): Promise<unknown> {
-    const ctx = await this.#access.getContext(profile);
+  async model(): Promise<unknown> {
+    const ctx = await this.#access.getContext();
     const cur = this.defaultModelOf(ctx);
     const effort = typeof ctx.config.model?.reasoning_effort === "string" ? ctx.config.model.reasoning_effort : "";
     return {
       ...cur,
-      presetId: await this.#runtime.store.getKv(`profile_preset:${profile}`) || undefined,
+      presetId: await this.#runtime.store.getKv("profile_preset:default") || undefined,
       ...(effort ? { effort } : {}),
-      speed: this.profileSpeed(ctx),
+      speed: this.defaultSpeed(ctx),
       ...await this.catalog.options(ctx, cur.provider, cur.model, "list"),
-      cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
+      cacheRates6h: await this.#runtime.store.portalCacheRates(),
     };
   }
 
-  async modelOptions(profile: string, provider: string, model: string): Promise<unknown> {
-    return this.catalog.options(await this.#access.getContext(profile), provider, model, "list");
+  async modelOptions(provider: string, model: string): Promise<unknown> {
+    return this.catalog.options(await this.#access.getContext(), provider, model, "list");
   }
 
-  async setModelOptions(profile: string, body: unknown): Promise<void> {
-    const parsed = await this.presetSelection(profile, body);
-    const ctx = await this.#access.getContext(profile);
+  async setModelOptions(body: unknown): Promise<void> {
+    const parsed = await this.presetSelection(body);
+    const ctx = await this.#access.getContext();
     const cur = this.defaultModelOf(ctx);
     const provider = canonicalProviderId(parsed.provider ?? cur.provider);
     const model = parsed.model ?? cur.model;
     if (!provider || !model) throw new Error("Pick a provider and model");
-    await this.#runtime.config.update(profile, (draft) => {
+    await this.#runtime.config.update((draft) => {
       const next = { ...draft.model, provider, default: model };
       if (parsed.effort !== undefined) {
         if (parsed.effort) next.reasoning_effort = parsed.effort;
@@ -187,17 +187,17 @@ export class ModelService {
       }
       draft.model = next;
     });
-    await this.#runtime.store.setKv(`profile_preset:${profile}`, parsed.presetId ?? "");
-    await this.#access.reloadProfile(profile);
+    await this.#runtime.store.setKv("profile_preset:default", parsed.presetId ?? "");
+    await this.#access.reloadContext();
     this.#runtime.emit("providers_changed");
   }
 
-  async sessionModel(profile: string, sessionId: string) {
-    const ctx = await this.#access.getContext(profile);
+  async sessionModel(sessionId: string) {
     const raw = await this.#runtime.store.getSession(sessionId);
     const session = raw ? await this.#runtime.store.liveSession(raw) : null;
-    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
+    if (!session || session.account_id !== "default" || session.user_id === "member") throw new Error("No chat with that id");
     const id = session.id;
+    const ctx = await this.#access.getContext();
     const def = this.defaultModelOf(ctx);
     const provider = session.provider ? canonicalProviderId(session.provider) : def.provider;
     const model = session.model ?? def.model;
@@ -208,8 +208,8 @@ export class ModelService {
       provider,
       model,
       ...(effort ? { effort } : {}),
-      cacheRates6h: await this.#runtime.store.portalCacheRates(profile),
-      presetId: await this.presetId(profile, id, Boolean(session.model || session.provider)),
+      cacheRates6h: await this.#runtime.store.portalCacheRates(),
+      presetId: await this.presetId(id, Boolean(session.model || session.provider)),
       overridden: Boolean(session.model || session.provider || savedEffort),
       speed: await this.sessionSpeed(ctx, id),
       ...await this.catalog.options(ctx, provider, model),
@@ -217,20 +217,20 @@ export class ModelService {
   }
 
   /** Keeps `model` when `provider` offers it, otherwise that provider's first model. */
-  async #modelOffered(ctx: ProfileContext, provider: string, model: string): Promise<string> {
+  async #modelOffered(ctx: ModelContext, provider: string, model: string): Promise<string> {
     if (!ctx.registry.custom(provider) && !ctx.auth.peek(provider)) return model;
     const offered = await this.catalog.list(ctx, provider);
     return offered.length === 0 || offered.some(row => row.id === model) ? model : offered[0]!.id;
   }
 
-  async setSessionModel(profile: string, sessionId: string, body: unknown): Promise<unknown> {
-    const parsed = await this.presetSelection(profile, body);
+  async setSessionModel(sessionId: string, body: unknown): Promise<unknown> {
     const raw = await this.#runtime.store.getSession(sessionId);
     const session = raw ? await this.#runtime.store.liveSession(raw) : null;
-    if (!session || (session.profile_name ?? "default") !== profile) throw new Error("No chat with that id");
+    if (!session || session.account_id !== "default" || session.user_id === "member") throw new Error("No chat with that id");
     const id = session.id;
-    const ctx = await this.#access.getContext(profile);
+    const ctx = await this.#access.getContext();
     const def = this.defaultModelOf(ctx);
+    const parsed = await this.presetSelection(body);
     const before = this.chatModel(ctx, session);
     if (parsed.reset) {
       await this.#runtime.store.setSessionModel(id, null, null);
@@ -249,14 +249,14 @@ export class ModelService {
     }
     await this.#runtime.store.setKv(`session_preset:${id}`, parsed.presetId ?? "");
     await this.#noteSwitch(ctx, id, before);
-    return this.sessionModel(profile, id);
+    return this.sessionModel(id);
   }
 
   /**
    * A chat with history that moves to another model hands off on its next turn, so the new model starts
    * from a note instead of a transcript it may not fit or read the same way. Switching back undoes it.
    */
-  async #noteSwitch(ctx: ProfileContext, sessionId: string, before: { provider: string; model: string }): Promise<void> {
+  async #noteSwitch(ctx: ModelContext, sessionId: string, before: { provider: string; model: string }): Promise<void> {
     const session = await this.#runtime.store.getSession(sessionId);
     if (!session || session.message_count === 0) return;
     const key = `handoff_from:${sessionId}`;

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
-import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createDiscord } from "../modules/discord/index.ts";
@@ -32,7 +32,7 @@ function reply(text: string, readPath?: string): Response {
 test("a Discord guest gets their own chat with only web search, no owner-only instructions and no file uploads, while the owner keeps everything", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
-  ensureProfileDirs(root);
+  ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nDISCORD_BOT_TOKEN=t\n");
   writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
@@ -47,13 +47,13 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
     return reply(`here\nMEDIA:${secretFile}`, askedToRead ? secretFile : undefined);
   }) as never;
 
-  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-  await runtime.config.set("default", { model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true, settings: { my_account: "123456789012345678" } } } });
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, modules: { discord: { enabled: true, settings: { my_account: "123456789012345678" } } } });
   let host: ModuleHost | null = null;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null,
-    modules: { prompt: (profile, config, chat) => host!.prompt(profile, config, chat), restricted: (profile, config, chat) => host!.restricted(profile, config, chat) } });
+    modules: { prompt: (config, chat) => host!.prompt(config, chat), restricted: (config, chat) => host!.restricted(config, chat) } });
   cleanups.push(() => runtime.close());
-  await runtime.access.add("default", "discord-owners", ["123456789012345678", "OTHER"]);
+  await runtime.access.add("discord-owners", ["123456789012345678", "OTHER"]);
 
   const posts: Array<{ channel: string; upload: boolean }> = [];
   const { promise: connected, resolve: onOpen } = Promise.withResolvers<ServerWebSocket<undefined>>();
@@ -90,7 +90,7 @@ test("a Discord guest gets their own chat with only web search, no owner-only in
   const owner = await say("123456789012345678", "owner-only-note", "1");
   expect(owner.system).toContain("12 secret lane");
   expect(owner.tools).toContain("terminal");
-  expect(owner.last).toContain("[Discord: from <@123456789012345678>, the profile owner (sky), full access; DM DM1; you are <@BOT>]");
+  expect(owner.last).toContain("[Discord: from <@123456789012345678>, the owner (sky), full access; DM DM1; you are <@BOT>]");
   expect(posts.at(-1)).toEqual({ channel: "DM1", upload: true });
 
   const other = await say("OTHER", "also here", "4");

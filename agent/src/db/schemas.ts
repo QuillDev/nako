@@ -28,7 +28,7 @@ export const SessionRowSchema = z.object({
   last_activity_at: z.coerce.number().nullable(),
   last_activity_description: z.string().nullable().default(null),
   git_branch: z.string().nullable().default(null),
-  profile_name: z.string().nullable(),
+  account_id: z.string(),
   archived: z.coerce.number(),
   auto_archived: z.coerce.number().default(0),
   pinned: z.coerce.number(),
@@ -91,7 +91,7 @@ export type KvRow = z.infer<typeof KvRowSchema>;
 export const TurnTraceRowSchema = z.object({
   id: z.coerce.number(),
   session_id: z.string(),
-  profile: z.string(),
+  account_id: z.string(),
   source: z.string(),
   started_by: z.string().nullable(),
   started_at: z.coerce.number(),
@@ -178,12 +178,13 @@ export interface SessionPrRow {
 }
 
 export interface Database {
-  sessions: SessionRow;
+  // Keep the physical columns used by a retiring gateway during handover.
+  sessions: SessionRow & { profile_name: Generated<string | null> };
   messages: Omit<MessageRow, "id"> & { id: Generated<number> };
   portal_cache_usage: { profile_name: string; provider: string; recorded_at: number; input_tokens: number; cache_read_tokens: number };
   session_model_usage: SessionUsageRow;
   kv: KvRow;
-  turn_traces: Omit<TurnTraceRow, "id"> & { id: Generated<number> };
+  turn_traces: Omit<TurnTraceRow, "id" | "account_id"> & { id: Generated<number>; profile: string };
   turn_spans: TurnSpanRow;
   reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };
   reply_votes: ReplyVoteRow;

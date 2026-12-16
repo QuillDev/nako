@@ -239,7 +239,7 @@ export class ClaudeCliClient implements ProviderClient {
   private async cacheTtl(req: CompletionRequest): Promise<CacheTtl> {
     // A request without tools (a summary, a title) is a one-off that leaves the chat's cache alone.
     if (!req.sessionId || !this.accounts || !req.tools?.length) return "5m";
-    const key = `claude_cache:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const key = `claude_cache:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
     const saved = JSON.parse(await this.accounts.getKv(key) ?? "null") as { ttl: CacheTtl; at: number } | null;
     const now = Date.now();
     const paused = saved !== null && !MACHINE_SOURCES.has(req.source ?? "") && now - saved.at > FIVE_MINUTES_MS;
@@ -250,7 +250,7 @@ export class ClaudeCliClient implements ProviderClient {
 
   /** Sends a chat's last request again for one token, on its login, and returns what it read from cache. */
   private async keepAlive(req: CompletionRequest): Promise<UsageStats | undefined> {
-    const key = `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const key = `claude_account:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
     const account = await this.pickAccount(this.auth.claudeCredentials(), req.model, key);
     if (!account) return undefined;
     let usage: UsageStats | undefined;
@@ -265,7 +265,7 @@ export class ClaudeCliClient implements ProviderClient {
     this.warmer.cancel(req.sessionId);
     let available = this.auth.claudeCredentials();
     if (!available.length) throw new Error("Sign in to a Claude subscription in Providers");
-    const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.profileHome, req.sessionId])}`;
+    const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
     const ttl = await this.cacheTtl(req);
     let lastError: ProviderHttpError | undefined;
     while (available.length) {
@@ -305,7 +305,7 @@ export class ClaudeCliClient implements ProviderClient {
     if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
     const cache: CacheControl = ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
-    const cwd = join(this.auth.profileHome, "cache", "claude-workspace");
+    const cwd = join(this.auth.rootHome, "cache", "claude-workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
     const directory = mkdtempSync(join(tmpdir(), "nako-claude-"));
     try {

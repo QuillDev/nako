@@ -139,7 +139,7 @@ function unseen(warm: WarmSession, messages: ChatMessage[], prints: string[]): C
 
 export type AntigravityClientOptions = {
   id?: string;
-  profileHome?: string;
+  rootHome?: string;
   /** Path to the Antigravity ACP executable. */
   command: string;
   /** Extra argv before our flags (tests point this at a script). */
@@ -155,7 +155,7 @@ export class AntigravityClient implements ProviderClient {
   readonly #env: Record<string, string | undefined>;
 
   readonly #timeoutMs: number;
-  readonly #profileHome?: string;
+  readonly #rootHome?: string;
   /** Live conversations by chat. */
   readonly #warm = new Map<string, WarmSession>();
   #closed = false;
@@ -163,7 +163,7 @@ export class AntigravityClient implements ProviderClient {
   constructor(options: AntigravityClientOptions) {
     this.id = options.id ?? "antigravity";
     this.#command = options.command;
-    this.#profileHome = options.profileHome;
+    this.#rootHome = options.rootHome;
     this.#timeoutMs = options.timeoutMs ?? 180_000;
     this.#args = options.args ?? [];
     this.#env = options.env ?? process.env;
@@ -198,8 +198,8 @@ export class AntigravityClient implements ProviderClient {
 
   #workspace(req: CompletionRequest): string | undefined {
     if (req.agentHost?.nativeTools) return req.agentHost.cwd;
-    if (!this.#profileHome || !req.sessionId) return undefined;
-    const cwd = join(this.#profileHome, "cache", "agy-workspaces", createHash("sha256").update(req.sessionId).digest("hex"));
+    if (!this.#rootHome || !req.sessionId) return undefined;
+    const cwd = join(this.#rootHome, "cache", "agy-workspaces", createHash("sha256").update(req.sessionId).digest("hex"));
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
     return cwd;
   }

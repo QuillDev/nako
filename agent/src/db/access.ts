@@ -1,6 +1,6 @@
 /**
- * Who may talk to Nako on Slack and Discord, per profile, kept in the kv table so a change applies
- * to the next message without a restart. Each list starts from the .env or profile config value.
+ * Who may talk to Nako on Slack and Discord, kept in the kv table so a change applies
+ * to the next message without a restart. Each list starts from the .env or config value.
  */
 import type { SessionStore } from "./sessions.ts";
 
@@ -13,7 +13,7 @@ export const ACCESS_LISTS = {
 
 export type AccessList = keyof typeof ACCESS_LISTS;
 
-const key = (profile: string, list: AccessList) => `access:${profile}:${list}`;
+const key = (list: AccessList) => `access:default:${list}`;
 
 export class AccessStore {
   readonly #store: SessionStore;
@@ -22,27 +22,27 @@ export class AccessStore {
     this.#store = store;
   }
 
-  async get(profile: string, list: AccessList): Promise<string[]> {
-    const raw = await this.#store.getKv(key(profile, list));
+  async get(list: AccessList): Promise<string[]> {
+    const raw = await this.#store.getKv(key(list));
     return raw ? (JSON.parse(raw) as string[]) : [];
   }
 
-  async add(profile: string, list: AccessList, ids: string[]): Promise<string[]> {
-    const next = [...new Set([...await this.get(profile, list), ...ids])];
-    await this.#store.setKv(key(profile, list), JSON.stringify(next));
+  async add(list: AccessList, ids: string[]): Promise<string[]> {
+    const next = [...new Set([...await this.get(list), ...ids])];
+    await this.#store.setKv(key(list), JSON.stringify(next));
     return next;
   }
 
-  async remove(profile: string, list: AccessList, ids: string[]): Promise<string[]> {
-    const next = (await this.get(profile, list)).filter((id) => !ids.includes(id));
-    await this.#store.setKv(key(profile, list), JSON.stringify(next));
+  async remove(list: AccessList, ids: string[]): Promise<string[]> {
+    const next = (await this.get(list)).filter((id) => !ids.includes(id));
+    await this.#store.setKv(key(list), JSON.stringify(next));
     return next;
   }
 
   /** Copies each list's old file value in once; a list already in the database is left alone. */
-  async seed(profile: string, lists: Record<AccessList, string[]>): Promise<void> {
+  async seed(lists: Record<AccessList, string[]>): Promise<void> {
     for (const [list, ids] of Object.entries(lists) as Array<[AccessList, string[]]>) {
-      if (await this.#store.getKv(key(profile, list)) === null) await this.#store.setKv(key(profile, list), JSON.stringify(ids));
+      if (await this.#store.getKv(key(list)) === null) await this.#store.setKv(key(list), JSON.stringify(ids));
     }
   }
 }

@@ -144,7 +144,7 @@ const targets: Array<{ name: string; url: () => string | undefined }> = [
 for (const target of targets) {
   const enabled = target.name === "SQLite" || !!process.env.NAKO_TEST_POSTGRES_URL;
   describe.skipIf(!enabled)(`migrate into ${target.name}`, () => {
-    test("copies every profile, leaves the source untouched, and re-runs without duplicates", async () => {
+    test("combines legacy homes, leaves the source untouched, and re-runs without duplicates", async () => {
       const fx = buildFixture();
       const to = tempDir("nako-bun-dst-");
       const db = target.url() ?? join(to, "state.db");
@@ -161,7 +161,7 @@ for (const target of targets) {
 
       const first = await migrate({ from: fx.root, to, db, now: NOW });
       expect(snapshot(fx.root)).toEqual(before);
-      expect(first.profiles.map((p) => [p.profile, p.sessions, p.messages])).toEqual([
+      expect(first.sources.map((p) => [p.source, p.sessions, p.messages])).toEqual([
         ["default", 2, 4],
         ["personal", 1, 1],
       ]);
@@ -176,23 +176,22 @@ for (const target of targets) {
         expect([secret, mode(join(to, secret))]).toEqual([secret, "600"]);
       }
       expect(readdirSync(to)).not.toContain("logs");
-      expect(readdirSync(join(to, "profiles"))).toEqual(["personal"]);
-      expect(readFileSync(join(to, "profiles", "personal", "SOUL.md"), "utf8")).toBe("personal soul\n");
+      expect(readdirSync(join(to, "legacy"))).toEqual(["personal"]);
+      expect(readFileSync(join(to, "legacy", "personal", "SOUL.md"), "utf8")).toBe("personal soul\n");
 
       const vault = new SecretsVault(to);
+      expect(vault.get("ANILIST_TOKEN")).toBe("anilist-token-value");
       expect(vault.get("STRIPE_KEY")).toBe("sk_test_123456");
       expect(vault.about("STRIPE_KEY")?.note).toBe("test key");
       vault.put("TARGET_ONLY", "made-in-nako-bun");
       vault.close();
-      const personalVault = new SecretsVault(join(to, "profiles", "personal"));
-      expect(personalVault.get("ANILIST_TOKEN")).toBe("anilist-token-value");
-      personalVault.close();
+      expect(existsSync(join(to, "profiles"))).toBe(false);
 
       const readTarget = async () => {
         const appDb = await openDatabase(db);
         try {
           const store = new SessionStore(appDb);
-          const config = await new ConfigStore(store).get("default");
+          const config = await new ConfigStore(store).get();
           const sessions = await appDb.db.selectFrom("sessions").selectAll().where("id", "in", ids).orderBy("id").execute();
           const messages = await appDb.db
             .selectFrom("messages")
@@ -210,9 +209,9 @@ for (const target of targets) {
 
       const once = await readTarget();
       expect(once.config).toEqual({ model: { default: "claude-opus-4-6" } });
-      expect(once.sessions.map((s) => [s.id.slice(9), s.profile_name, s.title, Number(s.archived), s.provider])).toEqual([
+      expect(once.sessions.map((s) => [s.id.slice(9), s.account_id, s.title, Number(s.archived), s.provider])).toEqual([
         ["open", "default", "Open thread", 0, "anthropic"],
-        ["personal", "personal", "Watchlist", 0, "anthropic"],
+        ["personal", "default", "Watchlist", 0, "anthropic"],
         ["recent-archived", "default", "Recently archived", 1, "anthropic"],
       ]);
       expect(once.messages.map((m) => [m.content, Number(m.active), m.reasoning])).toEqual([
@@ -229,7 +228,7 @@ for (const target of targets) {
 
       // Same source again: nothing doubles and nothing is rewritten.
       const second = await migrate({ from: fx.root, to, db, now: NOW });
-      expect(second.profiles.map((p) => [p.sessions, p.transcripts, p.secrets])).toEqual([
+      expect(second.sources.map((p) => [p.sessions, p.transcripts, p.secrets])).toEqual([
         [2, 0, 0],
         [1, 0, 0],
       ]);
@@ -255,10 +254,30 @@ for (const target of targets) {
 
       // --all brings the long-archived session too; --days widens the window the same way.
       const everything = await migrate({ from: fx.root, to, db, now: NOW, all: true });
-      expect(everything.profiles[0]!.sessions).toBe(3);
+      expect(everything.sources[0]!.sessions).toBe(3);
       const wider = await migrate({ from: fx.root, to, db, now: NOW, days: 100 });
-      expect(wider.profiles[0]!.sessions).toBe(3);
+      expect(wider.sources[0]!.sessions).toBe(3);
       expect((await readTarget()).messages.length).toBe(7);
     });
   });
 }
+
+test("importing legacy history cannot replace a member's conversation with the same id", async () => {
+  const from = tempDir("nako-old-");
+  const source = legacyStateDb(join(from, "state.db"));
+  addSession(source, "shared", { title: "Old chat", lastActive: now });
+  addMessage(source, "shared", "user", "old question", now);
+  source.close();
+  const to = tempDir("nako-new-");
+  const db = await openDatabase(join(to, "state.db"));
+  try {
+    const store = new SessionStore(db);
+    await store.createSession({ id: "shared", source: "portal", accountId: "guest", userId: "member" });
+    await store.appendMessage({ sessionId: "shared", role: "user", content: "my question" });
+    await expect(migrate({ from, to })).rejects.toThrow("already exists");
+    expect((await store.getSession("shared"))?.account_id).toBe("guest");
+    expect((await store.getMessages("shared")).map(m => m.content)).toEqual(["my question"]);
+  } finally {
+    await db.close();
+  }
+});

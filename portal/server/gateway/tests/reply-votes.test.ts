@@ -154,7 +154,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   cleanups.push(() => void server.stop(true));
   process.env.DISCORD_BOT_TOKEN = "t";
   cleanups.push(() => { delete process.env.DISCORD_BOT_TOKEN; });
-  await runtime.config.set("default", { modules: { discord: { enabled: true } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } } });
   const host = new ModuleHost({ runtime, modules: [createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` })],
     portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
   host.start();
@@ -186,7 +186,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", content: "lunch anyone?", author: { id: "SAM", username: "sam" } });
   dispatch("MESSAGE_UPDATE", { id: "u2", channel_id: "G1", embeds: [] });
   dispatch("MESSAGE_DELETE", { id: "u2", channel_id: "G1" });
-  await host.deliver("discord", "default", { chatId: "G1" }, "nightly replay: 0 mismatches");
+  await host.deliver("discord", { chatId: "G1" }, "nightly replay: 0 mismatches");
   await until(async () => (await logged(runtime)).length === 14);
   // The bot's own reactions stay out, an embed loading isn't an edit; everyone else's are kept, any emoji.
   expect(await logged(runtime)).toEqual([

@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
@@ -69,7 +69,7 @@ const DesktopsSchema = z.object({
   max_slots: z.number().int().positive().optional(),
 });
 
-/** Which modules a profile runs, and each one's settings; a module checks its own. */
+/** Which modules run, and each one's settings; a module checks its own. */
 const ModulesSchema = z.record(z.string(), z.object({
   enabled: z.boolean().optional(),
   settings: z.record(z.string(), z.unknown()).optional(),
@@ -164,7 +164,7 @@ function idList(value: string | string[]): string[] {
   return (typeof value === "string" ? value.split(",") : value).map((c) => c.trim()).filter(Boolean);
 }
 
-/** Slack settings from profile config; `platforms.slack.extra` wins over the top-level `slack` block. */
+/** Slack settings from config; `platforms.slack.extra` wins over the top-level `slack` block. */
 export function slackSettings(config: AppConfig) {
   const slack = z.looseObject({ extra: SlackExtraSchema.optional() }).safeParse(config.platforms?.slack);
   const extra = slack.success ? slack.data.extra ?? {} : {};
@@ -181,8 +181,6 @@ export function slackSettings(config: AppConfig) {
   };
 }
 
-const PROFILE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
-
 export function getRootHome(override?: string): string {
   return resolve(
     override ??
@@ -191,36 +189,7 @@ export function getRootHome(override?: string): string {
   );
 }
 
-export function validateProfileName(name: string): string {
-  const cleaned = name.trim();
-  if (cleaned === "default") return "default";
-  if (!PROFILE_NAME_RE.test(cleaned)) {
-    throw new Error(`Invalid profile name "${name}". Use letters, numbers, hyphens, or underscores.`);
-  }
-  return cleaned;
-}
-
-export function getProfileHome(profile = "default", rootHome?: string): string {
-  const root = getRootHome(rootHome);
-  const valid = validateProfileName(profile);
-  return valid === "default" ? root : join(root, "profiles", valid);
-}
-
-export function listProfiles(rootHome?: string): string[] {
-  const root = getRootHome(rootHome);
-  const profiles = ["default"];
-  const dir = join(root, "profiles");
-  if (existsSync(dir)) {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory() && !entry.name.startsWith(".") && PROFILE_NAME_RE.test(entry.name)) {
-        profiles.push(entry.name);
-      }
-    }
-  }
-  return profiles.toSorted((a, b) => (a === "default" ? -1 : b === "default" ? 1 : a.localeCompare(b)));
-}
-
-/** Written to SOUL.md when a profile is first created. */
+/** Written to SOUL.md on first start. */
 export const DEFAULT_SOUL = `You are Nako, a personal assistant. Be direct and match the length of the reply to the ask. No filler, no restating the request, no narrating tool calls. Say so when unsure instead of guessing. Agree because it's right, not because the user said it. Ask before doing anything destructive or irreversible, or anything that touches other people.
 
 ## Voice
@@ -238,28 +207,28 @@ lead with the answer. use active voice and concrete words. no puffery (crucial, 
 Edit this file to change how Nako talks and behaves.
 `;
 
-export function ensureProfileDirs(profileHome: string): void {
-  const isNew = !existsSync(join(profileHome, "memories"));
+export function ensureRootDirs(rootHome: string): void {
+  const isNew = !existsSync(join(rootHome, "memories"));
   for (const sub of ["", "memories", "skills", "cron", "agent-secrets", "mcp-tokens", "attachments", "cache/scratch"]) {
-    mkdirSync(sub ? join(profileHome, sub) : profileHome, { recursive: true, mode: 0o700 });
+    mkdirSync(sub ? join(rootHome, sub) : rootHome, { recursive: true, mode: 0o700 });
   }
-  if (isNew) writeFileSync(join(profileHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
+  if (isNew && !existsSync(join(rootHome, "SOUL.md"))) writeFileSync(join(rootHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
 }
 
 /** Everything in SOUL.md after this line is for the owner's chats; a guest's chat stops reading here. */
 export const OWNER_ONLY_MARK = "<!-- owner only below -->";
 
-/** Profiles used to keep standing rules in memory files the agent could rewrite; their entries join SOUL.md once. */
-export function foldMemoryIntoSoul(profileHome: string): void {
+/** Nako used to keep standing rules in memory files the agent could rewrite; their entries join SOUL.md once. */
+export function foldMemoryIntoSoul(rootHome: string): void {
   const entries: string[] = [];
-  const files = ["USER.md", "MEMORY.md"].map((name) => join(profileHome, "memories", name)).filter((path) => existsSync(path));
+  const files = ["USER.md", "MEMORY.md"].map((name) => join(rootHome, "memories", name)).filter((path) => existsSync(path));
   for (const path of files) {
     for (const entry of readFileSync(path, "utf8").trim().split(/\n§\n/).map((e) => e.trim()).filter(Boolean)) {
       if (!entries.includes(entry)) entries.push(entry);
     }
   }
   if (entries.length) {
-    const soulPath = join(profileHome, "SOUL.md");
+    const soulPath = join(rootHome, "SOUL.md");
     const soul = existsSync(soulPath) ? readFileSync(soulPath, "utf8").trimEnd() : "";
     const head = soul.includes(OWNER_ONLY_MARK) ? soul : `${soul}\n\n${OWNER_ONLY_MARK}\n\n## Standing rules`;
     writeFileSync(soulPath, `${head}\n\n${entries.map((e) => `- ${e}`).join("\n")}\n`, { mode: 0o600 });
@@ -287,8 +256,8 @@ export function parseEnvFile(content: string): Record<string, string> {
   return out;
 }
 
-export function loadProfileEnv(profileHome: string): Record<string, string> {
-  const envPath = join(profileHome, ".env");
+export function loadEnv(rootHome: string): Record<string, string> {
+  const envPath = join(rootHome, ".env");
   if (!existsSync(envPath)) return {};
   return parseEnvFile(readFileSync(envPath, "utf8"));
 }
@@ -306,7 +275,7 @@ export function resolveDatabaseTarget(
 ): string {
   const fromEnv = env.NAKO_DATABASE_URL?.trim();
   if (fromEnv) return fromEnv;
-  const fromRootEnv = loadProfileEnv(rootHome).NAKO_DATABASE_URL?.trim();
+  const fromRootEnv = loadEnv(rootHome).NAKO_DATABASE_URL?.trim();
   if (fromRootEnv) return fromRootEnv;
   return recordedDatabaseTarget(rootHome) ?? oldDatabaseTarget(rootHome) ?? join(rootHome, "state.db");
 }
@@ -326,7 +295,7 @@ export function oldDatabaseTarget(rootHome: string): string | undefined {
 }
 
 /**
- * Whether a release that reads settings from the database has used this state.db: it holds profile
+ * Whether a release that reads settings from the database has used this state.db: it holds
  * settings, or the chat group tables those releases add. Read without creating or changing it.
  */
 function usedByNewerRelease(path: string): boolean {
@@ -344,14 +313,14 @@ function usedByNewerRelease(path: string): boolean {
   }
 }
 
-/** The config.yaml a profile kept its settings in up to 0.3.12; null when it has none. */
-export function readOldConfig(profileHome: string): unknown {
-  const path = join(profileHome, "config.yaml");
+/** The config.yaml Nako used up to 0.3.12; null when absent. */
+export function readOldConfig(rootHome: string): unknown {
+  const path = join(rootHome, "config.yaml");
   return existsSync(path) ? YAML.parse(readFileSync(path, "utf8")) as unknown : null;
 }
 
-export function loadSoulPrompt(profileHome: string): string {
-  const soulPath = join(profileHome, "SOUL.md");
+export function loadSoulPrompt(rootHome: string): string {
+  const soulPath = join(rootHome, "SOUL.md");
   if (!existsSync(soulPath)) return "";
   return readFileSync(soulPath, "utf8").trim();
 }

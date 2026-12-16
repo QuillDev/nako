@@ -3,11 +3,11 @@ import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { type ChatLiveness, DesktopManager, type DesktopsConfig } from "./manager.ts";
 
 /** A chat counts as live while its newest session (after handoffs) is open and not archived. */
-export function chatLiveness(store: SessionStore, profile?: string): ChatLiveness {
+export function chatLiveness(store: SessionStore): ChatLiveness {
   return {
     live: async (id) => {
       const row = await store.liveSession(id);
-      if (row && profile && (row.profile_name ?? "default") !== profile) return undefined;
+      if (row && (row.account_id !== "default" || row.user_id === "member")) return undefined;
       return row && row.ended_at === null && !row.archived ? { id: row.id } : null;
     },
     lastActivity: (id) => store.lastShownTimestamp(id),

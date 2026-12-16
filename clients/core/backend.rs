@@ -12,7 +12,7 @@ use crate::model::{
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
     CacheRate, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, ModuleValue, OpenSession, Passkey,
-    PortalRequest, ProfilesState, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
+    PortalRequest, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
     SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage,
     MachineLoad, TurnTimeline, UsageData, VoiceSettings,
 };
@@ -263,10 +263,6 @@ pub enum BackendCmd {
     RemovePasskey {
         id: String,
     },
-    LoadProfiles,
-    SetProfile {
-        profile: String,
-    },
     LoadSlackJudge,
     SetSlackJudge {
         pick: ModelSelection,
@@ -364,12 +360,11 @@ pub enum BackendCmd {
     RemoveSecret {
         name: String,
     },
-    LoadModules(u64),
+    LoadModules,
     LookupModuleAccount { name: String, id: String, request: u64 },
     /// Turns a module on or off, saves its settings (all of them), or both.
     SetModule {
         form: Option<u64>,
-        generation: u64,
         name: String,
         enabled: Option<bool>,
         settings: Option<HashMap<String, ModuleValue>>,
@@ -405,7 +400,6 @@ pub enum BackendCmd {
     },
     LoadDesktops(u64),
     DesktopAction {
-        generation: u64,
         name: String,
         action: DesktopAction,
     },
@@ -645,8 +639,6 @@ pub enum BackendEvent {
 
     // Settings events
     PasskeysLoaded(Vec<Passkey>),
-    ProfilesLoaded(ProfilesState),
-    ProfileSwitched(Result<ProfilesState, String>),
     SlackJudgeLoaded(Option<ModelChoice>),
     VoiceLoaded(Option<VoiceSettings>),
     DictationLoaded(Option<DictationState>),
@@ -694,17 +686,15 @@ pub enum BackendEvent {
         value: String,
         copy: bool,
     },
-    ModulesLoaded(u64, Result<Option<Vec<ModuleInfo>>, String>),
+    ModulesLoaded(Result<Option<Vec<ModuleInfo>>, String>),
     ModuleAccountResolved(u64, Result<contracts::ModuleAccount, String>),
     ModuleSaved {
         form: u64,
-        generation: u64,
         name: String,
         list: Vec<ModuleInfo>,
     },
     ModuleSaveFailed {
         form: Option<u64>,
-        generation: u64,
         name: String,
         turning_on: bool,
         error: String,
@@ -717,7 +707,6 @@ pub enum BackendEvent {
     },
     DesktopsLoaded(u64, Result<Vec<DesktopInfo>, String>),
     DesktopActionDone {
-        generation: u64,
         name: String,
         action: DesktopAction,
         result: Result<(), String>,
@@ -1166,7 +1155,6 @@ async fn run_worker(
                     let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
                     drop(pending_search.replace(cancel));
                     spawn_task(async move {
-                        // Searching cached documents and threads scans all profiles.
                         if matches!(&request, crate::access::AccessRequest::Snapshots(q) if q.q.is_some())
                             && sleep_or_cancel(350, &mut cancelled).await
                         {
@@ -2285,34 +2273,6 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadProfiles => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    spawn_task(async move {
-                        match c.call(api::get_profiles()).await {
-                            Ok(p) => emit(BackendEvent::ProfilesLoaded(p)),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
-                    });
-                }
-            }
-
-            BackendCmd::SetProfile { profile } => {
-                if let Some(c) = creds.clone() {
-                    let emit = emit.clone();
-                    let dict_tx = dict_tx.clone();
-                    spawn_task(async move {
-                        match c.call(api::use_profile(contracts::UseProfile { profile })).await {
-                            Ok(p) => {
-                                emit(BackendEvent::ProfileSwitched(Ok(p)));
-                                spawn_initial_loads(c, emit, dict_tx, true);
-                            }
-                            Err(e) => emit(BackendEvent::ProfileSwitched(Err(e))),
-                        }
-                    });
-                }
-            }
-
             BackendCmd::LoadSlackJudge => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
@@ -2854,7 +2814,7 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadModules(generation) => {
+            BackendCmd::LoadModules => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
@@ -2863,7 +2823,7 @@ async fn run_worker(
                             Err((404, _)) => Ok(None),
                             Err((_, error)) => Err(error),
                         };
-                        emit(BackendEvent::ModulesLoaded(generation, list));
+                        emit(BackendEvent::ModulesLoaded(list));
                     });
                 }
             }
@@ -2881,7 +2841,6 @@ async fn run_worker(
 
             BackendCmd::SetModule {
                 form,
-                generation,
                 name,
                 enabled,
                 settings,
@@ -2891,11 +2850,10 @@ async fn run_worker(
                     spawn_task(async move {
                         let body = contracts::ModuleChange { enabled, settings };
                         match (form, c.call(api::set_module(&name, body)).await) {
-                            (Some(form), Ok(list)) => emit(BackendEvent::ModuleSaved { form, generation, name, list }),
-                            (None, Ok(list)) => emit(BackendEvent::ModulesLoaded(generation, Ok(Some(list)))),
+                            (Some(form), Ok(list)) => emit(BackendEvent::ModuleSaved { form, name, list }),
+                            (None, Ok(list)) => emit(BackendEvent::ModulesLoaded(Ok(Some(list)))),
                             (form, Err(error)) => emit(BackendEvent::ModuleSaveFailed {
                                 form,
-                                generation,
                                 name,
                                 turning_on: enabled == Some(true),
                                 error,
@@ -3048,7 +3006,7 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::DesktopAction { generation, name, action } => {
+            BackendCmd::DesktopAction { name, action } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
@@ -3064,7 +3022,7 @@ async fn run_worker(
                             DesktopAction::Stop => c.call(api::stop_desktop(&name)).await,
                             DesktopAction::Purge => c.call(api::purge_desktop(&name)).await,
                         };
-                        emit(BackendEvent::DesktopActionDone { generation, name, action, result });
+                        emit(BackendEvent::DesktopActionDone { name, action, result });
                     });
                 }
             }
@@ -3982,7 +3940,6 @@ fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send 
             status: None,
             unread: false,
         },
-        Frame::ProfileChanged { .. } => BackendEvent::RemoteInvalidated("profile"),
         Frame::SecretsChanged => BackendEvent::RemoteInvalidated("secrets"),
         Frame::ProvidersChanged => BackendEvent::RemoteInvalidated("providers"),
         Frame::McpChanged => BackendEvent::RemoteInvalidated("mcp"),

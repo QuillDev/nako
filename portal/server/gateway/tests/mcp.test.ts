@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { createAgentFacade } from "../facade.ts";
-import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { McpManager, mcpToolName } from "../../../../agent/src/mcp/manager.ts";
 import { NakoRuntime } from "../runtime.ts";
@@ -32,7 +32,7 @@ function tempDir(): string {
   return dir;
 }
 
-const ctx = (profileHome: string) => ({ sessionId: "s1", profileName: "default", profileHome, cwd: profileHome });
+const ctx = (rootHome: string) => ({ sessionId: "s1", accountId: "default", rootHome, cwd: rootHome });
 
 /** A real MCP server process speaking stdio, built with the SDK. */
 function writeStdioServer(dir: string): string {
@@ -66,7 +66,7 @@ describe("MCP stdio servers", () => {
     const registry = new ToolRegistry();
     const manager = new McpManager({
       registry,
-      profileHome: home,
+      rootHome: home,
       env: { GREETER: "nako" },
       onSaveEnabled: (name, enabled) => {
         saved.push([name, enabled]);
@@ -127,7 +127,7 @@ describe("MCP stdio servers", () => {
     const registry = new ToolRegistry();
     const manager = new McpManager({
       registry,
-      profileHome: home,
+      rootHome: home,
       servers: { broken: { command: process.execPath, args: ["-e", "console.error('missing api key'); process.exit(3)"], connect_timeout: 10 } },
     });
     cleanups.push(() => manager.shutdown());
@@ -188,7 +188,7 @@ describe("MCP Streamable HTTP servers with OAuth", () => {
     );
 
     const registry = new ToolRegistry();
-    const manager = new McpManager({ registry, profileHome: home, servers: { remote: { url: `${origin}/mcp`, deferred: false } } });
+    const manager = new McpManager({ registry, rootHome: home, servers: { remote: { url: `${origin}/mcp`, deferred: false } } });
     cleanups.push(() => manager.shutdown());
 
     const status = await manager.start("remote");
@@ -228,7 +228,7 @@ describe("MCP Streamable HTTP servers with a bearer header from .env", () => {
     const registry = new ToolRegistry();
     const manager = new McpManager({
       registry,
-      profileHome: home,
+      rootHome: home,
       env: { ERP_TOKEN: "token-1" },
       servers: { erp: { url: `http://127.0.0.1:${server.port}/mcp`, headers: { Authorization: "Bearer ${ERP_TOKEN}" }, deferred: false } },
     });
@@ -308,10 +308,10 @@ function oauthServer() {
 describe("MCP sign-in from the Portal", () => {
   test("a browser sign-in saves tokens, brings the server's tools back, and its link works once", async () => {
     const root = tempDir();
-    ensureProfileDirs(root);
+    ensureRootDirs(root);
     const { origin } = oauthServer();
-    const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), profile: "default" });
-    await runtime.config.set("default", { mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } });
+    const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+    await runtime.config.set({ mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null });
     cleanups.push(() => runtime.close());
     const portal = new PortalLink(runtime).methods() as Record<string, (...args: unknown[]) => Promise<unknown>>;
@@ -348,7 +348,7 @@ describe("MCP sign-in from the Portal", () => {
       join(tokens, "erp.meta.json"),
       JSON.stringify({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, response_types_supported: ["code"] }),
     );
-    const manager = new McpManager({ registry: new ToolRegistry(), profileHome: home, servers: { erp: { url: `${origin}/mcp`, auth: "oauth" } } });
+    const manager = new McpManager({ registry: new ToolRegistry(), rootHome: home, servers: { erp: { url: `${origin}/mcp`, auth: "oauth" } } });
     cleanups.push(() => manager.shutdown());
 
     expect(await manager.start("erp")).toMatchObject({ state: "connected" });
@@ -363,9 +363,9 @@ describe("MCP sign-in from the Portal", () => {
 
 test("ERP tools and search share a renewable application login without disclosing it or reviving a disabled server", async () => {
   const home = tempDir();
-  ensureProfileDirs(home);
+  ensureRootDirs(home);
   const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
-  const vault = runtime.vault("default");
+  const vault = runtime.vault();
   vault.put("CLIENT", "test-app");
   vault.put("KEY", "first-secret");
   let accepted = "";
@@ -400,33 +400,33 @@ test("ERP tools and search share a renewable application login without disclosin
   cleanups.push(() => api.stop(true), () => runtime.close());
   const host = new ModuleHost({ runtime, modules: MODULES, portal: async () => null, notify: async () => {}, post: async () => {}, judge: async () => null });
   const agent = new class extends CoreAgent {
-    async registry() { return (await this.getContext("default")).tools.registry; }
-  }(runtime, { moduleMcp: (p, c) => host.mcp(p, c) });
+    async registry() { return (await this.getContext()).tools.registry; }
+  }(runtime, { moduleMcp: c => host.mcp(c) });
   cleanups.push(() => agent.shutdown());
   const settings = { api_url: api.url.origin, client_id: "CLIENT", client_secret: "KEY", mcp_enabled: false };
   const server = { url: `${api.url.origin}/erp-gpt/mcp`, disabled_tools: ["delete"] };
-  await runtime.config.set("default", { mcp_servers: { [DEFAULT_ERP_SERVER_NAME]: server } });
-  await host.set("default", "erp", { enabled: true, settings });
+  await runtime.config.set({ mcp_servers: { [DEFAULT_ERP_SERVER_NAME]: server } });
+  await host.set("erp", { enabled: true, settings });
   const lookup = mcpToolName(DEFAULT_ERP_SERVER_NAME, "lookup");
   expect((await agent.registry()).has(lookup)).toBe(false);
-  await host.set("default", "erp", { settings: { ...settings, mcp_enabled: true } });
-  const config = await runtime.config.get("default");
+  await host.set("erp", { settings: { ...settings, mcp_enabled: true } });
+  const config = await runtime.config.get();
   const provider = erpDocuments(config, home, { NAKO_ERP_TOKEN: "legacy" }, (name) => vault.get(name));
-  const [registry, run] = await Promise.all([agent.registry(), runDocSyncCycle(DocStore.forProfile(home, {}), provider)]);
+  const [registry, run] = await Promise.all([agent.registry(), runDocSyncCycle(DocStore.forRoot(home, {}), provider)]);
   expect(run.errors).toEqual([]);
   expect(searchCachedDocs(home, "pelican", 10, {}).results.map((r) => r.doc_id)).toEqual(["erp:a"]);
   expect(registry.has(mcpToolName(DEFAULT_ERP_SERVER_NAME, "delete"))).toBe(false);
   expect(await registry.call(lookup, {}, ctx(home))).toBe("pelican");
   expect(issued).toBe(1);
-  const visible = JSON.stringify([await host.view("default"), await runtime.config.get("default"), run]);
+  const visible = JSON.stringify([await host.view(), await runtime.config.get(), run]);
   expect(visible).not.toContain("first-secret");
   expect(visible).not.toContain(accepted);
   accepted = "revoked";
   expect(await registry.call(lookup, {}, ctx(home))).toBe("pelican");
   vault.put("KEY", "second-secret");
-  expect((await runDocSyncCycle(DocStore.forProfile(home, {}), provider)).errors).toEqual([]);
+  expect((await runDocSyncCycle(DocStore.forRoot(home, {}), provider)).errors).toEqual([]);
   expect(issued).toBe(3);
-  await host.set("default", "erp", { enabled: false });
+  await host.set("erp", { enabled: false });
   expect((await agent.registry()).has(lookup)).toBe(false);
-  await expect(agent.mcpSetEnabled("default", DEFAULT_ERP_SERVER_NAME, true)).rejects.toThrow();
+  await expect(agent.mcpSetEnabled(DEFAULT_ERP_SERVER_NAME, true)).rejects.toThrow();
 });

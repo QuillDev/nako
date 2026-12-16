@@ -21,7 +21,7 @@ function setup() {
   const alarm = new WakeAlarm(store, () => now, 20);
   const alerts = new PhoneAlerts(() => now);
   const app = portal(origin, wakeRoutes(store, origin, alarm, alerts));
-  const local = localApp("local-token", { store, stateDb: {} as StateDbPool, hub: {} as HubApi, groups: {} as GroupHandlers, wake: alarm });
+  const local = localApp("local-token", { stateDb: {} as StateDbPool, hub: {} as HubApi, groups: {} as GroupHandlers, wake: alarm });
   const login = store.startLogin(passkey);
   const signedIn = { Origin: origin.origin, Cookie: `__Host-portal=${login}` };
   const agent = (method: string, body?: unknown) =>

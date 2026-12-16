@@ -28,9 +28,9 @@ if (ready) {
 const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false);
 
 const tools = new ToolRegistry();
-tools.registerAll(createDesktopTools({ profileHome: root, rootHome: root, config: () => ({ desktops: manager.config }) }));
+tools.registerAll(createDesktopTools({ rootHome: root, config: () => ({ desktops: manager.config }) }));
 const desktop = (sessionId: string, name: string, action: string, labels = {}) =>
-  tools.call("desktop", { action, name, ...labels }, { sessionId, profileHome: root, profileName: "default", cwd: root });
+  tools.call("desktop", { action, name, ...labels }, { sessionId, rootHome: root, accountId: "default", cwd: root });
 
 afterAll(async () => {
   for (const d of manager.list()) {
@@ -55,7 +55,7 @@ describe.if(ready)("desktops", () => {
   test("a chat's desktop is stopped when idle and purged when its chat is archived", async () => {
     const db = await openDatabase(":memory:");
     const store = new SessionStore(db);
-    const chat = await store.createSession({ source: "portal", chatId: "c1", profileName: "default" });
+    const chat = await store.createSession({ source: "portal", chatId: "c1", accountId: "default" });
 
     const desk = await manager.open("work", chat.id);
     expect(desk.kind).toBe("wayland");

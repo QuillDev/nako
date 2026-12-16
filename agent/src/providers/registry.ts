@@ -247,7 +247,7 @@ export class ProviderRegistry {
     if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
     if (this.#agy?.command !== cred.command) {
       void this.#agy?.client.close();
-      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, profileHome: this.#auth.profileHome }) };
+      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, rootHome: this.#auth.rootHome }) };
     }
     return this.#agy.client;
   }

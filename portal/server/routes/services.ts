@@ -28,7 +28,7 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
         return json(await call("search_sessions", text));
       } catch (error) {
         if (error instanceof LinkConnectionError && error.message === "Nako is offline") {
-          return json(await offline.searchSessions(text, String(store.meta("profile", "default") || "default")));
+          return json(await offline.searchSessions(text));
         }
         throw error;
       }

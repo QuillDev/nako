@@ -161,7 +161,12 @@ async function visibleWindow(store: SessionStore, session: SessionRow, window: T
 async function handedFrom(store: SessionStore, session: SessionRow): Promise<SessionRow | null> {
   if (!session.parent_session_id) return null;
   const parent = await store.getSession(session.parent_session_id);
-  return parent?.end_reason === "handoff" ? parent : null;
+  if (parent?.end_reason !== "handoff" || !session.chat_id || parent.chat_id !== session.chat_id || parent.source !== session.source ||
+      !session.account_id || parent.account_id !== session.account_id) return null;
+  const member = session.account_id !== "default";
+  if (member && session.source !== "portal") return null;
+  if (session.source === "portal" && ((parent.user_id === "member") !== member || (session.user_id === "member") !== member)) return null;
+  return parent;
 }
 
 /** The storage window bounds tool-only and hidden history too. An empty display page can

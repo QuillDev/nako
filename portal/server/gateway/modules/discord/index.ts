@@ -1,4 +1,4 @@
-/** Talks with people on Discord: one bot connection per profile, which a handover passes on without dropping a message. */
+/** Talks with people on Discord: one bot connection that a handover passes on without dropping a message. */
 import { z } from "zod";
 import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
 import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuest, discordGuestHint, discordSenderHint } from "./transport.ts";
@@ -21,7 +21,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
     restricted: guestChat,
     start: async (ctx) => {
       const token = ctx.env("DISCORD_BOT_TOKEN");
-      if (!token) throw new Error("set DISCORD_BOT_TOKEN in this profile's .env");
+      if (!token) throw new Error("set DISCORD_BOT_TOKEN in .env");
       let transport: DiscordTransport | null = null;
       const link = ctx.connect("discord", {
         deliver: (to, text) => transport!.deliver(to.chatId, text),

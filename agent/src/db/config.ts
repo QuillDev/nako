@@ -1,17 +1,16 @@
 /**
- * Profile settings kept in the kv table so changes take effect on the next turn or message without
+ * Settings kept in the kv table so changes take effect on the next turn or message without
  * a restart.
  */
 import {
   type AppConfig,
   AppConfigSchema,
-  validateProfileName,
 } from "../config/index.ts";
 import type { SessionStore } from "./sessions.ts";
 
 const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
 
-const key = (profile: string) => `config:${validateProfileName(profile)}`;
+const KEY = "config:default";
 
 export function splitConfigPath(path: string): string[] {
   const segments = path.split(".");
@@ -77,25 +76,24 @@ export function unsetConfigPath(config: AppConfig, path: string): { config: AppC
 
 export class ConfigStore {
   readonly #store: SessionStore;
-  readonly #cache = new Map<string, { raw: string; config: AppConfig }>();
-  readonly #writes = new Map<string, Promise<unknown>>();
+  #cache?: { raw: string; config: AppConfig };
+  #write: Promise<unknown> = Promise.resolve();
 
   constructor(store: SessionStore) {
     this.#store = store;
   }
 
-  async has(profile: string): Promise<boolean> {
-    return (await this.#store.getKv(key(profile))) !== null;
+  async has(): Promise<boolean> {
+    return (await this.#store.getKv(KEY)) !== null;
   }
 
-  async getStored(profile: string): Promise<AppConfig | null> {
-    const name = validateProfileName(profile);
-    const raw = await this.#store.getKv(key(name));
+  async getStored(): Promise<AppConfig | null> {
+    const raw = await this.#store.getKv(KEY);
     if (raw === null) {
-      this.#cache.delete(name);
+      this.#cache = undefined;
       return null;
     }
-    const cached = this.#cache.get(name);
+    const cached = this.#cache;
     if (cached?.raw === raw) return cached.config;
     let config: AppConfig;
     try {
@@ -103,40 +101,31 @@ export class ConfigStore {
       config = AppConfigSchema.parse(parsed && typeof parsed === "object" ? parsed : {});
     } catch (error) {
       if (!cached) throw error;
-      console.error(`config: database entry for profile "${name}" doesn't parse, keeping the last good copy`, error);
+      console.error(`config: database entry doesn't parse, keeping the last good copy`, error);
       return cached.config;
     }
-    this.#cache.set(name, { raw, config });
+    this.#cache = { raw, config };
     return config;
   }
 
-  async get(profile: string): Promise<AppConfig> {
-    return (await this.getStored(profile)) ?? {};
+  async get(): Promise<AppConfig> {
+    return (await this.getStored()) ?? {};
   }
 
-  async set(profile: string, config: AppConfig): Promise<AppConfig> {
-    const name = validateProfileName(profile);
+  async set(config: AppConfig): Promise<AppConfig> {
     const validated = AppConfigSchema.parse(config);
     const raw = JSON.stringify(validated);
-    await this.#store.setKv(key(name), raw);
-    this.#cache.set(name, { raw, config: validated });
+    await this.#store.setKv(KEY, raw);
+    this.#cache = { raw, config: validated };
     return validated;
   }
 
-  async update(profile: string, mutate: (draft: AppConfig) => AppConfig | void): Promise<AppConfig> {
-    const name = validateProfileName(profile);
-    const prev = this.#writes.get(name) ?? Promise.resolve();
-    const run = prev.catch(() => undefined).then(async () => {
-      const base = (await this.getStored(name)) ?? {};
-      const draft = structuredClone(base);
-      const returned = mutate(draft);
-      return this.set(name, returned ?? draft);
+  async update(mutate: (draft: AppConfig) => AppConfig | void): Promise<AppConfig> {
+    const run = this.#write.catch(() => undefined).then(async () => {
+      const draft = structuredClone(await this.get());
+      return this.set(mutate(draft) ?? draft);
     });
-    this.#writes.set(name, run);
-    try {
-      return await run;
-    } finally {
-      if (this.#writes.get(name) === run) this.#writes.delete(name);
-    }
+    this.#write = run;
+    return run;
   }
 }

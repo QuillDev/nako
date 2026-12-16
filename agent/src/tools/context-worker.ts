@@ -9,8 +9,7 @@ declare const self: Worker;
 export type ContextJob = {
   /** The SQLite file chats and integration traffic are kept in; none means docs only. */
   path?: string;
-  /** The active profile. Only Portal can search shared context across profiles. */
-  profile: string;
+  accountId: string;
   /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
   sources: ContextSource[];
   /** The local doc store's index; only the owner gets it. */
@@ -58,17 +57,21 @@ function forbiddenSql(query: string, rawSchema: string | null): boolean {
   return rawSchema !== null && stripped.toLowerCase().includes(rawSchema.toLowerCase());
 }
 
-/** A copy of only the chats one person opened or wrote in within this profile, so a query can't reach anyone else's. */
-function scopedCopy(source: Database, profile: string, userId: string, sources: ContextSource[]): Database {
+const OWNER_CHAT = "s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member')";
+
+/** Copy only the chats this participant opened or wrote in, so SQL can't reach anyone else's. */
+function scopedCopy(source: Database, userId: string, sources: ContextSource[]): Database {
   const copy = new Database(":memory:");
   const tables = source.query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'messages', 'platform_events', 'kv')").all() as { name: string; sql: string }[];
   for (const table of tables) copy.run(table.sql);
+  // Imported chats belong to the owner, but sender IDs from another workspace can collide.
+  const local = `${OWNER_CHAT} AND coalesce(s.profile_name, 'default') = 'default'`;
   const ids = (source.query(
-    `SELECT id FROM sessions WHERE COALESCE(profile_name, 'default') = ?1 AND user_id = ?2
+    `SELECT s.id FROM sessions s WHERE ${local} AND s.user_id = ?1
      UNION
      SELECT DISTINCT m.session_id FROM messages m JOIN sessions s ON s.id = m.session_id
-     WHERE COALESCE(s.profile_name, 'default') = ?1 AND m.sender_type = 'user' AND m.sender_id = ?2`,
-  ).all(profile, userId) as { id: string }[]).map((r) => r.id);
+     WHERE ${local} AND m.sender_type = 'user' AND m.sender_id = ?1`,
+  ).all(userId) as { id: string }[]).map((r) => r.id);
   const marks = ids.map(() => "?").join(", ");
   const fill = (table: string, where: string, params: SQLQueryBindings[]) => {
     const rows = source.query(`SELECT * FROM ${table} WHERE ${where}`).all(...params) as Record<string, SQLQueryBindings>[];
@@ -86,7 +89,7 @@ function scopedCopy(source: Database, profile: string, userId: string, sources: 
     const names = sources.map((s) => s.name);
     const chats = ids.length ? source.query(`SELECT source, chat_type, chat_id FROM sessions WHERE id IN (${marks}) AND source IN (${names.map(() => "?").join(", ")})`).all(...ids, ...names) as { source: string; chat_type: string | null; chat_id: string | null }[] : [];
     const clauses = ["user_id = ?"];
-    const params: SQLQueryBindings[] = [profile, ...names, userId];
+    const params: SQLQueryBindings[] = [...names, userId];
     for (const chat of chats) {
       const [channel, thread] = (chat.chat_id ?? "").split(":");
       if (!channel) continue;
@@ -98,58 +101,59 @@ function scopedCopy(source: Database, profile: string, userId: string, sources: 
         params.push(chat.source, channel);
       }
     }
-    fill("platform_events", `profile = ? AND platform IN (${names.map(() => "?").join(", ")}) AND (${clauses.join(" OR ")})`, params);
+    fill("platform_events", `profile = 'default' AND platform IN (${names.map(() => "?").join(", ")}) AND (${clauses.join(" OR ")})`, params);
   }
-  const channelPrefix = `gateway-channel:${profile}:`;
+  const channelPrefix = "gateway-channel:default:";
   if (tables.some((t) => t.name === "kv")) fill("kv", "substr(key, 1, length(?)) = ?", [channelPrefix, channelPrefix]);
   copy.run("CREATE VIRTUAL TABLE messages_fts USING fts5(content, content='messages', content_rowid='id')");
   copy.run("INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')");
   return copy;
 }
 
-/** Only spoken Portal messages can cross profiles. Never include tools, injected prompts or the notification inbox. */
-function visibleChat(schema: string, profile: string, portal: ContextJob["portal"]): string {
-  const active = `COALESCE(s.profile_name, 'default') = ${sqlString(profile)}`;
-  if (!portal) return active;
-  const published = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:published:' || json_array(COALESCE(s.profile_name, 'default'), s.chat_id) AND value = '1')`;
-  const spoken = `s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox')
+/** Only spoken Portal messages can cross accounts. Never include tools, injected prompts or the notification inbox. */
+function visibleChat(schema: string, accountId: string, portal: ContextJob["portal"]): string {
+  if (!portal) return OWNER_CHAT;
+  const published = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:published:' || json_array(s.account_id, s.chat_id) AND value = '1')`;
+  const member = `s.account_id NOT IN ('', 'default') AND s.user_id = 'member'
+    AND EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.account_id)`;
+  const spoken = `s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
     AND (s.ended_at IS NULL OR s.end_reason = 'handoff') AND COALESCE(m.display_kind, '') IN ('', 'steer')
     AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL
     AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
     AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%'
     AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'`;
-  if (portal === "admin") return spoken;
-  if (portal === "user") return `${spoken} AND ((${active} AND s.user_id = 'member') OR ${published})`;
-  const managed = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.profile_name)`;
-  return `(${active} OR (${spoken} AND (${managed} OR ${published})))`;
+  if (portal === "owner") return `((${OWNER_CHAT}) OR (${spoken} AND ${member}))`;
+  const valid = `${spoken} AND ((${OWNER_CHAT}) OR (${member}))`;
+  return portal === "admin" ? valid : `${valid} AND (s.account_id = ${sqlString(accountId)} OR ${published})`;
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, profile: string, sources: ContextSource[], portal: ContextJob["portal"]): void {
+function defineViews(db: Database, history: boolean, docs: boolean, schema: string, accountId: string, sources: ContextSource[], portal: ContextJob["portal"]): void {
   const parts: string[] = [];
   if (history) {
-    const prof = sqlString(profile);
     const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
     const urlLinked = sources.filter((s) => s.linkFromRawUrl).map((s) => sqlString(s.name)).join(", ") || "NULL";
-    // A source's chats are also in the log since its logging began; read them from the log alone from then on.
-    db.run(`CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM ${schema}.platform_events WHERE profile = ${prof} AND platform IN (${names}) GROUP BY platform`);
+    // Only local chats can duplicate the log. Imported conversations came from other workspaces.
+    db.run(`CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM ${schema}.platform_events WHERE profile = 'default' AND platform IN (${names}) GROUP BY platform`);
     db.run(`CREATE TEMP VIEW context_chat AS
       SELECT m.id AS rid, 'chat' AS channel, m.timestamp AS at,
-        CASE WHEN m.role = 'assistant' THEN 'nako' WHEN s.source = 'portal' AND s.user_id = 'member' THEN s.profile_name
+        CASE WHEN m.role = 'assistant' THEN 'nako' WHEN s.source = 'portal' AND s.user_id = 'member' THEN
+          COALESCE((SELECT value FROM ${schema}.kv WHERE key = 'portal:name:' || s.account_id), 'member')
           ELSE COALESCE(m.sender_id, s.user_id, 'user') END AS who,
         COALESCE(NULLIF(s.title, ''), NULLIF(s.display_name, ''), s.chat_id, s.id) AS place, s.id AS place_id, NULL AS thread,
         m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
       FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id
-      WHERE ${visibleChat(schema, profile, portal)}
+      WHERE ${visibleChat(schema, accountId, portal)}
         AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') <> 'handoff_hidden'
-        AND m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18)`);
+        AND (coalesce(s.profile_name, 'default') <> 'default'
+          OR m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18))`);
     db.run(`CREATE TEMP VIEW context_event AS
       SELECT e.id AS rid, e.platform AS channel, e.at AS at,
         CASE WHEN e.kind = 'sent' THEN 'nako' ELSE COALESCE(e.user_name, e.user_id) END AS who,
         COALESCE('#' || ltrim(n.value, '#'), e.channel) AS place, e.channel AS place_id, e.thread_id AS thread, e.text AS text,
         CASE WHEN e.platform IN (${urlLinked}) THEN json_extract(e.raw, '$.url') ELSE e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') END AS link, e.platform || ':' || e.id AS id, e.kind AS detail
       FROM ${schema}.platform_events e LEFT JOIN ${schema}.kv n ON n.key = 'gateway-channel:' || e.profile || ':' || e.platform || ':' || e.channel
-      WHERE e.profile = ${prof} AND e.platform IN (${names}) AND e.kind IN ('message', 'sent', 'edited', 'context_item') AND COALESCE(e.text, '') <> ''`);
+      WHERE e.profile = 'default' AND e.platform IN (${names}) AND e.kind IN ('message', 'sent', 'edited', 'context_item') AND COALESCE(e.text, '') <> ''`);
     parts.push(`SELECT ${LIST} FROM context_chat`, `SELECT ${LIST} FROM context_event`);
   }
   if (docs) {
@@ -165,20 +169,19 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
   db.run(`CREATE TEMP VIEW context AS ${parts.length ? parts.join(" UNION ALL ") : empty}`);
 }
 
-/** Exposes profile-scoped views of the raw history tables and hides every other table in the attached database before user SQL runs. */
-function scopeRawTables(db: Database, schema: string, profile: string, sources: ContextSource[]): void {
-  const prof = sqlString(profile);
+/** Exposes owner-only views of the raw history tables and hides every other table in the attached database before user SQL runs. */
+function scopeRawTables(db: Database, schema: string, sources: ContextSource[]): void {
   const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
   const names = new Set(rows.map((r) => r.name));
   if (names.has("sessions")) {
-    db.run(`CREATE TEMP VIEW sessions AS SELECT * FROM ${schema}.sessions WHERE COALESCE(profile_name, 'default') = ${prof}`);
+    db.run(`CREATE TEMP VIEW sessions AS SELECT * FROM ${schema}.sessions s WHERE ${OWNER_CHAT}`);
   }
   if (names.has("messages") && names.has("sessions")) {
-    db.run(`CREATE TEMP VIEW messages AS SELECT m.* FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id WHERE COALESCE(s.profile_name, 'default') = ${prof}`);
+    db.run(`CREATE TEMP VIEW messages AS SELECT m.* FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id WHERE ${OWNER_CHAT}`);
   }
   if (names.has("platform_events")) {
     const allowed = sources.map(s => sqlString(s.name)).join(", ") || "NULL";
-    db.run(`CREATE TEMP VIEW platform_events AS SELECT * FROM ${schema}.platform_events WHERE profile = ${prof} AND platform IN (${allowed})`);
+    db.run(`CREATE TEMP VIEW platform_events AS SELECT * FROM ${schema}.platform_events WHERE profile = 'default' AND platform IN (${allowed})`);
   }
   for (const name of names) {
     if (RESERVED_VIEWS.has(name)) continue;
@@ -241,20 +244,20 @@ function cell(value: unknown, max: number): unknown {
   return `${value.slice(0, half)}\n[... ${value.length - max} chars cut ...]\n${value.slice(-half)}`;
 }
 
-function invalidMemberJob(job: ContextJob): boolean {
-  return (job.portal === "user" || job.portal === "admin") && Boolean(job.sql || job.docsPath || job.sources.length || job.onlyUser);
+function invalidScope(job: ContextJob): boolean {
+  if (job.portal !== "user" && job.portal !== "admin") return job.accountId !== "default";
+  return !job.accountId || job.accountId === "default" || Boolean(job.sql || job.docsPath || job.sources.length || job.onlyUser);
 }
 
 export function runContextJob(job: ContextJob): ContextReply {
-  if (invalidMemberJob(job)) return { error: "Only Portal search is available" };
-  const profile = job.profile || "default";
+  if (invalidScope(job)) return { error: "Only Portal search is available" };
   let db: Database;
   let schema = "main";
   if (job.path && job.onlyUser !== undefined) {
     const source = new Database(job.path, { readonly: true });
     source.run("PRAGMA busy_timeout = 5000");
     try {
-      db = scopedCopy(source, profile, job.onlyUser, job.sources);
+      db = scopedCopy(source, job.onlyUser, job.sources);
     } finally {
       source.close();
     }
@@ -269,11 +272,11 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, profile, job.sources, job.portal);
+    defineViews(db, history, Boolean(job.docsPath), schema, job.accountId, job.sources, job.portal);
     const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
-    if (schema !== "main") scopeRawTables(db, schema, profile, job.sources);
+    if (schema !== "main") scopeRawTables(db, schema, job.sources);
 
     db.run(`CREATE TEMP TABLE hits (rank, ${LIST.replace("text", "snippet")})`);
     const insert = db.prepare(`INSERT INTO hits VALUES (${Array(COLUMNS.length + 1).fill("?").join(", ")})`);

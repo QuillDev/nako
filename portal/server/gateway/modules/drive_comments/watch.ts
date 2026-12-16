@@ -27,8 +27,8 @@ export type WatchedFile = z.infer<typeof WatchedFileSchema> & z.infer<typeof Che
 
 export type CommentBackend = Pick<RealGoogleBackend, "getFileMeta" | "listFolderChildren" | "listComments" | "accountEmail" | "sharedDriveIds" | "getStartPageToken" | "listChanges" | "watchChanges" | "sharedWithMe" | "eventRequest">;
 
-/** Reads a profile's Drive, or null when it isn't signed in. */
-export type CommentSource = (profileHome: string) => CommentBackend | null;
+/** Reads Google Drive, or null when it isn't signed in. */
+export type CommentSource = (rootHome: string) => CommentBackend | null;
 
 /** A Drive file id from a bare id or any docs.google.com / drive.google.com link. */
 export function driveFileId(input: string): string | null {
@@ -57,14 +57,14 @@ function signed(item: DriveCommentReply, name: string): boolean {
     text.startsWith(prefix) && /^(?:$|[\s:,.!\u2013\u2014-])/.test(text.slice(prefix.length)));
 }
 
-/** One queue per profile for changes to the watched list, shared by every store object in this process. */
-const listWrites = new Map<string, Promise<unknown>>();
+/** One queue for changes to the watched list, shared by every store object in this process. */
+let listWrites: Promise<unknown> = Promise.resolve();
 
 /** The watched-files list and each file's seen ids and Nako replies. */
 export class WatchedFiles {
-  readonly #ctx: Pick<ModuleActions, "profile" | "store">;
+  readonly #ctx: Pick<ModuleActions, "store">;
 
-  constructor(ctx: Pick<ModuleActions, "profile" | "store">) {
+  constructor(ctx: Pick<ModuleActions, "store">) {
     this.#ctx = ctx;
   }
 
@@ -88,8 +88,8 @@ export class WatchedFiles {
 
   /** Runs a read-change-write of the list after every earlier one, so two changes at once can't undo each other. */
   #serial<T>(work: () => Promise<T>): Promise<T> {
-    const run = (listWrites.get(this.#ctx.profile) ?? Promise.resolve()).catch(() => undefined).then(work);
-    listWrites.set(this.#ctx.profile, run);
+    const run = listWrites.catch(() => undefined).then(work);
+    listWrites = run;
     return run;
   }
 
@@ -165,20 +165,20 @@ function serial(key: string, work: () => Promise<void>) {
 export async function resumeDeliveries(ctx: ModuleContext) {
   for (const { key } of await ctx.store.list("pending:")) {
     const id = key.slice("pending:".length);
-    await serial(`${ctx.profileHome}:${id}`, () => deliverPending(ctx, new WatchedFiles(ctx), id));
+    await serial(`${ctx.rootHome}:${id}`, () => deliverPending(ctx, new WatchedFiles(ctx), id));
   }
 }
 
 export function seedChanges(ctx: ModuleContext, source: CommentSource) {
-  return serial(ctx.profileHome, async () => {
-    const drive = source(ctx.profileHome);
+  return serial(ctx.rootHome, async () => {
+    const drive = source(ctx.rootHome);
     if (drive) await pollChanges(ctx, drive);
   });
 }
 
 export function checkFiles(ctx: ModuleContext, source: CommentSource, fileId?: string, discovery?: Discovery): Promise<void> {
   if (fileId) return checkAll(ctx, source, fileId);
-  return serial(ctx.profileHome, () => checkAll(ctx, source, undefined, discovery));
+  return serial(ctx.rootHome, () => checkAll(ctx, source, undefined, discovery));
 }
 
 async function checkAll(ctx: ModuleContext, source: CommentSource, fileId?: string, discovery?: Discovery): Promise<void> {
@@ -188,15 +188,15 @@ async function checkAll(ctx: ModuleContext, source: CommentSource, fileId?: stri
   if (since === null) throw new Error("Drive comment listener hasn't started");
   let backend: CommentBackend;
   try {
-    const drive = source(ctx.profileHome);
-    if (!drive) throw new Error("No Google sign-in for Drive on this profile");
+    const drive = source(ctx.rootHome);
+    if (!drive) throw new Error("No Google sign-in for Drive");
     backend = drive;
   } catch (error) {
     if (fileId) throw error;
     for (const file of files) await watched.checked(file.id, String(error).slice(0, 500));
     return;
   }
-  const check = (file: FileInfo) => serial(`${ctx.profileHome}:${file.id}`, () => checkFile(ctx, watched, backend, file));
+  const check = (file: FileInfo) => serial(`${ctx.rootHome}:${file.id}`, () => checkFile(ctx, watched, backend, file));
   for (const file of files) {
     if (discovery?.userOnly || (fileId && file.id !== fileId)) continue;
     try {
@@ -310,7 +310,7 @@ async function judged(ctx: ModuleActions, file: FileInfo, name: string, candidat
   const notices: Candidate[] = [];
   for (const c of candidates) {
     const verdict = await ctx.judge({ session: file.home ?? "", instructions: judgePrompt(name), text: `[comment thread so far]\n${c.thread || "(none)"}\n\n[new text]\n${c.text}` });
-    log(ctx.profileHome, { file: file.name, comment: c.comment.id, item: c.item.id, text: c.text.slice(0, 300), verdict: verdict?.respond === false ? "SKIP" : "RESPOND", why: verdict?.reason });
+    log(ctx.rootHome, { file: file.name, comment: c.comment.id, item: c.item.id, text: c.text.slice(0, 300), verdict: verdict?.respond === false ? "SKIP" : "RESPOND", why: verdict?.reason });
     c.reason = verdict?.reason;
     if (verdict?.respond === false) continue;
     (c.item.author?.me ? asks : notices).push(c);
@@ -320,7 +320,7 @@ async function judged(ctx: ModuleActions, file: FileInfo, name: string, candidat
 
 async function fileChat(ctx: ModuleContext, file: FileInfo, create: boolean) {
   if (file.home) return file.home;
-  const chat = createHash("sha256").update(`drive:${ctx.profile}:${file.id}`).digest("hex");
+  const chat = createHash("sha256").update(`drive:default:${file.id}`).digest("hex");
   if (create) return (await ctx.chats.ensure("portal", chat, { title: `Drive: ${file.name}` })).id;
   return (await ctx.chats.find("portal", chat))?.id;
 }
@@ -362,8 +362,8 @@ async function pingReplies(ctx: ModuleContext, watched: WatchedFiles, file: File
   }
 }
 
-function log(profileHome: string, entry: Record<string, unknown>) {
-  const path = join(profileHome, "logs", "comment-watch.log");
+function log(rootHome: string, entry: Record<string, unknown>) {
+  const path = join(rootHome, "logs", "comment-watch.log");
   try {
     mkdirSync(dirname(path), { recursive: true });
     appendFileSync(path, `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`);
@@ -418,8 +418,8 @@ function brief(file: FileInfo, asks: Candidate[], name: string, email: string): 
 export async function watchFile(ctx: ModuleActions, source: CommentSource, input: string, home: string): Promise<WatchedFile> {
   const id = driveFileId(input);
   if (!id) throw new Error("That isn't a Google Drive link or file id");
-  const backend = source(ctx.profileHome);
-  if (!backend) throw new Error("No Google sign-in for Drive on this profile");
+  const backend = source(ctx.rootHome);
+  if (!backend) throw new Error("No Google sign-in for Drive");
   const meta = await backend.getFileMeta(id);
   return new WatchedFiles(ctx).add({ id, name: meta.name || id, mime_type: meta.mimeType ?? "", home });
 }

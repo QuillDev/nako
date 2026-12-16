@@ -8,7 +8,6 @@ export const desktops = defineModule({
   title: "Desktops",
   settings: z.object({}),
   tools: (ctx) => createDesktopTools({
-    profileHome: ctx.profileHome,
     rootHome: ctx.rootHome,
     chats: ctx.chatLiveness,
     config: async () => {

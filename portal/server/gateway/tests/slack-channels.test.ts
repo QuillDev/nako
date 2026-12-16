@@ -69,7 +69,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
     ].join("\n\n") + "\n\n", { headers: { "content-type": "text/event-stream" } });
   };
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
-  await runtime.config.set("default", initialConfig);
+  await runtime.config.set(initialConfig);
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
     { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
@@ -95,9 +95,9 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   });
   const slack = new SlackTransport(slackHost(runtime), {
     botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
-    live: async () => slackSettings(await runtime.config.get("default")),
+    live: async () => slackSettings(await runtime.config.get()),
   });
-  await runtime.access.seed("default", { "slack-users": ["UALEX"], "slack-admins": slackSettings(await runtime.config.get("default")).adminUsers, "discord-users": [], "discord-owners": [] });
+  await runtime.access.seed({ "slack-users": ["UALEX"], "slack-admins": slackSettings(await runtime.config.get()).adminUsers, "discord-users": [], "discord-owners": [] });
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
@@ -174,8 +174,8 @@ test("a name the bot goes by reaches the judge in any channel, a skip leaves the
     expect(world.judged).toHaveLength(3);
     expect(world.eyes).toEqual(["100.1"]);
 
-    await world.runtime.facade.setSlackJudge!("default", { names: ["@Beep Boop"] });
-    expect((await world.runtime.facade.slackJudge!("default")).names).toEqual(["beep boop"]);
+    await world.runtime.facade.setSlackJudge!({ names: ["@Beep Boop"] });
+    expect((await world.runtime.facade.slackJudge!()).names).toEqual(["beep boop"]);
     world.send({ user: "UALEX", channel: "COTHER", text: "nako, is prod up?" });
     world.send({ user: "UALEX", channel: "COTHER", text: "hey beep boop, is prod up?" });
     await until(() => world.posts.length === 2);
@@ -208,7 +208,7 @@ test("bots on the allowlist are heard unless allow_bots is off; unlisted bots ge
   ] as const) {
     const world = await slackWorld(extra);
     try {
-      await world.runtime.access.add("default", "slack-users", ["BOTHER", "UOTHERBOT"]);
+      await world.runtime.access.add("slack-users", ["BOTHER", "UOTHERBOT"]);
       world.send({ user: "UBOT", bot_id: "BSELF", channel: "CFREE", text: "my own post" });
       world.send({ bot_id: "BSELF", subtype: "bot_message", channel: "CFREE", text: "my own webhook post" });
       world.send({ bot_id: "BOTHER", subtype: "bot_message", channel: "CFREE", text: "alert: deploy failed" });
@@ -257,8 +257,8 @@ test("the judge runs on the chat's own model unless a judge preset is picked", a
 
   const set = await slackWorld({}, { channel_models: { CFREE: { provider: "openai", model: "gpt-6.2-astra" } } });
   try {
-    await set.runtime.facade.setSlackJudge!("default", { presetId: "quick" });
-    expect(await set.runtime.facade.slackJudge!("default")).toMatchObject({ presetId: "quick" });
+    await set.runtime.facade.setSlackJudge!({ presetId: "quick" });
+    expect(await set.runtime.facade.slackJudge!()).toMatchObject({ presetId: "quick" });
     set.send({ user: "UALEX", channel: "CFREE", text: "is the deploy green?" });
     await until(() => set.posts.length === 1);
     expect(set.judgeModels).toEqual(["gpt-5.4-mini"]);
@@ -275,7 +275,7 @@ test("a config edit reaches the running gateway: a newly free-response channel a
     await Bun.sleep(150);
     expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" }]);
 
-    await world.runtime.config.update("default", (draft) => {
+    await world.runtime.config.update((draft) => {
       const slackPlatform = (draft.platforms?.slack as { extra?: Record<string, unknown> } | undefined) ?? {};
       slackPlatform.extra = { ...slackPlatform.extra, free_response_channels: "CFREE,CNEW" };
       draft.platforms = { ...draft.platforms, slack: slackPlatform };

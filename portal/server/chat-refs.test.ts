@@ -26,7 +26,7 @@ async function harness() {
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const statePath = join(root, "state.db");
   const db = await openDatabase(statePath);
-  const runtime = new NakoRuntime({ rootHome: root, database: db, profile: "default" });
+  const runtime = new NakoRuntime({ rootHome: root, database: db });
   cleanups.push(() => runtime.close());
   const link = new PortalLink(runtime, { portalDir: root });
   const rpc = link.methods() as Record<string, (...args: unknown[]) => unknown>;
@@ -51,13 +51,13 @@ async function harness() {
   const portalState = await stateDb.portalState();
   const inspector = new GroupInspector(stateDb);
   const origin = portalOrigin("https://portal.example.test");
-  const groups = groupHandlers({ store, stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
+  const groups = groupHandlers({ stateDb, hub: api, inspector, chatRefs, readOnly: false, clock });
   const shown = new ShownFiles(clock);
   const pubApp = portal(origin, {
     ...sessionsRoutes(store, origin, hub, shown, { stateDb, inspector, chatRefs }),
     ...groupRoutes(groups, (req) => requireLogin(store, req, "__Host-portal")),
   });
-  const locApp = localApp("tok", { store, stateDb, hub: api, groups, chatRefs });
+  const locApp = localApp("tok", { stateDb, hub: api, groups, chatRefs });
 
   const pub = async (method: string, path: string, body?: unknown) => {
     const res = await pubApp(new Request(`http://127.0.0.1${path}`, {

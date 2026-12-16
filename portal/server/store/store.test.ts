@@ -34,7 +34,7 @@ test("passkeys, logins, setup links, and revocation work end to end", () => {
     const { store } = ctx;
     expect(store.hasCredentials()).toBe(false);
     const setup = store.newSetupLink();
-    expect(store.setupProfile(setup)).toBe("default");
+    expect(store.setupAccountId(setup)).toBe("default");
     expect(store.useSetupLink(setup)).toBe(true);
     expect(store.useSetupLink(setup)).toBe(false);
 
@@ -87,7 +87,7 @@ test("an invite offers only member registration options even while signed in as 
       method: "POST", headers, body: JSON.stringify({ setup }),
     }));
     expect((await options("invalid")).status).toBe(403);
-    const invite = store.invite("work", "admin");
+    const { token: invite } = store.invite("work", "admin");
     const member = RegisterOptions.parse(await (await options(invite)).json()).publicKey;
     const account = RegisterOptions.parse(await (await options()).json()).publicKey;
     expect(member.user.id).not.toBe(account.user.id);
@@ -107,9 +107,9 @@ test("admins manage only their own passkeys and lose desktop access when revoked
   try {
     const owner = Buffer.from("owner"), mobile = Buffer.from("mobile"), desktop = Buffer.from("desktop");
     store.addCredential(owner, owner, 0, "Laptop");
-    store.invite("work", "admin");
-    store.addCredential(mobile, mobile, 0, "Phone", "work");
-    store.addCredential(desktop, desktop, 0, "Desktop", "work");
+    const { accountId } = store.invite("work", "admin");
+    store.addCredential(mobile, mobile, 0, "Phone", accountId);
+    store.addCredential(desktop, desktop, 0, "Desktop", accountId);
     const ownerLogin = store.startLogin(owner);
     const login = store.startLogin(mobile);
     const otherLogin = store.startLogin(desktop);
@@ -143,7 +143,7 @@ test("admins manage only their own passkeys and lose desktop access when revoked
     expect(store.login(cookie)).toEqual(new Uint8Array(mobile));
     expect((await request(first)).headers.get("Set-Cookie")).toBeNull();
     const pending = await link();
-    store.revokeAccount("work");
+    store.revokeAccount(accountId);
     expect((await request(pending)).headers.get("Set-Cookie")).toBeNull();
     expect(store.login(cookie)).toBeNull();
     expect(store.credential(mobile)).toBeNull();

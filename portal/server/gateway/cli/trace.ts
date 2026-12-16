@@ -28,7 +28,7 @@ type CallFilters = { session?: string; source?: string; days?: string; tool?: st
 async function selectCalls(store: SessionStore, filters: CallFilters): Promise<CallRow[]> {
   const days = z.coerce.number().positive().parse(filters.days ?? "7");
   const minMs = z.coerce.number().min(0).parse(filters["min-ms"] ?? "0");
-  const turns = await store.listTraces({ sessionId: filters.session, source: filters.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+  const turns = await store.listTraces({ accountId: "default", sessionId: filters.session, source: filters.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
   const rows = callRows(turns, await store.traceSpans(turns.map((t) => t.id)));
   return rows.filter((row) => row.ms >= minMs && (!filters.tool || row.tool === filters.tool) && (!filters.failed || row.failed) && (!filters.waiting || row.waitingOn !== undefined));
 }
@@ -95,18 +95,18 @@ export async function traceCommand(argv: string[]): Promise<void> {
     },
   });
   const [sub = "list", id] = positionals;
-  await withRuntime(undefined, async (runtime) => {
+  await withRuntime(async (runtime) => {
     const store = runtime.store;
     if (sub === "report") {
       const days = z.coerce.number().positive().parse(values.days ?? "7");
-      const turns = await store.listTraces({ sessionId: values.session, source: values.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
+      const turns = await store.listTraces({ accountId: "default", sessionId: values.session, source: values.source, since: Date.now() / 1000 - days * 86_400, limit: 1_000_000 });
       if (turns.length === 0) return console.log("no traced turns in that window");
       return printTraceReport(buildTraceReport(turns, await store.traceSpans(turns.map((t) => t.id))), days);
     }
     if (sub === "calls") return printCalls(await selectCalls(store, values), { group: Boolean(values.group), json: Boolean(values.json), limit: z.coerce.number().int().positive().parse(values.limit ?? "40") });
     if (sub === "show") {
       const turnId = z.coerce.number().int().positive().parse(id);
-      const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
+      const turn = (await store.db.selectFrom("turn_traces").selectAll().where("id", "=", turnId).where("profile", "=", "default").executeTakeFirst()) ?? fail(`No traced turn ${turnId}`);
       console.log(`turn ${turn.id}  ${when(Number(turn.started_at))}  ${turn.session_id}  ${ms(Number(turn.duration_ms))}  ${turn.status ?? turn.outcome}  ${turn.provider ?? ""}/${turn.model ?? ""}`);
       console.log(`  ${turn.rounds} rounds, ${turn.history_messages} history messages, ${turn.input_tokens} in / ${turn.output_tokens} out tokens, ${turn.cache_read_tokens} cache read, loop lag max ${ms(Number(turn.max_loop_lag_ms))}${turn.error ? `\n  error: ${turn.error}` : ""}`);
       printTable((await store.traceSpans([turnId])).map((s) => [
@@ -115,7 +115,7 @@ export async function traceCommand(argv: string[]): Promise<void> {
       return;
     }
     const limit = z.coerce.number().int().positive().parse(values.limit ?? (sub === "summary" ? "200" : "20"));
-    const turns = await store.listTraces({ sessionId: values.session, limit });
+    const turns = await store.listTraces({ accountId: "default", sessionId: values.session, limit });
     if (turns.length === 0) {
       console.log("no traced turns yet");
       return;

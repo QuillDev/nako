@@ -73,3 +73,20 @@ test("a finished reply stays marked final when an unsolicited update follows it"
     await db.close();
   }
 });
+
+test("paging through a handoff never includes another member's history on the same chat id", async () => {
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const chat = { source: "portal", chatId: "same", userId: "member" };
+    const parent = await store.createSession({ ...chat, accountId: "first" });
+    await store.appendMessage({ sessionId: parent.id, role: "user", content: "Private question" });
+    const continued = (await store.handOff(parent.id))!;
+    const crossed = await store.createSession({ ...chat, accountId: "second", parentSessionId: parent.id });
+    await store.appendMessage({ sessionId: crossed.id, role: "user", content: "Other question" });
+    expect((await readThreadPage(store, continued, null, null)).messages.map(m => m.text)).toEqual(["Private question"]);
+    expect((await readThreadPage(store, crossed, null, null)).messages.map(m => m.text)).toEqual(["Other question"]);
+  } finally {
+    await db.close();
+  }
+});

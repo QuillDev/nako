@@ -8,15 +8,14 @@ const KINDS = ["message", "edited", "deleted", "decision", "sent", "reaction_add
 
 /** A row as the model reads it: no empty fields, and long text kept to its head and tail. */
 function readable(row: LogRow): Record<string, unknown> {
-  const { profile: _profile, ...rest } = row;
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(rest)) if (value !== null && value !== false) out[key] = key === "text" ? headTail(String(value), 4000).text : value;
+  for (const [key, value] of Object.entries(row)) if (value !== null && value !== false) out[key] = key === "text" ? headTail(String(value), 4000).text : value;
   return out;
 }
 
 /** Reads the log of Slack and Discord messages, decisions, posts, edits and reactions, falling back to Slack for history from before it. */
-/** Reads a Slack channel's or thread's recent messages straight from Slack; null when Slack isn't connected for the profile. */
-export type SlackHistory = (profile: string, channel: string, thread: string | undefined, limit: number) => Promise<unknown[]> | null;
+/** Reads a Slack channel's or thread's recent messages straight from Slack; null when Slack isn't connected. */
+export type SlackHistory = (channel: string, thread: string | undefined, limit: number) => Promise<unknown[]> | null;
 
 export function createMessageLogTools(store: SessionStore, slackHistory?: SlackHistory): RegisteredTool[] {
   const log = new PlatformLog(store);
@@ -43,20 +42,20 @@ export function createMessageLogTools(store: SessionStore, slackHistory?: SlackH
         before: z.number().int().optional(),
         limit: z.number().int().min(1).max(200).default(50),
       }),
-      execute: async (args, ctx) => {
+      execute: async (args) => {
         if (args.message_id) {
           if (!args.platform || !args.channel) return { error: "message_id needs platform and channel" };
-          return { source: "log", rows: (await log.message(ctx.profileName, args.platform, args.channel, args.message_id)).map(readable) };
+          return { source: "log", rows: (await log.message(args.platform, args.channel, args.message_id)).map(readable) };
         }
         // Slack guests can call this, so it never reaches another platform's rows.
-        const rows = await log.query(ctx.profileName, { ...args, platform: args.platform ?? ["slack", "discord"] });
+        const rows = await log.query({ ...args, platform: args.platform ?? ["slack", "discord"] });
         const result: Record<string, unknown> = { source: "log", rows: rows.map(readable) };
         if (rows.length === args.limit) result.before = rows.at(-1)!.id;
         if (rows.length > 0 || args.platform !== "slack" || !args.channel) return result;
         // Nothing logged here at all means history from before the log; anything logged means the filters just matched nothing.
-        const anything = await log.query(ctx.profileName, { platform: "slack", channel: args.channel, thread: args.thread, limit: 1 });
+        const anything = await log.query({ platform: "slack", channel: args.channel, thread: args.thread, limit: 1 });
         if (anything.length > 0) return result;
-        const messages = slackHistory?.(ctx.profileName, args.channel, args.thread, args.limit);
+        const messages = slackHistory?.(args.channel, args.thread, args.limit);
         return messages ? { source: "slack", messages: await messages } : result;
       },
     }),

@@ -14,7 +14,7 @@ use rune_kit::{
     Switch,
 };
 
-/// Settings > Modules: what this profile has turned on; a row opens that module's settings.
+/// Settings > Modules: what’s turned on; a row opens that module's settings.
 pub fn modules_page(s: &AppState, k: &Kit) -> El {
     if s.settings.modules_unavailable {
         return text("Unavailable on this portal.")
@@ -62,7 +62,6 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                         .on_toggle(move |s: &mut AppState| {
                             s.send_cmd(BackendCmd::SetModule {
                                 form: None,
-                                generation: s.settings.modules_generation,
                                 name: toggle.clone(),
                                 enabled: Some(next),
                                 settings: None,

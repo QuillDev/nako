@@ -1043,7 +1043,7 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
                     .find(|row| row.id == thread.id)
                     .map(|row| row.title.as_str())
                     .unwrap_or(thread.title.as_str());
-                let mut meta = format!("{} · {} profile", thread.platform, thread.profile);
+                let mut meta = thread.platform.clone();
                 if !thread.tools.is_empty() {
                     meta.push_str(" · Running ");
                     meta.push_str(&thread.tools.join(", "));

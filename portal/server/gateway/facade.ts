@@ -2,13 +2,14 @@
 import { z } from "zod";
 import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/facade.ts";
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
-import { ModelBodySchema, type ProfileContext } from "../../../agent/src/agent/profile-context.ts";
+import { ModelBodySchema, type AgentContext } from "../../../agent/src/agent/agent-context.ts";
 import { slackSettings } from "../../../agent/src/config/index.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "./transports/slack-names.ts";
+import { portalContextPolicy } from "./context.ts";
 import { type ModulePolicy, turnPolicy } from "./policy.ts";
 
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
@@ -55,22 +56,19 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
   const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
   return new PortalAgent(runtime, {
     ...core,
-    createTools: (deps) => createTools({ ...deps, rootHome: runtime.rootHome }),
+    createTools,
+    contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
     policy: (turn, config) => turnPolicy(runtime, turn, config, modules),
-    autoApprove: async ({ session, profile }) => session.source === "portal" && await runtime.store.getKv(`yolo:portal:${profile}:${session.chat_id ?? session.id}`) === "1",
+    autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
-    presets: async profile => portalApiCall ? portalApiCall("GET", `/profiles/${encodeURIComponent(profile)}/presets`) : (await state.modelPicks(profile)).presets,
+    presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
   });
 }
 
 class PortalAgent extends CoreAgent {
-  protected override async getContext(profile: string, isolated = false) {
-    return super.getContext(profile, isolated || await this.runtime.store.getKv(`portal:role:${profile}`) !== null);
-  }
-
   override async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
-    if (turn.session.source !== "portal" || turn.session.user_id !== "member") return super.runTurn(turn, callbacks);
+    if (turn.accountId === "default" && turn.session.account_id === "default" && turn.session.user_id !== "member") return super.runTurn(turn, callbacks);
     try {
       return await super.runTurn(turn, callbacks);
     } catch {
@@ -78,20 +76,13 @@ class PortalAgent extends CoreAgent {
     }
   }
 
-  // Sidebar naming runs independently of turn policy. Use the first-message fallback for members.
-  override async nameChat(profile: string, session: TurnRequest["session"], text: string) {
-    if (session.user_id === "member" || await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
-    return super.nameChat(profile, session, text);
-  }
-
   // Slack free-response judge
 
-  async judgeSlack(profile: string, input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    if (await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
-    const ctx = await this.getContext(profile);
+  async judgeSlack(input: SlackJudgeInput): Promise<SlackVerdict | null> {
+    const ctx = await this.getContext();
     const slack = slackSettings(ctx.config);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId, "slack_judge_preset", input.chatId);
-    const names = await slackNames(this.runtime.store, profile);
+    const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
+    const names = await slackNames(this.runtime.store);
     const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) return null;
     const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
@@ -104,10 +95,9 @@ class PortalAgent extends CoreAgent {
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
   }
 
-  async judgeComment(profile: string, input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
-    if (await this.runtime.store.getKv(`portal:role:${profile}`) !== null) return null;
-    const ctx = await this.getContext(profile);
-    const pick = await this.#judgePick(profile, ctx, input.sessionId, "comment_judge_preset");
+  async judgeComment(input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
+    const ctx = await this.getContext();
+    const pick = await this.#judgePick(ctx, input.sessionId, "comment_judge_preset");
     const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
     if (routes.length === 0) return null;
     return this.#verdict(routes, pick.effort, input.sessionId, "drive", input.instructions, input.text);
@@ -139,10 +129,10 @@ class PortalAgent extends CoreAgent {
   }
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(profile: string, ctx: ProfileContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
-    const { presetId } = await this.#judge(profile, key);
+  async #judgePick(ctx: AgentContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+    const { presetId } = await this.#judge(key);
     if (presetId) {
-      const preset = (await this.modelsService.presets(profile)).find(p => p.id === presetId);
+      const preset = (await this.modelsService.presets()).find(p => p.id === presetId);
       if (preset) return preset.pick;
       console.error(`judge: preset ${presetId} is gone; using the chat's model`);
     }
@@ -152,25 +142,25 @@ class PortalAgent extends CoreAgent {
     return { provider: pick.provider, model: pick.model, effort: await this.modelsService.resolveEffort({ session }, ctx, pick.effort) };
   }
 
-  async #judge(profile: string, key: JudgeKey): Promise<{ presetId?: string }> {
-    return { presetId: await this.runtime.store.getKv(`${key}:${profile}`) || undefined };
+  async #judge(key: JudgeKey): Promise<{ presetId?: string }> {
+    return { presetId: await this.runtime.store.getKv(`${key}:default`) || undefined };
   }
 
-  async #setJudge(profile: string, key: JudgeKey, body: unknown): Promise<void> {
+  async #setJudge(key: JudgeKey, body: unknown): Promise<void> {
     const parsed = ModelBodySchema.parse(body ?? {});
     if (!parsed.reset && !parsed.presetId) throw new Error("Pick a preset for the judge");
-    if (parsed.presetId && !(await this.modelsService.presets(profile)).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
-    await this.runtime.store.setKv(`${key}:${profile}`, parsed.reset ? "" : parsed.presetId!);
+    if (parsed.presetId && !(await this.modelsService.presets()).some(p => p.id === parsed.presetId)) throw new Error("No preset with that ID");
+    await this.runtime.store.setKv(`${key}:default`, parsed.reset ? "" : parsed.presetId!);
   }
 
-  async slackJudge(profile: string) {
-    return { ...await this.#judge(profile, "slack_judge_preset"), names: await slackNames(this.runtime.store, profile) };
+  async slackJudge() {
+    return { ...await this.#judge("slack_judge_preset"), names: await slackNames(this.runtime.store) };
   }
-  async setSlackJudge(profile: string, body: unknown) {
+  async setSlackJudge(body: unknown) {
     const { names } = z.looseObject({ names: z.unknown().optional() }).parse(body ?? {});
-    if (names !== undefined) return setSlackNames(this.runtime.store, profile, names);
-    return this.#setJudge(profile, "slack_judge_preset", body);
+    if (names !== undefined) return setSlackNames(this.runtime.store, names);
+    return this.#setJudge("slack_judge_preset", body);
   }
-  commentJudge(profile: string) { return this.#judge(profile, "comment_judge_preset"); }
-  setCommentJudge(profile: string, body: unknown) { return this.#setJudge(profile, "comment_judge_preset", body); }
+  commentJudge() { return this.#judge("comment_judge_preset"); }
+  setCommentJudge(body: unknown) { return this.#setJudge("comment_judge_preset", body); }
 }

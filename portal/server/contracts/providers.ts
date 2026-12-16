@@ -1,4 +1,4 @@
-/** Settings > Providers and the profile picker, as the agent's settings RPC produces them. */
+/** Settings > Providers, as the agent's settings RPC produces them. */
 import { z } from "zod";
 import { Acknowledged } from "../contracts.ts";
 
@@ -39,12 +39,8 @@ export const AccountSigninState = z.discriminatedUnion("status", [
 ]);
 export const AccountSigninStart = z.object({ target: text.nullish() });
 export const AccountSigninCode = z.object({ code: text });
-export const ProfilesState = z.object({ profile: text, profiles: text.array() });
-export const UseProfile = z.object({ profile: text });
 
 export const endpoints = {
-  "GET /api/profile": { name: "get_profiles", response: ProfilesState },
-  "POST /api/profile": { name: "use_profile", body: UseProfile, response: ProfilesState },
   "GET /api/providers": { name: "get_providers", response: ProviderInfo.array() },
   "POST /api/providers/custom": { name: "save_custom_provider", body: CustomProviderInput, response: Acknowledged },
   "POST /api/providers/{slug}/key": { name: "set_provider_key", body: ProviderKey, response: Acknowledged },

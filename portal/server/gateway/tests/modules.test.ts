@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { ensureProfileDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
 import { desktops } from "../modules/desktops/index.ts";
@@ -25,9 +25,9 @@ const SECRET = "hook-secret";
 /** A host over real storage, and a Portal that keeps what it's sent as messages. */
 async function world(modules: NakoModule[]) {
   const rootHome = mkdtempSync(join(tmpdir(), "nako-modules-"));
-  ensureProfileDirs(rootHome);
+  ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
-  runtime.vault("default").put("HOOK", SECRET);
+  runtime.vault().put("HOOK", SECRET);
   const clock = { now: Date.now() };
   const portal = { down: false, loseAck: false };
   const inbox: string[] = [];
@@ -44,13 +44,13 @@ async function world(modules: NakoModule[]) {
     if (portal.loseAck) throw new Error("connection reset");
     return { session };
   };
-  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (_profile, text) => void inbox.push(text), post: async () => {}, judge: async () => null, now: () => clock.now });
+  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async () => {}, judge: async () => null, now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
   const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));
   const thread = () => runtime.store.createSession({ source: "portal", chatId: crypto.randomUUID(), title: "review" });
   const messages = async (session: string) => (await runtime.store.getMessages(session)).map((m) => m.content ?? "");
-  const tools = async () => host.tools("default", await runtime.config.get("default"));
+  const tools = async () => host.tools(await runtime.config.get());
   return { runtime, host, portal, inbox, started, clock, post, thread, messages, tools, rootHome };
 }
 
@@ -76,14 +76,14 @@ test("a module answers its webhook and gives its tools only while it's on, with 
   expect((await w.post("/modules/echo/in", "")).status).toBe(404);
   expect(await w.tools()).toHaveLength(0);
 
-  await w.host.set("default", "echo", { enabled: true });
+  await w.host.set("echo", { enabled: true });
   expect(await (await w.post("/modules/echo/in", "")).text()).toBe("hello");
-  await w.host.set("default", "echo", { settings: { word: "howdy" } });
+  await w.host.set("echo", { settings: { word: "howdy" } });
   expect(await (await w.post("/modules/echo/in", "")).text()).toBe("howdy");
   const [tool] = await w.tools();
   expect(tool).toMatchObject({ name: "echo_say", deferred: true });
 
-  await w.host.set("default", "echo", { enabled: false });
+  await w.host.set("echo", { enabled: false });
   expect((await w.post("/modules/echo/in", "")).status).toBe(404);
   expect(await w.tools()).toHaveLength(0);
   w.host.stop();
@@ -99,13 +99,13 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
   mkdirSync(dir, { recursive: true });
   const idle = `KIND=wayland\nOWNER_SESSION=${owner.id}\nCDP_PORT=12345\nLAST_USED=1\n`;
   writeFileSync(join(dir, "env"), idle);
-  await w.host.set("default", "desktops", { enabled: true });
-  const liveConfig = () => runtime.config.get("default");
+  await w.host.set("desktops", { enabled: true });
+  const liveConfig = () => runtime.config.get();
   const config = await liveConfig();
-  const tools = createBuiltinTools({ profileHome: rootHome, rootHome, sessions: runtime.store, config, liveConfig });
+  const tools = createBuiltinTools({ rootHome, sessions: runtime.store, config, liveConfig });
   try {
     tools.registry.registerAll(await w.tools());
-    const ctx = { sessionId: next.id, profileName: "default", profileHome: rootHome, cwd: rootHome };
+    const ctx = { sessionId: next.id, accountId: "default", rootHome, cwd: rootHome };
     const run = (sessionId: string, code = "console.log(state.report ?? 'empty')") =>
       tools.registry.call("browser_exec", { desktop: "reports", language: "bun", code }, { ...ctx, sessionId });
     await run(owner.id, "state.report = 'weekly'");
@@ -118,7 +118,7 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
     writeFileSync(join(dir, "env"), `KIND=wayland\nOWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\n`);
     expect(await run(other.id)).toMatchObject({ stdout: "empty\n" });
     writeFileSync(join(dir, "env"), idle);
-    await w.host.set("default", "desktops", { enabled: false });
+    await w.host.set("desktops", { enabled: false });
     expect(await run(next.id)).toMatchObject({ error: expect.stringContaining("off") });
     expect(await tools.registry.call("desktop", { action: "info", name: "missing" }, ctx)).toMatchObject({ error: expect.stringContaining("off") });
     expect(desktopManager(config, rootHome).read("reports")?.lastUsed).toBe(1);
@@ -131,8 +131,8 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
 
 test("settings a running module can't use are refused and the old ones stay", async () => {
   const w = await world([echo().module]);
-  await w.host.set("default", "echo", { enabled: true });
-  expect(w.host.set("default", "echo", { settings: { word: "x" } })).rejects.toThrow();
+  await w.host.set("echo", { enabled: true });
+  expect(w.host.set("echo", { settings: { word: "x" } })).rejects.toThrow();
   expect(await (await w.post("/modules/echo/in", "")).text()).toBe("hello");
   w.host.stop();
 });
@@ -140,10 +140,10 @@ test("settings a running module can't use are refused and the old ones stay", as
 test("a disabled module cannot save an unrecognized secret value, even when its other settings are incomplete", async () => {
   const w = await world([erp]);
   try {
-    const save = (client_secret: string) => w.host.set("default", "erp", { settings: { client_secret } });
+    const save = (client_secret: string) => w.host.set("erp", { settings: { client_secret } });
     await save("HOOK");
     await expect(save("NotAVaultReference")).rejects.toThrow("select an existing vault secret");
-    expect((await w.runtime.config.get("default")).modules?.erp?.settings?.client_secret).toBe("HOOK");
+    expect((await w.runtime.config.get()).modules?.erp?.settings?.client_secret).toBe("HOOK");
   } finally {
     w.host.stop();
     await w.runtime.close();
@@ -153,7 +153,7 @@ test("a disabled module cannot save an unrecognized secret value, even when its 
 test("a module's message reaches its thread once, through a failed send and a lost answer", async () => {
   const { module, got } = echo();
   const w = await world([module]);
-  await w.host.set("default", "echo", { enabled: true });
+  await w.host.set("echo", { enabled: true });
   const session = (await w.thread()).id;
 
   w.portal.down = true;
@@ -172,10 +172,23 @@ test("a module's message reaches its thread once, through a failed send and a lo
   w.host.stop();
 });
 
+test("a module cannot send an owner notification into a member thread", async () => {
+  const { module, got } = echo();
+  const w = await world([module]);
+  await w.host.set("echo", { enabled: true });
+  await w.runtime.store.setKv("portal:role:guest", "user");
+  const member = await w.runtime.store.createSession({ source: "portal", chatId: "member-chat", userId: "member", accountId: "guest" });
+  await got.ctx!.sendToThread(member.id, "private update", "private");
+  await w.host.flush();
+  expect(await w.messages(member.id)).toHaveLength(0);
+  expect(await got.ctx!.isThread(member.id)).toBe(false);
+  w.host.stop();
+});
+
 test("a message follows a thread that was handed off", async () => {
   const { module, got } = echo();
   const w = await world([module]);
-  await w.host.set("default", "echo", { enabled: true });
+  await w.host.set("echo", { enabled: true });
   const from = await w.thread();
   const next = (await w.runtime.store.handOff(from.id))!;
   await got.ctx!.sendToThread(from.id, "ping", "k1");
@@ -186,7 +199,7 @@ test("a message follows a thread that was handed off", async () => {
 test("a thread that refuses a message past its time loses it to the inbox", async () => {
   const { module, got } = echo();
   const w = await world([module]);
-  await w.host.set("default", "echo", { enabled: true });
+  await w.host.set("echo", { enabled: true });
   await got.ctx!.sendToThread("gone", "ping", "k1", { giveUpAfterMs: 60_000 });
   expect(w.inbox).toHaveLength(0);
   w.clock.now += 61_000;
@@ -209,13 +222,13 @@ async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Pro
   const got: { ctx?: ModuleContext } = {};
   const w = await world([{ ...review, start: (ctx) => { got.ctx = ctx; return review.start(ctx); } }]);
   await prepare?.(w.rootHome, w.runtime);
-  await w.host.set("default", "review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], mention: "nako-bot" } });
+  await w.host.set("review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], mention: "nako-bot" } });
   const deliver = (event: string, payload: unknown, secret = SECRET) => {
     const body = JSON.stringify({ repository: { full_name: "acme/app" }, ...(payload as object) });
     return w.post("/modules/review/github", body, { "x-github-event": event, "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` });
   };
   const tool = async (name: string, args: unknown, sessionId: string) =>
-    (await w.tools()).find((t) => t.name === name)!.execute(args as never, { sessionId, profileName: "default", profileHome: w.rootHome, cwd: "/" });
+    (await w.tools()).find((t) => t.name === name)!.execute(args as never, { sessionId, accountId: "default", rootHome: w.rootHome, cwd: "/" });
   /** Checks every watched PR now, without waiting for the module's timer. */
   const check = async () => {
     const ctx = got.ctx as unknown as ReviewContext;
@@ -307,12 +320,12 @@ test("what happens on a PR lands in the gateway log once each, without CI noise"
   await w.deliver("pull_request_review", { action: "submitted", pull_request: pr, review: { ...review, id: 6, state: "commented", body: null }, sender: bot });
   await w.deliver("pull_request", { action: "closed", pull_request: { ...pr, merged: true, state: "closed" }, sender: sam });
 
-  const { rows } = await w.runtime.gatewayView.stream("default", { platform: "github" });
+  const { rows } = await w.runtime.gatewayView.stream({ platform: "github" });
   expect(rows.map((r) => [r.user_name, r.text])).toEqual([
     ["sam", "merged #7: Add totals"], ["Nako", "approved #7: Add totals\n\nnit: ship the zebra"], ["sam", "opened #7: Add totals\n\nSums the cart"],
   ]);
   expect(new Set(rows.map((r) => r.session))).toEqual(new Set([w.started[0]!.session]));
-  expect((await w.runtime.gatewayView.context("default", "github", "acme/app", "review:5"))?.rows).toHaveLength(3);
+  expect((await w.runtime.gatewayView.context("github", "acme/app", "review:5"))?.rows).toHaveLength(3);
   w.host.stop();
 });
 
@@ -412,15 +425,15 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
     start: async () => ({}),
   });
   const w = await world([module]);
-  await w.runtime.access.add("default", "slack-admins", ["U1"]);
-  const prompt = async (source: string) => w.host.prompt("default", await w.runtime.config.get("default"), { session: "s", source, chatId: "C1", userId: "U1" });
+  await w.runtime.access.add("slack-admins", ["U1"]);
+  const prompt = async (source: string) => w.host.prompt(await w.runtime.config.get(), { session: "s", source, chatId: "C1", userId: "U1" });
   expect(await prompt("slack")).toBe("");
 
-  await w.host.set("default", "hint", { enabled: true });
+  await w.host.set("hint", { enabled: true });
   expect(await prompt("slack")).toBe("hello U1");
   expect(await prompt("discord")).toBe("");
 
-  await w.host.set("default", "hint", { enabled: false });
+  await w.host.set("hint", { enabled: false });
   expect(await prompt("slack")).toBe("");
   w.host.stop();
 });

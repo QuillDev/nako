@@ -57,11 +57,11 @@ export type DocTitleMatchRow = Pick<IndexedDocRow, "doc_id" | "name" | "doc_type
 
 const FTS_OPERATORS = new Set(["OR", "AND", "NOT"]);
 
-/** Resolves the doc-store root directory for a profile, honoring NAKO_DOC_STORE when set. */
-export function resolveDocStoreRoot(profileHome: string, env?: Record<string, string | undefined>): string {
+/** Resolves the doc-store root directory for Nako, honoring NAKO_DOC_STORE when set. */
+export function resolveDocStoreRoot(rootHome: string, env?: Record<string, string | undefined>): string {
   const source = env ?? process.env;
   const override = source.NAKO_DOC_STORE;
-  return override?.trim() ? override.trim() : join(profileHome, "doc-store");
+  return override?.trim() ? override.trim() : join(rootHome, "doc-store");
 }
 
 export function docIndexPath(storeRoot: string): string {

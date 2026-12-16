@@ -47,7 +47,7 @@ export function createSlackTools(slack: () => Pick<SlackTransport, "update" | "r
       name: "slack_file_download",
       description: "Download a file someone posted in Slack (its file id like F0123, or its url_private_download) with the bot's access. Returns the local path; open images with vision_analyze.",
       parameters: z.object({ file: z.string().min(1) }),
-      execute: async (args, ctx) => ({ ok: true, path: await connected().downloadFile(args.file.trim(), join(ctx.profileHome, "attachments", "slack")) }),
+      execute: async (args, ctx) => ({ ok: true, path: await connected().downloadFile(args.file.trim(), join(ctx.rootHome, "attachments", "slack")) }),
     }),
   ];
 }

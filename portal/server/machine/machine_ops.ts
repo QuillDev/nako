@@ -1,6 +1,6 @@
 /** Local agent version tracking and detached restart/update job orchestration. */
 import { closeSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { join } from "node:path";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { agentVersion, capitalize, writeAtomic, type Version } from "./machine_job.ts";
 import { readText } from "./machine_load.ts";
@@ -17,11 +17,6 @@ export const POLL_SECONDS = 1;
 const VIEW_KEYS = ["id", "kind", "channel", "step", "old", "new", "update_exit", "started_gateway", "started_at", "finished_at", "log_tail"] as const;
 const ACTIVE = new Set(["starting", "running"]);
 const CHANNEL_RE = /^[A-Za-z0-9.-]+$/;
-
-export function taskName(home: string, agent = UPSTREAM): string {
-  const task = `${capitalize(agent)}_Gateway`;
-  return basename(dirname(home)) === "profiles" ? `${task}_${basename(home)}` : task;
-}
 
 export type Hub = { connected: unknown };
 export type Spawn = (jobPath: string, outPath: string) => void;
@@ -151,7 +146,7 @@ export class MachineOps {
       started_at: this.clock(),
       hermes: this.agent,
       platform: this.platform,
-      task: taskName(this.home, this.agentName),
+      task: `${capitalize(this.agentName)}_Gateway`,
       log: logPath,
     };
     writeAtomic(this.jobPath, JSON.stringify(state, null, 2));

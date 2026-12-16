@@ -5,7 +5,7 @@ import { docIndexPath, readDocWithChunks, resolveDocStoreRoot, withDocIndex } fr
 export { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 export type DocSearchDeps = {
-  profileHome: string;
+  rootHome: string;
   env?: Record<string, string | undefined>;
 };
 
@@ -69,7 +69,7 @@ function openSearchLog(storeRoot: string): Database {
 }
 
 export function resolveStoreRoot(deps: DocSearchDeps): string {
-  return resolveDocStoreRoot(deps.profileHome, deps.env);
+  return resolveDocStoreRoot(deps.rootHome, deps.env);
 }
 
 /** Records whether a doc search found the right doc, stamped with the store's commit so the search can be replayed. */

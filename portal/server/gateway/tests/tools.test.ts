@@ -38,12 +38,12 @@ function setup(options: { sessionId?: string } = {}) {
   mkdirSync(work);
   const vault = new SecretsVault(home);
   const exits: ProcessExit[] = [];
-  const built = createBuiltinTools({ profileHome: home, vault, skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
+  const built = createBuiltinTools({ rootHome: home, vault, skills: new SkillsStore(home), onProcessExit: (exit) => exits.push(exit) });
   cleanups.push(() => {
     built.shutdown();
     vault.close();
   });
-  const ctx: ToolContext = { sessionId: options.sessionId ?? "s1", profileName: "default", profileHome: home, cwd: work };
+  const ctx: ToolContext = { sessionId: options.sessionId ?? "s1", accountId: "default", rootHome: home, cwd: work };
   const call = async (name: string, args: unknown, c: ToolContext = ctx) => (await built.registry.call(name, args, c)) as Any;
   return { home, work, vault, registry: built.registry, ctx, call, exits };
 }
@@ -160,7 +160,7 @@ describe("terminal", () => {
     for (let i = 0; i < 100 && exits.length === 0; i++) await Bun.sleep(20);
     await Bun.sleep(50);
     expect(exits).toHaveLength(1);
-    expect(exits[0]).toMatchObject({ sessionId: "s1", profile: "default" });
+    expect(exits[0]).toMatchObject({ sessionId: "s1", accountId: "default" });
     expect(exits[0]!.text).toContain(`${ran.session_id} exited with code 3`);
     expect(exits[0]!.text).toContain("built [REDACTED:API_TOKEN]");
   });
@@ -264,7 +264,7 @@ describe("skills, sessions, todo, cron", () => {
     expect((await call("skill_view", { name: "deploy", file_path: "references/steps.md" })).content).toBe("step 1");
   });
 
-  test("session_search finds past messages and reads a session within the active profile", async () => {
+  test("session_search only reads owner chats and Portal search stays within each account", async () => {
     const home = tempDir();
     const appDb = await openDatabase(":memory:");
     cleanups.push(() => appDb.close());
@@ -272,11 +272,10 @@ describe("skills, sessions, todo, cron", () => {
     const s = await sessions.createSession({ source: "portal", title: "Kysely talk" });
     await sessions.appendMessage({ sessionId: s.id, role: "user", content: "How do I migrate to Kysely?" });
     await sessions.appendMessage({ sessionId: s.id, role: "assistant", content: "Start with the schema." });
-    const other = await sessions.createSession({ source: "portal", title: "Work Kysely", profileName: "work" });
+    const other = await sessions.createSession({ source: "portal", title: "Work Kysely", accountId: "work", userId: "member" });
     await sessions.appendMessage({ sessionId: other.id, role: "user", content: "Work note on how to migrate to Kysely." });
-    const { registry } = createBuiltinTools({ profileHome: home, sessions });
-    const defCtx = { sessionId: "now", profileName: "default", profileHome: home, cwd: home };
-    const workCtx = { sessionId: "work-now", profileName: "work", profileHome: home, cwd: home };
+    const { registry } = createBuiltinTools({ rootHome: home, sessions });
+    const defCtx = { sessionId: "now", accountId: "default", rootHome: home, cwd: home };
 
     const hits = (await registry.call("session_search", { query: "migrate kysely" }, defCtx)) as Any;
     expect(hits.results).toHaveLength(1);
@@ -285,11 +284,7 @@ describe("skills, sessions, todo, cron", () => {
     expect(read.messages.map((m: Any) => m.content)).toEqual(["Start with the schema."]);
     expect(await registry.call("session_search", { session_id: other.id }, defCtx)).toEqual({ error: `No session ${other.id}` });
 
-    const workHits = (await registry.call("session_search", { query: "migrate kysely" }, workCtx)) as Any;
-    expect(workHits.results.map((r: Any) => r.session_id)).toEqual([other.id]);
-    expect(await registry.call("session_search", { session_id: s.id }, workCtx)).toEqual({ error: `No session ${s.id}` });
-
-    // Portal search filters by profile before applying its internal hit cap.
+    // Portal search filters by account before applying its internal hit cap.
     for (let i = 0; i < 105; i++) {
       await sessions.appendMessage({ sessionId: s.id, role: "user", content: `crowded token kysely ${i}` });
     }
@@ -343,9 +338,9 @@ describe("skills, sessions, todo, cron", () => {
   test("cronjob_manage rejects a preset that doesn't exist instead of failing at run time", async () => {
     const home = tempDir();
     const presets = [{ id: "p1", name: "Daily coding" }, { id: "p2", name: "Deep work" }];
-    const built = createBuiltinTools({ profileHome: home, listPresets: async () => presets });
+    const built = createBuiltinTools({ rootHome: home, listPresets: async () => presets });
     cleanups.push(() => built.shutdown());
-    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const ctx: ToolContext = { sessionId: "s1", accountId: "default", rootHome: home, cwd: home };
     const call = async (args: unknown) => (await built.registry.call("cronjob_manage", args, ctx)) as Any;
 
     const bad = await call({ action: "create", prompt: "ping", preset: "default", schedule: "2026-12-05T10:00:00" });
@@ -405,7 +400,7 @@ describe("deferred tools", () => {
         execute: async ({ channel, text, urgent }) => ({ sent: `${channel}:${text}:${urgent}` }),
       }),
     );
-    const c = { sessionId: "s", profileName: "default", profileHome: tmpdir(), cwd: tmpdir() };
+    const c = { sessionId: "s", accountId: "default", rootHome: tmpdir(), cwd: tmpdir() };
 
     const specs = registry.specs();
     expect(specs.map((s) => s.name)).toEqual(["eager_echo", "tool_search", "tool_describe", "tool_call"]);
@@ -460,7 +455,7 @@ describe("deferred tools", () => {
     deferred("secret_request", "Ask the user to store a secret in the vault through a secure card.");
     deferred("user_input", "Ask a question and wait for the answer. Not for secrets.");
     deferred("calendar_list", "List calendars");
-    const c = { sessionId: "s", profileName: "default", profileHome: tmpdir(), cwd: tmpdir() };
+    const c = { sessionId: "s", accountId: "default", rootHome: tmpdir(), cwd: tmpdir() };
 
     const search = (await registry.call("tool_search", { queries: ["vault secret prompt", "secret answer", "github"] }, c)) as Any;
     expect(search.results.map((r: Any) => r.tools.map((t: Any) => t.name))).toEqual([
@@ -478,8 +473,8 @@ describe("secrets", () => {
     cleanups.push(() => vault.close());
     vault.put("STRIPE_KEY", "sk_test_abcdefgh", { note: "test mode" });
     const requests: Any[] = [];
-    const { registry } = createBuiltinTools({ profileHome: home, vault, onSecretRequest: (req) => void requests.push(req) });
-    const c = { sessionId: "s9", profileName: "default", profileHome: home, cwd: home };
+    const { registry } = createBuiltinTools({ rootHome: home, vault, onSecretRequest: (req) => void requests.push(req) });
+    const c = { sessionId: "s9", accountId: "default", rootHome: home, cwd: home };
 
     const listed = await registry.call("secret_list", {}, c);
     expect(JSON.stringify(listed)).not.toContain("sk_test_abcdefgh");
@@ -503,7 +498,7 @@ describe("image size limits", () => {
     expect(rawBase64.length).toBeGreaterThan(5_000_000);
 
     const vision = createVisionTools()[0]!;
-    const ctx: ToolContext = { sessionId: "s10", profileName: "default", profileHome: dir, cwd: dir };
+    const ctx: ToolContext = { sessionId: "s10", accountId: "default", rootHome: dir, cwd: dir };
     const visionOut = (await vision.execute({ image_url: imgPath, question: "check" }, ctx)) as Any;
     const visionImg = visionOut.content.find((p: Any) => p.type === "image");
     expect(visionImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
@@ -542,8 +537,8 @@ describe("image_generate", () => {
       if (url.host === "api.openai.com") return Response.json({ data: [{ b64_json: png.toString("base64") }] });
       return Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: png.toString("base64") } }] } }] });
     };
-    const [tool] = createImageGenTools({ profileHome: home, env, config, fetch });
-    const ctx: ToolContext = { sessionId: "s1", profileName: "default", profileHome: home, cwd: home };
+    const [tool] = createImageGenTools({ rootHome: home, env, config, fetch });
+    const ctx: ToolContext = { sessionId: "s1", accountId: "default", rootHome: home, cwd: home };
     const run = async (args: Record<string, unknown>) => (await tool!.execute(tool!.parameters.parse({ prompt: "a red square", ...args }), ctx)) as Any;
     return { run, asked };
   }

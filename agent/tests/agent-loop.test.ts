@@ -52,7 +52,7 @@ const text = (t: string): StreamEvent => ({ type: "text-delta", text: t });
 const done = (reason = "stop"): StreamEvent => ({ type: "done", finishReason: reason });
 
 const route = (client: ProviderClient, provider = "scripted", model = "m-1"): ModelRoute => ({ provider, model, client });
-const toolContext = { profileName: "default", profileHome: "/tmp/nako-test", cwd: "/tmp" };
+const toolContext = { accountId: "default", rootHome: "/tmp/nako-test", cwd: "/tmp" };
 
 function tools(impl: Record<string, (args: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>>): ToolExecutor {
   return {
@@ -443,7 +443,7 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     expect(again.compacted).toBe(false);
   });
 
-  test("reports structured tool failures, historical errors and turn failures only to their profile", async () => {
+  test("reports structured tool failures, historical errors and turn failures only to their account", async () => {
     const { store, sessionId } = await freshStore();
     const model = new ScriptedModel([[call("x", "read_file"), done("tool_use")], [done("stop")]]);
     const states: boolean[] = [];
@@ -464,7 +464,7 @@ describe("runAgentTurn: fallback, compaction, guardrails", () => {
     await store.appendMessage({ sessionId, role: "tool", toolName: "agy_execute", toolCallId: "ag1", finishReason: "tool_error", content: JSON.stringify({ output: "" }) });
     await store.appendMessage({ sessionId, role: "tool", toolName: "execute_code", content: JSON.stringify({ error: null }) });
     await store.appendMessage({ sessionId, role: "tool", toolName: "tool_call", content: JSON.stringify({ results: [{ error: "nested error" }] }) });
-    const other = await store.createSession({ source: "portal", profileName: "personal" });
+    const other = await store.createSession({ source: "portal", accountId: "personal", userId: "member" });
     await store.appendMessage({ sessionId: other.id, role: "assistant", finishReason: "failure", content: "private failure" });
     for (let i = 0; i < 50; i++) await store.appendMessage({ sessionId, role: "assistant", finishReason: "failure", content: "provider failed" });
     const first = await store.agentErrors("default");

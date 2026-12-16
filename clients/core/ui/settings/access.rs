@@ -1,7 +1,7 @@
 use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
-    AccountStatus, InviteUser, MemberRole, PortalRole, ShareSnapshot, SnapshotSource,
+    AccountStatus, InviteUser, MemberRole, PortalRole, PortalUser, ShareSnapshot, SnapshotSource,
 };
 use crate::icons;
 use crate::model::format_datetime;
@@ -37,7 +37,6 @@ fn role_label(role: PortalRole) -> &'static str {
 pub fn defaults(s: &AppState, k: &Kit) -> Option<El> {
     let me = s.me.as_ref()?;
     let published = me.publish_default?;
-    let profile = me.profile.as_deref()?;
     let role = role_label(me.role?);
     let label = "Publish my context by default";
     let toggle = Switch::new(published)
@@ -54,7 +53,7 @@ pub fn defaults(s: &AppState, k: &Kit) -> Option<El> {
         col()
             .w_full()
             .gap(6.0)
-            .child(section_heading(&format!("{role} · {profile}"), k))
+            .child(section_heading(role, k))
             .child(setting_row(label, k, toggle))
             .child(note(help, k))
             .children(s.access.error.as_deref().map(|err| inline_error(err, k))),
@@ -83,13 +82,7 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let invite = Button::new("Invite user")
         .variant(ButtonVariant::Submit)
         .icon(&icons::PLUS)
-        .disabled(
-            s.access.busy
-                || s.access
-                    .users
-                    .as_ref()
-                    .is_none_or(|data| data.profiles.is_empty()),
-        )
+        .disabled(s.access.busy || s.access.users.is_none())
         .on_press(|s: &mut AppState| s.edit_user(None))
         .build(k);
     let mut list = col()
@@ -101,35 +94,22 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let Some(data) = &s.access.users else {
         return list.child(skeleton::list_rows(4, true, k));
     };
-    if data.profiles.is_empty() {
-        let hint = "To invite someone, create a dedicated, unused named profile on the server first. The current profile and profiles with chat history aren’t eligible.";
-        list = list.child(note(hint, k).pt(12.0));
-    }
     for (idx, user) in data.users.iter().enumerate() {
         let owner = user.role == PortalRole::Owner;
-        let name = if user.name.trim().is_empty() {
-            &user.profile
-        } else {
-            &user.name
+        let name = user.name.trim();
+        let title = match (owner, name) {
+            (true, "") => "You".to_owned(),
+            (true, _) => format!("{name} (you)"),
+            _ => name.to_owned(),
         };
-        let initial = name
+        let initial = title
             .chars()
             .next()
             .unwrap_or('?')
             .to_uppercase()
             .to_string();
-        let title = if owner {
-            format!("{name} (you)")
-        } else {
-            name.clone()
-        };
-        let meta = if user.status == AccountStatus::Active {
-            user.profile.clone()
-        } else {
-            format!("{} · {}", user.profile, user.status.as_str())
-        };
         let mut item = row()
-            .key(format!("user-{}", user.profile))
+            .key(format!("user-{}", user.account_id))
             .w_full()
             .h(if phone { 70.0 } else { 66.0 })
             .center_y()
@@ -141,7 +121,7 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
                     .fill(k.c.layer_03)
                     .child(text(initial).font(k.ty.ui).color(k.c.text_base)),
             )
-            .child(two_lines(&title, &meta, k))
+            .child(two_lines(&title, user.status.as_str(), k))
             .child(
                 text(role_label(user.role))
                     .font(k.ty.ui)
@@ -155,7 +135,7 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
         } else {
             let user = user.clone();
             item.role("button")
-                .label(format!("Manage {}", user.profile))
+                .label(format!("Manage {}", user.name))
                 .focusable(true)
                 .hover_fill(k.c.hover)
                 .on_press(move |s: &mut AppState| s.edit_user(Some(&user)))
@@ -231,13 +211,13 @@ pub fn context(s: &AppState, k: &Kit) -> El {
         } else {
             &chat.title
         };
-        let meta = format!("{} · {}", chat.profile, format_datetime(chat.started_at));
+        let meta = format!("{} · {}", chat.name, format_datetime(chat.started_at));
         list = list.child(publication_row(
             title,
             &meta,
             chat.published,
             AccessDialog::Publish {
-                title: format!("{title} · {}", chat.profile),
+                title: format!("{title} · {}", chat.name),
                 session: chat.session.clone(),
                 published: chat.published,
             },
@@ -249,10 +229,9 @@ pub fn context(s: &AppState, k: &Kit) -> El {
             SnapshotSource::Doc => "Doc".to_owned(),
             SnapshotSource::Slack => format!("Slack · {}", item.channel),
         };
-        let meta = format!("{} · {source}", item.profile);
         list = list.child(publication_row(
             &item.title,
-            &meta,
+            &source,
             item.published,
             AccessDialog::Snapshot(item.clone()),
             k,
@@ -291,41 +270,29 @@ fn publication_row(title: &str, meta: &str, published: bool, dialog: AccessDialo
 
 fn user_form(
     s: &AppState,
-    profile: &str,
-    status: Option<AccountStatus>,
+    user: Option<&PortalUser>,
     role: MemberRole,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
     let mut body = col().w_full().gap(12.0);
-    if status.is_none() {
-        let options: Vec<_> = s
-            .access
-            .users
-            .iter()
-            .flat_map(|data| &data.profiles)
-            .map(|name| ComboboxOption::new(name, name))
-            .collect();
-        let picker = dropdown(
-            k,
-            "invite-profile",
-            "Profile",
-            Some(profile),
-            &s.access.profile_picker,
-            &options,
-            |s: &mut AppState| &mut s.access.profile_picker,
-        )
-        .configure(|menu| {
-            menu.on_choose(|s: &mut AppState, id, _| {
-                if let ActiveModal::Access(AccessDialog::User { profile, .. }) = &mut s.modal {
-                    *profile = id.to_owned();
-                }
-            })
-        })
-        .build(k, layer);
-        body = body.child(setting_row("Profile", k, picker));
+    if let Some(user) = user {
+        body = body.child(
+            text(&user.name)
+                .font(k.ty.body_medium)
+                .color(k.c.text_base)
+                .w_full()
+                .wrap(),
+        );
     } else {
-        body = body.child(super::kv_row("Profile", profile, k));
+        body = body.child(
+            TextInput::new("invite-name", &s.access.invite_name)
+                .width(None)
+                .placeholder("Display name")
+                .label("Display name")
+                .on_edit(|s: &mut AppState| &mut s.access.invite_name)
+                .build(k),
+        );
     }
     let roles = [
         ComboboxOption::new("user", "User"),
@@ -354,33 +321,34 @@ fn user_form(
     .build(k, layer);
     let scope = match role {
         MemberRole::Admin => {
-            "Can search and publish everyone’s context, but can’t manage users, profiles or gateway settings."
+            "Can search and publish everyone’s context, but can’t manage users or gateway settings."
         }
         MemberRole::User => "Can search their own context and anything published to everyone.",
     };
     body = body
         .child(setting_row("Role", k, picker))
         .child(note(scope, k));
-    if status == Some(AccountStatus::Revoked) {
+    let Some(user) = user else { return body };
+    if user.status == AccountStatus::Revoked {
         body = body.child(note(
-            "Only invite the same person again. They’ll regain access to this profile’s chat history.",
+            "Only invite the same person again. They’ll regain access to their chat history.",
             k,
         ));
     }
-    if status == Some(AccountStatus::Invited) {
+    if user.status == AccountStatus::Invited {
         body = body.child(note(
             "Creating another link cancels the previous invite.",
             k,
         ));
     }
-    if matches!(status, Some(AccountStatus::Invited | AccountStatus::Active)) {
-        let profile = profile.to_owned();
+    if user.status != AccountStatus::Revoked {
+        let user = user.clone();
         body = body.child(
             Button::new("Revoke access")
                 .variant(ButtonVariant::Ghost)
                 .icon(&icons::TRASH)
                 .on_press(move |s: &mut AppState| {
-                    s.modal = ActiveModal::Access(AccessDialog::Revoke(profile.clone()))
+                    s.modal = ActiveModal::Access(AccessDialog::Revoke(user.clone()))
                 })
                 .build(k),
         );
@@ -394,20 +362,26 @@ fn submit(s: &mut AppState) {
     };
     let request = match dialog.clone() {
         AccessDialog::User {
-            profile,
-            status: Some(AccountStatus::Active),
+            user: Some(user),
             role,
-        } => AccessRequest::Role(profile, role),
-        AccessDialog::User { profile, role, .. } => {
-            AccessRequest::Invite(InviteUser { profile, role })
+        } if user.status == AccountStatus::Active => AccessRequest::Role(user.account_id, role),
+        AccessDialog::User { user, role } => {
+            let (name, account_id) = match user {
+                Some(user) => (user.name, Some(user.account_id)),
+                None => (s.access.invite_name.text.trim().to_owned(), None),
+            };
+            AccessRequest::Invite(InviteUser {
+                name,
+                role,
+                account_id,
+            })
         }
-        AccessDialog::Revoke(profile) => AccessRequest::Revoke(profile),
+        AccessDialog::Revoke(user) => AccessRequest::Revoke(user.account_id),
         AccessDialog::Publish {
             session, published, ..
         } => AccessRequest::Publish(session, !published),
         AccessDialog::Snapshot(item) => AccessRequest::Share(ShareSnapshot {
             source: item.source,
-            profile: item.profile,
             channel: item.channel,
             id: item.id,
             published: !item.published,
@@ -456,12 +430,10 @@ pub fn dialog(
                 .build(k, cx, layer);
             return;
         }
-        AccessDialog::User {
-            profile,
-            role,
-            status,
-        } => {
-            let active = *status == Some(AccountStatus::Active);
+        AccessDialog::User { user, role } => {
+            let active = user
+                .as_ref()
+                .is_some_and(|u| u.status == AccountStatus::Active);
             (
                 if active { "Manage user" } else { "Invite user" },
                 if active {
@@ -469,15 +441,16 @@ pub fn dialog(
                 } else {
                     "Create invite link"
                 },
-                user_form(s, profile, *status, *role, k, &mut menus),
+                user_form(s, user.as_ref(), *role, k, &mut menus),
             )
         }
-        AccessDialog::Revoke(profile) => (
+        AccessDialog::Revoke(user) => (
             "Revoke access?",
             "Revoke",
             note(
                 &format!(
-                    "Sign {profile} out on every device and cancel their invites. Their chats will be kept."
+                    "Sign {} out on every device and cancel their invites. Their chats will be kept.",
+                    user.name
                 ),
                 k,
             ),
@@ -511,10 +484,10 @@ pub fn dialog(
         }
         AccessDialog::Snapshot(item) => {
             let target = match item.source {
-                SnapshotSource::Doc => format!("the document “{}” ({})", item.title, item.profile),
+                SnapshotSource::Doc => format!("the document “{}”", item.title),
                 SnapshotSource::Slack => format!(
-                    "the entire Slack thread matching “{}” ({} · {})",
-                    item.title, item.profile, item.channel
+                    "the entire Slack thread matching “{}” ({})",
+                    item.title, item.channel
                 ),
             };
             if item.published {
@@ -567,10 +540,12 @@ pub fn dialog(
                     .build(k),
             );
         }
+        let missing_name = matches!(dialog, AccessDialog::User { user: None, .. })
+            && s.access.invite_name.text.trim().is_empty();
         let action = Button::new(action)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Large)
-            .disabled(busy)
+            .disabled(busy || missing_name)
             .on_press(submit)
             .build(kit);
         footer.child(if phone { action.grow(1.0) } else { action })

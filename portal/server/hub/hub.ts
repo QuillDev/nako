@@ -173,10 +173,10 @@ export class Hub {
     return this.backend("search_sessions", query);
   }
 
-  async sessions(memberProfile?: string) {
+  async sessions(memberAccountId?: string) {
     const rows: ListedSession[] = [];
     const inboxes = new Set<string>();
-    const raw = memberProfile === undefined ? await this.backend("sessions") : await this.backend("member_sessions", memberProfile);
+    const raw = memberAccountId === undefined ? await this.backend("sessions") : await this.backend("member_sessions", memberAccountId);
     for (const row of Array.isArray(raw) ? raw : []) {
       const session = String(field(row, "id") ?? "");
       this.titles.set(session, field(row, "title") || "");
@@ -197,7 +197,7 @@ export class Hub {
         finished: this.unread.has(session),
       });
     }
-    if (memberProfile === undefined) this.inboxes = inboxes;
+    if (memberAccountId === undefined) this.inboxes = inboxes;
     return rows;
   }
 
@@ -207,8 +207,8 @@ export class Hub {
     }
   }
 
-  async archived(memberProfile?: string) {
-    const raw = memberProfile === undefined ? await this.backend("archived_sessions") : await this.backend("member_sessions", memberProfile, true);
+  async archived(memberAccountId?: string) {
+    const raw = memberAccountId === undefined ? await this.backend("archived_sessions") : await this.backend("member_sessions", memberAccountId, true);
     return (Array.isArray(raw) ? raw : []).map((row) => ({
       id: field(row, "id"),
       title: field(row, "title") || field(row, "preview") || "Untitled",
@@ -362,10 +362,9 @@ export class Hub {
     await this.broadcast({ kind: "session.moved", from, to });
   }
 
-  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null, profile: string | null = null) {
+  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null) {
     const chat = this.#uuid().slice(0, 16);
-    const session = (profile ? await this.backend("new_thread", chat, title, cwd, profile)
-      : cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
+    const session = (cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
     if (model) {
       const selected = await this.setSessionModel(session, model);
       if (selected.confirmation) return { session, ...selected };
@@ -418,8 +417,8 @@ export class Hub {
     return this.delivery(session, body, clientId, ack);
   }
 
-  async memberSend(profile: string, session: string | null, text: string, clientId: string | null) {
-    const ack = await this.backend("member_inbound", profile, session, text, clientId);
+  async memberSend(accountId: string, session: string | null, text: string, clientId: string | null) {
+    const ack = await this.backend("member_inbound", accountId, session, text, clientId);
     if (!isRecord(ack) || typeof ack.session !== "string") throw new BadRequestError("Message not accepted");
     const submitted = await this.delivery(session ?? ack.session, text, clientId, ack);
     if (session === null) await this.broadcast({ kind: "sessions.changed" });

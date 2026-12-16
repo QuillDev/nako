@@ -9,14 +9,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import process from "node:process";
+import { migrateSessionAccounts } from "../../../agent/src/db/database.ts";
 import type { BuildInfo } from "../../../agent/src/build-info.ts";
 import type { ActiveTurnSnapshot, InboundAccepted, InboundMessage, NakoRuntime } from "./runtime.ts";
 import type { HandedOver } from "./modules/host.ts";
 import { callEndpoint, postHandoff, readEndpoint, type Endpoint } from "./control.ts";
 
-export type Thread = { id: string; title: string; platform: string; profile: string; tools: string[] };
+export type Thread = { id: string; title: string; platform: string; tools: string[] };
 /** What a retiring Nako reports to the newest one while it finishes its turns. */
-export type Retiring = { instance: string; version: string; endpoint: Endpoint; threads: Thread[]; cron: string[] };
+export type Retiring = { instance: string; version: string; endpoint: Endpoint; threads: (Thread & { member?: boolean })[]; cron: string[] };
 export type GatewayState = BuildInfo & { instance: string; retiring: { instance: string; version: string; threads: Thread[] }[] };
 /** `discord` is how releases before modules passed Discord's session; both sides still read and write it. */
 type Taken = { modules?: HandedOver; discord?: unknown; retiring: Retiring[] };
@@ -45,6 +46,11 @@ export type HandoverOptions = {
   /** The normal stop: running turns pause and are saved to continue on the next start. */
   stop: (code: number) => void;
 };
+
+// Retiring builds predating account routing still expect this argument on process reads.
+function legacyScope(thread: Thread) {
+  return "profile" in thread && typeof thread.profile === "string" ? thread.profile : undefined;
+}
 
 const REPORT_MS = 1000;
 const LOST_MS = 10_000;
@@ -93,13 +99,19 @@ export class Handover {
   state(): GatewayState {
     this.#forget();
     return { ...this.#options.build, instance: String(process.pid), retiring: [...this.#retiring.values()].map(slot => ({
-      instance: slot.instance, version: slot.version, threads: slot.threads,
+      instance: slot.instance, version: slot.version,
+      threads: slot.threads.filter(thread => !thread.member && (legacyScope(thread) ?? "default") === "default")
+        .map(({ id, title, platform, tools }) => ({ id, title, platform, tools })),
     })) };
   }
 
   /** The other Nako of this chain running a session's turn, if one is. */
-  ownerOf(sessionId: string): Endpoint | null {
-    return [...this.#retiring.values()].find(slot => slot.threads.some(thread => thread.id === sessionId))?.endpoint ?? null;
+  ownerOf(sessionId: string): (Endpoint & { legacy?: string }) | null {
+    for (const slot of this.#retiring.values()) {
+      const thread = slot.threads.find(t => t.id === sessionId);
+      if (thread) return { ...slot.endpoint, legacy: legacyScope(thread) };
+    }
+    return null;
   }
 
   /** Active portal turns across this release and every retiring release still draining. */
@@ -141,9 +153,16 @@ export class Handover {
     }
     const previous = JSON.parse(from) as Endpoint;
     const taken = await callEndpoint(previous, "takeover", this.#options.endpoint()) as Taken;
+    // Older releases send unscoped chat events. Never route a named turn to a different chat.
+    if (taken.retiring.some(slot => slot.threads.some(thread => (legacyScope(thread) ?? "default") !== "default"))) {
+      throw new Error("Wait for active turns on other accounts to finish before upgrading");
+    }
+    // Pick up sessions the old release created while this one was starting.
+    const { store } = this.#options.runtime;
+    await migrateSessionAccounts(store.db, store.kind);
     for (const slot of taken.retiring) this.#retiring.set(slot.instance, { ...slot, seen: Date.now() });
     // A failure from here on exits; the previous Nako sees it and takes ingress back.
-    taken.modules ??= taken.discord ? { [this.#discordKey()]: taken.discord } : {};
+    taken.modules ??= taken.discord ? { "default:discord": taken.discord } : {};
     await this.#options.takeIngress(taken.modules);
     this.#options.publish();
     if (process.env.NOTIFY_SOCKET) {
@@ -234,11 +253,6 @@ export class Handover {
     return false;
   }
 
-  /** Where a module handover keeps Discord's session: releases before modules ran Discord for the serving profile only. */
-  #discordKey(): string {
-    return `${this.#options.runtime.profile}:discord`;
-  }
-
   /** Calls the newest Nako of this chain. */
   toNewest(method: string, ...args: unknown[]): Promise<unknown> {
     return callEndpoint(this.#newest(), method, ...args);
@@ -253,7 +267,7 @@ export class Handover {
     const threads = await Promise.all(this.#options.runtime.turns().map(async turn => {
       const session = await this.#options.runtime.store.getSession(turn.session);
       return { id: turn.session, title: session?.title || session?.chat_id || turn.session, platform: session?.source ?? "",
-        profile: session?.profile_name ?? "default", tools: turn.tools };
+        member: session?.account_id !== "default" || session.user_id === "member", tools: turn.tools };
     }));
     return { instance: String(process.pid), version: this.#options.build.version, endpoint: this.#options.endpoint(),
       threads, cron: this.#options.cronRunning() };
@@ -307,7 +321,7 @@ export class Handover {
           hub: (method, args) => this.#hub(method, args),
           backend: (method, args) => callEndpoint(endpoint, "backend", method, args),
         });
-        return { modules: candidate.modules, discord: candidate.modules[this.#discordKey()] ?? null, retiring: [...this.#retiring.values(), await this.#snapshot()] };
+        return { modules: candidate.modules, discord: candidate.modules["default:discord"] ?? null, retiring: [...this.#retiring.values(), await this.#snapshot()] };
       },
       ready: (state: GatewayState) => {
         if (!this.#candidate) throw new Error("No handover is waiting for this process");
@@ -324,12 +338,17 @@ export class Handover {
         if (this.#retiring.delete(instance)) this.#options.changed(this.state());
       },
       // A message for a turn this Nako still runs; null when that turn already ended.
-      join: (sessionId: string, message: ReturnType<typeof encode>) => runtime.joinRunningTurn(sessionId, decode(message)),
+      join: async (sessionId: string, message: ReturnType<typeof encode>) => {
+        if ("profile" in message && message.profile !== "default") throw new Error("Unknown chat account");
+        const inbound = decode(message);
+        await runtime.checkInbound(inbound);
+        return runtime.joinRunningTurn(sessionId, inbound);
+      },
       answer: (id: string, result: unknown) => runtime.resolveAsk(id, result),
       activePortalTurns: () => runtime.activePortalTurns(),
-      processes: (profile: string, sessionId: string) => runtime.facade.processes?.(profile, sessionId) ?? [],
-      processLog: (profile: string, sessionId: string, procId: string, lines?: number) =>
-        runtime.facade.processLog?.(profile, sessionId, procId, lines) ?? null,
+      processes: (sessionId: string) => runtime.facade.processes?.(sessionId) ?? [],
+      processLog: (sessionId: string, procId: string, lines?: number) =>
+        runtime.facade.processLog?.(sessionId, procId, lines) ?? null,
       retiring: () => [...this.#retiring.values()],
       // Stopping the service stops every Nako of the chain the normal way.
       stop: () => { setTimeout(() => this.#options.stop(0), 0); },

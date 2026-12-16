@@ -37,7 +37,7 @@ export type ThreadEventInfo = { session: string; to?: string; outcome?: string }
 /** The chat a turn runs in, as a module's prompt hint sees it. */
 export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null };
 
-export type LogEvent = Omit<PlatformEvent, "profile"> & { channelName?: string };
+export type LogEvent = PlatformEvent & { channelName?: string };
 
 /** Where a message for a chat platform goes; no chat means the platform's home channel. */
 export type ChatTarget = { chatId: string | null; threadId?: string | null };
@@ -56,12 +56,12 @@ export type ChatConnector = {
   history?(channel: string, thread: string | null | undefined, limit: number): Promise<unknown[]>;
 };
 
-/** A profile's chats on a platform, for a module that brings messages in. */
+/** Chats on a platform, for a module that brings messages in. */
 export type ModuleChats = {
   /** Starts a turn for the message, or joins the one running in its chat. */
-  accept(message: Omit<InboundMessage, "profile">, sink: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
+  accept(message: Omit<InboundMessage, "accountId">, sink: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
-  record(message: Omit<InboundMessage, "profile">): Promise<void>;
+  record(message: Omit<InboundMessage, "accountId">): Promise<void>;
   find(platform: string, chatId: string): Promise<{ id: string } | null>;
   ensure(platform: string, chatId: string, options?: { chatType?: string; title?: string }): Promise<{ id: string }>;
 };
@@ -88,17 +88,15 @@ export type ModuleStore = {
 
 /** What a module's tools can use, whether or not the module's own work runs in this process. */
 export type ModuleActions<S = Record<string, unknown>> = {
-  readonly profile: string;
-  readonly profileHome: string;
   readonly rootHome: string;
   readonly chatLiveness: ChatLiveness;
   readonly settings: S;
   readonly store: ModuleStore;
   /** A vault secret one of this module's `secret` settings names. */
   secret(name: string): string | null;
-  /** The ids on one of the profile's access lists, like slack-admins. */
+  /** The ids on one of the access lists, like slack-admins. */
   access(list: AccessList): Promise<string[]>;
-  /** A value from the profile's .env, like SLACK_BOT_TOKEN. */
+  /** A value from .env, like SLACK_BOT_TOKEN. */
   env(name: string): string | undefined;
   /** Whether a session is a Portal thread that can take messages. */
   isThread(session: string): Promise<boolean>;
@@ -112,9 +110,9 @@ export type ModuleActions<S = Record<string, unknown>> = {
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */
   judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
-  /** The profile's config, read now. */
+  /** The config, read now. */
   config(): Promise<AppConfig>;
-  /** Posts to the profile's inbox. */
+  /** Posts to the owner's inbox. */
   notify(text: string): Promise<void>;
   /** Posts to a send_message target, like slack:C123 or portal:inbox. */
   post(target: string, text: string): Promise<void>;
@@ -131,8 +129,8 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   every(ms: number, handler: () => Promise<void>): void;
   /** Makes a chat platform reachable from the core until the module stops. `bot` names the platform's own account. */
   connect(platform: string, connector: ChatConnector): { bot(id: string): void };
-  /** Runs a message through the agent as this profile and tells `sink` what the turn does. */
-  inbound(message: Omit<InboundMessage, "profile">, sink: TurnSink): Promise<TurnOutput>;
+  /** Runs a message through the agent and tells `sink` what the turn does. */
+  inbound(message: Omit<InboundMessage, "accountId">, sink: TurnSink): Promise<TurnOutput>;
   votes: ReplyVotes;
   chats: ModuleChats;
   kv: LegacyKv;
@@ -163,7 +161,7 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   /** Whether a chat gets only guest tools and no owner-only instructions; asked whether or not the module is on. */
   restricted?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => boolean | Promise<boolean>;
   /**
-   * Runs once per profile with the module on, in the newest process only. On a handover `suspend`
+   * Runs once when enabled, in the newest process only. On a handover `suspend`
    * replaces `stop`: it stops listening and returns what the next Nako's `ctx.resumed()` gets.
    */
   start: (ctx: ModuleContext<z.output<T>>) => Promise<{ stop?: () => void; suspend?: () => unknown }>;

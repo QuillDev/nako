@@ -520,6 +520,7 @@ export function isPostgresUrl(target: string): boolean {
 }
 
 const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: "sessions", column: "account_id", ddl: "ALTER TABLE sessions ADD COLUMN account_id TEXT NOT NULL DEFAULT ''" },
   { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "snoozed_until", ddl: "ALTER TABLE sessions ADD COLUMN snoozed_until REAL" },
   { table: "sessions", column: "woke_at", ddl: "ALTER TABLE sessions ADD COLUMN woke_at REAL" },
@@ -536,6 +537,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
 ];
 
 const POSTGRES_MIGRATIONS = [
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS snoozed_until DOUBLE PRECISION",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS woke_at DOUBLE PRECISION",
@@ -550,6 +552,65 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE turn_traces ADD COLUMN IF NOT EXISTS started_by TEXT",
   "ALTER TABLE platform_events ADD COLUMN IF NOT EXISTS backfilled INTEGER NOT NULL DEFAULT 0",
 ];
+
+// The previous gateway can still hand off a turn after takeover. Only the root
+// and explicitly marked Portal members have an unambiguous address at insert.
+const LEGACY_INSERT = `NEW.account_id = '' AND (
+  (NEW.profile_name = 'default' AND (NEW.source <> 'portal' OR coalesce(NEW.user_id, '') <> 'member'))
+  OR (NEW.profile_name <> 'default' AND NEW.source = 'portal' AND NEW.user_id = 'member')
+)`;
+
+const publication = (account: string, chat: string) => `portal:published:${JSON.stringify([account, chat])}`;
+
+/** Sweep inserts from the old release on open and again once it stops taking new work. */
+export async function migrateSessionAccounts(db: Kysely<Database>, kind: DbDialectKind) {
+  if (!await db.selectFrom("sessions").select("id").where("account_id", "=", "").limit(1).executeTakeFirst()) return;
+  await db.transaction().execute(async trx => {
+    // Serialize concurrent opens before reading the old chat and publication keys.
+    if (kind === "postgres") await sql`LOCK TABLE sessions IN SHARE ROW EXCLUSIVE MODE`.execute(trx);
+    else await sql`UPDATE sessions SET account_id = '' WHERE false`.execute(trx);
+
+    // Any role (even revoked) reserves the whole account. A missing role must not
+    // turn a member's old chats into owner data, nor grant access to unmarked rows.
+    const members = await sql<{ name: string | null }>`
+      SELECT substr(key, length('portal:role:') + 1) AS name FROM kv WHERE key LIKE 'portal:role:%'
+      UNION SELECT profile_name FROM sessions WHERE source = 'portal' AND user_id = 'member'
+    `.execute(trx);
+    for (const { name } of members.rows) {
+      if (!name || name === "default") throw new Error("Cannot identify a separate account for Portal member history");
+      await trx.updateTable("sessions").set({ account_id: name }).where("account_id", "=", "").where("profile_name", "=", name).execute();
+    }
+    await sql`UPDATE sessions SET account_id = 'default'
+      WHERE account_id = '' AND coalesce(profile_name, 'default') = 'default'`.execute(trx);
+
+    // Keep a handoff chain together. The root chat keeps its address. Old Slack
+    // and Discord addresses must never resume on a different workspace.
+    const chats = await trx.selectFrom("sessions").select(["source", "chat_id", "profile_name"]).distinct()
+      .where("account_id", "=", "").where("chat_id", "is not", null).orderBy("profile_name").execute();
+    const publications = await trx.selectFrom("kv").select(["key", "value"]).where("key", "like", "portal:published:%").execute();
+    const published = new Map(publications.map(row => [row.key, row.value]));
+    for (const { source, chat_id: chat, profile_name: name } of chats) {
+      if (!chat || !name) continue;
+      const existing = await trx.selectFrom("sessions").select("profile_name").where("account_id", "=", "default")
+        .where("source", "=", source).where("chat_id", "=", chat).executeTakeFirst();
+      // An old writer can hand off a chat we already moved. Its continuation
+      // inherits the new address and sharing decision, not another copy.
+      if (existing?.profile_name === name) continue;
+      const inbox = source === "portal" && chat === "inbox";
+      const collision = existing || (source === "portal" && published.has(publication("default", chat)));
+      let next = chat;
+      if (inbox) next = `legacy-inbox-${crypto.randomUUID()}`;
+      else if (source === "slack" || source === "discord" || collision) next = `legacy-${crypto.randomUUID()}`;
+      await trx.updateTable("sessions").set({ account_id: "default", chat_id: next }).where("account_id", "=", "")
+        .where("source", "=", source).where("profile_name", "=", name).where("chat_id", "=", chat).execute();
+      const value = published.get(publication(name, chat));
+      if (source === "portal" && !inbox && value !== undefined) {
+        await trx.insertInto("kv").values({ key: publication("default", next), value }).execute();
+      }
+    }
+    await trx.updateTable("sessions").set({ account_id: "default" }).where("account_id", "=", "").execute();
+  });
+}
 
 function sqliteDatabase(target: string, readonly: boolean) {
   return new Kysely<Database>({
@@ -567,7 +628,23 @@ export function readOnlyDatabase(path: string): AppDatabase {
   return { kind: "sqlite", db, close: () => db.destroy() };
 }
 
+// SQLite waits synchronously for writers. A second open in this process must
+// yield to the first migration so its transaction can commit.
+const opening = new Map<string, Promise<AppDatabase>>();
+
 export async function openDatabase(target: string): Promise<AppDatabase> {
+  if (target === ":memory:" || isPostgresUrl(target)) return openAndMigrate(target);
+  const previous = opening.get(target);
+  const next = previous ? previous.then(() => openAndMigrate(target)) : openAndMigrate(target);
+  opening.set(target, next);
+  try {
+    return await next;
+  } finally {
+    if (opening.get(target) === next) opening.delete(target);
+  }
+}
+
+async function openAndMigrate(target: string): Promise<AppDatabase> {
   if (isPostgresUrl(target)) {
     const pool = new Pool({ connectionString: target });
     const db = new Kysely<Database>({
@@ -579,6 +656,19 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
     for (const stmt of POSTGRES_MIGRATIONS) {
       await sql.raw(stmt).execute(db);
     }
+    await sql.raw(`DO $$ BEGIN
+      LOCK TABLE sessions IN SHARE ROW EXCLUSIVE MODE;
+      IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sessions'::regclass AND tgname = 'legacy_session_account') THEN
+        CREATE FUNCTION legacy_session_account() RETURNS trigger LANGUAGE plpgsql AS $fn$
+          BEGIN
+            NEW.account_id := NEW.profile_name;
+            RETURN NEW;
+          END $fn$;
+        CREATE TRIGGER legacy_session_account BEFORE INSERT ON sessions
+          FOR EACH ROW WHEN (${LEGACY_INSERT}) EXECUTE FUNCTION legacy_session_account();
+      END IF;
+    END $$`).execute(db);
+    await migrateSessionAccounts(db, "postgres");
     await backfillMessageSenders(db);
     return {
       kind: "postgres",
@@ -602,10 +692,18 @@ export async function openDatabase(target: string): Promise<AppDatabase> {
       colsByTable.set(mig.table, cols);
     }
     if (!cols.has(mig.column)) {
-      await sql.raw(mig.ddl).execute(db);
+      try {
+        await sql.raw(mig.ddl).execute(db);
+      } catch (error) {
+        // Another process can add the column after our table_info check.
+        if (!(error instanceof Error) || error.message !== `duplicate column name: ${mig.column}`) throw error;
+      }
       cols.add(mig.column);
     }
   }
+  await sql.raw(`CREATE TRIGGER IF NOT EXISTS legacy_session_account AFTER INSERT ON sessions WHEN ${LEGACY_INSERT}
+    BEGIN UPDATE sessions SET account_id = NEW.profile_name WHERE id = NEW.id; END`).execute(db);
+  await migrateSessionAccounts(db, "sqlite");
   await backfillMessageSenders(db);
   return {
     kind: "sqlite",

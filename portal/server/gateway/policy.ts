@@ -1,5 +1,5 @@
 import { deliveryCheck, describeTaskOrigin, postedTo, readTaskOrigin } from "./task-origin.ts";
-import type { TurnPolicy } from "../../../agent/src/agent/profile-context.ts";
+import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { ModuleChat } from "./modules/api.ts";
 import type { NakoRuntime, TurnRequest } from "./runtime.ts";
@@ -10,28 +10,31 @@ const LOOKUP_HINT = "Finding what isn't in your context: before answering about 
 const GUEST_TOOLS = new Set(["web_search"]);
 const MEMBER_TOOLS = new Set(["search_context"]);
 
+export function activeMember(accountId: string, role: string | null) {
+  return typeof accountId === "string" && /^[A-Za-z0-9_-]+$/.test(accountId) && accountId !== "default"
+    && (role === "user" || role === "admin");
+}
+
 /** The durable member marker and role must agree, including on a restart or relayed turn. */
-export async function memberChat(runtime: NakoRuntime, profile: string, source: string, userId: string | null, chatId: string | null) {
-  if (profile !== profile.trim()) throw new Error("Invalid profile");
-  const role = await runtime.store.getKv(`portal:role:${profile}`);
-  const member = source === "portal" && userId === "member";
-  if (role === null && !member) return false;
-  if (!member || (role !== "user" && role !== "admin") || profile === "default" || !runtime.profiles().includes(profile) || !chatId || chatId === "inbox") {
+export async function memberChat(runtime: NakoRuntime, accountId: string, source: string, userId: string | null, chatId: string | null) {
+  const role = await runtime.store.getKv(`portal:role:${accountId}`);
+  if (accountId === "default" && role === null && userId !== "member") return false;
+  if (source !== "portal" || userId !== "member" || !activeMember(accountId, role) || !chatId || chatId === "inbox") {
     throw new Error("Member chat unavailable");
   }
   return true;
 }
 
-/** What the modules a profile has on say about one chat: their prompt hints, and whether one limits it to guest tools. */
+/** What enabled modules say about one chat: their prompt hints, and whether one limits it to guest tools. */
 export type ModulePolicy = {
-  prompt: (profile: string, config: AppConfig, chat: ModuleChat) => Promise<string>;
-  restricted: (profile: string, config: AppConfig, chat: ModuleChat) => Promise<boolean>;
+  prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
+  restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
 };
 
 export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy): Promise<TurnPolicy> {
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
-  if ((request.session.profile_name ?? "default") !== request.profile) throw new Error("Chat profile mismatch");
-  if (await memberChat(runtime, request.profile, source, userId, chatId)) {
+  if (request.session.account_id !== request.accountId) throw new Error("Chat account mismatch");
+  if (await memberChat(runtime, request.accountId, source, userId, chatId)) {
     if (request.session.hidden || request.session.ended_at !== null) throw new Error("Member chat unavailable");
     return {
       guest: true, isolated: true, tools: MEMBER_TOOLS,
@@ -39,11 +42,11 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     };
   }
   const chat = { session, source, chatId, userId: userId ?? null };
-  const guest = (await modules?.restricted(request.profile, config, chat)) ?? false;
+  const guest = (await modules?.restricted(config, chat)) ?? false;
   const extra = request.session.source === "portal"
     ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
     : undefined;
-  const hints = await modules?.prompt(request.profile, config, chat);
+  const hints = await modules?.prompt(config, chat);
   const instructions = [extra, hints].filter(Boolean).join("\n\n") || undefined;
   if (guest) return { guest: true, tools: GUEST_TOOLS, instructions };
   const origin = await readTaskOrigin(runtime.store, request.session.id);

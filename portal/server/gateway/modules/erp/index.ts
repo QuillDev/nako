@@ -20,7 +20,7 @@ const settings = z.object({
   ...documentSettings.shape,
 }).refine((s) => Boolean(s.client_id) === Boolean(s.client_secret), "Select both ERP application secrets");
 
-type Connection = Pick<ModuleActions<z.output<typeof settings>>, "profileHome" | "settings" | "secret">;
+type Connection = Pick<ModuleActions<z.output<typeof settings>>, "rootHome" | "settings" | "secret">;
 type Env = Record<string, string | undefined>;
 
 /** Read the previous connection in place. Never forward a session or legacy headers to an edited URL. */
@@ -38,7 +38,7 @@ function application(ctx: Connection) {
   const { client_id, client_secret, api_url } = ctx.settings;
   if (client_id === null && client_secret === null) return;
   if (!client_id || !client_secret) throw new Error("Select both ERP application secrets");
-  return applicationFetch(ctx.profileHome, new URL(api_url).origin, () => [ctx.secret(client_id), ctx.secret(client_secret)]);
+  return applicationFetch(ctx.rootHome, new URL(api_url).origin, () => [ctx.secret(client_id), ctx.secret(client_secret)]);
 }
 
 function environment(ctx: Pick<ModuleActions, "env">): Env {
@@ -49,14 +49,14 @@ function environment(ctx: Pick<ModuleActions, "env">): Env {
   };
 }
 
-export function erpDocuments(config: AppConfig, profileHome: string, env: Env, secret: Connection["secret"]) {
-  const legacy = legacyErp(config, profileHome, env);
+export function erpDocuments(config: AppConfig, rootHome: string, env: Env, secret: Connection["secret"]) {
+  const legacy = legacyErp(config, rootHome, env);
   const saved = config.modules?.erp;
   const parsed = settings.parse(saved?.settings ?? { api_url: legacy.apiUrl });
   const apiUrl = new URL(parsed.api_url).origin;
-  const auth = application({ settings: parsed, profileHome, secret });
+  const auth = application({ settings: parsed, rootHome, secret });
   if (!auth && apiUrl !== legacy.apiUrl) throw new Error("Select application credentials for this ERP URL");
-  return erpProvider(profileHome, env, { serverName: legacy.serverName, apiUrl, application: auth });
+  return erpProvider(rootHome, env, { serverName: legacy.serverName, apiUrl, application: auth });
 }
 
 export const erp = defineModule({
@@ -66,7 +66,7 @@ export const erp = defineModule({
   validate(ctx, config) {
     const s = ctx.settings;
     if (s.client_id || (!s.sync_enabled && !s.mcp_enabled)) return null;
-    const legacy = legacyErp(config, ctx.profileHome, environment(ctx));
+    const legacy = legacyErp(config, ctx.rootHome, environment(ctx));
     const url = new URL(s.api_url).origin;
     if ((s.sync_enabled && (!legacy.docs || legacy.apiUrl !== url)) ||
         (s.mcp_enabled && (!legacy.server?.url || URL.parse(legacy.server.url)?.origin !== url))) {
@@ -75,7 +75,7 @@ export const erp = defineModule({
     return null;
   },
   mcp(ctx, config, enabled) {
-    const { serverName: name, server } = legacyErp(config, ctx.profileHome, environment(ctx));
+    const { serverName: name, server } = legacyErp(config, ctx.rootHome, environment(ctx));
     if (!enabled || !ctx.settings.mcp_enabled) return { name };
     const fetch = application(ctx);
     if (!fetch) return { name, config: { ...server, enabled: true } };
@@ -91,7 +91,7 @@ export const erp = defineModule({
   async start(ctx) {
     if (ctx.settings.sync_enabled) {
       const config = await ctx.config();
-      scheduleDocuments(ctx, () => erpDocuments(config, ctx.profileHome, environment(ctx), ctx.secret));
+      scheduleDocuments(ctx, () => erpDocuments(config, ctx.rootHome, environment(ctx), ctx.secret));
     }
     return {};
   },

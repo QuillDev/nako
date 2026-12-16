@@ -9,7 +9,7 @@ export const documentSettings = z.object({
   alert_target: z.string().default("portal:inbox").meta({ label: "Send alerts to", kind: "text", destinations: true }),
 });
 
-type Context = Pick<ModuleContext<z.output<typeof documentSettings>>, "profileHome" | "settings" | "env" | "post" | "every" | "noDocSync">;
+type Context = Pick<ModuleContext<z.output<typeof documentSettings>>, "rootHome" | "settings" | "env" | "post" | "every" | "noDocSync">;
 
 // Two timers can fire together. Queue behind the other provider instead of timing out on its file lock.
 const running = new Map<string, Promise<void>>();
@@ -20,7 +20,7 @@ export function scheduleDocuments(ctx: Context, provider: (env: Record<string, s
     const env = { NAKO_DOC_STORE: ctx.env("NAKO_DOC_STORE") };
     const source = provider(env);
     if (!source.configured) return;
-    const store = DocStore.forProfile(ctx.profileHome, env);
+    const store = DocStore.forRoot(ctx.rootHome, env);
     const previous = running.get(store.root) ?? Promise.resolve();
     const cycle = previous.then(() => runDocSyncCycle(store, source));
     const done = cycle.then(() => undefined, () => undefined);

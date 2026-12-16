@@ -8,7 +8,6 @@ export type SendMessageFn = (args: {
   mediaFiles?: string[];
   blocks?: Array<Record<string, unknown>>;
   sessionId: string;
-  profile?: string;
   platform?: string;
   chatId?: string;
 }) => Promise<Record<string, unknown>>;
@@ -42,7 +41,6 @@ export function createMessagingTools(send: SendMessageFn): RegisteredTool[] {
           mediaFiles: args.media_files,
           blocks: args.blocks,
           sessionId: ctx.sessionId,
-          profile: ctx.profileName,
           platform: ctx.platform,
           chatId: ctx.chatId,
         });

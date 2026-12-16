@@ -237,8 +237,8 @@ describe("docs-view", () => {
     const prev = process.env.NAKO_DOC_STORE;
     process.env.NAKO_DOC_STORE = "/tmp/override-should-not-leak";
     try {
-      expect(resolveDocStoreRoot("/tmp/profile", {})).toBe("/tmp/profile/doc-store");
-      expect(resolveDocStoreRoot("/tmp/profile", { NAKO_DOC_STORE: "/tmp/custom" })).toBe("/tmp/custom");
+      expect(resolveDocStoreRoot("/tmp/nako", {})).toBe("/tmp/nako/doc-store");
+      expect(resolveDocStoreRoot("/tmp/nako", { NAKO_DOC_STORE: "/tmp/custom" })).toBe("/tmp/custom");
     } finally {
       if (prev === undefined) delete process.env.NAKO_DOC_STORE;
       else process.env.NAKO_DOC_STORE = prev;

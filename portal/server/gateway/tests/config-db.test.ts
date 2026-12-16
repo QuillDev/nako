@@ -66,7 +66,7 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     expect(seen[0]!.instructions).not.toContain("YAML-RULES");
 
     // DB edits take effect immediately on the next turn.
-    await runtime.config.set("default", {
+    await runtime.config.set({
       model: { provider: "openai", default: "gpt-5.4-mini" },
       modules: { slack: { enabled: true } },
       slack: { channel_prompts: { C1: "DB-RULES" } },

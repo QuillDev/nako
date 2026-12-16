@@ -629,7 +629,9 @@ export class PortalLink {
       },
       inbound: async (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null, sender?: { type?: unknown; id?: unknown } | null) => {
         let from: MessageSender | undefined;
-        if (sender != null) {
+        if (sender?.type === "user" && sender.id === "owner") {
+          from = { type: "user", id: "owner" };
+        } else if (sender != null) {
           if (sender.type !== "thread" || typeof sender.id !== "string" || !sender.id) throw new ValueError("Unknown thread");
           const id = sender.id;
           await refusing(() => assertTrustedOrigin(store, id));

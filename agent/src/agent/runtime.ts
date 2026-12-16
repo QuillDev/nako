@@ -69,6 +69,8 @@ export type TurnRequest = {
   accountId: string;
   /** The inbound sender, not a guess from the session or transcript. */
   requesterId?: string | null;
+  /** Explicit sender of the fresh message only. Never inferred on resume or handoff. */
+  sender?: MessageSender;
   rootHome: string;
   systemPrompt?: string;
   text: string;
@@ -226,6 +228,10 @@ function checkMessage(message: InboundMessage): void {
   if (message.sender?.type === "user" && message.sender.id !== (message.userId ?? null)) throw new Error("Chat sender mismatch");
 }
 
+export function freshSender(message: InboundMessage) {
+  return (message.trigger ?? "message") === "message" ? message.sender : undefined;
+}
+
 function senderOf(message: InboundMessage): MessageSender {
   return message.sender ?? { type: "user", id: message.userId ?? null };
 }
@@ -275,6 +281,7 @@ export type TurnSink = {
 type ActiveTurn = {
   accountId: string;
   requesterId: string | null;
+  sender?: MessageSender;
   controller: AbortController;
   steering: SteeringQueue;
   platform: string;
@@ -449,6 +456,7 @@ export class CoreRuntime {
     const entry: ActiveTurn = {
       accountId,
       requesterId: message.userId ?? null,
+      sender: freshSender(message),
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: message.platform,
@@ -634,6 +642,7 @@ export class CoreRuntime {
           session,
           accountId,
           requesterId: entry.requesterId,
+          sender: entry.sender,
           rootHome: this.rootHome,
           text: input.text,
           attachments: input.attachments,

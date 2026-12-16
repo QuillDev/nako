@@ -427,18 +427,21 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy & { guest: true }) {
+  #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
     const ctx = this.getModelContext(config);
     // Only configured routes, never an arbitrary signed-in provider when the configured CLI is missing.
-    const routes = ctx.registry.completionRoutes();
-    for (const route of routes) route.checkAccess = policy.checkAccess;
+    const routes = policy.guest ? ctx.registry.completionRoutes()
+      : ctx.registry.ownerCompletionRoutes(this.#models.turnModel(request, ctx));
+    if (policy.guest) {
+      for (const route of routes) route.checkAccess = policy.checkAccess;
+    }
     if (!routes.length) return { reply: { text: "This chat needs an API model configured by the owner.", outcome: "failure" as const } };
 
     // Never build the owner's tools, even when the first turn after startup is a member's.
     const tools = new ToolRegistry();
-    const allowed = [...(policy.delegatedTools ?? [])];
+    const allowed = policy.guest ? [...(policy.delegatedTools ?? [])] : [];
     if (allowed.some(tool => tool.name === "search_context")) throw new Error("Reserved delegated tool");
-    if (this.#options.contextPolicy && policy.tools.has("search_context")) {
+    if (policy.guest && this.#options.contextPolicy && policy.tools.has("search_context")) {
       const context = createCoreContextTools({ rootHome: this.#runtime.rootHome, path: this.#historyPath(), policy: this.#options.contextPolicy });
       allowed.push(...context.filter(tool => tool.name === "search_context"));
     }
@@ -468,6 +471,7 @@ export class CoreAgent implements CoreFacade {
     if (policy.guest) return this.#isolatedTurn(request, config, policy);
     if (request.accountId !== "default" || request.session.user_id === "member") throw new Error("Isolated chat policy required");
 
+    if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
     const ctx = await this.getContext();
     const slash = await this.#handleSlashCommand(request, ctx, policy);
     if (slash) return { reply: slash };
@@ -494,7 +498,6 @@ export class CoreAgent implements CoreFacade {
     const prepared = await this.#prepareTurn(turn, callbacks);
     if (prepared.reply) return prepared.reply;
     const { ctx, request, policy, routes, tools, specs, isolated, cwd, systemPrompt, reasoningEffort, handoff } = prepared;
-    const { guest } = policy;
     const callable = new Set(specs.map(spec => spec.name));
     let roundText = "";
     if (!isolated) this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -508,8 +511,8 @@ export class CoreAgent implements CoreFacade {
         tools: specs,
         agentHost: prepared.agentHost,
         executor: {
-          // Enforce the guest allowlist even for calls the model invented. Owners may invoke deferred tools directly.
-          execute: (call: ToolCall, toolCtx) => !guest || callable.has(call.name)
+          // Enforce the isolated allowlist even for calls the model invented. Owners may invoke deferred tools directly.
+          execute: (call: ToolCall, toolCtx) => !isolated || callable.has(call.name)
             ? tools.call(call.name, call.arguments, toolCtx)
             : Promise.resolve({ error: `"${call.name}" isn't available here` }),
         },
@@ -527,7 +530,7 @@ export class CoreAgent implements CoreFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
-        checkDelivery: guest ? undefined : policy.checkDelivery,
+        checkDelivery: isolated || policy.guest ? undefined : policy.checkDelivery,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;

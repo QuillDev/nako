@@ -373,6 +373,18 @@ test("Portal and chats use a refreshable six-hour catalog, keep it during outage
   await runtime.facade.shutdown?.();
   runtime.facade = connect();
   expect(await options(provider, model)).toMatchObject({ contextWindow: 345_678 });
+  // The signed-in owner can still discuss an old task with the selected HTTP model, without tools.
+  await runtime.store.setKv(`task_origin:${chat.id}`, JSON.stringify({ replyTo: "slack:D2" }));
+  await runtime.store.appendMessage({ sessionId: chat.id, role: "user", displayKind: "delivery_check", content: "send_message to the old channel or NO_REPLY" });
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+  await runtime.facade.setSessionModel(chat.id, { provider, model });
+  const reply = await runtime.handleInbound({ platform: "portal", chatId: "catalog", userId: "owner", sender: { type: "user", id: "owner" }, text: "recap here" });
+  expect(reply.text).toBe("ok");
+  expect(sent.at(-1)).toContain("hello");
+  expect(sent.at(-1)).toContain("recap here");
+  expect(sent.at(-1)).not.toContain("send_message to the old channel");
+  expect(JSON.parse(sent.at(-1)!).tools ?? []).toEqual([]);
+  await runtime.config.set({ model: { provider, default: model } });
   // Neither a signed-in ChatGPT account nor a host CLI can process a member request.
   await runtime.store.setKv("portal:role:guest", "user");
   const ask = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "catalog", accountId: "guest", userId: "member", text });

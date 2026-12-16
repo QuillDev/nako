@@ -120,7 +120,7 @@ test("the owner's loopback spawns, follow-ups and notifications reach the same c
 });
 
 async function memberPortal() {
-  const { root, store, cookie, hub, runtime, defaultThread } = await setup();
+  const { root, store, cookie, hub, runtime, defaultThread, loc } = await setup();
   const origin = "https://portal.example.test";
   const app = createPortal({ origin, data: root, home: root, webRoot: root }, store);
   cleanups.push(() => app.close());
@@ -148,8 +148,30 @@ async function memberPortal() {
     store.addCredential(key, key, 0, name, id);
     return store.startLogin(key);
   }
-  return { app, request, api, owner, invite, cookie, store, runtime, defaultThread };
+  return { app, request, api, owner, invite, cookie, store, runtime, defaultThread, loc };
 }
+
+test("only the signed-in owner can reply in a legacy Slack task in Portal", async () => {
+  const { request, owner, invite, runtime, defaultThread, loc, cookie } = await memberPortal();
+  const source = await runtime.store.createSession({ source: "slack", chatId: "C1:1", chatType: "thread", accountId: "default" });
+  const sessionId = defaultThread.id;
+  await runtime.store.setKv(`task_origin:${sessionId}`, JSON.stringify({ replyTo: "slack:C1:1", rules: "post back" }));
+  await runtime.store.appendMessage({ sessionId, role: "user", content: "original request", sender: { type: "thread", id: source.id } });
+  const path = `sessions/${sessionId}/messages`;
+  const form = new FormData();
+  form.set("text", "continue here");
+  expect((await request(await invite("Kit"), `/api/${path}`, form)).status).toBe(404);
+  expect((await loc("POST", `/${path}`, { text: "internal follow-up" })).status).toBe(400);
+  expect(await messagesOf(runtime, sessionId)).toEqual([["user", "original request"]]);
+  await owner(path, form);
+  await until(() => runtime.turns().length === 0);
+  expect(await messagesOf(runtime, sessionId)).toContainEqual(["assistant", "done: continue here"]);
+  await owner(`sessions/${sessionId}/stop`, {});
+  await runtime.store.setKv(`task_origin:${sessionId}`, JSON.stringify({ replyTo: "slack:C1:1", requester: "other" }));
+  const refused = await request(cookie, `/api/${path}`, form);
+  expect(refused.status).toBe(400);
+  expect(await messagesOf(runtime, sessionId)).toHaveLength(3);
+});
 
 test("members share new chats by choice; promoting a member allows publishing, not account or machine access", async () => {
   const { app, request, api, owner, invite, cookie, runtime, defaultThread } = await memberPortal();

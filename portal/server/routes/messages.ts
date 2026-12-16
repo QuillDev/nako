@@ -87,7 +87,7 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
       const { text, files, clientId } = await readMessageForm(request);
       const body = SendMessage.safeParse({ text, id: clientId ?? undefined });
       if (!body.success) throw new BadRequestError("Invalid message");
-      const sent = body.data.id ? await hub.send(session, body.data.text, files, null, body.data.id) : await hub.send(session, body.data.text, files);
+      const sent = await hub.send(session, body.data.text, files, null, body.data.id, "owner");
       return json(sent);
     },
   };

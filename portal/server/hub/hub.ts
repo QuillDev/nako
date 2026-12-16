@@ -391,7 +391,7 @@ export class Hub {
     return chat;
   }
 
-  async send(session: string, text: unknown, files: Upload[] = [], sender: unknown = null, clientId: unknown = null): Promise<Sent> {
+  async send(session: string, text: unknown, files: Upload[] = [], sender: unknown = null, clientId: unknown = null, actor?: "owner"): Promise<Sent> {
     files = [...files];
     let body = strOr(text).trim();
     if (!body && !files.length) throw new BadRequestError("Nothing to send");
@@ -410,6 +410,8 @@ export class Hub {
       const title = await this.backend("title_of", senderId);
       body = fromThreadLine(senderId, title) + body;
       ack = await this.backend("inbound", chat, body, files, clientId, { type: "thread", id: senderId });
+    } else if (actor === "owner") {
+      ack = await this.backend("inbound", chat, body, files, clientId, { type: "user", id: actor });
     } else if (clientId !== null) {
       ack = await this.backend("inbound", chat, body, files, clientId);
     } else {
@@ -466,8 +468,8 @@ export class Hub {
     return { status: "sent" };
   }
 
-  async interrupt(session: string) {
-    await this.backend("inbound", await this.chatOf(session), "/stop", []);
+  async interrupt(session: string, actor?: "owner") {
+    await this.backend("inbound", await this.chatOf(session), "/stop", [], null, actor ? { type: "user", id: actor } : null);
     return { ok: true as const };
   }
 

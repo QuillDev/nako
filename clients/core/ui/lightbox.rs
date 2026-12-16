@@ -11,7 +11,11 @@ impl LightboxHost for AppState {
     }
 
     fn step_lightbox(&mut self, delta: isize) {
-        AppState::step_lightbox(self, delta);
+        if matches!(self.modal, ActiveModal::Video) {
+            self.step_video(delta);
+        } else {
+            AppState::step_lightbox(self, delta);
+        }
     }
 }
 

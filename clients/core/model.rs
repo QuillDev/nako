@@ -1702,15 +1702,14 @@ pub fn source_display_name(source: &str) -> &str {
 /// sidebar group row.
 pub fn group_target_and_child_count<'a>(
     group: &'a ChatGroup,
-    rows: &[&'a SessionRow],
+    rows: &[&SessionRow],
 ) -> (Option<&'a str>, usize) {
     let lead_id = group.lead_session.as_deref().filter(|id| !id.is_empty());
-    let target = lead_id.or_else(|| rows.first().map(|r| r.id.as_str()));
     let child_count = match lead_id {
         Some(lead) => rows.iter().filter(|r| r.id != lead).count(),
         None => rows.len(),
     };
-    (target, child_count)
+    (lead_id, child_count)
 }
 
 /// Partitions a group's peer threads (everything except `session`) into active and archived/background,

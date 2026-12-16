@@ -2067,23 +2067,14 @@ impl AppState {
 
     pub fn open_group(&mut self, group_id: &str, tx: &mut Tx) {
         let lead = self
-            .group_overviews
-            .get(group_id)
-            .and_then(|ov| ov.lead_session.as_deref())
+            .sessions
+            .iter()
+            .filter_map(|row| row.group.as_ref())
+            .find(|g| g.id == group_id)
+            .or_else(|| self.group_overviews.get(group_id).map(|ov| &ov.group))
+            .or_else(|| self.groups.iter().find(|g| g.id == group_id))
+            .and_then(|g| g.lead_session.as_deref())
             .filter(|id| !id.is_empty())
-            .or_else(|| {
-                self.groups
-                    .iter()
-                    .find(|g| g.id == group_id)
-                    .and_then(|g| g.lead_session.as_deref())
-                    .filter(|id| !id.is_empty())
-            })
-            .or_else(|| {
-                self.sessions
-                    .iter()
-                    .find(|r| r.group.as_ref().is_some_and(|g| g.id == group_id))
-                    .map(|r| r.id.as_str())
-            })
             .map(str::to_owned);
 
         if let Some(session_id) = lead {

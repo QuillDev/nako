@@ -10,7 +10,7 @@ export function reviewTools(ctx: ReviewContext, github: GitHub): RegisteredTool[
   return [
     defineTool({
       name: "review_watch",
-      description: "Watch a PR this thread has reviewed. Report pushes, replies, change requests, dismissals and CI problems. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to hear the author's Slack DM replies too.",
+      description: "Watch a PR this thread has reviewed. Post notifications without starting a turn for pushes, replies, change requests, dismissals and CI problems. Approvals stay silent. The watch ends at merge or close. Call it again after every review or new ask. Pass the slack fields to be notified of Slack DM replies too.",
       parameters: z.object({
         ...PR,
         ask: z.string().min(1).describe("What you're waiting for and what you'll do when it arrives"),

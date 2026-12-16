@@ -3,12 +3,11 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { DiscordTransport } from "../modules/discord/transport.ts";
-import { discordHost } from "./discord-host.ts";
+import { bindDiscord, discordHost } from "./discord-host.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { linkSlack, slackHost } from "./slack-host.ts";
 
 const PNG_1X1 = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -18,7 +17,6 @@ const dirs: string[] = [];
 afterEach(() => {
   while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
-const settle = () => new Promise((r) => setTimeout(r, 50));
 
 async function setup() {
   const dir = mkdtempSync(join(tmpdir(), "stream-media-"));
@@ -26,21 +24,68 @@ async function setup() {
   const img = join(dir, "shot.png");
   writeFileSync(img, PNG_1X1);
   const runtime = new NakoRuntime({ rootHome: dir, database: await openDatabase(join(dir, "state.db")) });
+  await runtime.config.set({ modules: {
+    slack: { enabled: true, settings: { my_account: "U1" } },
+    discord: { enabled: true, settings: { my_account: "1" } },
+  } });
+  await runtime.access.add("slack-admins", ["U1"]);
+  await runtime.access.add("discord-owners", ["1"]);
   return { img, runtime };
 }
 
 describe("a finished chat reply with a MEDIA line", () => {
+  test("resumed guest replies never upload or leak errors; revoked owners receive nothing", async () => {
+    const { img, runtime } = await setup();
+    const replies: unknown[] = [];
+    const receive = (async (_url: string, init: RequestInit) => {
+      replies.push(typeof init.body === "string" ? JSON.parse(init.body) : "upload");
+      return Response.json({ ok: true, ts: "1.0", id: "1" });
+    }) as unknown as typeof fetch;
+    const discord = new DiscordTransport(discordHost(runtime), { token: "tok", myAccount: "1", fetch: receive, homeChannel: "101" });
+    const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", myAccount: "U1", fetch: receive, homeChannel: "D1" });
+    try {
+      const directSlack = `D2:${await linkSlack(runtime, "U2")}:dm:U2`;
+      const directDiscord = `102:${await bindDiscord(runtime, "2")}:dm:2`;
+      for (const [platform, chat, sink] of [
+        ["slack", directSlack, slack.resumeSink(directSlack)],
+        ["discord", directDiscord, discord.resumeSink(directDiscord, "123")],
+      ] as const) {
+        const session = await runtime.ensureChat(platform, chat, { userId: chat.split(":").at(-1) });
+        await sink.text?.("private error");
+        await sink.finished?.(session, { outcome: "failure", text: "private error" });
+        await sink.finished?.(session, { outcome: "success", text: `report\nMEDIA:${img}` });
+      }
+      await runtime.access.remove("slack-admins", ["U1"]);
+      await runtime.access.add("discord-users", ["2"]);
+      for (const [platform, chat, sink] of [
+        ["slack", "D1:owner:U1", slack.resumeSink("D1:owner:U1")],
+        ["discord", "101:owner:1", discord.resumeSink("101:owner:1")],
+      ] as const) {
+        const session = await runtime.ensureChat(platform, chat, { userId: chat.split(":")[2] });
+        await sink.text?.("private stream");
+        await sink.finished?.(session, { outcome: "success", text: `private report\nMEDIA:${img}` });
+      }
+      expect(replies).toMatchObject([
+        { channel: "D2", text: expect.stringContaining("try again") },
+        { channel: "D2", text: expect.stringContaining("report") },
+        { content: expect.stringContaining("try again") },
+        { content: expect.stringContaining("report"), message_reference: { message_id: "123" } },
+      ]);
+      expect(JSON.stringify(replies)).not.toMatch(/private error|thread_ts/);
+    } finally { await runtime.close(); }
+  });
+
   test("Slack posts the reply once as text plus the uploaded file", async () => {
     const { img, runtime } = await setup();
     const calls: Array<{ method: string; text?: string }> = [];
     const slack = new SlackTransport(slackHost(runtime), {
       botToken: "xoxb",
-      appToken: "xapp",
+      appToken: "xapp", myAccount: "U1",
       fetch: (async (url: string | URL | Request, init?: RequestInit) => {
         const u = String(url);
         if (u.includes("upload-target")) return new Response("ok");
         const method = u.split("/").pop()!;
-        if (method === "files.info") return Response.json({ ok: true, file: { shares: { public: { C1: [{ ts: "2.2" }] } } } });
+        if (method === "files.info") return Response.json({ ok: true, file: { shares: { public: { D1: [{ ts: "2.2" }] } } } });
         const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { text?: string; initial_comment?: string }) : {};
         const text = body.text ?? body.initial_comment;
         calls.push({ method, ...(text !== undefined ? { text } : {}) });
@@ -51,11 +96,9 @@ describe("a finished chat reply with a MEDIA line", () => {
       }) as unknown as typeof fetch,
     });
     try {
-      const sink = slack.resumeSink("C1:1.1");
+      const sink = slack.resumeSink("D1:owner:U1");
       await sink.text?.("here");
-      await settle();
-      await sink.finished?.({} as SessionRow, { text: `here it is\nMEDIA:${img}`, outcome: "success" });
-      await settle();
+      await sink.finished?.(await runtime.ensureChat("slack", "D1:owner:U1", { userId: "U1" }), { text: `here it is\nMEDIA:${img}`, outcome: "success" });
       expect(calls).toEqual([
         { method: "files.getUploadURLExternal" },
         { method: "files.completeUploadExternal", text: "here it is" },
@@ -112,7 +155,7 @@ describe("a finished chat reply with a MEDIA line", () => {
     const { img, runtime } = await setup();
     const calls: Array<{ method: string; content?: string; hasFile: boolean }> = [];
     const discord = new DiscordTransport(discordHost(runtime), {
-      token: "tok",
+      token: "tok", myAccount: "1",
       fetch: (async (url: string | URL | Request, init?: RequestInit) => {
         const isForm = init?.body instanceof FormData;
         const body = typeof init?.body === "string" ? (JSON.parse(init.body) as { content?: string }) : {};
@@ -121,11 +164,9 @@ describe("a finished chat reply with a MEDIA line", () => {
       }) as unknown as typeof fetch,
     });
     try {
-      const sink = discord.resumeSink("ch1");
+      const sink = discord.resumeSink("101:owner:1");
       await sink.text?.("here");
-      await settle();
-      await sink.finished?.({} as SessionRow, { text: `here it is\nMEDIA:${img}`, outcome: "success" });
-      await settle();
+      await sink.finished?.(await runtime.ensureChat("discord", "101:owner:1", { userId: "1" }), { text: `here it is\nMEDIA:${img}`, outcome: "success" });
       expect(calls).toEqual([
         { method: "POST", content: "here", hasFile: false },
         { method: "PATCH", content: "here it is", hasFile: false },

@@ -258,7 +258,12 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
 
   test("spawn_thread starts a working portal thread and follows up on one", async () => {
     const reqs: Array<{ method: string; path: string; body: unknown }> = [];
+    const rt = new NakoRuntime({ rootHome: makeTempDir("spawn-"), database: await openDatabase(":memory:") });
+    await rt.store.createSession({ source: "portal", id: "sess-lead", chatId: "lead" });
+    await rt.store.createSession({ source: "portal", id: "sess-new", chatId: "new" });
+    await rt.store.createSession({ source: "slack", id: "legacy", chatId: "C1", userId: "U1" });
     const tools = createGroupTools({
+      sessions: rt.store,
       portalDir: "/unused",
       call: async (method, path, body) => {
         reqs.push({ method, path, body });
@@ -270,12 +275,17 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     expect(await spawn.execute({ brief: "fix the bug end to end", preset: "Coding", title: "bug" }, ctx)).toEqual({ session_id: "sess-new" });
     expect(await spawn.execute({ brief: "also check ci", to: "sess-new" }, ctx)).toEqual({ session_id: "sess-new" });
     await spawn.execute({ brief: "look at this", preset: "Coding", title: "review api#1" }, ctx);
-    await spawn.execute({ brief: "look at this", preset: "Coding" }, { ...ctx, platform: "slack" });
+    for (const args of [{ preset: "Coding" }, { to: "sess-new" }]) {
+      await expect(spawn.execute({ brief: "look at this", ...args }, { ...ctx, sessionId: "legacy", platform: "slack" })).rejects.toThrow();
+    }
+    await expect(spawn.execute({ brief: "/handoff", to: "sess-new" }, ctx)).rejects.toThrow();
+    await rt.store.appendMessage({ sessionId: "sess-new", role: "user", content: "old task", sender: { type: "thread", id: "legacy" } });
+    await expect(spawn.execute({ brief: "continue", to: "sess-new" }, ctx)).rejects.toThrow();
+    await rt.close();
     expect(reqs).toEqual([
       { method: "POST", path: "/sessions", body: { text: "fix the bug end to end", preset: "Coding", title: "bug", cwd: undefined, yolo: true, archived: false, from: "sess-lead" } },
       { method: "POST", path: "/sessions/sess-new/messages", body: { text: "also check ci", from: "sess-lead" } },
       { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", title: "review api#1", cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
-      { method: "POST", path: "/sessions", body: { text: "look at this", preset: "Coding", title: undefined, cwd: undefined, yolo: true, archived: true, from: "sess-lead" } },
     ]);
 
     const registry = new ToolRegistry();

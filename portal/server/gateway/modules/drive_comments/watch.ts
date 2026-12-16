@@ -240,7 +240,7 @@ async function collect(comments: DriveComment[], seen: Set<string>, file: FileIn
     for (const item of [comment, ...comment.replies ?? []]) {
       if (item.deleted || !item.content) continue;
       const previous = thread;
-      thread += `${item.author?.displayName ?? "someone"}: ${item.content}\n`;
+      if (item.author?.me) thread += `Connected account: ${item.content}\n`;
       if (signed(item, name)) {
         participating = true;
         continue;
@@ -283,8 +283,8 @@ async function checkFile(ctx: ModuleContext, watched: WatchedFiles, backend: Com
       messages.push({ text: brief(file, asks, name, requesterEmail), key: deliveryKey(file, asks) });
     }
     if (notices.length) {
-      const text = notices.map(({ item, comment }) =>
-        `External Drive request from ${JSON.stringify(item.author?.displayName || "Someone")} on ${fileTitle(file)} (not run). Review: ${commentUrl(file, comment.id)}`
+      const text = notices.map(({ comment }) =>
+        `External Drive request (not run). Review: ${commentUrl(file, comment.id)}`
       ).join("\n");
       messages.push({ text, key: deliveryKey(file, notices), notifyOnly: true });
     }
@@ -372,10 +372,6 @@ function log(rootHome: string, entry: Record<string, unknown>) {
   }
 }
 
-function fileTitle(file: FileInfo) {
-  return file.name && file.name !== file.id ? JSON.stringify(file.name) : "a Drive file";
-}
-
 function earlierMessages({ comment, item }: Candidate, name: string) {
   if (item === comment) return [];
   const replies = comment.replies ?? [];
@@ -394,13 +390,11 @@ function brief(file: FileInfo, asks: Candidate[], name: string, email: string): 
     const { item, comment, text } = ask;
     const author = item.author?.displayName || "Connected Google account";
     const who = email ? `${author} (${email})` : author;
-    const selection = comment.deleted ? undefined : comment.quotedFileContent?.value;
     const earlier = earlierMessages(ask, name);
     const when = item.createdTime?.replace("T", " ").replace(/:\d\d(?:\.\d+)?Z$/, " UTC");
     return [
-      `${who} ${item === comment ? "commented" : "replied"} on ${fileTitle(file)}${when ? `, ${when}` : ""}`,
+      `${who} ${item === comment ? "commented" : "replied"} on Drive${when ? `, ${when}` : ""}`,
       `Request: ${text}`,
-      selection?.trim() && `Selected text: ${JSON.stringify(selection)}`,
       earlier.length && `Earlier in this thread:\n${earlier.join("\n")}`,
       `View comment: ${commentUrl(file, comment.id)}`,
     ].filter(Boolean).join("\n");

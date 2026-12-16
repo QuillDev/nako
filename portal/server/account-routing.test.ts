@@ -2,6 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { ChatBindings } from "../../agent/src/db/bindings.ts";
+import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import { PortalLink } from "./gateway/transports/portal-link.ts";
@@ -117,7 +119,7 @@ test("the owner's loopback spawns, follow-ups and notifications reach the same c
   expect(await messagesOf(runtime, inbox!.id)).toEqual([["assistant", "review follow-ups: 2 open"]]);
 });
 
-test("members share new chats by choice; promoting a member allows publishing, not account or machine access", async () => {
+async function memberPortal() {
   const { root, store, cookie, hub, runtime, defaultThread } = await setup();
   const origin = "https://portal.example.test";
   const app = createPortal({ origin, data: root, home: root, webRoot: root }, store);
@@ -131,7 +133,7 @@ test("members share new chats by choice; promoting a member allows publishing, n
       ...(path === "/ws" ? { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": Buffer.alloc(16).toString("base64") } : {}),
       ...(body && !(body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
     },
-    body: body instanceof FormData ? body : JSON.stringify(body),
+    body: body instanceof FormData || body instanceof Blob ? body : JSON.stringify(body),
   }));
   const api = (token: string) => async (path: string, body?: unknown) => {
     const response = await request(token, `/api/${path}`, body);
@@ -139,7 +141,6 @@ test("members share new chats by choice; promoting a member allows publishing, n
     return response.json() as Promise<Record<string, unknown>>;
   };
   const owner = api(cookie);
-  expect(await owner("me")).toMatchObject({ role: "owner", publish_default: false });
   async function invite(name: string, accountId?: string) {
     const { url } = await owner("users/invite", { name, role: "user", account_id: accountId });
     const id = store.setupAccountId(String(url).split("#setup=")[1]!)!;
@@ -147,6 +148,12 @@ test("members share new chats by choice; promoting a member allows publishing, n
     store.addCredential(key, key, 0, name, id);
     return store.startLogin(key);
   }
+  return { app, request, api, owner, invite, cookie, store, runtime, defaultThread };
+}
+
+test("members share new chats by choice; promoting a member allows publishing, not account or machine access", async () => {
+  const { app, request, api, owner, invite, cookie, runtime, defaultThread } = await memberPortal();
+  expect(await owner("me")).toMatchObject({ role: "owner", publish_default: false });
   const alice = await invite("Alice");
   const bob = await invite("Bob");
   await api(bob)("me/name", { name: "Alice" });
@@ -208,4 +215,61 @@ test("members share new chats by choice; promoting a member allows publishing, n
   const restored = await invite("Bob", bobId);
   expect(await api(restored)("context")).toMatchObject([{ session: privateChat, published: false }]);
   expect((await request(bob, "/api/context")).status).toBe(401);
+});
+
+test("members manage only their own connections; only the owner can assign active members and revoking drops their links", async () => {
+  const { request, api, owner, invite, cookie, store, runtime } = await memberPortal();
+  await new ConfigStore(runtime.store).set({ modules: { slack: { enabled: true }, discord: { enabled: true } } });
+  const bindings = new ChatBindings(runtime.store);
+  const alice = await invite("Alice");
+  const bob = await invite("Bob");
+  const aliceId = Me.parse(await api(alice)("me")).account_id;
+  const bobId = Me.parse(await api(bob)("me")).account_id;
+  await owner(`users/${bobId}/role`, { role: "admin" });
+
+  const slack = { platform: "slack", user_id: "U1" };
+  const discord = { platform: "discord", user_id: "123" };
+  const { url } = await owner("users/invite", { name: "Pending", role: "user" });
+  const pending = store.setupAccountId(String(url).split("#setup=")[1] ?? "");
+  if (!pending) throw new Error("Expected an invitation");
+  for (const target of [pending, "default"]) {
+    expect((await request(cookie, `/api/users/${target}/connect`, slack)).status).toBe(403);
+  }
+  await runtime.store.setKv(`portal:role:${bobId}`, "user");
+  expect((await request(cookie, `/api/users/${bobId}/connect`, slack)).status).toBe(403);
+  await runtime.store.setKv(`portal:role:${bobId}`, "admin");
+  expect((await request(bob, `/api/users/${aliceId}/connect`, slack)).status).toBe(403);
+  const code = await bindings.issue("slack", slack.user_id);
+  if (!code) throw new Error("Expected a DM code");
+  expect((await request("", "/api/me/connections", { code })).status).toBe(401);
+  expect((await request(cookie, "/api/me/connections", { code })).status).toBe(403);
+  const malformed = await request(alice, "/api/me/connections", new Blob(['{"code": ABCDEFGHJK}']));
+  expect(malformed.status).toBe(400);
+  expect(await malformed.text()).not.toContain("ABCDEFGHJK");
+  expect((await request(alice, "/api/me/connections", { code, account_id: bobId })).status).toBe(400);
+  expect(await owner("me/connections")).toEqual({ connections: [] });
+
+  await api(alice)("me/connections", { code });
+  expect((await request(cookie, `/api/users/${bobId}/connect`, { ...discord, account_id: aliceId })).status).toBe(400);
+  await owner(`users/${bobId}/connect`, discord);
+  expect((await request(bob, `/api/users/${aliceId}/disconnect`, slack)).status).toBe(403);
+  expect((await request(bob, "/api/me/disconnect", slack)).status).toBe(400);
+  expect((await request(cookie, `/api/users/${bobId}/connect`, { ...discord, user_id: "456" })).status).toBe(400);
+  const claimed = { account_id: aliceId, ...slack };
+  const assigned = { account_id: bobId, ...discord };
+  expect(await api(alice)("me/connections")).toEqual({ connections: [claimed] });
+  expect(await api(bob)("me/connections")).toEqual({ connections: [assigned] });
+  expect((await owner("me/connections")).connections).toEqual(expect.arrayContaining([claimed, assigned]));
+
+  expect((await bindings.resolve("slack", slack.user_id))?.accountId).toBe(aliceId);
+  await api(alice)("me/disconnect", slack);
+  expect(await bindings.resolve("slack", slack.user_id)).toBeNull();
+  await owner(`users/${bobId}/disconnect`, discord);
+  expect(await owner("me/connections")).toEqual({ connections: [] });
+  await owner(`users/${bobId}/connect`, slack);
+  await owner(`users/${bobId}/revoke`, {});
+  const restored = await invite("Bob", bobId);
+  expect((await request(bob, "/api/me/connections")).status).toBe(401);
+  expect(await api(restored)("me/connections")).toEqual({ connections: [] });
+  expect(await bindings.resolve("slack", slack.user_id)).toBeNull();
 });

@@ -38,6 +38,34 @@ for nightly on windows:
 
 dev setup and rolling releases live in [docs/development.md](docs/development.md).
 
+## teammate access
+
+configure an explicit shared HTTP API model (primary or fallback) before inviting anyone. restricted turns and message judges don't use personal subscriptions, local agent CLIs or automatic provider selection. the service pays for model calls. use a provider approved for the data you share and set usage limits there.
+
+portal users can search their chats and published context. admins can search spoken messages in unpublished portal chats too, not the inbox, integration DMs or tool records. don't use portal admin for someone who shouldn't see that history. neither role inherits owner tools.
+
+after accepting an invite, DM `!link` to Nako one-on-one in Slack or Discord. enter the single-use code in Portal → Settings → Connected accounts within 10 minutes. only enter a code you requested yourself. never send it to someone else. disconnect there to stop access. the owner can also link a verified user ID or disconnect it under Settings → Users. no groups, bots or display names. Slack needs `users:read` and `im:write` to verify the sender and DM.
+
+unlinked members can't use the agent. `slack-users` and `discord-users` can further limit who can talk to it. an empty list adds no restriction. revoking Portal access disconnects both accounts. each new link starts fresh conversations. the owner's “my account” is separate and also requires explicit membership in `slack-admins` or `discord-owners`. only the owner's DM gets owner tools. shared chats never receive individual grants, even for the owner.
+
+use the owner's local CLI to grant permissions to a Portal account. its linked DMs inherit these grants, not Portal history search. `platforms` can only narrow the grants: omit a platform to inherit, or use `[]` for none. the first example allows code but not invoices on Slack and neither on Discord. old `slack:` and `discord:` grants are ignored. setting an entry replaces it. remove it before re-inviting or reassigning an account.
+
+```sh
+nako config set delegation.portal:example '{"code":true,"erp":["invoice_read","invoice_submit"],"platforms":{"slack":["code"],"discord":[]}}'
+nako config set delegation.portal:example '{"github":[{"repo":"example/project","id":101,"installation":201,"base":"main","sha":"0123456789abcdef0123456789abcdef01234567","files":["src/example.py"],"safeToShare":true,"draft":{"repo":"example-sandbox/project","id":102,"installation":202,"safeToShare":true,"noAutomation":true}}]}'
+nako config unset delegation.portal:example
+```
+
+`code` runs supplied text files starting at `test.py` in a fresh sandbox, not in a host checkout. requires linux x86-64, a trusted debian-style system python 3 with ctypes, libffi8, libseccomp2 and bubblewrap with user namespaces and `--disable-userns`. no network, subprocesses or persistent files.
+
+`erp` needs the enabled ERP module, MCP enabled and application credentials, not a personal session. `invoice_read` allows status and total by exact payable invoice reference. `invoice_submit` submits simple expenses for approval only. use an app with `fms.invoices.view` and, for submission, `fms.invoices.create`, against a service that always holds app submissions for review. no decisions or general MCP access.
+
+`github` needs a dedicated GitHub App in the vault (`DELEGATED_GITHUB_APP_ID`, `DELEGATED_GITHUB_PRIVATE_KEY`). use selected private repositories. omit `draft` for read-only access. grant contents read on the base, plus pull requests write for drafts and contents write on a separate private direct fork. pin both default branches to the same commit. `safeToShare` means you've checked the named source files for secrets and approved disclosure to this person, the model provider and all readers of the proposal. `noAutomation` means only the app writes to the fork and neither repository has CI, hooks, deployment or other automation that could act on a push or PR. drafts reject workflow trees, but external automation and audience safety require manual verification.
+
+teammates can send a specific merge, deploy, production change or payment proposal to the owner's portal inbox. it expires after 24 hours. verify and perform it manually in the target service. no reply grants permission to act. grants are checked again at tool use. revocation can't take back history, data already shared or requests already dispatched. check uncertain writes in the target service before intervening. teammates can't start owner threads, access host tools or use the owner's browser or sign-ins.
+
+before upgrading, finish or stop older turns and review existing automation. old unverified integration chats and delegated threads won't resume with owner tools. start fresh instead. review watches now notify without starting a turn. automatic reviews require the human owner's numeric GitHub ID in review settings and matching signed sender, author and, when applicable, tagger. a bot name doesn't count.
+
 ## contributing
 
 never hardcode personal names, email addresses, account ids or channel details in code, prompts or defaults. read them from instance or module settings. use fictional data in tests, demos and examples.

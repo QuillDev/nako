@@ -123,9 +123,8 @@ export class ModelService {
     return preset && canonicalProviderId(preset.pick.provider) === route.provider && preset.pick.model === route.model ? preset.instructions : undefined;
   }
 
-  async turnPreset(request: TurnRequest, ctx: ModelContext, isGuest: boolean) {
+  async turnPreset(request: TurnRequest, ctx: ModelContext) {
     const pick = this.turnModel(request, ctx);
-    if (isGuest) return { pick };
     if (request.preset) {
       const presets = await this.presets();
       const matches = presets.filter(p => p.id === request.preset || p.name.toLowerCase() === request.preset!.toLowerCase());

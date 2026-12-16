@@ -1,5 +1,8 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
-import { CoreRuntime, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
+import { ConfigStore } from "../../../agent/src/db/config.ts";
+import { audience } from "./delegation/policy.ts";
+import { assertTrustedOrigin } from "./task-origin.ts";
+import { CoreRuntime, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
 import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
 import { AccessStore } from "../../../agent/src/db/access.ts";
@@ -22,7 +25,7 @@ export interface AgentRuntimeFacade extends CoreFacade {
 }
 
 /** `sessionId` is null while the message has no chat yet; `chatId` is the one it would get. */
-export type SlackJudgeInput = { sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
+export type SlackJudgeInput = { userId: string; sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
 export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };
@@ -44,14 +47,31 @@ export class NakoRuntime extends CoreRuntime {
   async checkInbound(message: InboundMessage) {
     const accountId = message.accountId ?? "default";
     const member = await memberChat(this, accountId, message.platform, message.userId ?? null, message.chatId);
-    if (member) {
-      const command = message.text.trim();
-      if (message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
-          message.enabledToolsets || message.reasoningEffort || (message.trigger && message.trigger !== "message") ||
-          (command !== "/stop" && /^(?:\/|!model(?:\s|$))/.test(command))) throw new Error("Send text only");
-      const session = await this.findChat(message.platform, message.chatId, accountId);
-      if (session?.hidden) throw new Error("Member chat unavailable");
+    if (platformChat(message.platform)) {
+      const config = await new ConfigStore(this.store).get();
+      const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null);
+      if (!scope) throw new Error("Chat unavailable");
+      if (scope !== "owner") await this.#checkRestricted(message, accountId);
     }
+    if (!member && message.platform === "portal") {
+      const chat = await this.findChat("portal", message.chatId);
+      if (chat) await assertTrustedOrigin(this.store, chat.id);
+    }
+    if (member) await this.#checkRestricted(message, accountId);
+  }
+
+  async #checkRestricted(message: InboundMessage, accountId: string) {
+    const command = message.text.trim();
+    if (message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
+        message.enabledToolsets || message.reasoningEffort || (message.trigger && message.trigger !== "message") ||
+        (command !== "/stop" && /^(?:\/|!model(?:\s|$))/.test(command))) throw new Error("Send text only");
+    const session = await this.findChat(message.platform, message.chatId, accountId);
+    if (session?.hidden) throw new Error("Chat unavailable");
+  }
+
+  override async recordInbound(message: InboundMessage) {
+    await this.checkInbound(message);
+    return super.recordInbound(message);
   }
 
   override async acceptInbound(message: InboundMessage, sink?: TurnSink) {

@@ -253,6 +253,7 @@ describe("search_context", () => {
     // A Slack coworker sees only their own chats and traffic, and no docs.
     const theirs = await store.createSession({ source: "slack", userId: "U2", chatId: "C2:2.0" });
     await store.appendMessage({ sessionId: theirs.id, role: "user", content: "vintage from two", sender: { type: "user", id: "U2" } });
+    await access.add("slack-admins", ["U1"]);
     const coworker = await call({ query: "vintage" }, as(slackChat.id, "slack"));
     expect(coworker.results.map((r: any) => r.channel)).toEqual(["slack"]);
     expect(coworker.scope).toBeTruthy();

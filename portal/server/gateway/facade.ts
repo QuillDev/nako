@@ -2,8 +2,10 @@
 import { z } from "zod";
 import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/facade.ts";
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
-import { ModelBodySchema, type AgentContext } from "../../../agent/src/agent/agent-context.ts";
+import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
 import { slackSettings } from "../../../agent/src/config/index.ts";
+import { ConfigStore } from "../../../agent/src/db/config.ts";
+import { audience } from "./delegation/policy.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
@@ -59,7 +61,7 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
     createTools,
     contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
-    policy: (turn, config) => turnPolicy(runtime, turn, config, modules),
+    policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage),
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
@@ -79,11 +81,11 @@ class PortalAgent extends CoreAgent {
   // Slack free-response judge
 
   async judgeSlack(input: SlackJudgeInput): Promise<SlackVerdict | null> {
-    const ctx = await this.getContext();
+    const ctx = this.getModelContext(await new ConfigStore(this.runtime.store).get());
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);
-    const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
+    const routes = ctx.registry.completionRoutes(pick);
     if (routes.length === 0) return null;
     const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
     const prompt = [
@@ -92,13 +94,19 @@ class PortalAgent extends CoreAgent {
       `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
       `[New message]\n${input.message}`,
     ].join("\n\n");
+    if (!input.chatId.startsWith(`${input.channel}:`)) return null;
+    const checkAccess = async () => {
+      const config = await new ConfigStore(this.runtime.store).get();
+      if (!await audience(this.runtime.store, config, "slack", input.chatId, "channel", input.userId)) throw new Error("Chat unavailable");
+    };
+    for (const route of routes) route.checkAccess = checkAccess;
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
   }
 
   async judgeComment(input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
-    const ctx = await this.getContext();
+    const ctx = this.getModelContext(await this.runtime.config.get());
     const pick = await this.#judgePick(ctx, input.sessionId, "comment_judge_preset");
-    const routes = this.modelsService.resolveRoutes(ctx, pick.provider, pick.model);
+    const routes = ctx.registry.completionRoutes(pick);
     if (routes.length === 0) return null;
     return this.#verdict(routes, pick.effort, input.sessionId, "drive", input.instructions, input.text);
   }
@@ -129,7 +137,7 @@ class PortalAgent extends CoreAgent {
   }
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
-  async #judgePick(ctx: AgentContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+  async #judgePick(ctx: ModelContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
     const { presetId } = await this.#judge(key);
     if (presetId) {
       const preset = (await this.modelsService.presets()).find(p => p.id === presetId);

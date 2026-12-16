@@ -42,7 +42,7 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     [
       "model: { provider: openai, default: gpt-5.4 }",
       "slack:",
-      "  channel_prompts: { C1: YAML-RULES }",
+      "  channel_prompts: { D1: YAML-RULES }",
     ].join("\n"),
     "utf8",
   );
@@ -61,17 +61,21 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: fakeFetch, modules: slackPolicy(runtime) });
   try {
-    // config.yaml is ignored; DB starts empty.
-    await runtime.handleInbound({ platform: "slack", chatId: "C1:1", text: "first" });
+    // config.yaml is ignored.
+    await runtime.access.add("slack-admins", ["U1"]);
+    const slack = { enabled: true, settings: { my_account: "U1" } };
+    await runtime.config.set({ modules: { slack } });
+    const dm = { platform: "slack", chatId: "D1:owner:U1", chatType: "dm", userId: "U1" };
+    await runtime.handleInbound({ ...dm, text: "first" });
     expect(seen[0]!.instructions).not.toContain("YAML-RULES");
 
     // DB edits take effect immediately on the next turn.
     await runtime.config.set({
       model: { provider: "openai", default: "gpt-5.4-mini" },
-      modules: { slack: { enabled: true } },
-      slack: { channel_prompts: { C1: "DB-RULES" } },
+      modules: { slack },
+      slack: { channel_prompts: { D1: "DB-RULES" } },
     });
-    await runtime.handleInbound({ platform: "slack", chatId: "C1:2", text: "second" });
+    await runtime.handleInbound({ ...dm, chatId: "D1:1:owner:U1", text: "second" });
     expect(seen[1]!.model).toBe("gpt-5.4-mini");
     expect(seen[1]!.instructions).toContain("DB-RULES");
     expect(seen[1]!.instructions).not.toContain("YAML-RULES");

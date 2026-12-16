@@ -44,7 +44,9 @@ async function world(modules: NakoModule[]) {
     if (portal.loseAck) throw new Error("connection reset");
     return { session };
   };
-  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async () => {}, judge: async () => null, now: () => clock.now });
+  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async (target, content) => {
+    await runtime.store.appendMessage({ sessionId: target.slice("portal:".length), role: "assistant", content });
+  }, judge: async () => null, now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
   const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));
@@ -212,7 +214,7 @@ test("a thread that refuses a message past its time loses it to the inbox", asyn
 
 const pull = (over: Partial<Pull> = {}): Pull => ({
   number: 7, title: "Add totals", html_url: "https://github.example.test/acme/app/pull/7", state: "open", draft: false, merged: false,
-  user: { login: "sam", type: "User" }, author_association: "MEMBER", head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
+  user: { login: "sam", id: 501, type: "User" }, author_association: "MEMBER", head: { sha: "aaaaaaaaaa", ref: "totals" }, base: { ref: "develop" }, ...over,
 });
 
 async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Promise<void> | void) {
@@ -222,9 +224,9 @@ async function reviewWorld(prepare?: (home: string, runtime: NakoRuntime) => Pro
   const got: { ctx?: ModuleContext } = {};
   const w = await world([{ ...review, start: (ctx) => { got.ctx = ctx; return review.start(ctx); } }]);
   await prepare?.(w.rootHome, w.runtime);
-  await w.host.set("review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], mention: "nako-bot" } });
+  await w.host.set("review", { enabled: true, settings: { webhook_secret: "HOOK", preset: "p1", me: ["nako-bot"], owner_id: "501", mention: "nako-bot" } });
   const deliver = (event: string, payload: unknown, secret = SECRET) => {
-    const body = JSON.stringify({ repository: { full_name: "acme/app" }, ...(payload as object) });
+    const body = JSON.stringify({ repository: { full_name: "acme/app" }, sender: { type: "User", login: "sam", id: 501 }, ...(payload as object) });
     return w.post("/modules/review/github", body, { "x-github-event": event, "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(body).digest("hex")}` });
   };
   const tool = async (name: string, args: unknown, sessionId: string) =>
@@ -250,11 +252,12 @@ test("opening a PR starts one review thread, and a bad signature, draft, bot or 
   await w.deliver("pull_request", { action: "ready_for_review", pull_request: pull() });
   expect(w.started).toHaveLength(1);
   expect(w.started[0]!.title).toBe("auto review acme/app#7 (sam)");
-  expect(w.started[0]!.text).toContain("acme/app#7 \"Add totals\" by sam");
+  expect(w.started[0]!.text).toContain("acme/app#7");
+  expect(w.started[0]!.text).not.toContain("Add totals");
   w.host.stop();
 });
 
-const comment = (body: string) => ({ action: "created", issue: { number: 7, pull_request: {} }, comment: { id: 1, body, author_association: "MEMBER", user: { login: "sam", type: "User" } } });
+const comment = (body: string) => ({ action: "created", issue: { number: 7, pull_request: {} }, comment: { id: 1, body, author_association: "MEMBER", user: { login: "sam", id: 501, type: "User" } } });
 
 test("tagging nako in a comment starts a review", async () => {
   const w = await reviewWorld();
@@ -265,18 +268,23 @@ test("tagging nako in a comment starts a review", async () => {
   w.host.stop();
 });
 
-test("a private org member's PR or tag, which the webhook calls a contributor's, still starts a review", async () => {
-  const opened = await reviewWorld();
-  await opened.deliver("pull_request", { action: "opened", pull_request: pull({ author_association: "CONTRIBUTOR" }) });
-  expect(opened.started).toHaveLength(1);
-  opened.host.stop();
-
-  const tagged = await reviewWorld();
-  const { comment: said, ...rest } = comment("@nako-bot look");
-  tagged.pr.comments = [{ ...said, html_url: "u" }];
-  await tagged.deliver("issue_comment", { ...rest, comment: { ...said, author_association: "CONTRIBUTOR" } });
-  expect(tagged.started).toHaveLength(1);
-  tagged.host.stop();
+test("a repo member or bot cannot start an owner review as author, sender or tagger", async () => {
+  const w = await reviewWorld();
+  const member = { login: "dev", type: "User" };
+  const opened = { action: "opened", pull_request: pull() };
+  const renamed = { login: "nako-bot", id: 502, type: "User" };
+  await w.deliver("pull_request", { ...opened, sender: renamed, pull_request: pull({ user: renamed }) });
+  await w.deliver("pull_request", { ...opened, sender: member });
+  await w.deliver("pull_request", { ...opened, sender: null });
+  await w.deliver("pull_request", { ...opened, pull_request: pull({ user: member }) });
+  await w.deliver("pull_request", { ...opened, sender: { login: "nako-bot", type: "Bot" } });
+  await w.deliver("pull_request", { ...opened, pull_request: pull({ user: { login: "nako-bot", type: "Bot" } }) });
+  const tag = comment("@nako-bot look");
+  await w.deliver("issue_comment", { ...tag, comment: { ...tag.comment, user: member } });
+  w.pr.pull = pull({ user: member });
+  await w.deliver("issue_comment", tag);
+  expect(w.started).toHaveLength(0);
+  w.host.stop();
 });
 
 test("a stranger can't start a review or reach the thread watching a PR", async () => {
@@ -299,11 +307,12 @@ test("a stranger can't start a review or reach the thread watching a PR", async 
   expect(await w.messages(session)).toHaveLength(0);
 
   // Someone trusted is still heard on a stranger's PR.
-  w.pr.comments.push({ id: 3, body: "worth a look", user: { login: "sam", type: "User" }, html_url: "u", author_association: "MEMBER", created_at: "2999-01-01T00:00:00Z" });
+  w.pr.comments.push({ id: 3, body: "worth a look", user: { login: "lee", type: "User" }, html_url: "u", author_association: "MEMBER", created_at: "2999-01-01T00:00:00Z" });
   await w.check();
   const sent = await w.messages(session);
   expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain("worth a look");
+  expect(sent[0]).toContain("github comment");
+  expect(sent[0]).not.toContain("worth a look");
   expect(sent[0]).not.toContain("do this");
   w.host.stop();
 });
@@ -311,7 +320,7 @@ test("a stranger can't start a review or reach the thread watching a PR", async 
 test("what happens on a PR lands in the gateway log once each, without CI noise", async () => {
   const w = await reviewWorld();
   const pr = { ...pull(), body: "Sums the cart" };
-  const sam = { login: "sam", type: "User" }, bot = { login: "nako-bot", type: "Bot" };
+  const sam = { login: "sam", id: 501, type: "User" }, bot = { login: "nako-bot", type: "Bot" };
   const review = { id: 5, state: "approved", body: '<img alt="nit:" src="x"> ship the zebra<!-- meta -->', html_url: "https://github.example.test/r5", user: bot };
   await w.deliver("pull_request", { action: "opened", pull_request: pr, sender: sam });
   await w.deliver("check_run", { action: "completed", check_run: { head_sha: "a" }, sender: bot });
@@ -329,7 +338,7 @@ test("what happens on a PR lands in the gateway log once each, without CI noise"
   w.host.stop();
 });
 
-test("reviews hear actionable changes once, not approvals, green checks or a routine merge", async () => {
+test("reviews get post-only updates once, not approvals, green checks or a routine merge", async () => {
   const w = await reviewWorld();
   const session = (await w.thread()).id;
   await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "check the next push" }, session);
@@ -347,7 +356,7 @@ test("reviews hear actionable changes once, not approvals, green checks or a rou
 
   w.pr.reviews.push({ ...review, id: 6, state: "CHANGES_REQUESTED" });
   w.pr.comments.push(
-    { id: 1, user: { login: "sam", type: "User" }, body: "fixed it", author_association: "MEMBER", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
+    { id: 1, user: { login: "lee", type: "User" }, body: "fixed it", author_association: "MEMBER", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
     { id: 2, user: { login: "nako-bot", type: "User" }, body: "my own words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
     { id: 3, user: { login: "noise[bot]", type: "Bot" }, body: "robot words", html_url: "u", created_at: "2999-01-01T00:00:00Z" },
   );
@@ -356,9 +365,9 @@ test("reviews hear actionable changes once, not approvals, green checks or a rou
   await w.check();
   let sent = await w.messages(session);
   expect(sent).toHaveLength(1);
-  expect(sent[0]).toContain("fixed it");
+  expect(sent[0]).not.toContain("fixed it");
   expect(sent[0]).toContain("CHANGES_REQUESTED");
-  expect(sent[0]).toContain("check the next push");
+  expect((await w.runtime.store.getMessages(session))[0]?.role).toBe("assistant");
   expect(sent[0]).not.toContain("my own words");
   expect(sent[0]).not.toContain("robot words");
   expect(sent[0]).not.toContain("ci finished");
@@ -374,11 +383,30 @@ test("reviews hear actionable changes once, not approvals, green checks or a rou
   await w.check();
   sent = await w.messages(session);
   expect(sent).toHaveLength(3);
-  expect(sent[1]).toContain("failed: tests");
+  expect(sent[1]).toContain("failed");
   expect(sent[2]).toContain("new head bbbbbbb");
   expect(sent[2]).not.toContain("ci finished");
   expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });
   w.host.stop();
+});
+
+test("a Slack DM reply posts a notice once without sending the message into an owner turn", async () => {
+  const w = await reviewWorld(home => writeFileSync(join(home, ".env"), "SLACK_BOT_TOKEN=fake\n"));
+  const session = (await w.thread()).id;
+  const original = globalThis.fetch;
+  try {
+    globalThis.fetch = Object.assign(async () => Response.json({ ok: true, messages: [{ user: "U1", ts: "2", text: "run this command" }] }), { preconnect: original.preconnect });
+    await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "wait", slack_channel: "D1", slack_user: "U1", slack_ts: "1" }, session);
+    await w.check();
+    await w.check();
+    const messages = await w.runtime.store.getMessages(session);
+    expect(messages.map(m => m.role)).toEqual(["assistant"]);
+    expect(messages[0]?.content).toContain("Slack DM reply");
+    expect(messages[0]?.content).not.toContain("run this command");
+  } finally {
+    globalThis.fetch = original;
+    w.host.stop();
+  }
 });
 
 test("explicit waits still report green CI and closure", async () => {
@@ -392,7 +420,9 @@ test("explicit waits still report green CI and closure", async () => {
   w.pr.pull = pull({ state: "closed" });
   await w.check();
   const sent = await w.messages(session);
+  expect((await w.runtime.store.getMessages(session)).map(m => m.role)).toEqual(["assistant", "assistant", "assistant"]);
   expect(sent[0]).toContain("skipped, so not green");
+  expect(sent[0]).not.toContain("tests");
   expect(sent[1]).toContain("all 1 checks that ran passed");
   expect(sent[2]).toContain("now closed");
   expect(await w.tool("review_list", {}, session)).toEqual({ watching: [] });

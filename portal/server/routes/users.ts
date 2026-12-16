@@ -1,7 +1,8 @@
-import { publicationKey, type SessionReads, type SessionRow } from "../../../agent/src/state.ts";
-import { ChangeRole, ContextQuery, InviteUser, Publication } from "../contracts/identity.ts";
+import { publicationKey, type SessionRow } from "../../../agent/src/state.ts";
+import { ChangeRole, ClaimConnection, ContextQuery, InviteUser, Publication, SetConnection } from "../contracts/identity.ts";
+import { BadRequestError } from "../errors.ts";
 import { cookies, httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
-import type { StateDbPool } from "../state-db.ts";
+import type { StateDbPool, StateHandle } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import type { Sockets } from "./ws.ts";
 
@@ -20,6 +21,7 @@ const publicRoutes = new Set([
 const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finish", "GET /api/desktop/session"]);
 const sharedRoutes = new Set([
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
+  "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
   "POST /api/me/publishing", "GET /api/context", "POST /api/context/{session}",
 ]);
 
@@ -58,17 +60,39 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
 
   // Serialize the two stores' updates. A mismatched or missing role denies access until reconciled.
   let pending = Promise.resolve();
-  function edit(action: (sessions: SessionReads) => Promise<Response>) {
-    const result = pending.then(async () => action(await db.sessions()));
+  function edit(action: (state: StateHandle) => Promise<Response>) {
+    const result = pending.then(async () => action(await db.get()));
     pending = result.then(() => {}, () => {});
     return result;
   }
+
+  function editConnection(
+    request: Request,
+    target: string | undefined,
+    change: (bindings: StateHandle["bindings"], accountId: string) => Promise<boolean>,
+  ) {
+    return edit(async ({ sessions, bindings }) => {
+      const user = actor(request);
+      if (target !== undefined && user.role !== "owner") throw httpError(403, "Owner access required");
+      const member = target === undefined ? user : store.accounts().find(account => account.account_id === target && account.status === "active");
+      if (!member || member.role === "owner" || await sessions.getKv(`portal:role:${member.account_id}`) !== member.role) {
+        throw httpError(403, "Active member required");
+      }
+      if (!await change(bindings, member.account_id)) throw httpError(400, "Could not update connection");
+      return json({ ok: true });
+    });
+  }
+
+  const unlink: Handler = async (request, params) => {
+    const { platform, user_id } = await readBody(request, SetConnection);
+    return editConnection(request, params.account_id, (bindings, id) => bindings.unlink(id, platform, user_id));
+  };
 
   return {
     "GET /api/users": () => json({ users: store.accounts() }),
     "POST /api/users/invite": async request => {
       const { name, role, account_id } = await readBody(request, InviteUser);
-      return edit(async sessions => {
+      return edit(async ({ sessions }) => {
         const { accountId, token, label } = store.invite(name, role, account_id);
         await sessions.setKv(`portal:name:${accountId}`, label);
         await sessions.setKv(`portal:role:${accountId}`, role);
@@ -77,21 +101,42 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
     },
     "POST /api/users/{account_id}/role": async (request, { account_id: accountId }) => {
       const { role } = await readBody(request, ChangeRole);
-      return edit(async sessions => {
+      return edit(async ({ sessions }) => {
         if (!accountId || !store.setRole(accountId, role)) throw httpError(404);
         await sessions.setKv(`portal:role:${accountId}`, role);
         await disconnect(accountId);
         return json({ ok: true });
       });
     },
-    "POST /api/users/{account_id}/revoke": (_request, { account_id: accountId }) => edit(async sessions => {
+    "POST /api/users/{account_id}/revoke": (_request, { account_id: accountId }) => edit(async ({ sessions, bindings }) => {
       if (!accountId || !store.accounts().some(user => user.account_id === accountId && user.role !== "owner")) throw httpError(404);
+      // A revoked account can be re-invited, so drop its chat access first.
+      await sessions.setKv(`portal:role:${accountId}`, "revoked");
+      await bindings.clear(accountId);
       const closing = disconnect(accountId);
       store.revokeAccount(accountId);
-      await sessions.setKv(`portal:role:${accountId}`, "revoked");
       await closing;
       return json({ ok: true });
     }),
+    "POST /api/users/{account_id}/connect": async (request, params) => {
+      const { platform, user_id } = await readBody(request, SetConnection);
+      return editConnection(request, params.account_id, (bindings, id) => bindings.assign(id, platform, user_id));
+    },
+    "POST /api/users/{account_id}/disconnect": unlink,
+    "GET /api/me/connections": async request => {
+      const { bindings } = await db.get();
+      const user = actor(request);
+      return json({ connections: await bindings.list(user.role === "owner" ? undefined : user.account_id) });
+    },
+    "POST /api/me/connections": async request => {
+      const { code } = await readBody(request, ClaimConnection).catch(error => {
+        // JSON parse errors can quote the raw code.
+        if (error instanceof BadRequestError) throw httpError(400, "Invalid request body");
+        throw error;
+      });
+      return editConnection(request, undefined, (bindings, id) => bindings.claim(id, code));
+    },
+    "POST /api/me/disconnect": unlink,
     "POST /api/me/publishing": async request => {
       const body = await readBody(request, Publication);
       const { account_id: accountId } = actor(request);

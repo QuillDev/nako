@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { migrateSessionAccounts, openDatabase } from "../../../../agent/src/db/database.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { bindDiscord } from "./discord-host.ts";
 import { createDiscord } from "../modules/discord/index.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
@@ -31,6 +33,10 @@ function fakeDiscord() {
       if (url.pathname === "/users/123456789012345678") return Response.json({ id: "123456789012345678", username: "sky", global_name: "Alex" });
       if (url.pathname === "/users/@me/channels" && (await req.json()).recipient_id === "123456789012345678") return Response.json({ id: "DM9", type: 1 });
       if (url.pathname.startsWith("/gateway") && srv.upgrade(req, { data: { n: sockets.length } })) return;
+      if (url.pathname === "/channels/101") return Response.json({ id: "101", type: 1, recipients: [{ id: "201" }] });
+      if (url.pathname === "/channels/103") return Response.json({ id: "103", type: 3, recipients: [{ id: "201" }, { id: "202" }] });
+      if (url.pathname === "/channels/104") return Response.json({ id: "104", type: 1, recipients: [{ id: "202" }] });
+      if (url.pathname === "/channels/101/messages/m1") return Response.json(posts[0] ?? { content: "a previous reply" });
       const channel = url.pathname.match(/channels\/([^/]+)\/messages$/)?.[1];
       if (channel && req.method === "POST") {
         posts.push({ channel, content: (await req.json() as { content: string }).content });
@@ -52,11 +58,13 @@ function fakeDiscord() {
     },
   });
   cleanups.push(() => void server.stop(true));
-  const say = (id: string, content: string) => {
+  const dispatch = (t: string, d: unknown) => sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t, d }));
+  const say = (id: string, content: string, group = false, extra: Record<string, unknown> = {}) => {
     expect(sockets).toHaveLength(1);
-    sockets[0]!.send(JSON.stringify({ op: 0, s: 3, t: "MESSAGE_CREATE", d: { id, channel_id: "DM1", content, author: { id: "OWNER", username: "alex" } } }));
+    dispatch("MESSAGE_CREATE", { id, channel_id: group ? "102" : "101", ...(group ? { guild_id: "301", mentions: [{ id: "BOT" }] } : {}),
+      content, author: { id: "201", username: "alex" }, ...extra });
   };
-  return { sockets, opened, closed, posts, say, connection: { gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` } };
+  return { sockets, opened, closed, posts, say, dispatch, connection: { gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` } };
 }
 
 async function setup() {
@@ -78,9 +86,85 @@ async function setup() {
   return { runtime, discord, host };
 }
 
+test("only a private Discord !link gets a code, without forwarding unlinked messages or logging the code", async () => {
+  const { runtime, discord, host } = await setup();
+  await runtime.config.set({ modules: { discord: { enabled: true } } });
+  const live = host();
+  live.start();
+  await until(() => discord.opened.length === 1);
+  discord.say("1", "private question", true);
+  discord.say("2", "!link", true);
+  const author = { id: "201", username: "alex" };
+  const react = { channel_id: "101", message_id: "m1", message_author_id: "BOT", emoji: { name: "👍" }, user_id: "201", member: { user: author } };
+  discord.dispatch("MESSAGE_UPDATE", { id: "1", channel_id: "102", author, content: "private edit" });
+  discord.dispatch("MESSAGE_REACTION_ADD", react);
+  await until(async () => (await runtime.platformLog.message("discord", "102", "1")).length > 0);
+  await runtime.access.add("discord-users", ["202"]);
+  const other = { id: "202", username: "other" };
+  discord.say("group", "!link", false, { channel_id: "103", author: other });
+  discord.say("wrong", "!link", false, { author: other });
+  discord.say("bot", "!link", false, { channel_id: "104", author: { ...other, bot: true } });
+  discord.say("hook", "!link", false, { channel_id: "104", author: other, webhook_id: "305" });
+  discord.dispatch("MESSAGE_UPDATE", { id: "edit", channel_id: "104", author: other, content: "!link" });
+  discord.say("3", " !link ");
+  await until(() => discord.posts.length > 0);
+  expect(discord.posts.map(p => p.channel)).toEqual(["101"]);
+  const code = discord.posts[0]?.content.match(/^Nako link code: ([A-Z0-9]{5}-[A-Z0-9]{5})\b/)?.[1];
+  if (!code) throw new Error("No Discord link code in DM");
+  const bindings = new ChatBindings(runtime.store);
+  await runtime.store.setKv("portal:role:staff", "user");
+  expect(await bindings.claim("staff", code)).toBe(true);
+  discord.say("4", "ACL blocked");
+  await until(async () => (await runtime.platformLog.message("discord", "101", "4")).length > 0);
+  expect((await runtime.platformLog.query({ kinds: ["message", "edited", "sent", "reaction_added"] })).length).toBe(0);
+  await runtime.access.add("discord-users", ["201"]);
+  discord.say("5", "!link extra", true);
+  discord.say("paste", code);
+  discord.say("echo", discord.posts[0]!.content, false, { author: { id: "205", username: "bot", bot: true } });
+  discord.dispatch("MESSAGE_REACTION_ADD", react);
+  discord.say("6", "hello", false, { referenced_message: discord.posts[0] });
+  await until(() => discord.posts.length >= 2);
+  expect(discord.posts.map(p => p.channel)).toEqual(["101", "101"]);
+  expect(discord.posts[1]?.content === "reply 1").toBe(true);
+  expect(await runtime.store.db.selectFrom("reply_votes").select("voter").execute()).toEqual([]);
+  const log = await runtime.store.db.selectFrom("platform_events").selectAll().execute();
+  expect(JSON.stringify(log).includes(code)).toBe(false);
+  expect(log.filter(row => row.kind === "message").map(row => row.text)).toEqual(["hello"]);
+});
+
+test("resumed Discord replies stop at ACL revocation or unlink, and re-linking opens a fresh chat", async () => {
+  const { runtime, discord, host } = await setup();
+  await runtime.config.set({ modules: { discord: { enabled: true } } });
+  const chatId = `101:${await bindDiscord(runtime, "201")}:dm:201`;
+  const live = host();
+  live.start();
+  await until(() => discord.opened.length === 1);
+  discord.say("1", "question");
+  await until(() => discord.posts.length === 1);
+  const session = (await runtime.findChat("discord", chatId))!;
+  const sink = live.sink("discord", chatId)!;
+  const finish = (text: string) => sink.finished?.(session, { outcome: "success", text });
+  await finish("resumed");
+  await runtime.access.add("discord-users", ["202"]);
+  await finish("blocked");
+  await runtime.access.remove("discord-users", ["202"]);
+  const bindings = new ChatBindings(runtime.store);
+  await bindings.clear("member-201");
+  await finish("unlinked");
+  const fresh = `101:${await bindDiscord(runtime, "201")}:dm:201`;
+  await finish("stale");
+  await expect(live.deliver("discord", { chatId }, "stale")).rejects.toThrow();
+  await live.deliver("discord", { chatId: fresh }, "new notification");
+  discord.say("2", "fresh");
+  await until(() => discord.posts.some(p => p.content === "reply 2"));
+  expect((await runtime.findChat("discord", fresh))!.id).not.toBe(session.id);
+  expect(discord.posts.map(p => p.content)).toEqual(["reply 1", "resumed", "new notification", "reply 2"]);
+});
+
 test("a handover resumes Discord's session in the new Nako, each message is answered once, and the old Nako can still send while it finishes", async () => {
   const { runtime, discord, host } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } } });
+  await bindDiscord(runtime, "201");
   const old = host();
   old.start();
   await until(() => discord.opened.length === 1);
@@ -95,10 +179,10 @@ test("a handover resumes Discord's session in the new Nako, each message is answ
   // The old connection closed without ending the session (1000 would).
   expect(discord.closed).toEqual([4000]);
 
-  discord.say("u2", "after");
+  discord.say("u2", "after", true);
   await until(() => discord.posts.length === 2);
   await Bun.sleep(100);
-  expect(discord.posts).toEqual([{ channel: "DM1", content: "reply 1" }, { channel: "DM1", content: "reply 2" }]);
+  expect(discord.posts).toEqual([{ channel: "101", content: "reply 1" }, { channel: "102", content: "reply 2" }]);
   await next.deliver("discord", { chatId: "G1" }, "from cron");
   await old.deliver("discord", { chatId: "G1" }, "from a turn the old one finishes");
   expect(discord.posts.slice(2)).toEqual([{ channel: "G1", content: "from cron" }, { channel: "G1", content: "from a turn the old one finishes" }]);

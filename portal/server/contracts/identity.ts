@@ -55,6 +55,13 @@ export const PortalUsers = z.object({ users: PortalUser.array() });
 export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional() });
 export const InviteLink = z.object({ url: id });
 export const ChangeRole = z.object({ role: MemberRole });
+
+export const ChatPlatform = z.enum(["slack", "discord"]);
+export const SetConnection = z.strictObject({ platform: ChatPlatform, user_id: id });
+export const ChatConnection = SetConnection.extend({ account_id: id });
+export const ChatConnections = z.strictObject({ connections: ChatConnection.array() });
+export const ClaimConnection = z.strictObject({ code: id });
+
 export const Publication = z.object({ published: z.boolean() });
 export const ContextQuery = z.object({ q: text.optional(), before: text.optional() });
 export const ContextItem = z.object({ session: id, title: text, name: text, published: z.boolean(), started_at: time });
@@ -71,6 +78,11 @@ export const endpoints = {
   "POST /api/users/invite": { name: "invite_user", body: InviteUser, response: InviteLink },
   "POST /api/users/{account_id}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },
   "POST /api/users/{account_id}/revoke": { name: "revoke_user", response: Acknowledged },
+  "POST /api/users/{account_id}/connect": { name: "connect_user", body: SetConnection, response: Acknowledged },
+  "POST /api/users/{account_id}/disconnect": { name: "disconnect_user", body: SetConnection, response: Acknowledged },
+  "GET /api/me/connections": { name: "list_connections", response: ChatConnections },
+  "POST /api/me/connections": { name: "claim_connection", body: ClaimConnection, response: Acknowledged },
+  "POST /api/me/disconnect": { name: "disconnect_self", body: SetConnection, response: Acknowledged },
   "POST /api/me/publishing": { name: "set_publish_default", body: Publication, response: Publication },
   "GET /api/context": { name: "list_context", query: ContextQuery, response: ContextItem.array() },
   "POST /api/context/{session}": { name: "publish_context", body: Publication, response: Publication },

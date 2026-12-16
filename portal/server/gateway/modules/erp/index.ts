@@ -1,9 +1,10 @@
 import { z } from "zod";
 import {
   DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, defineModule, documentSettings, erpBaseUrl, erpConfigured, erpProvider,
-  scheduleDocuments, type AppConfig, type ModuleActions,
+  scheduleDocuments, type AppConfig, type Delegation, type ModuleActions, type RegisteredTool,
 } from "../api.ts";
 import { applicationFetch } from "./auth.ts";
+import { invoiceTools } from "./invoices.ts";
 
 const origin = z.string().trim().refine((value) => {
   const url = URL.parse(value);
@@ -34,11 +35,11 @@ export function legacyErp(config: AppConfig, home: string, env: Env) {
   return { serverName, server, docs, apiUrl: apiUrl.replace(/\/$/, "") };
 }
 
-function application(ctx: Connection) {
+function application(ctx: Connection, check?: Delegation["check"]) {
   const { client_id, client_secret, api_url } = ctx.settings;
   if (client_id === null && client_secret === null) return;
   if (!client_id || !client_secret) throw new Error("Select both ERP application secrets");
-  return applicationFetch(ctx.rootHome, new URL(api_url).origin, () => [ctx.secret(client_id), ctx.secret(client_secret)]);
+  return applicationFetch(ctx.rootHome, new URL(api_url).origin, () => [ctx.secret(client_id), ctx.secret(client_secret)], check);
 }
 
 function environment(ctx: Pick<ModuleActions, "env">): Env {
@@ -59,9 +60,16 @@ export function erpDocuments(config: AppConfig, rootHome: string, env: Env, secr
   return erpProvider(rootHome, env, { serverName: legacy.serverName, apiUrl, application: auth });
 }
 
+export function erpTools(ctx: ModuleActions<z.output<typeof settings>>, scope: Delegation): RegisteredTool[] {
+  if (!ctx.settings.mcp_enabled || !scope.sessionId || !scope.requester || !scope.grant.erp?.length) return [];
+  const fetch = application(ctx, scope.check);
+  return fetch ? invoiceTools(scope, new URL(ctx.settings.api_url).origin, fetch) : [];
+}
+
 export const erp = defineModule({
   name: "erp",
   title: "ERP",
+  delegatedTools: erpTools,
   settings,
   validate(ctx, config) {
     const s = ctx.settings;

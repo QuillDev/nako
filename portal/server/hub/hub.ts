@@ -399,11 +399,12 @@ export class Hub {
     const chat = await this.chatOf(session);
     const command = body.startsWith("/") && !body.startsWith("/skill:");
     if (command) {
+      if (sender !== null) throw new BadRequestError("A thread cannot send a command");
       this.commandTurns.add(chat as string);
       this.turnSessions.delete(chat as string);
     }
     let ack: unknown;
-    if (sender !== null && !command) {
+    if (sender !== null) {
       const senderId = strOr(sender);
       if (!SESSION_ID.test(senderId)) throw new BadRequestError("The sending thread's id isn't a session id");
       const title = await this.backend("title_of", senderId);

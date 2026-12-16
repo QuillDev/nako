@@ -1,7 +1,8 @@
 use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
-    AccountStatus, InviteUser, MemberRole, PortalRole, PortalUser, ShareSnapshot, SnapshotSource,
+    AccountStatus, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser, SetConnection,
+    ShareSnapshot, SnapshotSource,
 };
 use crate::icons;
 use crate::model::format_datetime;
@@ -74,6 +75,112 @@ fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
         .child(text(meta).font(k.ty.small).color(k.c.text_muted).truncate())
 }
 
+pub fn connections(s: &AppState, k: &Kit) -> El {
+    let code = &s.access.link_code;
+    let input = TextInput::new("connection-code", code)
+        .label("One-time code")
+        .placeholder("One-time code")
+        .secure()
+        .autofill(rune::Autofill::OneTimeCode)
+        .width(None)
+        .on_edit(|s: &mut AppState| &mut s.access.link_code)
+        .on_submit(|s: &mut AppState, _| s.claim_connection())
+        .build(k);
+    let link = Button::new("Link account")
+        .variant(ButtonVariant::Submit)
+        .disabled(s.access.busy || s.access.connections.is_none() || code.text.trim().is_empty())
+        .on_press(AppState::claim_connection)
+        .build(k);
+    let id = s.me.as_ref().and_then(|me| me.account_id.as_deref());
+    let help = "Send !link to Nako in a one-on-one DM on Slack or Discord. Enter the code from your own DM within 10 minutes. Never share it.";
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(note(help, k))
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(el().grow(1.0).min_w(0.0).child(input))
+                .child(link),
+        )
+        .children(
+            s.access
+                .error
+                .as_deref()
+                .filter(|_| matches!(s.modal, ActiveModal::None))
+                .map(|e| inline_error(e, k)),
+        )
+        .children(id.map(|id| connection_rows(s, id, k)))
+}
+
+fn platform_name(platform: ChatPlatform) -> &'static str {
+    match platform {
+        ChatPlatform::Slack => "Slack",
+        ChatPlatform::Discord => "Discord",
+    }
+}
+
+fn connection_rows(s: &AppState, account_id: &str, k: &Kit) -> El {
+    let Some(rows) = &s.access.connections else {
+        return if s.access.error.is_none() {
+            skeleton::list_rows(2, true, k)
+        } else {
+            el()
+        };
+    };
+    let mut list = col().w_full().gap(2.0);
+    for platform in [ChatPlatform::Slack, ChatPlatform::Discord] {
+        let linked_id = rows
+            .iter()
+            .find(|c| c.account_id == account_id && c.platform == platform)
+            .map(|c| c.user_id.clone());
+        let mut item = row()
+            .w_full()
+            .center_y()
+            .min_h(52.0)
+            .gap(8.0)
+            .child(two_lines(
+                platform_name(platform),
+                linked_id.as_deref().unwrap_or("Not linked"),
+                k,
+            ));
+        if linked_id.is_some() || s.owner() {
+            let action = if linked_id.is_some() {
+                "Unlink"
+            } else {
+                "Link"
+            };
+            item = item.child(
+                Button::new(action)
+                    .control_size(ControlSize::Small)
+                    .variant(ButtonVariant::Neutral)
+                    .disabled(s.access.busy)
+                    .on_press(move |s: &mut AppState| {
+                        let back = match &s.modal {
+                            ActiveModal::Access(AccessDialog::User {
+                                user: Some(user),
+                                role,
+                            }) => Some((user.clone(), *role)),
+                            _ => None,
+                        };
+                        s.access.external_id = Default::default();
+                        s.access.error = None;
+                        s.modal = ActiveModal::Access(AccessDialog::Connection {
+                            back,
+                            platform,
+                            linked_id: linked_id.clone(),
+                        });
+                    })
+                    .build(k),
+            );
+        }
+        list = list.child(item);
+    }
+    list
+}
+
 pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let mut header = row().w_full().center_y();
     if !phone {
@@ -88,7 +195,9 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let mut list = col()
         .w_full()
         .child(header.child(el().grow(1.0)).child(invite));
-    if let Some(err) = s.access.error.as_deref() {
+    if !matches!(s.modal, ActiveModal::Access(_))
+        && let Some(err) = s.access.error.as_deref()
+    {
         return list.child(inline_error(err, k));
     }
     let Some(data) = &s.access.users else {
@@ -329,6 +438,11 @@ fn user_form(
         .child(setting_row("Role", k, picker))
         .child(note(scope, k));
     let Some(user) = user else { return body };
+    if user.active_member() {
+        body = body
+            .child(section_heading("Connected accounts", k))
+            .child(connection_rows(s, &user.account_id, k));
+    }
     if user.status == AccountStatus::Revoked {
         body = body.child(note(
             "Only invite the same person again. They’ll regain access to their chat history.",
@@ -360,7 +474,27 @@ fn submit(s: &mut AppState) {
     let ActiveModal::Access(dialog) = &s.modal else {
         return;
     };
+    if s.access.busy {
+        return;
+    }
     let request = match dialog.clone() {
+        AccessDialog::Connection {
+            back,
+            platform,
+            linked_id,
+        } => {
+            let target = back.map(|(u, _)| u.account_id);
+            if let Some(user_id) = linked_id {
+                AccessRequest::Disconnect(target, SetConnection { platform, user_id })
+            } else {
+                let Some(id) = target else { return };
+                let user_id = s.access.external_id.text.trim().to_owned();
+                if user_id.is_empty() {
+                    return;
+                }
+                AccessRequest::Connect(id, SetConnection { platform, user_id })
+            }
+        }
         AccessDialog::User {
             user: Some(user),
             role,
@@ -400,6 +534,44 @@ pub fn dialog(
 ) {
     let mut menus = Vec::new();
     let (title, action, body) = match dialog {
+        AccessDialog::Connection {
+            back,
+            platform,
+            linked_id,
+        } => {
+            let name = platform_name(*platform);
+            let member = back
+                .as_ref()
+                .map_or("your Portal account", |(u, _)| u.name.as_str());
+            if let Some(id) = linked_id {
+                (
+                    "Unlink account?",
+                    "Unlink",
+                    note(
+                        &format!(
+                            "Unlink {name} ID {id} from {member}? This stops access through that account. Linking again starts a new chat history."
+                        ),
+                        k,
+                    ),
+                )
+            } else {
+                let label = format!("{name} user ID");
+                let help = format!(
+                    "Verify that this {name} ID belongs to {member}. It will use their Portal permissions."
+                );
+                let input = TextInput::new("connection-user-id", &s.access.external_id)
+                    .width(None)
+                    .label(&label)
+                    .placeholder(&label)
+                    .on_edit(|s: &mut AppState| &mut s.access.external_id)
+                    .build(k);
+                (
+                    "Link account",
+                    "Link",
+                    col().w_full().gap(12.0).child(note(&help, k)).child(input),
+                )
+            }
+        }
         AccessDialog::InviteLink { url, copied } => {
             let copy = CopyButton::new(url)
                 .show_label(true)
@@ -449,7 +621,7 @@ pub fn dialog(
             "Revoke",
             note(
                 &format!(
-                    "Sign {} out on every device and cancel their invites. Their chats will be kept.",
+                    "Sign {} out on every device, unlink their accounts and cancel their invites. Their Portal chats will be kept.",
                     user.name
                 ),
                 k,
@@ -514,11 +686,25 @@ pub fn dialog(
         }
     };
     let busy = s.access.busy;
-    let revoke = matches!(dialog, AccessDialog::Revoke(_));
+    let destructive = matches!(
+        dialog,
+        AccessDialog::Revoke(_)
+            | AccessDialog::Connection {
+                linked_id: Some(_),
+                ..
+            }
+    );
     let danger = crate::theme::danger_submit_kit(k);
-    let kit = if revoke { &danger } else { k };
+    let kit = if destructive { &danger } else { k };
     let phone = is_phone(cx);
-    let footer = if phone && !matches!(dialog, AccessDialog::User { .. }) {
+    let linking = matches!(
+        dialog,
+        AccessDialog::Connection {
+            linked_id: None,
+            ..
+        }
+    );
+    let footer = if phone && !linking && !matches!(dialog, AccessDialog::User { .. }) {
         slide_to_confirm(
             "access-confirm",
             &format!("Slide to {}", action.to_lowercase()),
@@ -545,7 +731,9 @@ pub fn dialog(
         let action = Button::new(action)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Large)
-            .disabled(busy || missing_name)
+            .disabled(
+                busy || missing_name || (linking && s.access.external_id.text.trim().is_empty()),
+            )
             .on_press(submit)
             .build(kit);
         footer.child(if phone { action.grow(1.0) } else { action })

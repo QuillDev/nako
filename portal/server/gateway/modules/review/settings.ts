@@ -1,8 +1,8 @@
 import { z } from "zod";
 
-const DEFAULT_BRIEF = `Automatic review: {repo}#{number} "{title}" by {author} (base {base}, head {head}). {url}
+const DEFAULT_BRIEF = `Automatic review: {repo}#{number} by {author} (head {head}). {url}
 
-GitHub sent this because the PR was opened or marked ready. Read the live PR first; if it's a draft, closed, or already reviewed on this head, stop. Review it and post one review on GitHub. Then call review_watch with what you're waiting for, so this thread hears when the author answers, pushes, or CI has a problem.`;
+Read the live PR first; if it's a draft, closed, or already reviewed on this head, stop. Review it and post one review on GitHub. Then call review_watch with what you're waiting for, so this thread hears when the author answers, pushes, or CI has a problem.`;
 
 const names = (fallback: string[]) => z.array(z.string()).default(fallback);
 
@@ -16,6 +16,7 @@ export const ReviewSettings = z.object({
   skip_bases: names(["main", "master", "production"]).meta({ label: "Skip releases into", kind: "list" }),
   skip_heads: names(["develop", "staging"]).meta({ label: "Skip releases from", kind: "list" }),
   me: names([]).meta({ label: "Nako's accounts", kind: "list" }),
+  owner_id: z.string().regex(/^([1-9]\d*)?$/).default("").meta({ label: "GitHub owner ID for automatic reviews", kind: "text" }),
   allowed_bots: names([]).meta({ label: "Bots to listen to", kind: "list" }),
   ignored_checks: names([]).meta({ label: "Checks to ignore", kind: "list" }),
   slack_replies: z.boolean().default(true).meta({ label: "Read Slack replies", kind: "switch" }),

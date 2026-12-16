@@ -7,7 +7,7 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { createSlackTools } from "../modules/slack/tools.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { linkSlack, slackHost, slackUser } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -25,6 +25,7 @@ async function fakeSlack() {
   }, async fetch(req, local) {
     const url = new URL(req.url);
     if (url.pathname === "/socket" && local.upgrade(req)) return;
+    if (url.pathname === "/users.info") return slackUser(req);
     if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
     if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
     if (url.pathname === "/chat.postMessage") {
@@ -70,7 +71,7 @@ async function fakeSlack() {
     outside.push(url);
     return new Response("not slack");
   };
-  const slack = (token = "test") => new SlackTransport(slackHost(runtime), { botToken: token, appToken: "test", apiUrl: api, fetch: reach as typeof fetch });
+  const slack = (token = "test") => new SlackTransport(slackHost(runtime), { botToken: token, appToken: "test", myAccount: "UOWNER", apiUrl: api, fetch: reach as typeof fetch });
   const receive = (event: Record<string, unknown>) =>
     socket!.send(JSON.stringify({ type: "events_api", envelope_id: "e1", payload: { event: { type: "message", ...event } } }));
   const ctx = { sessionId: "s1", accountId: "default", rootHome: root, cwd: root };
@@ -147,11 +148,14 @@ test("a file url anywhere but Slack's file host is refused, and the bot's token 
   } finally { await fake.close(); }
 });
 
-test("a file on an incoming message is only fetched from Slack's file host", async () => {
+test("only a verified owner DM may bring in files and only from Slack's file host", async () => {
   const fake = await fakeSlack();
   const got: string[] = [];
   fake.runtime.facade = { ...createStubFacade(), runTurn: async (req) => { got.push(...req.attachments.map((path) => readFileSync(path, "utf8"))); return { text: "ok", outcome: "success" }; } };
   const slack = fake.slack();
+  await fake.runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } } });
+  await linkSlack(fake.runtime, "UGUEST");
+  await fake.runtime.access.add("slack-admins", ["UOWNER"]);
   try {
     await slack.start();
     await until(fake.connected);
@@ -160,6 +164,10 @@ test("a file on an incoming message is only fetched from Slack's file host", asy
       { name: "ours.png", url_private_download: "https://files.slack.com/download/receipts.png" },
     ] });
     await until(() => fake.messages.size === 1);
+    fake.receive({ user: "UGUEST", channel: "D2", channel_type: "im", ts: "2.0", text: "guest file", files: [
+      { name: "guest.png", url_private_download: "https://files.slack.com/download/receipts.png" },
+    ] });
+    await until(() => fake.messages.size === 2);
     expect(got).toEqual(["png-bytes"]);
     expect(fake.outside).toEqual([]);
   } finally { slack.stop(); await fake.close(); }

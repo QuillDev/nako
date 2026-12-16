@@ -6,14 +6,14 @@ import { join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { slackHost } from "./slack-host.ts";
+import { linkSlack, slackHost, slackUser } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
   throw new Error("Slack did not answer");
 }
 
-test("someone without access hears once who can let them in; the owner hears who asked", async () => {
+test("a linked member outside the allowlist hears once who can let them in; the owner hears who asked", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-access-"));
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
     ...createStubFacade(),
@@ -27,7 +27,7 @@ test("someone without access hears once who can let them in; the owner hears who
       if (url.pathname === "/socket" && local.upgrade(req)) return;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
-      if (url.pathname === "/users.info") return Response.json({ ok: true, user: { real_name: "Ramez" } });
+      if (url.pathname === "/users.info") return slackUser(req, { real_name: "Ramez" });
       if (url.pathname === "/chat.postMessage") { const b = await req.json(); posts.push({ channel: b.channel, text: b.text, ...(b.thread_ts ? { thread_ts: b.thread_ts } : {}) }); }
       return Response.json({ ok: true, ts: `${posts.length}.5` });
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
@@ -36,6 +36,8 @@ test("someone without access hears once who can let them in; the owner hears who
     homeChannel: "CHOME", freeResponseChannels: ["CFREE"] };
   await runtime.access.add("slack-users", ["UOWNER"]);
   await runtime.access.add("slack-admins", ["UOWNER"]);
+  await runtime.config.set({ modules: { slack: { enabled: true } } });
+  for (const id of ["UOWNER", "UGUEST", "UOTHER"]) await linkSlack(runtime, id);
   let slack = new SlackTransport(slackHost(runtime), options);
   let n = 0;
   const send = (event: Record<string, unknown>) =>

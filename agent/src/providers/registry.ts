@@ -131,10 +131,12 @@ export type ProviderStatus = {
   models: ModelInfo[];
 };
 
-export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string };
+export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
 
 /** These clients only return completions and tool requests. Local agent CLIs can act on the host. */
-export function isCompletionRoute({ client }: ModelRoute): boolean {
+function isCompletionRoute({ provider, client }: ModelRoute): boolean {
+  // An HTTP completion backed by a personal subscription is still an owner login.
+  if (provider === "openai-codex" || provider === "claude-subscription") return false;
   return client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
 }
 
@@ -307,8 +309,21 @@ export class ProviderRegistry {
     return PROVIDERS.find((p) => this.#auth.peek(p.id) !== null)?.id ?? null;
   }
 
-  /** Primary route from `model:` then the `fallback_model:` route, skipping any that can't be built. */
-  routes(): ModelRoute[] {
+  /** Only explicitly selected HTTP API models may see a teammate request. */
+  completionRoutes(pick?: { provider?: string; model?: string }): ModelRoute[] {
+    const routes = this.routes(false).filter(isCompletionRoute);
+    if (!pick?.provider || !pick.model || pick.provider === "auto") return routes;
+    const provider = canonicalProviderId(pick.provider);
+    const model = pick.model;
+    const existing = routes.find(route => route.provider === provider && route.model === model);
+    try {
+      const preferred = existing ?? { provider, model, client: this.client(provider) };
+      if (isCompletionRoute(preferred)) return [preferred, ...routes.filter(route => route !== existing)];
+    } catch { /* Only fall back to configured completion routes. */ }
+    return routes;
+  }
+
+  routes(allowAuto = true): ModelRoute[] {
     const out: ModelRoute[] = [];
     const primary = this.#config.model;
     const fallback = this.#config.fallback_model;
@@ -317,6 +332,7 @@ export class ProviderRegistry {
       { provider: fallback?.provider, model: fallback?.model, baseUrl: httpBaseUrl(fallback?.base_url), apiKey: undefined },
     ];
     for (const c of candidates) {
+      if (!allowAuto && (!c.provider || c.provider === "auto")) continue;
       if (!c.model) continue;
       const requested = !c.provider || c.provider === "auto" ? this.autoProvider() : c.provider;
       if (!requested) continue;
@@ -357,6 +373,8 @@ export async function* streamWithFallback(
   let lastError: unknown;
   for (const [i, route] of routes.entries()) {
     for (let attempt = 0; ; attempt++) {
+      // Revalidate restricted chats on every dispatch, including retries, fallback and compaction.
+      if (route.checkAccess) await route.checkAccess();
       let started = false;
       try {
         for await (const event of route.client.stream({

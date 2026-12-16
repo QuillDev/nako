@@ -1,20 +1,26 @@
 /** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
+import { isOwnerDM } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
 import type { GatewayState } from "./handover.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
 import { MODULES } from "./modules/index.ts";
 import type { PortalOptions } from "./facade.ts";
-import type { ActiveTurnSnapshot, NakoRuntime, TurnSink } from "./runtime.ts";
+import { platformChat, type ActiveTurnSnapshot, type NakoRuntime, type TurnSink } from "./runtime.ts";
 import { SkillsStore } from "../../../agent/src/skills/store.ts";
 import type { ProcessExit } from "../../../agent/src/tools/terminal.ts";
 import { makePortalCaller } from "./tools/groups.ts";
 import { PortalLink } from "./transports/portal-link.ts";
 
+function originTarget(platform: string, id?: string) {
+  const chatId = platformChat(platform) ? id?.replace(/:owner:[A-Z0-9]+$/, "") : id;
+  return chatId ? `${platform}:${chatId}` : platform;
+}
+
 /** Sends a message to a platform's chat, as the send_message tool asks. */
 function messageSender(deliverers: () => Record<string, Deliverer>, portalLink: () => PortalLink | null, modules: () => ModuleHost) {
   return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }) => {
     const raw = args.target.trim();
-    const resolved = raw === "origin" && args.platform ? `${args.platform}${args.chatId ? `:${args.chatId}` : ""}` : raw;
+    const resolved = raw === "origin" && args.platform ? originTarget(args.platform, args.chatId) : raw;
     const colon = resolved.indexOf(":");
     const platform = colon === -1 ? resolved : resolved.slice(0, colon);
     const rest = colon === -1 ? null : resolved.slice(colon + 1) || null;
@@ -54,7 +60,8 @@ async function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, cha
   if (!chatId || platform !== exit.platform || chatId !== exit.chatId) return;
   const sink = resumeSink(platform, chatId);
   if (!sink) return;
-  await runtime.handleInbound({ platform, chatId, text: exit.text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink);
+  if (platformChat(platform) && !await isOwnerDM(runtime.store, session)) return;
+  await runtime.handleInbound({ platform, chatId, chatType: session.chat_type ?? undefined, userId: session.user_id, text: exit.text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink);
 }
 
 type TransportOptions = {

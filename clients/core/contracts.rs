@@ -256,6 +256,22 @@ pub struct ChangeRole {
     pub role: MemberRole,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatConnection {
+    pub platform: ChatPlatform,
+    #[serde(deserialize_with = "nonempty")]
+    pub user_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub account_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatConnections {
+    pub connections: Vec<ChatConnection>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default, Eq)]
 pub struct ChatGroup {
     #[serde(deserialize_with = "nonempty")]
@@ -266,6 +282,23 @@ pub struct ChatGroup {
     pub goal: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "nullable_nonempty")]
     pub lead_session: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum ChatPlatform {
+    #[serde(rename = "slack")]
+    Slack,
+    #[serde(rename = "discord")]
+    Discord,
+}
+
+impl ChatPlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Slack => "slack",
+            Self::Discord => "discord",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
@@ -289,6 +322,13 @@ impl ChatStatus {
             Self::Failed => "failed",
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimConnection {
+    #[serde(deserialize_with = "nonempty")]
+    pub code: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2863,6 +2903,14 @@ pub struct SessionRow {
     pub group: Option<ChatGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub group_status: Option<GroupStatus>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SetConnection {
+    pub platform: ChatPlatform,
+    #[serde(deserialize_with = "nonempty")]
+    pub user_id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

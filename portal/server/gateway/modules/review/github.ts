@@ -7,7 +7,7 @@ const RETRY_MS = 5_000;
 
 export class RateLimited extends Error {}
 
-const Login = z.object({ login: z.string(), type: z.string().optional() }).nullish();
+const Login = z.object({ id: z.int().positive().optional(), login: z.string(), type: z.string().optional() }).nullish();
 /** What its author is to the repo. A webhook calls a private org member a CONTRIBUTOR; the API tells another member the truth. */
 const Association = z.string().optional();
 export const PullSchema = z.object({

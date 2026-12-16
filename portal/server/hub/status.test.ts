@@ -104,6 +104,10 @@ test("turnFinished clears the previous session status after a /command rotation 
     return null;
   });
 
+  // A thread cannot send a command as though the owner had typed it.
+  await expect(hub.send("s1", " /stop", [], "worker")).rejects.toThrow();
+  expect(hub.running.has("s1")).toBe(false);
+
   // Typing /stop when idle must not leave the chat stuck working.
   const cmd = await hub.command("s1", "/stop");
   expect(cmd.sent).toBe(false);

@@ -18,6 +18,7 @@ import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import { UNTITLED } from "../../../../agent/src/db/sessions.ts";
 import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
 import { activeMember } from "../policy.ts";
+import { assertTrustedOrigin } from "../task-origin.ts";
 import type { GatewayState } from "../handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import type { DesktopStatus } from "../desktops/manager.ts";
@@ -620,18 +621,26 @@ export class PortalLink {
         const row = await this.#portalSession(String(session));
         if (!row) throw new ValueError("No chat with that id");
         if (row.source === "portal") throw new ValueError("That chat is already in the portal");
+        if (row.source !== "cli") throw new ValueError("Only a local chat can move into the portal");
+        await refusing(() => assertTrustedOrigin(store, row.id));
         if (row.archived) throw new ValueError("That chat is archived");
         await db.updateTable("sessions").set({ source: "portal", chat_id: String(chat) }).where("id", "=", row.id).execute();
         return row.id;
       },
-      inbound: (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null, sender?: { type?: unknown; id?: unknown } | null) => {
+      inbound: async (chat: string, text: string, files?: PortalFile[] | null, clientId?: string | null, sender?: { type?: unknown; id?: unknown } | null) => {
+        let from: MessageSender | undefined;
+        if (sender != null) {
+          if (sender.type !== "thread" || typeof sender.id !== "string" || !sender.id) throw new ValueError("Unknown thread");
+          const id = sender.id;
+          await refusing(() => assertTrustedOrigin(store, id));
+          from = { type: "thread", id };
+        }
         const decoded = (files ?? []).map((f) => ({
           filename: String(f.filename),
           content_type: f.content_type,
           data: Buffer.from(String(f.data), "base64"),
         }));
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
-        const from = sender?.type === "thread" && sender.id ? { type: "thread" as const, id: String(sender.id) } : undefined;
         return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
       },
       send_now: async (session: string, id: string, timestamp: number) => {

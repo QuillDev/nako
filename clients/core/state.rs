@@ -48,6 +48,7 @@ pub enum SettingsPage {
     General,
     Notifications,
     Account,
+    Connections,
     Users,
     Context,
     Models,
@@ -68,6 +69,7 @@ impl SettingsPage {
             Self::General => "General",
             Self::Notifications => "Notifications",
             Self::Account => "Account",
+            Self::Connections => "Connected accounts",
             Self::Users => "Users",
             Self::Context => "Context",
             Self::Models => "Models",
@@ -1165,6 +1167,16 @@ impl AppState {
         if matches!(self.modal, ActiveModal::Access(_)) && self.access.busy {
             return;
         }
+        if let ActiveModal::Access(dialog) = &mut self.modal {
+            use crate::access::AccessDialog;
+            self.access.error = None;
+            if let AccessDialog::Connection { back, .. } = dialog
+                && let Some((user, role)) = back.take()
+            {
+                *dialog = AccessDialog::User { user: Some(user), role };
+                return;
+            }
+        }
         if matches!(self.modal, ActiveModal::Confirmed { back_to_presets: true, .. }) {
             self.open_manage_presets();
             return;
@@ -2242,6 +2254,10 @@ impl AppState {
                 if self.me.as_ref().is_some_and(|me| me.role.is_some()) {
                     self.request_access(crate::access::AccessRequest::Defaults);
                 }
+            }
+            SettingsPage::Connections => {
+                self.access.link_code = TextEdit::default();
+                self.load_connections();
             }
             SettingsPage::Users => self.request_access(crate::access::AccessRequest::Users),
             SettingsPage::Context => {

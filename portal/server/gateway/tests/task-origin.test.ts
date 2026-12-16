@@ -91,8 +91,11 @@ test("after two handoffs, a blocker reaches the Slack request once, with the req
     return [{ text: "continuing the build" }];
   });
 
-  // Sam asks in Slack; that chat starts a Portal thread for the request.
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "build the department mapping", userId: "U_SAM" });
+  // A verified owner DM starts a Portal task with delivery to the Slack request.
+  await runtime.config.set({ ...await runtime.config.get(), modules: { slack: { enabled: true, settings: { my_account: "U1" } } } });
+  await runtime.access.add("slack-users", ["U1"]);
+  await runtime.access.add("slack-admins", ["U1"]);
+  await runtime.handleInbound({ platform: "slack", chatId: "D1:owner:U1", chatType: "dm", userId: "U1", text: "build the department mapping" });
   const first = (await runtime.findChat("portal", "build"))!;
 
   // Two handoffs. Nothing is owed yet, so nothing goes to Slack.
@@ -139,13 +142,13 @@ test("a thread working for one request isn't steered by another request, and a n
     if (last.includes("posted nothing to")) return [{ text: "NO_REPLY" }];
     return [{ text: "ok" }];
   });
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "first ask", userId: "U_SAM" });
+  await runtime.handleInbound({ platform: "portal", chatId: "owner", text: "first ask" });
   target = (await runtime.findChat("portal", "build"))!.id;
 
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:999.000", text: "other ask", userId: "U_OTHER" });
+  await runtime.handleInbound({ platform: "portal", chatId: "other", text: "other ask" });
   expect(steered).toEqual([]);
 
-  await runtime.handleInbound({ platform: "slack", chatId: "C1:1700000000.000001", text: "new rule please", userId: "U_ALEX" });
+  await runtime.handleInbound({ platform: "portal", chatId: "owner", text: "new rule please" });
   expect(steered).toEqual([`/sessions/${target}/messages`]);
   systems.length = 0;
   await runtime.handleInbound({ platform: "portal", chatId: "build", text: "keep going" });

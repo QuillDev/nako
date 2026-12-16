@@ -193,7 +193,7 @@ fn inbox_row(r: &SessionRow, selected: bool, k: &Kit) -> El {
 }
 
 /// A chat group: always shown as a single collapsed sidebar row that opens the group's main
-/// (or latest) chat; child threads are accessed from the composer group dock inside the group.
+/// chat; child threads are accessed from the composer group dock inside the group.
 fn group_block(
     s: &AppState,
     group: &ChatGroup,
@@ -210,8 +210,7 @@ fn group_block(
         _ => None,
     };
 
-    let lead_id = group.lead_session.as_deref().filter(|id| !id.is_empty());
-    let (target_id, child_count) = group_target_and_child_count(group, rows);
+    let (lead_id, child_count) = group_target_and_child_count(group, rows);
     let holds_open =
         lead_id.is_some_and(|l| open_id == Some(l)) || rows.iter().any(|r| open_id == Some(r.id.as_str()));
 
@@ -260,7 +259,7 @@ fn group_block(
     if has_rollup {
         item = item.trailing(rollup.key(format!("grp-rollup-{}", group.id)));
     }
-    if let Some(tid) = target_id {
+    if let Some(tid) = lead_id {
         let open_target = tid.to_owned();
         item = item.on_select(move |s: &mut AppState, tx| s.open_session(open_target.clone(), tx));
     }
@@ -315,28 +314,12 @@ fn group_block(
     let member_ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
 
     let mut menu = context_menu(format!("grp-ctx-{}", group.id), header, ctx_point);
-    if let Some(tid) = target_id {
+    if let Some(tid) = lead_id {
         let open_target = tid.to_owned();
         menu = menu.item(
-            MenuItem::new(if lead_id.is_some() {
-                "Open main chat"
-            } else {
-                "Open latest chat"
-            })
-            .icon(&icons::MESSAGE_SQUARE)
-            .on_select_tx(move |s: &mut AppState, tx| s.open_session(open_target.clone(), tx)),
-        );
-    }
-    if lead_id.is_none()
-        && let Some(first_id) = rows.first().map(|r| r.id.clone())
-    {
-        let gid_lead = group.id.clone();
-        menu = menu.item(
-            MenuItem::new("Set latest as main chat")
-                .icon(&icons::ARROW_UP)
-                .on_select(move |s: &mut AppState| {
-                    s.set_group_lead(gid_lead.clone(), Some(first_id.clone()));
-                }),
+            MenuItem::new("Open main chat")
+                .icon(&icons::MESSAGE_SQUARE)
+                .on_select_tx(move |s: &mut AppState, tx| s.open_session(open_target.clone(), tx)),
         );
     }
 

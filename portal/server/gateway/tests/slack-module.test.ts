@@ -29,7 +29,7 @@ async function userInfo(req: Request) {
   const id = (await req.formData()).get("user");
   if (id === "UAPP") return Response.json({ ok: true, user: { id, deleted: false, is_bot: true } });
   if (id === "UUNKNOWN") return Response.json({ ok: true, user: { id, deleted: false } });
-  if (typeof id === "string" && ["U123", "U456", "USTAFF", "UEXTERNAL", "UGUEST", "UMISSING"].includes(id)) {
+  if (typeof id === "string" && ["U123", "U456", "ULOCAL", "USTAFF", "UEXTERNAL", "UGUEST", "UMISSING"].includes(id)) {
     return Response.json({ ok: true, user: { id, name: "sky", is_bot: false, deleted: false,
       team_id: id === "UEXTERNAL" ? "TOTHER" : "TTEST", is_restricted: id === "UMISSING" ? undefined : id === "UGUEST", is_ultra_restricted: false } });
   }
@@ -41,29 +41,37 @@ function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
   const channelInfo = { id: "C1", is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
+  const history = { broken: false };
   const buttons: Array<{ action_id: string; value: string }[]> = [];
   const updates = new Map<string, string>();
   const failures: number[] = [];
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
+  async function page(req: Request, url: URL) {
+    const params = await req.formData();
+    const replies = url.pathname === "/conversations.replies" && params.get("ts") === "40.0";
+    if (replies && params.has("cursor")) return Response.json({ ok: false });
+    return Response.json({ ok: true, response_metadata: replies && history.broken ? { next_cursor: "next" } : {}, messages: [
+      ...(replies ? Array.from({ length: 18 }, (_, i) => ({ ts: `40.${20 + i}`, user: "USTAFF", text: "following" })) : []),
+      ...posts.flatMap(({ channel, text }, i) => channel === "D9" ? [{ ts: `${i + 1}.0`, text, user: "UBOT" }] : []),
+      { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>" + " ".repeat(800) + "\n*Feedback:* show quantity on items" },
+      { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
+      { ts: "50.0", text: "!link", user: "U123" },
+      { ts: "69.0", user: "U456", thread_ts: "64.0", text: "Yes, please." },
+      { ts: "51.0", text: "private", user: "U456" },
+    ] });
+  }
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/users.info") return userInfo(req);
       if (url.pathname === "/conversations.info") return Response.json({ ok: true, channel: channelInfo });
-      if (url.pathname === "/conversations.members") return Response.json({ ok: true, members: ["U456", "USTAFF"] });
+      if (url.pathname === "/conversations.members") return Response.json({ ok: true, members: ["U456", "USTAFF", "ULOCAL"] });
       if (url.pathname === "/conversations.open") {
         const { users } = await req.json();
         return Response.json({ ok: true, channel: { id: users === "U123" ? "D9" : `D${users}` } });
       }
       if (["/conversations.history", "/conversations.replies"].includes(url.pathname)) {
-        return Response.json({ ok: true, messages: [
-          ...posts.flatMap(({ channel, text }, i) => channel === "D9" ? [{ ts: `${i + 1}.0`, text, user: "UBOT" }] : []),
-          { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>\n*Feedback:* show quantity on items" },
-          { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
-          { ts: "50.0", text: "!link", user: "U123" },
-          { ts: "69.0", user: "U456", thread_ts: "64.0", text: "Yes, please." },
-          { ts: "51.0", text: "private", user: "U456" },
-        ] });
+        return page(req, url);
       }
       if (url.pathname === "/socket" && srv.upgrade(req)) return;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", team_id: "TTEST" });
@@ -107,7 +115,7 @@ function fakeSlack() {
       container: { type: "message", channel_id: channel, message_ts: ts }, actions: [{ ...action, type: "button" }],
     } }));
   }
-  return { channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
+  return { history, channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
 }
 
 async function setup() {
@@ -395,7 +403,7 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   runtime.vault().put("SHOP_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString().replaceAll("\n", " "));
   await runtime.config.update(config => {
     config.slack = { guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Read team orders." }, draft_channels: { C1: {
-      team: "TTEST", feedback_bot: "BREPORT", repo: repo.full_name, id: 1, base: "develop", roots: ["src/"],
+      team: "TTEST", feedback_bot: "BREPORT", requesters: ["U456"], draft_only: ["ULOCAL"], repo: repo.full_name, id: 1, base: "develop", roots: ["src/"],
       app_id: 123, key: "SHOP_KEY", installation: 2, preset: "shared", allow_same_repo: true,
     } } };
   });
@@ -409,9 +417,18 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   expect(pulls).toEqual([]);
   expect(responses.join("")).not.toContain("show quantity");
   expect(responses.flatMap(wire => JSON.parse(wire).tools ?? []).map(tool => tool.name)).not.toContain("request_code_change");
-  slack.event({ type: "app_mention", channel: "C1", user: "U456", ts: "43.0", thread_ts: "40.0", text: request });
+  slack.say("C1", "42.1", request, "40.0", "USTAFF");
   await until(() => slack.posts.length === 3);
-  expect(slack.posts[2]).toMatchObject({ channel: "C1", thread_ts: "40.0", text: expect.stringContaining("https://github.com/example/shop/pull/42") });
+  expect(pulls).toEqual([]);
+  expect(responses.at(-1)).toContain("show quantity on items");
+  slack.history.broken = true;
+  slack.say("DLOCAL", "42.2", request, undefined, "ULOCAL");
+  slack.say("C2", "42.3", request, "40.0", "ULOCAL");
+  slack.say("C1", "42.4", "get on it", "40.0", "ULOCAL");
+  slack.event({ type: "app_mention", channel: "C1", user: "ULOCAL", ts: "43.0", thread_ts: "40.0", text: request });
+  await until(() => slack.posts.length === 4);
+  expect(slack.posts[3]).toMatchObject({ channel: "C1", thread_ts: "40.0", text: expect.stringContaining("https://github.com/example/shop/pull/42") });
+  expect(JSON.parse(responses.at(-1)!).tools.map((tool: { name: string }) => tool.name)).toEqual(["request_code_change"]);
   expect(pulls).toMatchObject([{ draft: true, base: "develop" }]);
   expect(refs).toEqual([`refs/heads/${pulls[0]!.head}`]);
   expect(commits).toEqual([expect.stringContaining("[skip ci]")]);
@@ -421,8 +438,8 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   expect(responses.join("")).not.toMatch(/infra\/access|terminal|spawn_thread|unrelated bot/);
   expect(responses.at(-1)).not.toContain("privateMarker");
   slack.say("C1", "44.0", request, "40.0", "U456");
-  await until(() => slack.posts.length === 4);
-  expect(slack.posts[3]!.text).toContain("/pull/42");
+  await until(() => slack.posts.length === 5);
+  expect(slack.posts[4]!.text).toContain("/pull/42");
   expect(pulls).toHaveLength(1);
 
   const ask = async (ts: string, text: string, thread: string) => {
@@ -432,7 +449,9 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
     expect(slack.posts[count]!.text).not.toContain("/pull/");
   };
   await ask("44.2", "get on it", "40.0");
-  await ask("45.0", "<@UBOT> get on it outside scope", "44.1");
+  slack.say("C1", "45.0", "<@UBOT> get on it outside scope", undefined, "U456");
+  await until(() => slack.posts.at(-1)?.thread_ts === "45.0");
+  expect(slack.posts.at(-1)!.text).not.toContain("/pull/");
   beforeBlob = () => { slack.channel.is_shared = true; };
   await ask("46.0", "<@UBOT> get on it", "45.1");
   await ask("47.0", "<@UBOT> get on it", "46.1");

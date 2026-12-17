@@ -83,8 +83,10 @@ profiled users share sandbox analysis and the same work tools in Portal and veri
 
 to accept code requests in a non-shared Slack channel, map it to one private repository. only explicitly listed full workspace members who tag the bot can ask for a draft. personal profiles and explicit account grants take precedence. an optional feedback bot's thread root supplies context, never authority. the app needs access to channel info, members and thread history.
 
+by default, the channel accepts drafts from `slack-users`. setting either list replaces that default. `requesters` must also be in `slack-users`. `draft_only` admits unlinked users outside `slack-users` just for direct tags here, with `slack.guest_preset`, not in DMs or other channels. remove the channel entry to turn off drafts.
+
 ```sh
-nako config set slack.draft_channels.CEXAMPLE '{"team":"TEXAMPLE","feedback_bot":"BEXAMPLE","repo":"example/project","id":101,"base":"develop","roots":["src/ui/"],"app_id":301,"installation":201,"key":"DRAFT_APP_PRIVATE_KEY","preset":"shared","allow_same_repo":true}' --profile default
+nako config set slack.draft_channels.CEXAMPLE '{"team":"TEXAMPLE","feedback_bot":"BEXAMPLE","requesters":["UTEAM"],"draft_only":["ULOCAL"],"repo":"example/project","id":101,"base":"develop","roots":["src/ui/"],"app_id":301,"installation":201,"key":"DRAFT_APP_PRIVATE_KEY","preset":"shared","allow_same_repo":true}' --profile default
 nako config unset slack.draft_channels.CEXAMPLE --profile default
 ```
 

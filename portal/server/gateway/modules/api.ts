@@ -4,7 +4,7 @@ export type { Delegation };
 import type { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import type { AccessList } from "../../../../agent/src/db/access.ts";
-import type { PlatformEvent } from "../../../../agent/src/db/platform-log.ts";
+import type { LogRow, PlatformEvent } from "../../../../agent/src/db/platform-log.ts";
 import type { Vote } from "../../../../agent/src/db/votes.ts";
 import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
@@ -39,6 +39,7 @@ export type ThreadEventInfo = { session: string; to?: string; outcome?: string }
 /** The chat a turn runs in, as a module's prompt hint sees it. */
 export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null };
 
+export type { LogRow };
 export type LogEvent = PlatformEvent & { channelName?: string };
 
 /** Where a message for a chat platform goes; no chat means the platform's home channel. */
@@ -130,6 +131,8 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   /** Only deliver directly to the verified sender, never through the agent or platform log. */
   linkCode(userId: string): Promise<string | null>;
   containsCode(message: unknown): Promise<boolean>;
+  /** Messages and delivery decisions from this module, never agent turns or tool calls. */
+  recentEvents(channel: string, thread?: string): Promise<LogRow[]>;
   readonly noDocSync?: boolean;
   on(event: ThreadEvent, handler: (info: ThreadEventInfo) => void | Promise<void>): void;
   /** Answers POST /modules/<module>/<path> on the local API. The request isn't authenticated: check its signature, and answer 401 when it's wrong. */

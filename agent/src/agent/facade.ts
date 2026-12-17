@@ -493,6 +493,18 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
+  async #ownerModel(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy) {
+    if (policy.sharedPresetId) {
+      const pick = await this.#sharedPick(policy.sharedPresetId, ctx.config);
+      return { routes: ctx.registry.ownerCompletionRoutes(pick), preset: undefined, reasoningEffort: pick.effort, speed: pick.speed };
+    }
+    const { pick, preset } = await this.#models.turnPreset(request, ctx);
+    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
+    const reasoningEffort = await span("read chat settings", () => this.#models.resolveEffort(request, ctx, pick.effort));
+    const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
+    return { routes, preset, reasoningEffort, speed };
+  }
+
   async #prepareTurn(request: TurnRequest, callbacks: TurnCallbacks) {
     if (request.accountId !== request.session.account_id) throw new Error("Chat account mismatch");
     if (platformChat(request.session.source) && !this.#options.policy) throw new Error("Chat policy required");
@@ -506,14 +518,12 @@ export class CoreAgent implements CoreFacade {
     const slash = await this.#handleSlashCommand(request, ctx, policy);
     if (slash) return { reply: slash };
     await this.#loadNamedSkills(request, ctx);
-    const { pick, preset } = await this.#models.turnPreset(request, ctx);
-    const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);
+    const { routes, preset, reasoningEffort, speed } = await this.#ownerModel(request, ctx, policy);
+    if (policy.checkAccess) for (const route of routes) route.checkAccess = policy.checkAccess;
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
-    const reasoningEffort = await span("read chat settings", () => this.#models.resolveEffort(request, ctx, pick.effort));
-    const speed = await span("read chat settings", () => this.#models.sessionSpeed(ctx, request.session.id, pick.speed));
     await this.#models.applyRouteOptions(ctx, routes, speed);
     const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
     return {
@@ -542,9 +552,11 @@ export class CoreAgent implements CoreFacade {
         agentHost: prepared.agentHost,
         executor: {
           // Enforce the isolated allowlist even for calls the model invented. Owners may invoke deferred tools directly.
-          execute: (call: ToolCall, toolCtx) => !isolated || callable.has(call.name)
-            ? tools.call(call.name, call.arguments, toolCtx)
-            : Promise.resolve({ error: `"${call.name}" isn't available here` }),
+          execute: async (call: ToolCall, toolCtx) => {
+            if (isolated && !callable.has(call.name)) return { error: `"${call.name}" isn't available here` };
+            if (!isolated) await policy.checkAccess?.();
+            return tools.call(call.name, call.arguments, toolCtx);
+          },
         },
         toolContext: {
           restricted: isolated,

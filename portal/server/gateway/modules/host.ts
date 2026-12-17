@@ -476,6 +476,9 @@ export class ModuleHost {
         get: (key) => this.#deps.runtime.store.getKv(legacyKey(module, key)),
         set: (key, value) => this.#deps.runtime.store.setKv(legacyKey(module, key), value),
       },
+      recentEvents: (channel, thread) => runtime.platformLog.query({
+        platform: module.name, channel, thread, kinds: ["message", "edited", "deleted", "sent", "decision"], limit: 100,
+      }),
       // Read when asked: the agent is wired in after the host is built.
       get judgeSlack() {
         const { facade } = runtime;

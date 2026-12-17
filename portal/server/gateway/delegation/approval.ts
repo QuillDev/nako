@@ -19,7 +19,9 @@ const actionSchema = z.discriminatedUnion("kind", [
 const receiptSchema = z.object({ id: z.uuid(), expires: z.iso.datetime(), posted: z.boolean() });
 const unconfirmed = () => ({ error: "Owner notification unconfirmed. Do not repeat or proceed." });
 
-async function requestApproval(ctx: Delegation, notify: (message: string) => Promise<void>, action: z.infer<typeof actionSchema>) {
+type HelpRequest = { kind: "review_slack_request"; session: string; message: number };
+
+async function requestApproval(ctx: Delegation, notify: (message: string) => Promise<void>, action: z.infer<typeof actionSchema> | HelpRequest) {
   await ctx.check();
   const { requester, runtime } = ctx;
   const { store } = runtime;
@@ -49,10 +51,10 @@ async function requestApproval(ctx: Delegation, notify: (message: string) => Pro
   return { status: "requested", id, expires };
 }
 
-export function approvalTools(ctx: Delegation): RegisteredTool[] {
+export function approvalTools(ctx: Delegation, slackMessage?: number): RegisteredTool[] {
   const { notify, requester } = ctx;
   if (!notify || !/^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|discord):[A-Za-z0-9_-]{1,128}$/.test(requester)) return [];
-  return [defineTool({
+  const tools = [defineTool({
     name: "request_owner_approval",
     description: "Ask the owner to review one exact action and complete it manually. Never approves or executes. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",
     parameters: z.strictObject({ action: actionSchema }),
@@ -61,4 +63,14 @@ export function approvalTools(ctx: Delegation): RegisteredTool[] {
       return requestApproval(ctx, notify, action).catch(unconfirmed);
     },
   })];
+  if (slackMessage && identifier.safeParse(ctx.sessionId).success) tools.push(defineTool({
+    name: "request_owner_help",
+    description: "If the sender asks to involve the owner for work you cannot do here, send a reference to this Slack request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
+    parameters: z.strictObject({}),
+    execute: async (_, caller) => {
+      if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
+      return requestApproval(ctx, notify, { kind: "review_slack_request", session: ctx.sessionId, message: slackMessage }).catch(unconfirmed);
+    },
+  }));
+  return tools;
 }

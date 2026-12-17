@@ -52,6 +52,8 @@ export class NakoRuntime extends CoreRuntime {
       const config = await new ConfigStore(this.store).get();
       const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null);
       if (!scope) throw new Error("Chat unavailable");
+      if (message.platform === "slack" && scope === "owner" && message.chatType !== "dm" &&
+          message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");
       if (scope !== "owner") await this.#checkRestricted(message, accountId);
     }
     if (!member && message.platform === "portal") {

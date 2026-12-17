@@ -1,5 +1,5 @@
 /** What Portal adds to core context search: its integration sources (Slack, Discord, GitHub) and who on them may read what. */
-import { isOwnerDM } from "./delegation/policy.ts";
+import { isOwnerChat } from "./delegation/policy.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../agent/src/db/sessions.ts";
@@ -42,7 +42,7 @@ async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: Acces
 
 async function integrationReader(ctx: ToolContext, sessions: SessionStore, session: SessionRow | null): Promise<ContextReader> {
   if (!session || session.source !== ctx.platform) return denied;
-  if (await isOwnerDM(sessions, session)) return { all: true };
+  if (await isOwnerChat(sessions, session)) return { all: true };
   return { all: false, userId: session.user_id };
 }
 

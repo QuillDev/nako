@@ -148,7 +148,7 @@ test("a file url anywhere but Slack's file host is refused, and the bot's token 
   } finally { await fake.close(); }
 });
 
-test("only a verified owner DM may bring in files and only from Slack's file host", async () => {
+test("only a verified owner may bring in files and only from Slack's file host", async () => {
   const fake = await fakeSlack();
   const got: string[] = [];
   fake.runtime.facade = { ...createStubFacade(), runTurn: async (req) => { got.push(...req.attachments.map((path) => readFileSync(path, "utf8"))); return { text: "ok", outcome: "success" }; } };
@@ -168,7 +168,11 @@ test("only a verified owner DM may bring in files and only from Slack's file hos
       { name: "guest.png", url_private_download: "https://files.slack.com/download/receipts.png" },
     ] });
     await until(() => fake.messages.size === 2);
-    expect(got).toEqual(["png-bytes"]);
+    fake.receive({ user: "UOWNER", channel: "C1", channel_type: "channel", ts: "3.0", text: "<@UBOT> inspect", files: [
+      { name: "ours.png", url_private_download: "https://files.slack.com/download/receipts.png" },
+    ] });
+    await until(() => fake.messages.size === 3);
+    expect(got).toEqual(["png-bytes", "png-bytes"]);
     expect(fake.outside).toEqual([]);
   } finally { slack.stop(); await fake.close(); }
 });

@@ -59,7 +59,7 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> /model openai/gpt-5" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> hello" });
-    expect((await runtime.findChat("slack", `C1:${n}.0:self:team:UOWNER`))?.user_id).toBe("UOWNER");
+    expect((await runtime.findChat("slack", `C1:${n}.0:owner-channel:UOWNER`))?.user_id).toBe("UOWNER");
     await runtime.access.remove("slack-admins", ["UOWNER"]);
     await send({ user: "UOWNER", channel: "D1", channel_type: "im", text: "/status" }, false);
     const revoked = `${n}.0`;

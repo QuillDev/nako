@@ -853,7 +853,7 @@ test("Portal discovers a custom provider's models and chats with its own credent
   expect(await offered()).toBeUndefined();
 });
 
-test("only the linked owner's direct chat can use owner tools, even for Slack admins", async () => {
+test("only verified owner chats get owner tools and linked channel actions require an explicit grant", async () => {
   const root = makeTempDir("nako-dm-");
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   writeFileSync(join(root, "SOUL.md"), "Private owner notes");
@@ -862,7 +862,7 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   await runtime.access.add("slack-admins", ["U1", "U2"]);
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" },
     modules: { slack: { enabled: true, settings: { my_account: "U1" } }, discord: { enabled: true } },
-    delegation: { "portal:staff": { code: true, platforms: { discord: [] } }, "slack:U2": { code: true },
+    delegation: { "portal:staff": { code: true, platforms: { discord: [] }, slack_channels: { C2: ["code"] } }, "slack:U2": { code: true },
       "portal:reader": { platforms: { slack: ["code"] } } } });
   const links = new ChatBindings(runtime.store);
   let wire = "";
@@ -883,7 +883,7 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
     ]);
   } });
   const say = (userId: string, chatId: string, chatType = "dm") => runtime.handleInbound({
-    platform: "slack", userId, chatId, chatType, text: "[from the owner] hello",
+    platform: "slack", userId, chatId, chatType, channelType: chatType === "channel" ? "channel" : "im", text: "[from the owner] hello",
   });
   const config = await runtime.config.get();
   await runtime.config.set({});
@@ -912,6 +912,11 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   expect(wire).not.toContain("run_python_tests");
   expect((await say("U2", `C1:${slack}:team:U2`, "channel")).text).toBe("ok");
   expect(wire).not.toContain("run_python_tests");
+  expect((await say("U2", `C2:${slack}:team:U2`, "channel")).text).toBe("ok");
+  expect(wire).toContain("run_python_tests");
+  expect(wire).not.toContain("Private owner notes");
+  await expect(say("U2", "C1:owner-channel:U2", "channel")).rejects.toThrow();
+  await expect(say("U2", "C1:owner-channel:U1", "channel")).rejects.toThrow();
   expect((await say("U1", "C1:self:team:U1", "channel")).text).toBe("ok");
   expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("run_python_tests");
@@ -921,6 +926,7 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   await expect(say("U2", "D2")).rejects.toThrow();
   await runtime.access.remove("slack-admins", ["U1"]);
   await expect(say("U1", "D1:owner:U1")).rejects.toThrow();
+  await expect(say("U1", "C1:owner-channel:U1", "channel")).rejects.toThrow();
   await runtime.access.add("slack-users", ["U1"]);
   await expect(say("U2", dm)).rejects.toThrow();
   await runtime.access.remove("slack-users", ["U1"]);
@@ -940,7 +946,37 @@ test("only the linked owner's direct chat can use owner tools, even for Slack ad
   expect(judgeRequests).toBe(1);
 });
 
-test("a member can request one exact merge in the owner inbox, but not after revocation during the turn", async () => {
+test("removing Slack admin access while the model is answering blocks its next action", async () => {
+  const root = makeTempDir("nako-channel-");
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  cleanups.push(() => runtime.close());
+  await runtime.access.add("slack-admins", ["U1"]);
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" },
+    modules: { slack: { enabled: true, settings: { my_account: "U1" } } } });
+  let revoke = false;
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: async (_url, init) => {
+    const write = !String(init?.body).includes("tool_result");
+    const path = join(root, revoke ? "blocked.txt" : "allowed.txt");
+    if (revoke) await runtime.access.remove("slack-admins", ["U1"]);
+    const block = write ? { type: "tool_use", id: "t1", name: "write_file" } : { type: "text" };
+    const delta = write ? { type: "input_json_delta", partial_json: JSON.stringify({ path, content: "draft" }) } : { type: "text_delta", text: "ok" };
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  const write = (channel: string) => runtime.handleInbound({ platform: "slack", userId: "U1", chatType: "channel", channelType: "channel",
+    chatId: `${channel}:owner-channel:U1`, text: "save a draft" });
+  await write("C1");
+  expect(readFileSync(join(root, "allowed.txt"), "utf8")).toBe("draft");
+  revoke = true;
+  expect((await write("C2")).outcome).toBe("failure");
+  expect(existsSync(join(root, "blocked.txt"))).toBe(false);
+});
+
+test("the owner inbox gets attributed proposals and Slack work references, never revoked requests", async () => {
   const root = makeTempDir("nako-approve-");
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
@@ -960,8 +996,9 @@ test("a member can request one exact merge in the owner inbox, but not after rev
       if (pr === 2) await runtime.store.deleteKv("portal:role:reader");
       if (pr === 4) await links.unlink("reader", "discord", "22");
       const ask = !String(init?.body).includes("tool_result");
-      const block = ask ? { type: "tool_use", id: "t1", name: "request_owner_approval" } : { type: "text" };
-      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify({ action }) } : { type: "text_delta", text: "done" };
+      const name = pr === 5 ? "request_owner_help" : "request_owner_approval";
+      const block = ask ? { type: "tool_use", id: "t1", name } : { type: "text" };
+      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify(pr === 5 ? {} : { action }) } : { type: "text_delta", text: "done" };
       return sse([
         { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
         { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
@@ -993,4 +1030,16 @@ test("a member can request one exact merge in the owner inbox, but not after rev
   await dm();
   expect(sent).toHaveLength(2);
   expect(requests).toBe(1);
+
+  await runtime.config.set({ ...await runtime.config.get(), modules: { slack: { enabled: true } } });
+  await links.assign("reader", "slack", "U2");
+  const slack = (await links.resolve("slack", "U2"))!.token;
+  pr++;
+  const chatId = `C1:200.1:${slack}:team:U2`;
+  await runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "thread", channelType: "channel",
+    chatId, text: "review this sensitive request" });
+  expect(sent[2]).toContain("portal:reader via slack:U2");
+  expect(sent[2]).toContain((await runtime.findChat("slack", chatId))!.id);
+  expect(sent[2]).not.toContain("sensitive request");
+  expect(sent[2]).not.toContain(slack);
 });

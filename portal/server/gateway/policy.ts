@@ -63,8 +63,17 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const hints = await modules?.prompt(config, chat);
   const instructions = [extra, hints].filter(Boolean).join("\n\n") || undefined;
   const origin = await readTaskOrigin(runtime.store, request.session.id);
+  const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
   return {
     guest: false,
+    sharedPresetId: slackChannel ? config.slack?.shared_preset : undefined,
+    checkAccess: slackChannel ? async () => {
+      const row = await runtime.store.getSession(session);
+      if (!row || row.hidden || row.ended_at !== null || row.account_id !== request.accountId || row.chat_id !== chatId ||
+          row.source !== source || request.signal.aborted || await chatScope(runtime, { ...request, session: row }) !== "owner") {
+        throw new Error("Chat unavailable");
+      }
+    } : undefined,
     instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"),
     turnInstructions: origin ? describeTaskOrigin(origin) : undefined,
     // A thread can receive its reply target while it is already running.

@@ -84,6 +84,7 @@ const SlackSchema = z.object({
   guest_preset: z.string().trim().min(1).optional(),
   shared_preset: z.string().trim().min(1).optional(),
   shared_preset_include_linked: z.boolean().optional(),
+  daily_list_jobs: z.record(z.string().regex(/^C[A-Z0-9]+$/), z.string().trim().min(1)).optional(),
   channel_prompts: z.record(z.string(), z.string()).optional(),
   channel_models: z.record(z.string(), z.object({
     provider: z.string(),

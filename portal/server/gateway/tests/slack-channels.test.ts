@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CronScheduler } from "../cron/scheduler.ts";
 import { createAgentFacade } from "../facade.ts";
 import { type AppConfig, slackSettings } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -18,7 +19,7 @@ async function until(check: () => boolean) {
 }
 
 type ModelCall = { url: string; effort?: string; instructions: string; said: string; history: string; model: string; tools: string[] };
-type SlackEvent = { ts?: string; user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
+type SlackEvent = { type?: string; ts?: string; user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
@@ -76,7 +77,8 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   await runtime.config.set(initialConfig);
   await linkSlack(runtime, "UALEX");
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
+  const scheduler = new CronScheduler({ rootHome: root, run: async () => ({ ok: true, text: "" }) });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, scheduler, modules: slackPolicy(runtime), portalApiCall: async () => [
     { id: "router", name: "Free router", pick: { provider: "openrouter", model: "openrouter/free", effort: "", speed: "" } },
     { id: "shared", name: "Team", instructions: "PRIVATE-PRESET", pick: { provider: "openai-codex", model: "gpt-5.5", effort: "high", speed: "" } },
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
@@ -451,5 +453,37 @@ test("only explicitly listed Slack guests get restricted replies, separate from 
     expect(posts.slice(3)).toEqual([{ channel: "CFREE", text: "heard 4" }]);
     expect(world.judged).toEqual(["check staging", "control"]);
     expect(calls).toHaveLength(4);
+  } finally { await world.stop(); }
+});
+
+test("daily list edits enter the event log once without chat replies, while questions and other channels still get answers", async () => {
+  const world = await slackWorld({}, { guest_preset: "shared", daily_list_jobs: { CWORK: "intake" } });
+  const { runtime, send, posts, root } = world;
+  try {
+    await runtime.access.add("slack-users", ["UGUEST"]);
+    mkdirSync(join(root, "cron"), { recursive: true });
+    const setJob = (enabled: boolean) => writeFileSync(join(root, "cron/jobs.json"), JSON.stringify({ jobs: [
+      { id: "intake", enabled, schedule: { kind: "interval", minutes: 2 }, last_status: "skipped" },
+    ] }));
+    setJob(true);
+    const add = { user: "UGUEST", channel: "CWORK", ts: "101.1", text: "<@UBOT> add the report and write a reply to my to-dos, at the top" };
+    const thread = { user: "UALEX", channel: "CWORK", thread_ts: "99.1", parent_user_id: "UBOT" };
+    const update = { ...thread, ts: "101.2", text: "Review is done\nRescope training to onboarding\nNew task to book a room" };
+    send({ ...add, type: "app_mention" });
+    send(add);
+    send(update);
+    send({ ...thread, ts: "101.3", text: "<@UBOT> how is onboarding going?" });
+    send({ ...add, ts: "101.4", channel: "COTHER" });
+    send({ ...add, ts: "101.5", thread_ts: "98.1", text: "<@UBOT> new task: book a room. why was the meeting moved?" });
+    await until(() => posts.length >= 3 && !runtime.busy);
+    const events = await runtime.platformLog.query({ channel: "CWORK", kinds: ["message"] });
+    expect(events.map(row => row.message_id).toSorted()).toEqual(["101.1", "101.2", "101.3", "101.5"]);
+    expect(events.find(row => row.message_id === add.ts)).toMatchObject({ user_id: add.user, text: add.text, thread_id: null });
+    expect(events.find(row => row.message_id === update.ts)).toMatchObject({ user_id: update.user, text: update.text, thread_id: thread.thread_ts });
+    expect(posts.map(post => post.thread_ts ?? post.channel).toSorted()).toEqual(["98.1", "99.1", "COTHER"]);
+    setJob(false);
+    send({ ...add, ts: "101.6" });
+    await until(() => posts.length === 4);
+    expect(posts.at(-1)).toEqual({ channel: "CWORK", text: "heard 4" });
   } finally { await world.stop(); }
 });

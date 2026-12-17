@@ -14,6 +14,8 @@ import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, Tu
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "./transports/slack-names.ts";
 import { portalContextPolicy } from "./context.ts";
+import type { CronScheduler } from "./cron/scheduler.ts";
+import { listDecision, listPolicy } from "./slack-lists.ts";
 import { type ModulePolicy, turnPolicy } from "./policy.ts";
 
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
@@ -27,7 +29,7 @@ const SLACK_JUDGE_PROMPT = [
 type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
 export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "baseUrls" | "agyCommand" | "onProcessExit" | "moduleTools" | "moduleMcp"> &
-  Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy; githubFetch?: GitFetch };
+  Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy; githubFetch?: GitFetch; scheduler?: CronScheduler };
 
 const TOOLSETS = {
   browser_vault: "browser",
@@ -55,7 +57,7 @@ const TOOLSETS = {
 };
 
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
-  const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, githubFetch, ...core } = options;
+  const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, githubFetch, scheduler, ...core } = options;
   const state = new PortalStateStore(runtime.database);
   const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
   const workServers = core.connectMcp === false ? undefined : core.moduleMcp ?? (() => []);
@@ -64,15 +66,18 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
     createTools,
     contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
-    policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage, workServers),
+    policy: async (turn, config) => {
+      const policy = await turnPolicy(runtime, turn, config, modules, onSendMessage, workServers);
+      return listPolicy(runtime, scheduler, config, turn, policy);
+    },
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
-  }, githubFetch);
+  }, githubFetch, scheduler);
 }
 
 class PortalAgent extends CoreAgent {
-  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, private readonly githubFetch?: GitFetch) {
+  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, private readonly githubFetch?: GitFetch, private readonly scheduler?: CronScheduler) {
     super(runtime, options);
   }
 
@@ -119,6 +124,11 @@ class PortalAgent extends CoreAgent {
 
   async judgeSlack(input: SlackJudgeInput): Promise<SlackVerdict | null> {
     const ctx = this.getModelContext(await new ConfigStore(this.runtime.store).get());
+    const job = ctx.config.slack?.daily_list_jobs?.[input.channel];
+    if (job) {
+      const decision = await listDecision(this.runtime, this.scheduler, job, input);
+      if (decision) return decision;
+    }
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);

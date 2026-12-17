@@ -1046,7 +1046,8 @@ export class SlackTransport {
     if (!judge) return null;
     try {
       const session = await this.#host.chats.find("slack", message.chatId);
-      const verdict = await judge({ userId: message.userId!, sessionId: session?.id ?? null, chatId: message.chatId, channel: event.channel, recent, message: message.text, tagged: this.#mentioned(event) });
+      const verdict = await judge({ userId: message.userId!, sessionId: session?.id ?? null, chatId: message.chatId, channel: event.channel, recent, message: message.text,
+        platformMessage: event.files.length ? undefined : message.platformMessage, tagged: this.#mentioned(event) });
       console.log(`slack judge: ${verdict ? (verdict.respond ? "respond" : "skip") : "undecided, passing through"} ${event.channel}/${event.ts}${verdict?.reason ? `: ${verdict.reason}` : ""}`);
       await this.#decided(event, verdict ? (verdict.respond ? "judge respond" : "judge skip") : "judge undecided", verdict?.reason);
       return verdict;

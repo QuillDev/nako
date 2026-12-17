@@ -1292,7 +1292,7 @@ test("a Slack request opens a private Portal turn with the question instead of p
   expect(turn.tools ?? []).toEqual([]);
 });
 
-test("accepting Slack help once starts work and sends only the result to the original thread", async () => {
+test("accepting Slack help acknowledges once before the result in the original thread", async () => {
   const { runtime, slack, live, inbox } = await team({ work: true });
   slack.say("C1", "15.0", "<@UBOT> involve owner: check the poster proof", "7.0", "U456");
   await until(() => slack.posts.length === 1);
@@ -1304,7 +1304,10 @@ test("accepting Slack help once starts work and sends only the result to the ori
   await expect(accept()).rejects.toThrow("already been answered");
   await until(async () => !runtime.busy && !slack.failures.length && (await requestInbox(runtime.store)).items[0].delivery !== "sending");
   await Promise.all([live.flush(), live.flush()]);
-  expect(slack.posts.slice(1)).toEqual([{ channel: "C1", thread_ts: "7.0", text: "The proof is ready." }]);
+  expect(slack.posts.slice(1)).toEqual([
+    { channel: "C1", thread_ts: "7.0", text: "✅ accepted, i’m on it" },
+    { channel: "C1", thread_ts: "7.0", text: "The proof is ready." },
+  ]);
   expect(inbox).toEqual([]);
 });
 

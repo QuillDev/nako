@@ -11,7 +11,7 @@ const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0
 const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
 const origin = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
-  currentOnly: z.literal(true).optional(),
+  currentOnly: z.literal(true).optional(), noticeId: z.uuid().optional(),
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
   external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable() }).nullable(),
 });

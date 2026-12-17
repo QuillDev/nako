@@ -636,8 +636,8 @@ export class ModuleHost {
     await this.#deliver(id);
   }
 
-  async flushReplies() {
-    if (this.#active) await flushReplies(this.#deps.runtime, platform => this.#connectors().get(platform)?.connector);
+  async flushReplies(id?: string) {
+    if (this.#active) await flushReplies(this.#deps.runtime, platform => this.#connectors().get(platform)?.connector, id);
   }
 
   /** Sends every message still waiting. */

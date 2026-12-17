@@ -2391,7 +2391,7 @@ dependencies = [
 [[package]]
 name = "nako-rune-ui"
 version = "0.1.0"
-source = "git+https://github.com/QuillDev/nako-rune-ui?rev=c14c02e375e949db7b5b0ba38e75f5c3fad9471f#c14c02e375e949db7b5b0ba38e75f5c3fad9471f"
+source = "git+https://github.com/QuillDev/nako-rune-ui?rev=e2ab661fa5db07654ae5578b2c924afdc66ea92d#e2ab661fa5db07654ae5578b2c924afdc66ea92d"
 dependencies = [
  "js-sys",
  "rune",

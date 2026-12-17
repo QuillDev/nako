@@ -2570,11 +2570,65 @@ impl AppState {
         });
     }
 
+    // The editable label is for display only. Keep the original token on the wire and in drafts.
+    pub fn composer_text(&self) -> String {
+        let mut text = String::with_capacity(self.composer.text.len());
+        let mut start = 0;
+        for (range, token) in self.composer.pills() {
+            text.push_str(&self.composer.text[start..range.start]);
+            text.push_str(token);
+            start = range.end;
+        }
+        text.push_str(&self.composer.text[start..]);
+        text
+    }
+
+    pub fn resolve_mentions(&mut self) {
+        let edit = &mut self.composer;
+        // Don't immediately convert a token again when the user undoes its conversion.
+        if !nako_rune_ui::TextArea::<Self>::supports_pills()
+            || edit.is_composing()
+            || edit.history_len().1 != 0
+        {
+            return;
+        }
+        let mut mentions = Vec::new();
+        crate::links::for_each_mention(&edit.text, |range, group, id| {
+            if edit.pills().any(|(p, _)| range.start < p.end && p.start < range.end) {
+                return;
+            }
+            let label = if group {
+                self.groups.iter().find(|g| g.id == id).map(|g| &g.name)
+            } else {
+                self.sessions.iter().find(|r| r.id == id).map(|r| &r.title)
+            };
+            if let Some(label) = label.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                mentions.push((range, label));
+            }
+        });
+        if mentions.is_empty() {
+            return;
+        }
+        edit.undo_group(|edit| {
+            let (mut anchor, mut focus) = (edit.anchor, edit.focus);
+            for (range, label) in mentions.into_iter().rev() {
+                let token = edit.text[range.clone()].to_owned();
+                edit.replace_with_pill(range.clone(), token, label);
+                for pos in [&mut anchor, &mut focus] {
+                    if *pos > range.start {
+                        *pos = edit.focus + pos.saturating_sub(range.end);
+                    }
+                }
+            }
+            edit.set_selection(anchor, focus);
+        });
+    }
+
     fn save_current_draft(&mut self) {
         let Some(key) = self.current_draft_key() else {
             return;
         };
-        let text = self.composer.text.clone();
+        let text = self.composer_text();
         if text.is_empty() {
             self.drafts.remove(&key);
         } else {
@@ -2584,7 +2638,13 @@ impl AppState {
 
     fn restore_draft(&mut self, key: &str) {
         let text = self.drafts.get(key).cloned().unwrap_or_default();
+        self.set_composer_text(text);
+    }
+
+    fn set_composer_text(&mut self, text: String) {
         self.composer = TextEdit::new(text);
+        self.resolve_mentions();
+        self.composer.clear_history();
         self.composer_menu_idx = 0;
     }
 
@@ -2891,7 +2951,7 @@ impl AppState {
         if self.current.as_ref().is_some_and(OpenSession::is_read_only) {
             return;
         }
-        let text = self.composer.text.trim().to_owned();
+        let text = self.composer_text().trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
             return;
         }
@@ -3833,6 +3893,7 @@ impl AppState {
             BackendEvent::SessionsLoaded(rows) => {
                 let first_load = !self.sessions_loaded;
                 self.sessions = rows;
+                self.resolve_mentions();
                 if let Some(cur) = self.current.as_mut()
                     && matches!(&self.route, ActiveRoute::Chat(id) if id == &cur.session)
                     && let Some(row) = self.sessions.iter().find(|r| r.id == cur.session)
@@ -4365,6 +4426,7 @@ impl AppState {
             }
             BackendEvent::GroupsLoaded(groups) => {
                 self.groups = groups;
+                self.resolve_mentions();
             }
             BackendEvent::GroupOverviewLoaded { group, data } => {
                 self.group_overviews.insert(group, *data);
@@ -4989,10 +5051,9 @@ impl AppState {
         if transcript.is_empty() {
             return;
         }
-        let next = append_transcript(&self.composer.text, transcript);
-        self.composer = TextEdit::new(next);
+        let next = append_transcript(&self.composer_text(), transcript);
+        self.set_composer_text(next);
         self.composer.focused = true;
-        self.composer_menu_idx = 0;
         tx.focus_when_shown("composer-input", false);
     }
 

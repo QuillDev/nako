@@ -1,3 +1,4 @@
+use super::chat;
 use crate::backend::BackendCmd;
 use crate::dictation::format_elapsed;
 use crate::icons;
@@ -40,6 +41,12 @@ fn active_popup_items(s: &AppState) -> Vec<ComposerPopupItem> {
         return Vec::new();
     }
     let raw = &s.composer.text;
+    // A title can itself end in a slash command, skill or mention.
+    if let Some((pill, _)) = s.composer.pills().last()
+        && !raw[pill.end..].contains(char::is_whitespace)
+    {
+        return Vec::new();
+    }
     let in_chat = matches!(s.route, ActiveRoute::Chat(_));
 
     // 1. Leading `/` slash commands (only in an open chat, no whitespace yet).
@@ -158,10 +165,19 @@ fn apply_popup_item(s: &mut AppState, item: &ComposerPopupItem) {
             insert,
             ..
         } => {
-            let mut next =
-                s.composer.text[..(*token_start).min(s.composer.text.len())].to_owned();
-            next.push_str(insert);
-            s.composer = TextEdit::new(next);
+            s.composer.undo_group(|edit| {
+                let range = *token_start..edit.text.len();
+                if let ComposerPopupItem::Mention { label, .. } = item
+                    && TextArea::<AppState>::supports_pills()
+                    && !label.trim().is_empty()
+                {
+                    edit.replace_with_pill(range, insert.trim_end(), label.trim());
+                    edit.insert(" ");
+                } else {
+                    edit.set_selection(range.start, range.end);
+                    edit.insert(insert);
+                }
+            });
         }
     }
     s.composer.focused = true;
@@ -420,7 +436,18 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         "Message".to_owned()
     };
 
+    let style = chat::tag_style(chat::user_tag_bg(k), k.c.text_base).icon(&icons::CHAT_PILL);
+    let mut swatches = std::collections::HashMap::new();
+    for (_, token) in s.composer.pills() {
+        if token.starts_with("@group:") {
+            crate::links::for_each_mention(token, |_, _, id| {
+                let color = s.groups.iter().find(|g| g.id == id).map_or("", |g| &g.color);
+                swatches.insert(token.to_owned(), chat::group_swatch_pixels(color));
+            });
+        }
+    }
     let editor = TextArea::new("composer-input", &s.composer)
+        .pills(style, move |id| swatches.get(id).cloned())
         .width(None)
         .placeholder(placeholder)
         .label("Message composer")
@@ -436,6 +463,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         })
         .on_input_paste(|s: &mut AppState, content, _| s.handle_clipboard_paste(content))
         .on_change(|s: &mut AppState, _| {
+            s.resolve_mentions();
             s.composer_menu_idx = 0;
         })
         .on_key_preview(handle_composer_keys)

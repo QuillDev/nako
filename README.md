@@ -64,6 +64,15 @@ nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]
 nako config unset slack.profiles.UMEMBER --profile default
 ```
 
+to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed full workspace members in Slack DMs, even without a linked account. it never admits a new user. Slack guests, external users, unverified memberships, channels, group DMs and Discord get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
+
+```sh
+nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Read and analyze order totals. No writes or approvals."}' --profile default
+nako config unset slack.default_profile --profile default
+```
+
+a personal profile replaces the default for its matching identities. removing it restores the default, not a ban. the default uses the same owner-selected `work_tools` as personal profiles. review that pool before enabling it: all these teammates can reach data with the connector's permissions, not their own.
+
 optionally set `portal_account` to the verified Portal member ID to use that same profile in Portal. only the owner assigns it. linking a chat account alone never grants a profile. each app checks its own identity and admission rules. remove the assignment before reassigning or re-inviting a member. profile changes reset the model's context, not the visible Portal transcript or the member's ordinary search access.
 
 use only shareable data: the member's chosen built-in provider can see work instructions and results. personal preset instructions don't apply and member-defined custom endpoints can't serve a profiled chat. existing Portal sharing settings still apply to replies.

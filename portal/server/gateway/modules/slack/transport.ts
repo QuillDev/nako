@@ -5,7 +5,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -294,6 +294,8 @@ async function slackUser(connection: Pick<SlackOptions, "apiUrl" | "fetch">, tok
   const result = res.ok && z.object({ ok: z.literal(true), user: z.object({
     id: z.literal(id), name: z.string().optional(), real_name: z.string().optional(),
     is_bot: z.literal(false), deleted: z.literal(false), is_app_user: z.literal(false).optional(),
+    team_id: z.string().optional(), is_restricted: z.boolean().optional(), is_ultra_restricted: z.boolean().optional(),
+    is_stranger: z.boolean().optional(),
     profile: z.object({ display_name: z.string().optional() }).optional(),
   }) }).safeParse(await res.json());
   return result && result.success ? result.data.user : null;
@@ -744,32 +746,38 @@ export class SlackTransport {
 
   async #human(sender: string) {
     const user = await slackUser(this.#options, this.#options.botToken, sender).catch(() => null);
-    if (!user) return false;
+    if (!user) return null;
     const name = user.profile?.display_name || user.real_name || user.name;
     if (name && !await this.#includesLink(name)) this.#names.set(sender, name);
     else this.#names.delete(sender);
-    return true;
+    // The event's team identifies the app installation, not a Slack Connect sender's home workspace.
+    const internal = user.team_id === this.#team && user.is_restricted === false && user.is_ultra_restricted === false && !user.is_stranger;
+    return { internal };
   }
 
   async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event) {
     const identity = await this.#identity(sender, allowGuest);
     if (!identity || (identity === "guest" && !await this.#allowed(sender, identity))) return null;
-    if (!await this.#human(sender) || await this.#identity(sender, allowGuest) !== identity) return null;
-    if (await this.#allowed(sender, identity)) return identity;
+    const human = await this.#human(sender);
+    if (!human || await this.#identity(sender, allowGuest) !== identity) return null;
+    if (await this.#allowed(sender, identity)) return { identity, internal: human.internal };
     if (event) await this.#tellNoAccess(event, sender);
     return null;
   }
 
-  async #suffix(identity: string, dm: boolean, sender: string, channel: boolean) {
+  async #suffix(identity: string, dm: boolean, sender: string, channel: boolean, internal?: boolean) {
     if (identity === "self") return requester(identity, dm, sender, channel);
     const config = await this.#host.config?.();
     if (!config) return;
-    const profile = config.slack?.profiles?.[sender];
-    if (profile && (profile.team !== this.#team || (!dm && !channel) || !(await this.#host.access("slack-users")).includes(sender))) return;
-    return requester(identity + profileScope(config, sender), dm, sender, channel);
+    const listed = (await this.#host.access("slack-users")).includes(sender);
+    const eligible = dm && listed && config.slack?.default_profile?.team === this.#team && !config.slack?.profiles?.[sender];
+    if (eligible && internal === undefined) internal = (await this.#human(sender))?.internal;
+    const profile = slackProfile(config, sender, eligible && internal === true);
+    if (profile && (profile.team !== this.#team || (!dm && !channel) || !listed)) return;
+    return requester(identity + profileScope(config, profile), dm, sender, channel);
   }
 
-  async #current(chatId: string) {
+  async #current(chatId: string, internal?: boolean) {
     const match = REQUESTER_SUFFIX.exec(chatId);
     if (!match) return false;
     const sender = match[1]!;
@@ -779,7 +787,7 @@ export class SlackTransport {
     const identity = await this.#identity(sender, true);
     if (!identity || !await this.#allowed(sender, identity)) return false;
     const channel = !dm && (identity !== "self" || match[0].startsWith(":owner-channel:"));
-    return match[0] === await this.#suffix(identity, dm, sender, channel);
+    return match[0] === await this.#suffix(identity, dm, sender, channel, internal);
   }
 
   /** Use the DM Slack opens for this exact human. Never pass a link secret through post(), even on error. */
@@ -1031,8 +1039,8 @@ export class SlackTransport {
       return;
     }
 
-    const identity = await this.#admitted(userId, event);
-    if (identity) await this.#route(event, userId, identity, team);
+    const sender = await this.#admitted(userId, event);
+    if (sender) await this.#route(event, userId, sender.identity, sender.internal, team);
   }
 
   async #readEvent(event: SlackMessage, team: string | undefined, length: number, owner: boolean, profiled: boolean) {
@@ -1046,10 +1054,10 @@ export class SlackTransport {
     return { team, bot: this.#botUserId, ts: event.ts, length };
   }
 
-  async #route(event: SlackMessage, userId: string, identity: string, team?: string) {
+  async #route(event: SlackMessage, userId: string, identity: string, internal: boolean, team?: string) {
     const isDm = event.channel_type === "im";
     const channel = event.channel_type === "channel" || event.channel_type === "group";
-    const suffix = await this.#suffix(identity, isDm, userId, channel);
+    const suffix = await this.#suffix(identity, isDm, userId, channel, internal);
     if (!suffix) return;
     const displayName = this.#names.get(userId) ?? null;
     await this.#log({ kind: "message", channel: event.channel, messageId: event.ts, threadId: event.thread_ts, userId,
@@ -1059,7 +1067,7 @@ export class SlackTransport {
     const owner = suffix.startsWith(":owner:") || suffix.startsWith(":owner-channel:");
     const base = route.chatId;
     const chatId = `${base}${suffix}`;
-    if (!await this.#current(chatId)) return;
+    if (!await this.#current(chatId, internal)) return;
     const said = unalias((this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim());
     const files = owner ? await this.#download(event.files) : [];
     if (!said && files.length === 0) {
@@ -1088,7 +1096,7 @@ export class SlackTransport {
         displayName,
         replyThread: threadTs,
         channelType: event.channel_type,
-        slackEvent,
+        slackEvent: slackEvent && { ...slackEvent, internal },
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",
       },
       this.#sink(chatId, threadTs, await this.#addressed(event), event.ts),

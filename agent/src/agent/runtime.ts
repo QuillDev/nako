@@ -202,7 +202,7 @@ export type InboundMessage = {
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   channelType?: string;
-  slackEvent?: { team: string; bot: string; ts: string; length: number };
+  slackEvent?: { team: string; bot: string; ts: string; length: number; internal?: boolean };
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */

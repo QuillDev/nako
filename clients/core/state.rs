@@ -574,6 +574,12 @@ pub struct MiniThreadCache {
     pub error: Option<String>,
 }
 
+struct SidebarSlide {
+    start: f64,
+    from: f32,
+    progress: f32,
+}
+
 pub struct AppState {
     waker: Arc<dyn Fn() + Send + Sync>,
     pub access: crate::access::AccessState,
@@ -605,6 +611,8 @@ pub struct AppState {
 
     // Sidebar state
     pub sidebar_open: bool,
+    sidebar_slide: Option<SidebarSlide>,
+    pub sidebar_drag_width: Option<f32>,
     pub mobile_drawer_open: bool,
     pub settings_mobile_detail: bool,
     pub sessions: Vec<SessionRow>,
@@ -749,6 +757,8 @@ impl AppState {
             waker,
             access: Default::default(),
             sidebar_open: config.sidebar_open,
+            sidebar_slide: None,
+            sidebar_drag_width: None,
             mobile_drawer_open: false,
             settings_mobile_detail: false,
             config,
@@ -945,12 +955,53 @@ impl AppState {
         }
     }
 
+    pub fn sidebar_progress(&self) -> f32 {
+        self.sidebar_slide
+            .as_ref()
+            .map_or(f32::from(self.sidebar_open), |slide| slide.progress)
+    }
+
     pub fn toggle_sidebar(&mut self, tx: &mut Tx) {
+        let from = self.sidebar_progress();
+        self.sidebar_slide = Some(SidebarSlide {
+            start: tx.clock(),
+            from,
+            progress: from,
+        });
+        self.sidebar_drag_width = None;
+        tx.request_poll();
         self.sidebar_open = !self.sidebar_open;
         self.config.sidebar_open = self.sidebar_open;
         if !self.demo_mode {
             self.config.save();
         }
+        self.sidebar_layout_changed(tx);
+    }
+
+    pub fn poll_sidebar(&mut self, now: f64, tx: &mut Tx) -> bool {
+        let Some(slide) = &mut self.sidebar_slide else { return false };
+        let t = ((now - slide.start) / 0.18).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 {
+            self.sidebar_slide = None;
+        } else {
+            let eased = rune::Easing::cubic(0.25, 0.72, 0.25, 1.0).eval(t);
+            let goal = f32::from(self.sidebar_open);
+            slide.progress = slide.from + (goal - slide.from) * eased;
+            tx.wake_after(std::time::Duration::ZERO);
+        }
+        self.sidebar_layout_changed(tx);
+        true
+    }
+
+    pub fn set_sidebar_width(&mut self, width: f32, tx: &mut Tx) {
+        self.config.sidebar_width = width;
+        if !self.demo_mode {
+            self.config.save();
+        }
+        self.sidebar_layout_changed(tx);
+    }
+
+    pub fn sidebar_layout_changed(&self, tx: &mut Tx) {
         tx.instant();
         if self.chat_at_bottom && matches!(self.route, ActiveRoute::Chat(_)) {
             tx.scroll_to_bottom_instant("chat-scroll");

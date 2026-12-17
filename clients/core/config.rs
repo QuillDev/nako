@@ -4,6 +4,7 @@ use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 pub const DEFAULT_ORIGIN: &str = "https://portal.nako.bot";
 #[cfg(target_arch = "wasm32")]
 const WEB_CONFIG_STORAGE_KEY: &str = "nako-desktop-rune.config";
@@ -74,6 +75,7 @@ pub struct AppConfig {
     pub cookie: Option<String>,
     pub theme: ThemePref,
     pub sidebar_open: bool,
+    pub sidebar_width: f32,
     pub notifications: bool,
     pub last_session: Option<String>,
     pub window_placement: Option<SavedWindowPlacement>,
@@ -86,6 +88,7 @@ impl Default for AppConfig {
             cookie: None,
             theme: ThemePref::System,
             sidebar_open: true,
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             notifications: true,
             last_session: None,
             window_placement: None,

@@ -1,4 +1,4 @@
-use super::{is_phone, page_header, show_sidebar, sidebar::SIDEBAR_WIDTH};
+use super::{is_phone, page_header, sidebar};
 use crate::icons;
 use crate::model::{DesktopInfo, DesktopState, format_uptime};
 use crate::state::{ActivePopover, AppState, SettingsPage};
@@ -12,8 +12,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
     let phone = is_phone(cx);
     let safe = cx.safe_area();
     let (w, _) = cx.window_size();
-    let sidebar = if !phone && show_sidebar(s, w) {
-        SIDEBAR_WIDTH
+    let sidebar = if !phone {
+        (sidebar::width(s, w) * sidebar::progress(s, cx)).round()
     } else {
         0.0
     };

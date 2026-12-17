@@ -1,9 +1,11 @@
 import { createHash } from "node:crypto";
 import { dirname } from "node:path";
 import { z } from "zod";
+import { BadRequestError } from "../errors.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { claudeAccountId } from "../providers/claude-logins.ts";
 import type { CustomProvider } from "../providers/custom.ts";
+import { memberAgyAccount } from "../providers/member-agy.ts";
 import { catalogModel, canonicalProviderId, type CatalogModel, contextWindowFor, fallbackModels } from "../providers/registry.ts";
 import type { AgentFacadeOptions, ModelContext } from "./agent-context.ts";
 
@@ -28,30 +30,31 @@ export class ModelCatalog {
 
   #key(ctx: ModelContext, provider: string) {
     const custom = ctx.registry.custom(provider);
-    if (custom) return this.#customKey(custom, ctx.registry.customKey(custom));
+    if (custom) return this.#customKey(ctx, custom, ctx.registry.customKey(custom));
     const cred = ctx.auth.peek(provider);
     if (!cred) return null;
     const account = provider === "claude-subscription" && !cred.source.startsWith("env:")
       ? claudeAccountId(dirname(cred.source)) : undefined;
     const identity = cred.kind === "oauth" ? cred.accountId ?? account ?? cred.accessToken
-      : cred.kind === "api-key" ? cred.apiKey : cred.command;
+      : cred.kind === "api-key" ? cred.apiKey : ctx.auth.member ? [cred.command, memberAgyAccount(ctx.auth.rootHome)?.email] : cred.command;
     const scope = ctx.auth.member ? ["member", ctx.auth.rootHome] : this.baseUrls?.[provider];
     const hash = createHash("sha256").update(JSON.stringify([scope, identity])).digest("hex");
     return `model_catalog:${provider}:${hash}`;
   }
 
-  #customKey(provider: CustomProvider, apiKey: string) {
-    const hash = createHash("sha256").update(JSON.stringify(["default", provider.base_url, apiKey])).digest("hex");
+  #customKey(ctx: ModelContext, provider: CustomProvider, apiKey: string) {
+    const scope = ctx.auth.member ? ctx.auth.rootHome : "default";
+    const hash = createHash("sha256").update(JSON.stringify([scope, provider.base_url, apiKey])).digest("hex");
     return `model_catalog:${provider.slug}:${hash}`;
   }
 
   async discover(ctx: ModelContext, provider: CustomProvider, apiKey: string) {
-    const key = this.#customKey(provider, apiKey);
+    const key = this.#customKey(ctx, provider, apiKey);
     const models = await ctx.registry.listModels(provider.slug, { provider, apiKey }).catch(() => []);
     if (!models.length) {
       const entry = await this.#load(key);
       if (!provider.models.length && !entry.models) {
-        throw new Error("No chat models found. Check the base URL and API key or add a model ID manually.");
+        throw new BadRequestError("No chat models found. Check the base URL and API key or add a model ID manually.");
       }
       entry.expires = Math.max(entry.expires, Date.now() + RETRY);
       this.#entries.set(key, entry);

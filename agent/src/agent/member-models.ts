@@ -1,9 +1,11 @@
 import { PortalStateStore } from "../db/portal-state.ts";
 import { BadRequestError } from "../errors.ts";
+import { prepareCustomProvider } from "../providers/custom.ts";
+import { validateMemberUrl } from "../providers/member-http.ts";
 import type { FetchLike } from "../providers/http.ts";
-import { activeMemberHome, memberContext, memberProviders } from "../providers/member.ts";
+import { activeMemberHome, type MemberContext, memberContext, memberProviders, saveMemberCustom } from "../providers/member.ts";
 import { type CatalogModel, contextWindowFor, type ModelRoute } from "../providers/registry.ts";
-import { ModelBodySchema, type ModelContext, PresetsSchema, type PresetEntry } from "./agent-context.ts";
+import { ModelBodySchema, PresetsSchema, type PresetEntry } from "./agent-context.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime, TurnRequest } from "./runtime.ts";
 
@@ -26,13 +28,13 @@ function offered(providers: Provider[], pick: Choice) {
 
 function validate(providers: Provider[], pick: Choice) {
   const row = offered(providers, pick);
-  if (!row) throw new BadRequestError("Choose a model and options from a connected subscription");
+  if (!row) throw new BadRequestError("Choose a model and options from a connected provider");
   return row;
 }
 
 /** Member choices never touch the owner config, provider registry, presets or session overrides. */
 export class MemberModels {
-  readonly #contexts = new Map<string, ModelContext>();
+  readonly #contexts = new Map<string, MemberContext>();
   readonly #state: PortalStateStore;
 
   constructor(private readonly runtime: CoreRuntime, private readonly catalog: ModelCatalog, private readonly fetchImpl?: FetchLike) {
@@ -46,22 +48,30 @@ export class MemberModels {
     return activeMemberHome(rootHome, store, accountId);
   }
 
+  async setCustomProvider(accountId: string, body: unknown) {
+    const home = await this.#home(accountId);
+    const ctx = memberContext(home, this.fetchImpl);
+    const { old, next, api_key } = prepareCustomProvider(body, ctx.registry);
+    validateMemberUrl(next.base_url);
+    await this.catalog.discover(ctx, next, api_key ?? ctx.registry.customKey(next));
+    if (await this.#home(accountId) !== home || !ctx.current()) throw new BadRequestError("Providers changed. Try again.");
+    saveMemberCustom(home, old, next, api_key);
+  }
+
   async #load(accountId: string, refresh = false, provider?: string) {
     const home = await this.#home(accountId);
-    let ctx = this.#contexts.get(accountId);
-    if (ctx?.auth.rootHome !== home) {
-      ctx = memberContext(home, this.fetchImpl);
-      this.#contexts.set(accountId, ctx);
-    }
-    const connected = memberProviders(home).filter(p => p.connected);
+    const ctx = memberContext(home, this.fetchImpl, this.#contexts.get(accountId));
+    this.#contexts.set(accountId, ctx);
+    const connected = memberProviders(home, ctx).filter(p => p.connected);
     const requested = provider === undefined ? connected : connected.filter(p => p.slug === provider);
     const providers = await Promise.all(requested.map(async ({ slug, label }) => {
       const catalog = await this.catalog.list(ctx, slug, refresh ? "force" : "list");
-      if (!ctx.auth.peek(slug)) throw new BadRequestError("Reconnect your subscription");
-      return { provider: slug, label, models: catalog.map(row => row.id), catalog };
+      const custom = ctx.registry.custom(slug);
+      if (!custom && !ctx.auth.peek(slug)) throw new BadRequestError("Reconnect your provider");
+      return { provider: slug, label, icon: custom?.icon, models: catalog.map(row => row.id), catalog };
     }));
-    if (await this.#home(accountId) !== home) throw new Error("Member login changed");
-    return { ctx, providers, home, connected: connected.length > 0 };
+    if (await this.#home(accountId) !== home || !ctx.current()) throw new Error("Member providers changed");
+    return { ctx, providers: providers.filter(p => p.models.length), home, connected: connected.length > 0 };
   }
 
   async options(accountId: string, provider: string, model: string) {
@@ -155,7 +165,9 @@ export class MemberModels {
       serviceTier: speed === "fast" ? "priority" : speed === "ultrafast" ? speed : undefined,
       checkAccess: async () => {
         await checkAccess();
-        if (await this.#home(accountId) !== home || !ctx.auth.peek(provider)) throw new Error("Subscription unavailable");
+        if (await this.#home(accountId) !== home || !ctx.current() || (!ctx.registry.custom(provider) && !ctx.auth.peek(provider))) {
+          throw new Error("Provider unavailable");
+        }
       },
     };
     return {

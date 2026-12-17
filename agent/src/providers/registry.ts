@@ -1,5 +1,6 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
-import { isAccountProvider } from "./accounts.ts";
+import { listMemberAgyModels, memberAgyClient } from "./member-agy.ts";
+import { memberFetch } from "./member-http.ts";
 import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { ClaudePool } from "./claude-pool.ts";
 import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
@@ -166,6 +167,7 @@ export class ProviderRegistry {
   #agy: { command: string; client: AntigravityClient } | undefined;
   #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
+  readonly #customFetch: FetchLike;
   readonly #baseUrls: Partial<Record<string, string>>;
 
   constructor(options: RegistryOptions) {
@@ -174,6 +176,7 @@ export class ProviderRegistry {
     this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, options.claudePool);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
+    this.#customFetch = options.auth.member ? memberFetch : options.fetch ?? fetch;
     this.#baseUrls = options.baseUrls ?? {};
   }
 
@@ -191,7 +194,7 @@ export class ProviderRegistry {
   }
 
   status(): ProviderStatus[] {
-    return PROVIDERS.filter(p => !this.#auth.member || isAccountProvider(p.id)).map((p) => {
+    return PROVIDERS.map((p) => {
       const cred = this.#auth.peek(p.id);
       return {
         id: p.id,
@@ -209,18 +212,17 @@ export class ProviderRegistry {
   /** Live discovery only. Let the caller keep its last good catalog on empty or failed refreshes. */
   async listModels(providerId: string, draft?: { provider: CustomProvider; apiKey: string }): Promise<CatalogModel[]> {
     const id = canonicalProviderId(providerId);
-    if (this.#auth.member && (!isAccountProvider(id) || draft)) return [];
     const custom = draft?.provider ?? this.custom(id);
     if (!custom && !PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
     const baseUrl = this.#baseUrls[id];
     let models: DiscoveredModel[];
     if (custom) {
       const apiKey = draft?.apiKey ?? this.customKey(custom);
-      models = await httpModels(id, this.#auth, this.#fetch ?? fetch, custom.base_url, apiKey);
+      models = await httpModels(id, this.#auth, this.#customFetch, custom.base_url, apiKey);
     } else if (id === "antigravity") {
       const cred = this.#auth.peek(id);
       if (cred?.kind !== "cli") return [];
-      models = await listAgyModels(cred.command, 8000);
+      models = this.#auth.member ? await listMemberAgyModels(this.#auth.rootHome, cred.command) : await listAgyModels(cred.command, 8000);
     } else if (id === "claude-subscription" && !baseUrl) {
       models = await this.claude.listModels();
     } else {
@@ -249,9 +251,10 @@ export class ProviderRegistry {
     return { get: () => this.#auth.resolve(provider), refresh: () => this.#auth.refresh(provider) };
   }
 
-  #antigravityClient(): AntigravityClient {
+  #antigravityClient(): ProviderClient {
     const cred = this.#auth.peek("antigravity");
     if (cred?.kind !== "cli") throw new Error("Antigravity CLI (agy) is not installed");
+    if (this.#auth.member) return memberAgyClient(this.#auth.rootHome, cred.command);
     if (this.#agy?.command !== cred.command) {
       void this.#agy?.client.close();
       this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, rootHome: this.#auth.rootHome }) };
@@ -262,17 +265,16 @@ export class ProviderRegistry {
   #customClient(id: string) {
     const custom = this.custom(id);
     if (!custom) throw new Error("This custom provider has been removed");
-    const send = this.#fetch ?? fetch;
     return new OpenAIChatClient({
       id: custom.slug, baseUrl: custom.base_url,
-      fetch: (input, init) => send(input, { ...init, redirect: "error" }),
+      fetch: (input, init) => this.#customFetch(input, { ...init, redirect: "error" }),
       credentials: { get: async () => ({ kind: "api-key", apiKey: this.customKey(custom), source: "vault" }) },
     });
   }
 
   #checkedProviderId(providerId: string, options?: { baseUrl?: string; apiKey?: string }): string {
     const id = canonicalProviderId(providerId);
-    if (this.#auth.member && (!isAccountProvider(id) || options?.baseUrl !== undefined || options?.apiKey !== undefined)) {
+    if (this.#auth.member && ((!this.custom(id) && !PROVIDERS.some(p => p.id === id)) || options?.baseUrl !== undefined || options?.apiKey !== undefined)) {
       throw new Error("Unsupported member provider");
     }
     return id;

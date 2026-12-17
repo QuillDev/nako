@@ -6,6 +6,7 @@
 
 export const BACKEND_SYNC = [
   "member_sessions", "member_model", "member_edit", "member_model_options", "member_set_model",
+  "member_set_provider_key", "member_remove_provider_key", "member_set_custom_provider",
   "member_providers", "member_start_signin", "member_finish_signin", "member_signin", "member_cancel_signin", "member_remove_account",
   "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "snoozed_sessions",
   "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",

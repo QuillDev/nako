@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,9 +9,10 @@ import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
 import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
 import { saveLogin } from "../src/providers/accounts.ts";
 import { memberContext, memberHome, memberProviders, removeMemberAccount } from "../src/providers/member.ts";
+import { memberFetch, validateMemberUrl } from "../src/providers/member-http.ts";
 import { ProviderSignIns } from "../src/providers/signin.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
-import { PromptByteLimitError } from "../src/providers/http.ts";
+import { type FetchLike, PromptByteLimitError } from "../src/providers/http.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
 import { OpenAIChatClient } from "../src/providers/openai.ts";
 import { ProviderRegistry } from "../src/providers/registry.ts";
@@ -33,6 +34,30 @@ function tempDir(prefix: string): string {
 function sse(events: Array<{ event?: string; data: unknown }>): string {
   return events.map((e) => `${e.event ? `event: ${e.event}\n` : ""}data: ${typeof e.data === "string" ? e.data : JSON.stringify(e.data)}\n\n`).join("");
 }
+
+test("member custom endpoints cannot send a key to local or reserved addresses, even after DNS changes", async () => {
+  for (const url of ["http://api.example.test", "https://user:pass@api.example.test", "https://api.example.test/?key=test",
+    "https://localhost.", "https://0x7f000001", "https://169.254.169.254", "https://100.64.1.1", "https://192.0.2.1",
+    "https://[::ffff:10.0.0.1]", "https://[fc00::1]", "https://[2002:7f00:1::]", "https://[2001:db8::1]"]) {
+    expect(() => validateMemberUrl(url)).toThrow("public HTTPS");
+  }
+
+  const external = { address: "8.8.8.8", family: 4, ttl: 0 } as const;
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValueOnce([external])
+    .mockResolvedValue([external, { ...external, address: "10.0.0.1" }]);
+  const received: string[] = [];
+  const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(async (input, init) => {
+    const req = new Request(input, init);
+    received.push(`${req.url} ${req.headers.get("host")} ${req.headers.get("authorization")}`);
+    return new Response("models");
+  });
+  cleanups.push(() => { dns.mockRestore(); network.mockRestore(); });
+  const url = "https://api.example.test:8443/v1/models";
+  const load = () => memberFetch(url, { headers: { authorization: "Bearer sample" } });
+  expect(await (await load()).text()).toBe("models");
+  await expect(load()).rejects.toThrow("public HTTPS");
+  expect(received).toEqual(["https://8.8.8.8:8443/v1/models api.example.test:8443 Bearer sample"]);
+});
 
 /** A local HTTP server that records requests and answers each from `handler`. */
 function mockServer(handler: (req: Captured) => Response | Promise<Response>) {
@@ -154,7 +179,7 @@ if (process.argv.includes("login")) {
   }
   expect(changes).toEqual([]);
   expect(memberContext(other).auth.peek(provider)).toBeNull();
-  const accounts = memberProviders(home).find(row => row.slug === provider)!.accounts;
+  const accounts = memberProviders(home).find(row => row.slug === provider)!.accounts!;
   expect(accounts).toHaveLength(2);
   expect(JSON.stringify(accounts)).not.toContain("-token");
   expect((await registry.listModels(provider)).some(row => row.id === "opus")).toBe(true);
@@ -178,7 +203,7 @@ test("removing an active ChatGPT login during refresh leaves only the remaining 
     writeFileSync(join(directory, "auth.json"), JSON.stringify({ tokens }));
     saveLogin(home, provider, directory);
   }
-  const accounts = () => memberProviders(home).find(row => row.slug === provider)!.accounts;
+  const accounts = () => memberProviders(home).find(row => row.slug === provider)!.accounts!;
   const [first, second] = accounts();
   const refresh = Promise.withResolvers<Response>();
   const { auth } = memberContext(home, () => refresh.promise);

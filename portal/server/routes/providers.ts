@@ -94,10 +94,31 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
   };
 }
 
-/** Personal subscriptions never call the owner's provider methods or broadcast account changes. */
+function invalidBody(error: unknown): never {
+  if (error instanceof BadRequestError) throw new BadRequestError("Invalid provider details");
+  throw error;
+}
+
+/** Personal providers never call the owner's provider methods or broadcast account changes. */
 export function memberProviderRoutes(hub: Pick<Hub, "backend">, accountOf: (request: Request) => string): Record<string, Handler> {
   return {
     "GET /api/providers": async request => json(await hub.backend("member_providers", accountOf(request))),
+    "POST /api/providers/custom": async request => {
+      const id = accountOf(request);
+      const body = await readBody(request, CustomProviderInput).catch(invalidBody);
+      await privateWrite(() => hub.backend("member_set_custom_provider", id, body), body.api_key);
+      return json({ ok: true });
+    },
+    "POST /api/providers/{slug}/key": async (request, { slug }) => {
+      const id = accountOf(request);
+      const { value } = await readBody(request, ProviderKey).catch(invalidBody);
+      await privateWrite(() => hub.backend("member_set_provider_key", id, slug, value), value);
+      return json({ ok: true });
+    },
+    "POST /api/providers/{slug}/remove": async (request, { slug }) => {
+      await hub.backend("member_remove_provider_key", accountOf(request), slug);
+      return json({ ok: true });
+    },
     "POST /api/providers/{slug}/accounts/signin": async (request, { slug }) => {
       const id = accountOf(request);
       return signin(() => hub.backend("member_start_signin", id, slug), "member sign-in failed to start", "That sign-in didn't start");

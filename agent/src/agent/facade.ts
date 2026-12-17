@@ -463,7 +463,7 @@ export class CoreAgent implements CoreFacade {
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#isolatedModel(request, config, policy);
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"
-        ? "Connect ChatGPT or Claude in Settings to start chatting." : "This chat needs an API model configured by the owner.";
+        ? "Connect a provider in Settings to start chatting." : "This chat needs an API model configured by the owner.";
       return { reply: { text, outcome: "failure" as const } };
     }
 
@@ -633,6 +633,7 @@ export class CoreAgent implements CoreFacade {
     const route = ctx.registry.completionRoutes()[0];
     return route ? { provider: route.provider, model: route.model } : null;
   }
+  setMemberCustomProvider(accountId: string, body: unknown) { return this.#members.setCustomProvider(accountId, body); }
   memberModels(accountId: string, sessionId?: string, selection?: unknown, refresh = false) {
     return this.#members.view(accountId, sessionId, selection, refresh, () => this.memberModel());
   }

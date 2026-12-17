@@ -9,7 +9,7 @@
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
 import { randomUUID } from "node:crypto";
-import { activeMemberHome, memberProviders, removeMemberAccount } from "../../../../agent/src/providers/member.ts";
+import { activeMemberHome, memberProviders, removeMemberAccount, removeMemberKey, setMemberKey } from "../../../../agent/src/providers/member.ts";
 import { BadRequestError } from "../../../../agent/src/errors.ts";
 import { readBuildInfo } from "../../../../agent/src/build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -691,7 +691,7 @@ export class PortalLink {
       try {
         return await work(home);
       } catch (error) {
-        throw new ValueError(error instanceof BadRequestError ? error.message : "Couldn't update this subscription. Try signing in again.");
+        throw new ValueError(error instanceof BadRequestError ? error.message : "Couldn't update this provider. Try again.");
       }
     };
     const models = async (accountId: string, session: string | null, selection?: unknown, refresh = false) => {
@@ -729,6 +729,14 @@ export class PortalLink {
         return this.#listRows(rows.filter(memberThread));
       },
       member_providers: (accountId: string) => personal(accountId, memberProviders),
+      member_set_provider_key: (accountId: string, slug: string, value: string) =>
+        personal(accountId, home => setMemberKey(home, slug, value)),
+      member_remove_provider_key: (accountId: string, slug: string) =>
+        personal(accountId, home => removeMemberKey(home, slug)),
+      member_set_custom_provider: (accountId: string, body: unknown) => personal(accountId, () => {
+        if (!rt.facade.setMemberCustomProvider) throw new BadRequestError("Custom providers unavailable");
+        return rt.facade.setMemberCustomProvider(accountId, body);
+      }),
       member_start_signin: (accountId: string, slug: string) => personal(accountId, home =>
         this.#signIns().startMember(home, slug, async () => await homeFor(accountId) === home)),
       member_signin: (accountId: string, slug: string, attempt: string) =>

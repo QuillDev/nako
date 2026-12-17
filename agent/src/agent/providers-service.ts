@@ -1,87 +1,17 @@
 /** Provider status, API key management, plan usage reporting, and reset redemption. */
-import { randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { PROVIDER_META } from "../providers/metadata.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import type { UsageWindow } from "../providers/claude-pool.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
-import { type CustomProvider, CustomProviderInput, customSlug, providerSecret } from "../providers/custom.ts";
+import { type CustomProvider, prepareCustomProvider, customSlug, providerSecret } from "../providers/custom.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
 import { agyAccount } from "../providers/signin.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
 import type { AgentFacadeOptions, ContextAccess } from "./agent-context.ts";
-
-const PROVIDER_META: Record<
-  string,
-  { description: string; kind: "key" | "signin" | "cli"; envVar: string; envVars: string[]; signupUrl: string; command: string }
-> = {
-  "claude-subscription": {
-    description: "Claude Max / Pro subscription OAuth credentials",
-    kind: "signin",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://claude.ai",
-    command: "claude login",
-  },
-  anthropic: {
-    description: "Anthropic Messages API",
-    kind: "key",
-    envVar: "ANTHROPIC_API_KEY",
-    envVars: ["ANTHROPIC_API_KEY"],
-    signupUrl: "https://console.anthropic.com",
-    command: "",
-  },
-  "openai-codex": {
-    description: "ChatGPT / Codex subscription OAuth",
-    kind: "signin",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://chatgpt.com",
-    command: "codex login",
-  },
-  openai: {
-    description: "OpenAI Responses API",
-    kind: "key",
-    envVar: "OPENAI_API_KEY",
-    envVars: ["OPENAI_API_KEY"],
-    signupUrl: "https://platform.openai.com/api-keys",
-    command: "",
-  },
-  openrouter: {
-    description: "OpenRouter unified model gateway",
-    kind: "key",
-    envVar: "OPENROUTER_API_KEY",
-    envVars: ["OPENROUTER_API_KEY"],
-    signupUrl: "https://openrouter.ai/keys",
-    command: "",
-  },
-  fireworks: {
-    description: "Fireworks Nexus Auto",
-    kind: "key",
-    envVar: "FIREWORKS_API_KEY",
-    envVars: ["FIREWORKS_API_KEY"],
-    signupUrl: "https://nexus.fireworks.ai/settings/api-keys",
-    command: "",
-  },
-  gemini: {
-    description: "Google Gemini API",
-    kind: "key",
-    envVar: "GEMINI_API_KEY",
-    envVars: ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
-    signupUrl: "https://aistudio.google.com/apikey",
-    command: "",
-  },
-  antigravity: {
-    description: "Google Antigravity CLI (agy)",
-    kind: "cli",
-    envVar: "",
-    envVars: [],
-    signupUrl: "https://antigravity.google",
-    command: "agy",
-  },
-};
 
 /** ElevenLabs reads replies aloud; its key lives in the vault, where the portal's voice reads it. */
 const ELEVENLABS = {
@@ -225,19 +155,8 @@ export class ProvidersService {
   }
 
   async setCustomProvider(body: unknown) {
-    const parsed = CustomProviderInput.safeParse(body);
-    if (!parsed.success) throw new Error("Check the provider name, HTTP(S) base URL, API key, model IDs and PNG icon.");
-    const { slug, api_key, ...fields } = parsed.data;
     const ctx = await this.#access.getContext();
-    const old = slug ? ctx.registry.custom(slug) : undefined;
-    if (slug && !old) throw new Error("Provider not found");
-    if (old?.key_id && old.base_url !== fields.base_url && api_key === undefined) {
-      throw new Error("Re-enter or clear the API key when changing the base URL.");
-    }
-    const next: CustomProvider = {
-      ...fields, models: [...new Set(fields.models)], slug: slug ?? `custom-${randomBytes(10).toString("hex")}`,
-      key_id: api_key === undefined ? old?.key_id : api_key ? randomUUID() : undefined,
-    };
+    const { next, old, api_key } = prepareCustomProvider(body, ctx.registry);
     const key = api_key ?? ctx.registry.customKey(next);
     await this.catalog.discover(ctx, next, key);
     const vault = this.#runtime.vault();

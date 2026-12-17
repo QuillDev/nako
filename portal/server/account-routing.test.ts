@@ -523,6 +523,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
     default_profile: { team: "TTEST", permissions: "Ask for help." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  let beforeWork: string | undefined;
   let name = "request_owner_help";
   let args: Record<string, string> = {};
   let result = "";
@@ -530,6 +531,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
     const { messages, tools } = JSON.parse(String(init?.body));
     const last = JSON.stringify(messages.at(-1));
     const target = tools?.find((t: { name: string }) => t.name === "send_message")?.input_schema.properties.target.const;
+    if (target && beforeWork === undefined) beforeWork = JSON.stringify((await api(member)(`sessions/${shirts}`)).messages);
     const call = !last.includes("tool_result");
     if (!call) result = last;
     const events = [
@@ -585,6 +587,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   expect(await owner("owner-requests/count")).toEqual({ pending: 1 });
   await ask(owner, "accept Mira’s request");
   const thread = await api(member)(`sessions/${shirts}`);
+  expect(beforeWork).toContain("✅ accepted, i’m on it");
   expect(JSON.stringify(thread.messages)).toContain("New sizes are ready.");
   expect(JSON.stringify(thread.messages)).not.toContain("Owner response:");
   expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("New sizes are ready.");

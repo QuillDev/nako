@@ -904,6 +904,7 @@ export class SlackTransport {
         userId,
         displayName,
         replyThread: threadTs,
+        channelType: event.channel_type,
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",
       },
       this.#sink(chatId, threadTs, await this.#addressed(event), event.ts),

@@ -187,7 +187,7 @@ export interface Database {
   owner_requests: {
     id: string; session_id: string; origin: string; requester: string; place: string; ask: string;
     created: number; expires: number | null; decision: string | null; response: string | null; answered: number | null;
-    delivery: "private" | "queued" | "sending" | "sent" | "blocked" | "uncertain" | null; attempt: number | null;
+    delivery: "private" | "result" | "queued" | "sending" | "sent" | "blocked" | "uncertain" | null; attempt: number | null;
   };
   turn_traces: Omit<TurnTraceRow, "id" | "account_id"> & { id: Generated<number>; profile: string };
   turn_spans: TurnSpanRow;

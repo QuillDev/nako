@@ -66,6 +66,18 @@ test("the owner gets one exact, attributed request per action and requester unti
   expect((await inbox()).find(item => item.id === payment.id)).toMatchObject({ expired: true, decision: null, delivery: null });
 });
 
+test("accepting an exact payment proposal stays manual and sends no receipt", async () => {
+  const { runtime, inbox, request } = await setup();
+  await runtime.store.setKv("portal:role:artist", "user");
+  await request(spend);
+  const [payment] = await inbox();
+  await answerRequest(runtime, undefined, payment.id, { decision: "accept", text: "" });
+  expect(await runtime.store.listSessions({ source: "portal" })).toHaveLength(0);
+  const [thread] = await runtime.store.listSessions({ accountId: "artist" });
+  expect((await runtime.store.getMessages(thread.id)).map(m => m.content)).toEqual(["please ask"]);
+  expect(await inbox()).toMatchObject([{ decision: "accept", delivery: "private" }]);
+});
+
 test("incomplete, forged and revoked requests never reach the inbox", async () => {
   const { request, inbox } = await setup();
   for (const action of [

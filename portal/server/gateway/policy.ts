@@ -1,3 +1,4 @@
+import { acceptedHelpPolicy } from "./delegation/requests.ts";
 import { ownerTools } from "./delegation/owner-tool.ts";
 import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
@@ -77,8 +78,10 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
     : undefined;
   const hints = await modules?.prompt(config, chat);
-  const instructions = [extra, hints].filter(Boolean).join("\n\n") || undefined;
+  const instructions = [extra, hints].filter(Boolean).join("\n\n");
   const origin = await readTaskOrigin(runtime.store, request.session.id);
+  const work = acceptedHelpPolicy(runtime, modules, origin, request);
+  if (work) return { ...work, instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n") };
   const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
   return {
     guest: false,

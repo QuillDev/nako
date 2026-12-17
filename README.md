@@ -54,6 +54,19 @@ Slack shares recent visible messages across speakers, not tool history or permis
 
 to allow basic Slack chat without Portal accounts, set `slack.guest_preset` to an exact preset ID and add verified Slack user IDs to `slack-users`. this enables restricted replies in DMs, channels and threads using that preset's model, not its instructions. an empty list admits no guests. linking switches to separate member chats and permissions. disconnecting or revoking a Portal account doesn't remove Slack guest access. remove the ID from `slack-users` to stop guest access, or unset `slack.guest_preset` to disable it for everyone.
 
+for a tight allowlist, the owner can set a profile per Slack user ID with the local CLI. use the workspace ID and user ID verified in Slack. a profile never admits someone: list them explicitly in `slack-users` and link them or enable guest chat first. only put shareable instructions and background here. the model sees the shared voice and owner instructions, verified identity and audience, that person's permissions, then descriptive context. messages, history and tool output can't edit profiles. requests outside the permissions go to the owner for manual review, not automatic approval.
+
+```sh
+nako config set slack.profile_instructions 'Use fiscal dates.' --profile default
+nako config set slack.profiles.UMEMBER '{"team":"TEXAMPLE","permissions":"Read and analyze order totals in DMs only. No writes or approvals.","context":"Works on returns."}' --profile default
+nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]}' --profile default
+nako config unset slack.profiles.UMEMBER --profile default
+```
+
+profiled users share sandbox analysis and the same work tools in verified DMs. channels and threads get the prompt but not these tools unless the owner sets `slack.work_channels` to a list of channel IDs. channel requests need membership checks (`channels:read` or `groups:read`). everyone in that channel can see replies. no group DMs. profiles replace the optional Slack capabilities below. explicit Portal delegations still take precedence over the shared tools. removing the profile restores ordinary access, not a ban. changing the profile or pool separates chat histories; restoring the same settings can reopen the earlier conversation.
+
+`slack.work_tools` starts empty. use exact server and operation names on existing HTTPS MCP connections with service credentials, not personal sign-ins. no local commands or OAuth. only add operations whose full inputs and outputs are safe for every profiled user and enabled channel. the connector must enforce read-only access and exclude secrets and admin actions. the model interprets individual permissions within that pool, not a per-user data filter. prompt injection or mistakes can still expose anything the pool can reach.
+
 for a small trusted Slack list, optionally enable sandbox analysis and published-copy search. linked members can search directly in their own DMs. in channels or for guests, the agent asks for approval of the exact phrase. it searches excerpts of published copies only, not private sources or chats. external web search is off alongside these tools. an explicit Portal delegation on a linked account takes precedence instead. group DMs don't get the new tools.
 
 ```sh

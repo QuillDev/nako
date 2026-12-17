@@ -1,3 +1,4 @@
+import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { chatScope, restrictedPolicy } from "./delegation/policy.ts";
@@ -37,7 +38,7 @@ export type ModulePolicy = {
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
 };
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn): Promise<TurnPolicy> {
+export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers): Promise<TurnPolicy> {
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   if (request.session.account_id !== request.accountId) throw new Error("Chat account mismatch");
   if (await memberChat(runtime, request.accountId, source, userId, chatId)) {
@@ -45,7 +46,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     return restrictedPolicy(runtime, request, "member", modules, send);
   }
   const scope = await chatScope(runtime, request);
-  if (scope && scope !== "owner") return restrictedPolicy(runtime, request, scope, modules, send);
+  if (scope && scope !== "owner") return restrictedPolicy(runtime, request, scope, modules, send, workServers);
   const chat = { session, source, chatId, userId: userId ?? null };
   if (await modules?.restricted(config, chat)) throw new Error("Chat unavailable");
   if (source === "portal") {

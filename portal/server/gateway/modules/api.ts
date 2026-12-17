@@ -25,6 +25,7 @@ export { driveProvider } from "../docs/sync-drive.ts";
 export { erpProvider, erpConfigured } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
+export { profileScope } from "../delegation/slack-profiles.ts";
 export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
 export { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/text.ts";

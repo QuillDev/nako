@@ -34,6 +34,11 @@ export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };
 
+function verifySlackEvent(message: InboundMessage, team: string) {
+  const valid = message.chatType === "dm" ? message.channelType === "im" : ["channel", "group"].includes(message.channelType ?? "");
+  if (!valid || message.slackEvent?.team !== team) throw new Error("Missing verified Slack event");
+}
+
 export class NakoRuntime extends CoreRuntime {
   declare facade: AgentRuntimeFacade;
   readonly gatewayView: GatewayView;
@@ -57,7 +62,10 @@ export class NakoRuntime extends CoreRuntime {
       if (!scope) throw new Error("Chat unavailable");
       if (message.platform === "slack" && scope === "owner" && message.chatType !== "dm" &&
           message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");
-      if (scope !== "owner") await this.#checkRestricted(message, accountId);
+      if (scope !== "owner") {
+        if (scope.profile) verifySlackEvent(message, scope.profile.team);
+        await this.#checkRestricted(message, accountId);
+      }
     }
     if (!member && message.platform === "portal") {
       const chat = await this.findChat("portal", message.chatId);

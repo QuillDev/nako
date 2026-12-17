@@ -94,6 +94,10 @@ use a GitHub App with contents and pull requests write access and a vault key. c
 
 `allow_same_repo` means you trust those senders to propose code on new branches in that repository. the commit requests that GitHub skip push and pull request CI. this does **not** stop `pull_request_target`, webhooks or other automation. only enable it where unreviewed branches and drafts cannot run privileged jobs. review the patch and push a reviewed commit before running checks.
 
+to let a listed, linked teammate find their own earlier messages, set `slack.thread_links` to a list like `[{"team":"TEXAMPLE","user":"UMEMBER","channel":"CASK","source":"CNOTES"}]`. off by default. use one source per sender and destination. the sender must be an internal member and tag the bot in the destination. both channels must be private and unshared, with the bot in both and every destination member in the source. explicit profiles and Portal delegations take precedence.
+
+the model can look up a literal phrase from the current request. up to three logged matches are checked against Slack. only links, not excerpts, go to the model. approve the destination for permanent links: removing the rule stops new searches, not access to earlier replies or chat history. the bot needs `groups:read`, `groups:history` and `users:read`.
+
 for a small trusted Slack list, optionally enable sandbox analysis and published-copy search. linked members can search directly in their own DMs. in channels or for guests, the agent asks for approval of the exact phrase. it searches excerpts of published copies only, not private sources or chats. external web search is off alongside these tools. an explicit Portal delegation on a linked account takes precedence instead. group DMs don't get the new tools.
 
 ```sh

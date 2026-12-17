@@ -206,6 +206,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
       moduleTools: (config) => modules.tools(config),
       modules,
       slackHistory: (channel, thread, limit) => modules.history("slack", channel, thread, limit),
+      scheduler: values["no-cron"] ? undefined : scheduler,
       runCronJob: (job) => scheduler.runJob(job as unknown as SchedulerCronJob),
       // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.
       onProcessExit: (exit) => {

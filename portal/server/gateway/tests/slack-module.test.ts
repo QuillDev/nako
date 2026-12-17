@@ -307,7 +307,7 @@ function draftCall(wire: string, last: string) {
 
 function teamCall(last: string) {
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
-  if (last.includes("get on it")) return { name: "request_code_change", args: {} };
+  if (last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner")) return { name: "request_owner_help", args: {} };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
   if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
@@ -351,11 +351,15 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
     const last = JSON.stringify(body.messages.at(-1));
     responses.push(wire);
     const authoring = body.tools?.some((t: { name: string }) => t.name === "read_source");
-    const run = authoring ? !last.includes("proposed") : body.tools?.length && !last.includes("tool_result");
+    const clarify = wire.includes("choose a quantity") && !wire.includes("available units");
+    if (authoring && wire.includes("available units") && !["choose a quantity", "which quantity?", "show quantity on items"].every(text => wire.includes(text))) {
+      throw Error("Missing draft context");
+    }
+    const run = authoring ? !clarify && !last.includes("proposed") : body.tools?.length && !last.includes("tool_result");
     const { name, args } = authoring ? draftCall(wire, last) : teamCall(last);
     const block = run ? { type: "tool_use", id: `t${responses.length}`, name } : { type: "text" };
     const delta = run ? { type: "input_json_delta", partial_json: JSON.stringify(args) }
-      : { type: "text_delta", text: last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting" };
+      : { type: "text_delta", text: last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting" };
     const events = [{ type: "content_block_start", index: 0, content_block: block },
       { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
     return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -368,7 +372,7 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
 
 const created = (data: unknown) => Response.json(data, { status: 201 });
 
-test("an internal teammate tagging the bot under feedback gets one draft in that thread, never source or host access", async () => {
+async function draftTeam() {
   const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
   const sha = "a".repeat(40), head = "b".repeat(40), path = "src/items.ts";
   const repo = { id: 1, full_name: "example/shop", default_branch: "develop", visibility: "private", private: true };
@@ -376,8 +380,7 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   const refs: string[] = [];
   const trees: unknown[] = [];
   const commits: string[] = [];
-  let loseResponse = false;
-  let beforeBlob: (() => void) | undefined;
+  const faults: { loseResponse?: boolean; beforeBlob?: () => void } = {};
   const github = async (url: string, init: RequestInit) => {
     const route = new URL(url).pathname.replace("/repos/example/shop", "");
     const body = JSON.parse(String(init.body ?? "{}"));
@@ -387,14 +390,14 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
       case "/git/ref/heads/develop": return Response.json({ ref: "refs/heads/develop", object: { type: "commit", sha } });
       case `/git/commits/${sha}`: return Response.json({ sha, tree: { sha } });
       case `/git/trees/${sha}`: return Response.json({ truncated: false, tree: [path, "infra/access.ts"].map(name => ({ path: name, type: "blob", mode: "100644", sha, size: 55 })) });
-      case `/git/blobs/${sha}`: beforeBlob?.(); return Response.json({ encoding: "base64", content: Buffer.from("const privateMarker = ['name'];").toString("base64") });
+      case `/git/blobs/${sha}`: faults.beforeBlob?.(); return Response.json({ encoding: "base64", content: Buffer.from("const privateMarker = ['name'];").toString("base64") });
       case "/git/trees": trees.push(body.tree); return created({ sha });
       case "/git/commits": commits.push(body.message); return created({ sha: head });
       case "/git/refs": refs.push(body.ref); return created({ ref: body.ref, object: { sha: head } });
       case "/pulls":
         if (init.method === "GET") return Response.json(Array.from({ length: 100 }, (_, i) => ({ title: `Update translations ${i}` })));
         pulls.push(body);
-        if (loseResponse) throw Error("response lost");
+        if (faults.loseResponse) throw Error("response lost");
         return created({ number: 42, state: "open", draft: body.draft, head: { repo, ref: body.head, sha: head }, base: { repo, ref: body.base, sha } });
       default: throw Error("Unexpected GitHub request");
     }
@@ -408,6 +411,47 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
     } } };
   });
   await runtime.access.add("slack-users", ["UEXTERNAL"]);
+  let finished = 0;
+  runtime.onThread(signal => { if (signal.event === "turn_finished") finished++; });
+  const reply = async (ts: string, text: string, user: string, thread = "40.0") => {
+    const next = slack.posts.length + 1;
+    slack.say("C1", ts, text, thread, user);
+    await until(() => finished === next && slack.posts.length === next);
+    return slack.posts.at(-1)!;
+  };
+  return { runtime, slack, responses, inbox, path, pulls, refs, trees, commits, faults, reply };
+}
+
+const ambiguous = "<@UBOT> get on it, choose a quantity";
+
+for (const sender of ["U456", "ULOCAL"]) {
+  test(`a draft clarification accepts the requester's answer without another tag (${sender})`, async () => {
+    const { reply, pulls } = await draftTeam();
+    expect(await reply("41.0", ambiguous, sender)).toMatchObject({ thread_ts: "40.0", text: "which quantity?" });
+    expect(pulls).toHaveLength(0);
+    expect(await reply("43.0", "available units", sender)).toMatchObject({ channel: "C1", thread_ts: "40.0", text: expect.stringContaining("/pull/42") });
+    expect(pulls).toMatchObject([{ draft: true }]);
+  });
+}
+
+test("a draft clarification cannot be used by another requester, in another thread or after removal", async () => {
+  const { runtime, reply, pulls, responses } = await draftTeam();
+  await runtime.config.update(config => { config.slack!.draft_channels!.C1!.requesters!.push("USTAFF"); });
+  // Establish both chats first so an untagged message gets a turn even without a pending draft.
+  await reply("39.5", "<@UBOT> widgets", "U456", "39.0");
+  await reply("40.5", "<@UBOT> widgets", "USTAFF");
+  expect((await reply("41.0", ambiguous, "U456")).text).toBe("which quantity?");
+  responses.length = 0;
+  expect((await reply("42.0", "available units", "USTAFF")).text).not.toContain("/pull/");
+  expect((await reply("43.0", "available units", "U456", "39.0")).text).not.toContain("/pull/");
+  await runtime.config.update(config => { config.slack!.draft_channels!.C1!.requesters = ["USTAFF"]; });
+  expect((await reply("44.0", "available units", "U456")).text).not.toContain("/pull/");
+  expect(responses.flatMap(wire => JSON.parse(wire).tools ?? []).map(tool => tool.name)).not.toContain("request_code_change");
+  expect(pulls).toHaveLength(0);
+});
+
+test("an internal teammate tagging the bot under feedback gets one draft in that thread, never source or host access", async () => {
+  const { slack, responses, inbox, path, pulls, refs, trees, commits, faults, reply } = await draftTeam();
   const request = "Asked for that earlier this week too! <@UBOT> - get on it.";
   slack.event({ type: "message", channel_type: "channel", channel: "C1", user: "U456", bot_id: "BREPORT", ts: "40.0", text: request });
   slack.say("C1", "41.0", request, "40.0", "UEXTERNAL");
@@ -443,22 +487,19 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   expect(pulls).toHaveLength(1);
 
   const ask = async (ts: string, text: string, thread: string) => {
-    const count = slack.posts.length;
-    slack.say("C1", ts, text, thread, "U456");
-    await until(() => slack.posts.length > count);
-    expect(slack.posts[count]!.text).not.toContain("/pull/");
+    expect((await reply(ts, text, "U456", thread)).text).not.toContain("/pull/");
   };
   await ask("44.2", "get on it", "40.0");
   slack.say("C1", "45.0", "<@UBOT> get on it outside scope", undefined, "U456");
   await until(() => slack.posts.at(-1)?.thread_ts === "45.0");
   expect(slack.posts.at(-1)!.text).not.toContain("/pull/");
-  beforeBlob = () => { slack.channel.is_shared = true; };
+  faults.beforeBlob = () => { slack.channel.is_shared = true; };
   await ask("46.0", "<@UBOT> get on it", "45.1");
   await ask("47.0", "<@UBOT> get on it", "46.1");
   expect(trees).toHaveLength(1);
-  beforeBlob = undefined;
+  faults.beforeBlob = undefined;
   slack.channel.is_shared = false;
-  loseResponse = true;
+  faults.loseResponse = true;
   await ask("48.0", "<@UBOT> get on it", "47.1");
   await ask("49.0", "<@UBOT> get on it", "47.1");
   expect(pulls).toHaveLength(2);

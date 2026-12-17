@@ -184,6 +184,8 @@ export type RuntimeEvent = "sessions_changed" | "secrets_changed" | "providers_c
 /** Something that happened to a thread; `to` is the thread a moved one continues in. */
 export type ThreadSignal = { event: "turn_finished" | "session_archived" | "session_moved"; accountId: string; session: string; to?: string; outcome?: string };
 
+export type DraftClarification = { human: string; question: string }[];
+
 export type InboundMessage = {
   platform: string;
   chatId: string;
@@ -206,7 +208,11 @@ export type InboundMessage = {
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean;
     /** Only a live, addressed channel event can verify the audience again before publishing. */
-    draft?: { channel: string; feedbackBot?: string; root?: string; verify: () => Promise<boolean> };
+    draft?: {
+      channel: string; target: string; root?: string; verify: () => Promise<boolean>;
+      clarification?: DraftClarification;
+      noProposal?: boolean;
+    };
   };
   platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string };
   /** What sent it when that wasn't a person typing: a background process ending. */

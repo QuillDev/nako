@@ -134,10 +134,13 @@ export type ProviderStatus = {
 export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
 
 /** These clients only return completions and tool requests. Local agent CLIs can act on the host. */
-function isCompletionRoute({ provider, client }: ModelRoute): boolean {
-  // An HTTP completion backed by a personal subscription is still an owner login.
-  if (provider === "openai-codex" || provider === "claude-subscription") return false;
+function isHttpCompletion({ client }: ModelRoute): boolean {
   return client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
+}
+
+function isCompletionRoute(route: ModelRoute): boolean {
+  // An HTTP completion backed by a personal subscription is still an owner login.
+  return route.provider !== "openai-codex" && route.provider !== "claude-subscription" && isHttpCompletion(route);
 }
 
 export type RegistryOptions = {
@@ -307,6 +310,20 @@ export class ProviderRegistry {
   /** First configured provider in catalog order (what `provider: auto` picks). */
   autoProvider(): string | null {
     return PROVIDERS.find((p) => this.#auth.peek(p.id) !== null)?.id ?? null;
+  }
+
+  /** An explicit private selection must not silently send the transcript to another provider. */
+  ownerCompletionRoutes(pick: { provider?: string; model?: string }): ModelRoute[] {
+    const routes = this.routes(false).filter(isHttpCompletion);
+    if (!pick.provider && !pick.model) return routes;
+    const provider = canonicalProviderId(pick.provider ?? this.#config.model?.provider ?? "auto");
+    const model = pick.model;
+    if (!model || provider === "auto") return [];
+    const existing = routes.find(route => route.provider === provider);
+    try {
+      const route = { provider, model, client: existing?.client ?? this.client(provider) };
+      return isHttpCompletion(route) ? [route] : [];
+    } catch { return []; }
   }
 
   /** Only explicitly selected HTTP API models may see a teammate request. */

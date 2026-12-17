@@ -77,6 +77,29 @@ async function setup(answer: (last: string) => Step[]) {
 const spawn = (args: Record<string, unknown>): Step[] => [{ call: "tool_call", args: { calls: [{ name: "spawn_thread", arguments: args }] } }];
 const isToolResult = (last: string) => last.includes("tool_result");
 
+test("a private reply to a legacy task after handoff runs no tools, applies no old rules and leaves relays blocked", async () => {
+  const { runtime, outbox, systems } = await setup(last => {
+    if (last.includes("posted nothing to")) return [{ call: "send_message", args: { target: REQUEST, message: "automatic reply" } }];
+    if (isToolResult(last)) return [{ text: "private answer" }];
+    return [{ call: "send_message", args: { target: REQUEST, message: "invented tool call" } }];
+  });
+  const chat = await runtime.ensureChat("portal", "old-task");
+  await runtime.store.setKv(`task_origin:${chat.id}`, JSON.stringify({ replyTo: REQUEST, rules: RULES }));
+  const live = (await runtime.store.handOff(chat.id))!;
+  await runtime.store.appendMessage({ sessionId: live.id, role: "user", content: "earlier question" });
+  const message = { platform: "portal", chatId: "old-task", userId: "owner", text: "continue here" };
+  const reply = await runtime.handleInbound({ ...message, sender: { type: "user", id: "owner" } });
+  expect(reply.text).toBe("private answer");
+  expect(outbox).toEqual([]);
+  expect(systems.join("")).not.toContain(RULES);
+  const relay = await runtime.ensureChat("portal", "relay");
+  await expect(runtime.handleInbound({ ...message, sender: { type: "thread", id: relay.id } })).rejects.toThrow();
+  await expect(runtime.handleInbound({ ...message, trigger: "process", sender: { type: "process", id: "job" } })).rejects.toThrow();
+  await expect(runtime.handleInbound(message)).rejects.toThrow();
+  await expect(runtime.handleInbound({ ...message, trigger: "resume", sender: { type: "user", id: "owner" } })).rejects.toThrow();
+  expect((await runtime.store.getMessages(live.id)).filter(m => m.role === "user").map(m => m.content)).toEqual(["earlier question", "continue here"]);
+});
+
 test("after two handoffs, a blocker reaches the Slack request once, with the requester's rules and nothing private", async () => {
   let phase: "working" | "blocked" | "posts" = "working";
   const { runtime, outbox, slack, systems } = await setup((last) => {

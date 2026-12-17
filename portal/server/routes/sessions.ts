@@ -283,7 +283,7 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
     },
     "POST /api/sessions/{session}/stop": async (request, params) => {
       signedIn(request);
-      return json(Acknowledged.parse(await hub.interrupt(target(params))));
+      return json(Acknowledged.parse(await hub.interrupt(target(params), "owner")));
     },
     "POST /api/sessions/{session}/archive": async (request, params) => {
       signedIn(request);

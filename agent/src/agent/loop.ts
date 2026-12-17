@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, ContentPart, LiveSteer, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
 export interface ToolExecutor {
@@ -80,8 +80,6 @@ const MEASURED_KEY = (sessionId: string) => `context_measured:${sessionId}`;
 
 /** Handoff rows the chat doesn't draw: the note request, and copies of messages already shown above. */
 export const HANDOFF_HIDDEN = "handoff_hidden";
-/** The end-of-turn question to a thread that owes its requester a message; private like other notices. */
-export const DELIVERY_CHECK_KIND = "delivery_check";
 
 function parseResult(content: string): unknown {
   try {
@@ -486,6 +484,7 @@ class TurnRunner {
         systemPrompt: this.#opts.systemPrompt,
         contextWindow: byteLimit === undefined ? modelWindow : Math.min(modelWindow, Math.floor(byteLimit / 4)),
         force,
+        restricted: this.#opts.toolContext.restricted,
         measuredTokens: this.#measuredTokens,
         thresholdRatio: settings.thresholdRatio,
         // On a byte-limit rejection, keep the latest user input intact and summarize prior work.
@@ -507,7 +506,7 @@ class TurnRunner {
 
   async #history(trim = false): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
-    const { summaries, conversation } = splitHistory(rows);
+    const { summaries, conversation } = splitHistory(rows, this.#opts.toolContext.restricted);
     this.#sentThrough = rows.at(-1)?.id ?? 0;
     if (trim) {
       for (const row of conversation) if (row.role === "tool" && row.content) row.content = headTail(row.content, 4_000).text;

@@ -1,8 +1,9 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { audience } from "./delegation/policy.ts";
-import { assertTrustedOrigin } from "./task-origin.ts";
-import { CoreRuntime, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
+import { ValueError } from "../../protocol/portal-peer.ts";
+import { assertTrustedOrigin, privateSlackReply } from "./task-origin.ts";
+import { CoreRuntime, freshSender, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
 import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
 import { AccessStore } from "../../../agent/src/db/access.ts";
@@ -55,7 +56,13 @@ export class NakoRuntime extends CoreRuntime {
     }
     if (!member && message.platform === "portal") {
       const chat = await this.findChat("portal", message.chatId);
-      if (chat) await assertTrustedOrigin(this.store, chat.id);
+      if (chat) {
+        try {
+          if (!await privateSlackReply(this.store, chat, message.userId, freshSender(message))) await assertTrustedOrigin(this.store, chat.id);
+        } catch {
+          throw new ValueError("This chat can't accept that message. Start a new Portal chat instead.");
+        }
+      }
     }
     if (member) await this.#checkRestricted(message, accountId);
   }

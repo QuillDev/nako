@@ -10,6 +10,8 @@ import type { ChatMessage, ContentPart, UsageStats } from "../providers/types.ts
 import { isContentResult } from "../tools/registry.ts";
 import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 
+/** The end-of-turn question to a thread that owes its requester a message; private like other notices. */
+export const DELIVERY_CHECK_KIND = "delivery_check";
 export const COMPACTION_FINISH_REASON = "compaction";
 /** Compact once the estimate passes this share of the context window. */
 export const COMPACTION_THRESHOLD = 0.8;
@@ -146,8 +148,8 @@ export function pairToolResults(messages: ChatMessage[]): ChatMessage[] {
 }
 
 /** Active rows split into compaction summaries (oldest first) and the live conversation. */
-export function splitHistory(rows: MessageRow[]): { summaries: MessageRow[]; conversation: MessageRow[] } {
-  return { summaries: rows.filter(isSummaryRow), conversation: rows.filter((r) => !isSummaryRow(r)) };
+export function splitHistory(rows: MessageRow[], restricted = false): { summaries: MessageRow[]; conversation: MessageRow[] } {
+  return { summaries: rows.filter(isSummaryRow), conversation: rows.filter(r => !isSummaryRow(r) && !(restricted && r.display_kind === DELIVERY_CHECK_KIND)) };
 }
 
 /** A compaction replaces older history. Keep its summary at conversation priority. */
@@ -188,6 +190,7 @@ export type CompactionOptions = {
   sessionId: string;
   routes: ModelRoute[];
   systemPrompt: string;
+  restricted?: boolean;
   contextWindow: number;
   /** Compact once the estimate passes this share of the window. */
   thresholdRatio?: number;
@@ -210,7 +213,7 @@ export type CompactionResult = {
 
 export async function compactIfNeeded(opts: CompactionOptions): Promise<CompactionResult> {
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
-  const { summaries, conversation } = splitHistory(rows);
+  const { summaries, conversation } = splitHistory(rows, opts.restricted);
   const messages = conversation.map((r) => rowToMessage(r));
   const estimated = estimateTokens([...summaryMessages(summaries), ...messages], opts.systemPrompt);
   const scale = Math.max(1, (opts.measuredTokens ?? 0) / estimated);

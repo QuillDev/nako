@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isOwnerDM } from "./delegation/policy.ts";
-import type { SessionStore } from "../../../agent/src/db/sessions.ts";
+import type { SessionRow } from "../../../agent/src/db/schemas.ts";
+import type { MessageSender, SessionStore } from "../../../agent/src/db/sessions.ts";
 
 /**
  * Who a thread works for: the chat a request came from and the rules whoever started the thread set.
@@ -18,11 +19,27 @@ export const TASK_ORIGIN_KEY = (sessionId: string) => `task_origin:${sessionId}`
 
 // Old records identify only a reply address. They cannot prove who started the work.
 const OwnerTask = TaskOriginSchema.extend({ requester: z.literal("owner") });
+const LegacySlackTask = TaskOriginSchema.strict().extend({ replyTo: z.string().regex(/^slack:[CDG][A-Z0-9]+(?::\d+(?:\.\d+)?)?$/) });
+
+function parseOrigin(raw: string): unknown {
+  try { return JSON.parse(raw); }
+  catch { throw new Error("Unverified thread origin"); }
+}
+
+/** Only fresh owner input can discuss old Slack work. This never authorizes a worker or a relay. */
+export async function privateSlackReply(store: SessionStore, row: SessionRow, requester: string | null | undefined, sender?: MessageSender) {
+  if (requester !== "owner" || sender?.type !== "user" || sender.id !== "owner" || row.source !== "portal" ||
+      row.account_id !== "default" || (row.user_id !== null && row.user_id !== "owner") || row.ended_at !== null || row.hidden) return false;
+  const raw = await store.getKv(TASK_ORIGIN_KEY(row.id));
+  return raw !== null && LegacySlackTask.safeParse(parseOrigin(raw)).success;
+}
 
 export async function readTaskOrigin(store: SessionStore, sessionId: string): Promise<TaskOrigin | null> {
   const raw = await store.getKv(TASK_ORIGIN_KEY(sessionId));
   if (raw === null) return null;
-  const { replyTo, rules } = OwnerTask.parse(JSON.parse(raw));
+  const result = OwnerTask.safeParse(parseOrigin(raw));
+  if (!result.success) throw new Error("Unverified thread origin");
+  const { replyTo, rules } = result.data;
   return { replyTo, rules };
 }
 

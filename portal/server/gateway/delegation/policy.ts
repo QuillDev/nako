@@ -13,7 +13,7 @@ import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
-import { profileInstructions, profileScope, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
+import { portalProfile, profileInstructions, profileScope, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { slackReadTools } from "./slack-reads.ts";
 import { approvalTools } from "./approval.ts";
 import { codeTools } from "./code.ts";
@@ -126,8 +126,8 @@ function sharedSlackPreset(config: AppConfig, request: TurnRequest, scope: ChatA
   }
 }
 
-function slackMessageId(request: TurnRequest) {
-  if (request.session.source !== "slack") return;
+function userMessageId(request: TurnRequest) {
+  if (request.session.source !== "slack" && request.session.source !== "portal") return;
   const row = request.history.at(-1);
   if (row?.role === "user" && row.sender_type === "user" && row.sender_id === request.requesterId) return row.id;
 }
@@ -166,11 +166,17 @@ async function teamAccess(config: AppConfig, request: TurnRequest, scope: ChatAu
   return scope.scope === "dm" && scope.accountId ? "linkedDm" : "listed";
 }
 
-function profileAccess(config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
-  if (scope === "member" || !scope.profile) return false;
-  if (!message || !request.text || request.slackEvent?.team !== scope.profile.team) throw new Error("Missing verified Slack event");
+async function workAccess(store: SessionStore, config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
+  if (scope === "member") {
+    const profile = await portalProfile(store, config, request.accountId, request.session.id, message);
+    return { profile, work: !!profile && permitsTeamReads(config, request.accountId), help: profile ? message : undefined };
+  }
+  const { profile } = scope;
+  if (!profile) return { profile, work: false, help: message };
+  if (!message || !request.text || request.slackEvent?.team !== profile.team) throw new Error("Missing verified Slack event");
   const channel = request.session.chat_id!.split(":")[0]!;
-  return permitsTeamReads(config, scope.accountId) && (scope.scope === "dm" || config.slack?.work_channels?.includes(channel));
+  const work = permitsTeamReads(config, scope.accountId) && (scope.scope === "dm" || config.slack?.work_channels?.includes(channel));
+  return { profile, work, help: message };
 }
 
 export async function restrictedPolicy(runtime: NakoRuntime, request: TurnRequest, scope: ChatAudience | "member",
@@ -183,10 +189,9 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const requester = !member && principal ? `portal:${principal} via ${actor}` : actor;
   const config = await new ConfigStore(store).get();
   const preset = sharedSlackPreset(config, request, scope);
-  const messageId = slackMessageId(request);
-  const profile = member ? undefined : scope.profile;
+  const messageId = userMessageId(request);
+  const { profile, work, help } = await workAccess(store, config, request, scope, messageId);
   const trusted = await teamAccess(config, request, scope, runtime, messageId);
-  const work = profileAccess(config, request, scope, messageId);
   const grant = trusted || work ? { code: true } : memberGrant(config, request, scope);
 
   const check = async () => {
@@ -212,7 +217,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
     if (result.ok !== true) throw new Error("Inbox unavailable");
   });
   const ctx: Delegation = { runtime, sessionId, requester, grant, check, notify };
-  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvalTools(ctx, messageId)];
+  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvalTools(ctx, help, source)];
   if (work) tools.push(...workTools(ctx, config, workServers));
   if (trusted) tools.push(...slackReadTools(ctx, config, request, modules, trusted === "linkedDm", messageId, preset));
   if (grant.erp?.length) tools.push(...modules?.delegatedTools?.(config, ctx) ?? []);
@@ -220,7 +225,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
     tools.push(...createWebTools({ rootHome: "", env: {}, fetch: (url, init) => fetch(url, { ...init, redirect: "error" }) }).filter(t => t.name === "web_search"));
   }
   return {
-    sharedPresetId: preset,
+    sharedPresetId: preset, workProfile: !!profile,
     guest: true, isolated: true, checkAccess: check, tools: new Set(member ? ["search_context"] : []),
     delegatedTools: tools.map(tool => guarded(tool, check)),
     instructions: restrictedInstructions(runtime.rootHome, request, config, actor, !!trusted, profile),
@@ -229,7 +234,8 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
 
 function restrictedInstructions(home: string, request: TurnRequest, config: AppConfig, actor: string, trusted: boolean, profile?: SlackProfile) {
   const { source, user_id, chat_id } = request.session;
-  if (profile) return profileInstructions(slackVoice(home), config.slack?.profile_instructions, profile, user_id!, chat_id!.split(":")[0]!);
+  if (profile) return profileInstructions(slackVoice(home), config.slack?.profile_instructions, profile,
+    source === "portal" ? request.accountId : user_id!, source === "portal" ? undefined : chat_id!.split(":")[0]!);
   return [
     source === "portal" ? "This is a restricted Portal chat. Use search_context with plain query words for accessible chats and published snapshots."
       : source === "slack" ? slackInstructions(home, trusted) : "This chat is with a guest.",

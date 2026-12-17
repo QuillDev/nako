@@ -163,12 +163,14 @@ test("a personal subscription and preset serve only the signed-in member's chats
   await owner(`users/${aliceId}/role`, { role: "admin" });
   const pick = { provider: "openai-codex", model: "gpt-5.5" };
   const sent: Array<{ auth: string | null; body: string }> = [];
+  let revoke = false;
   const home = runtime.rootHome;
   writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "owner-only" } } } }));
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
     if (!String(url).endsWith("/responses")) return Response.json({ models: ["gpt-5.4", pick.model].map(slug => ({ slug, display_name: slug, visibility: "list" })) });
     sent.push({ auth: new Headers(init?.headers).get("authorization"), body: String(init?.body) });
+    if (revoke) await runtime.config.update(config => { delete config.slack!.profiles!.USTAFF; });
     const events = [{ type: "response.output_text.delta", delta: "hello" }, { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }];
     return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
   } });
@@ -225,6 +227,18 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
     expect((await request(token, `/api/sessions/${target}/model`, pick)).status).toBe(404);
   }
   expect(await api(alice)(`sessions/${session}/model`, { reset: true })).toMatchObject({ model: "gpt-5.4" });
+  await runtime.config.update(config => {
+    config.slack = { profiles: { USTAFF: { team: "TTEST", portal_account: aliceId, permissions: "Read orders only." } } };
+  });
+  await api(alice)("sessions", form);
+  await until(() => runtime.turns().length === 0);
+  expect(sent.at(-1)!.body).toContain("Read orders only.");
+  expect(sent.at(-1)!.body).not.toContain("Respond in rhyme");
+  revoke = true;
+  const revoked = await api(alice)("sessions", form);
+  await until(() => runtime.turns().length === 0);
+  expect(sent).toHaveLength(3);
+  expect(await messagesOf(runtime, String(revoked.session))).not.toContainEqual(["assistant", "hello"]);
   await owner(`users/${aliceId}/revoke`, {});
   const restored = await invite("Alice", aliceId);
   expect(await accounts(restored)).toEqual([]);
@@ -285,6 +299,14 @@ test("a member's keys and custom endpoints serve their own chats and cannot be r
     { url: `${base}/chat/completions`, auth: "Bearer custom-key" },
     { url: `${base}/chat/completions`, auth: null },
   ]);
+  const account = String((await mine("me")).account_id);
+  await runtime.config.update(config => {
+    config.slack = { profiles: { USTAFF: { team: "TTEST", portal_account: account, permissions: "Read orders only." } } };
+  });
+  await mine("model", { provider: slug, model: "team/chat" });
+  const blocked = await runtime.handleInbound({ platform: "portal", accountId: account, userId: "member", chatId: "private", text: "orders" });
+  expect(blocked.outcome).toBe("failure");
+  expect(sent).toHaveLength(3);
   await mine("providers/openrouter/remove", {});
   await mine(`providers/${slug}/remove`, {});
   expect(await mine("model")).toMatchObject({ providers: [] });

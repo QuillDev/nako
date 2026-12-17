@@ -141,6 +141,8 @@ export type RunTurnOptions = {
   routes: ModelRoute[];
   systemPrompt: string;
   presetInstructions?: string;
+  /** Revalidate sensitive replies before saving or acting on them. */
+  checkReply?: () => Promise<void>;
   /** Appended to the session before the first round; omit to continue from stored history. */
   userMessage?: string;
   tools?: ToolSchemaSpec[];
@@ -349,6 +351,7 @@ class TurnRunner {
     let output: RoundOutput;
     try {
       output = await this.#streamWithContextRecovery();
+      if (this.#opts.checkReply) await this.#opts.checkReply();
     } catch (error) {
       if (error instanceof ProviderTurnPaused) {
         await this.#injectSteering();

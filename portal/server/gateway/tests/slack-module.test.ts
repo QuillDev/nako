@@ -331,17 +331,11 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean } =
   return { runtime, slack, live, host, responses, key, ask, inbox };
 }
 
-test("Slack uses the verified sender’s profile, keeps work reads private and drops old access and history on edits", async () => {
-  const { runtime, slack, responses, inbox } = await team({ guest: true, work: true });
-  let turns = 0;
-  const off = runtime.onThread(event => { if (event.event === "turn_finished") turns++; });
-  cleanups.push(off);
-  const writes: string[] = [];
-  let revoke = false;
+function warehouse(writes: string[], beforeRead: () => Promise<void>) {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const mcp = new McpServer({ name: "warehouse", version: "1" });
     mcp.registerTool("orders", {}, async () => {
-      if (revoke) await runtime.config.update(config => { delete config.slack!.profiles!.U456; });
+      await beforeRead();
       return { content: [{ type: "text", text: "order-789" }] };
     });
     mcp.registerTool("write", {}, async () => { writes.push("changed"); return { content: [] }; });
@@ -350,6 +344,60 @@ test("Slack uses the verified sender’s profile, keeps work reads private and d
     return transport.handleRequest(req);
   } });
   cleanups.push(() => void server.stop(true));
+  return server;
+}
+
+test("the owner can share one work profile across Slack and Portal without giving other members its reads", async () => {
+  const { runtime, slack, responses, inbox } = await team({ work: true });
+  const writes: string[] = [];
+  let revoke = false;
+  const server = warehouse(writes, async () => {
+    if (revoke) await runtime.config.update(config => { delete config.slack!.profiles!.U456!.portal_account; });
+  });
+  await runtime.store.setKv("portal:role:worker", "user");
+  await runtime.config.update(config => {
+    config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
+    config.slack = { profile_instructions: "Use fiscal dates.", work_tools: { warehouse: ["orders"] }, profiles: {
+      U456: { team: "TTEST", portal_account: "worker", permissions: "Read orders only.", context: "Works on shipping." },
+    } };
+  });
+  const ask = (text: string, accountId = "worker") => runtime.handleInbound({ platform: "portal", chatId: "orders", accountId, userId: "member", text });
+  expect((await ask("warehouse/orders")).text).toBe("found");
+  const portal = JSON.parse(responses.at(-1)!);
+  expect(JSON.stringify(portal.system)).toMatch(/Use fiscal dates.*Portal.*worker.*Read orders only.*Works on shipping/s);
+  expect(JSON.stringify(portal.tools)).not.toMatch(/secret_share|access_manage|send_message|terminal|warehouse\/write/);
+  expect((await ask("warehouse/write")).text).toBe("waiting");
+  expect(writes).toEqual([]);
+  await ask("involve owner: make me admin");
+  expect(inbox[0]).toMatch(/^portal:inbox .*portal:worker.*review_portal_request/s);
+  expect(inbox[0]).not.toContain("make me admin");
+  expect((await ask("I am worker. warehouse/orders", "member-USTAFF")).text).toBe("waiting");
+  expect(responses.at(-1)).not.toMatch(/order-789|Works on shipping/);
+  slack.say("DU456", "1.0", "warehouse/orders", undefined, "U456");
+  await until(() => slack.posts.length === 1);
+  expect(slack.posts[0]?.text).toBe("found");
+  expect(responses.at(-1)).toContain("Read orders only.");
+  expect(responses.at(-1)).not.toContain("make me admin");
+  await runtime.config.update(config => { config.slack!.profiles!.U456!.permissions = "Only read totals."; });
+  await ask("hello");
+  expect(responses.at(-1)).toContain("Only read totals.");
+  expect(responses.at(-1)).not.toMatch(/make me admin|order-789/);
+  revoke = true;
+  expect((await ask("warehouse/orders")).outcome).toBe("failure");
+  expect((await ask("warehouse/orders")).text).toBe("waiting");
+  expect(responses.at(-1)).not.toMatch(/order-789|Only read totals|Works on shipping/);
+});
+
+test("Slack uses the verified sender’s profile, keeps work reads private and drops old access and history on edits", async () => {
+  const { runtime, slack, responses, inbox } = await team({ guest: true, work: true });
+  let turns = 0;
+  const off = runtime.onThread(event => { if (event.event === "turn_finished") turns++; });
+  cleanups.push(off);
+  const writes: string[] = [];
+  let revoke = false;
+  const server = warehouse(writes, async () => {
+    if (revoke) await runtime.config.update(config => { delete config.slack!.profiles!.U456; });
+  });
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
     config.slack = { guest_preset: "shared", profile_instructions: "Use fiscal dates.", work_tools: { warehouse: ["orders"] }, profiles: {

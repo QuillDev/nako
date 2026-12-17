@@ -43,7 +43,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   if (request.session.account_id !== request.accountId) throw new Error("Chat account mismatch");
   if (await memberChat(runtime, request.accountId, source, userId, chatId)) {
     if (request.requesterId !== "member") throw new Error("Member chat unavailable");
-    return restrictedPolicy(runtime, request, "member", modules, send);
+    return restrictedPolicy(runtime, request, "member", modules, send, workServers);
   }
   const scope = await chatScope(runtime, request);
   if (scope && scope !== "owner") return restrictedPolicy(runtime, request, scope, modules, send, workServers);

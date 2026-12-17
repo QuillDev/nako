@@ -134,7 +134,7 @@ function messageOrigin(session: SessionRow, message: number, request?: TurnReque
   return { source, chat, user, account, generation: null, message, external, thread: request?.replyThread ?? null };
 }
 
-export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest) {
+export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest, context?: string) {
   const route = messageOrigin(session, message, request);
   if (!route) return;
   const { source } = route;
@@ -147,7 +147,7 @@ export async function snapshot(store: SessionStore, session: SessionRow, actor: 
   const previous = source === "slack" ? await slackRoute(store, session, route, current, prior, !request) : body(source, prior?.content ?? null);
   if (source === "slack" && route.thread && !timestamp.test(route.thread)) return;
   const text = inbound ? body("portal", inbound.text) : body(source, current.content);
-  const ask = proposal ?? ([previous, text].filter(Boolean).join("\n\n") || "See the original conversation for this request.");
+  const ask = proposal ?? ([context ? clean(context) : previous, text].filter(Boolean).join("\n\n") || "See the original conversation for this request.");
   return { session_id: session.id, origin: JSON.stringify(route), requester: info.requester, place: info.place, ask };
 }
 

@@ -5,7 +5,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, draftRequester, extractMediaLines, type AppConfig, type InboundMessage, type LogEvent, type RequestReply, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, type InboundMessage, type LogEvent, type RequestReply, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -280,13 +280,18 @@ export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type"
 }
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "config" | "binding" | "linkCode" | "recentEvents" | "slackReads">> & { bot(id: string): void };
+export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "store" | "config" | "binding" | "linkCode" | "recentEvents" | "slackReads">> & { bot(id: string): void };
 
 /** Platform messages use the default workspace; the sender determines access. */
 type Inbound = Omit<InboundMessage, "accountId">;
 type Draft = NonNullable<NonNullable<Inbound["slackEvent"]>["draft"]>;
+function draftReceipt(message?: Inbound) {
+  const draft = message?.slackEvent?.draft;
+  if (draft) return draftStamp(draft.target, !!draft.noProposal);
+}
+
 type PendingQuestion = {
-  bot: string; target: string; after: number; expires: number; root?: string;
+  session: string; bot: string; target: string; after: number; expires: number; root?: string;
   clarification: NonNullable<Draft["clarification"]>;
 };
 
@@ -326,7 +331,6 @@ export class SlackTransport {
   #team: string | null = null;
   #botUserId: string | null = null;
   #botId: string | null = null;
-  readonly #questions = new Map<string, PendingQuestion>();
   readonly #seen = new Set<string>();
   readonly #names = new Map<string, string>();
   /** The turn running in each chat, so a message queued into it keeps its reaction until that turn ends. */
@@ -801,8 +805,8 @@ export class SlackTransport {
   }
 
   async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event, retry = false) {
-    const answering = event && this.#pendingQuestion(event, requester("draft", false, sender, true));
-    const channel = event && (this.#mentioned(event) || answering) ? event.channel : undefined;
+    const channel = event && (this.#mentioned(event) || await this.#pendingQuestion(event, requester("draft", false, sender, true)))
+      ? event.channel : undefined;
     const identity = await this.#identity(sender, allowGuest, channel);
     if (!identity || (identity === "guest" && !await this.#allowed(sender, identity))) return null;
     const human = await this.#human(sender, retry);
@@ -1101,38 +1105,47 @@ export class SlackTransport {
     await this.#route(event, userId, sender.identity, sender.internal, team);
   }
 
-  #pendingQuestion(event: SlackMessage, suffix: string) {
+  async #pendingQuestion(event: SlackMessage, suffix: string) {
     if (!event.thread_ts) return;
-    const key = slackChatId(event) + suffix;
-    const pending = this.#questions.get(key);
-    if (!pending) return;
-    if (pending.expires <= Date.now() || pending.bot !== this.#botUserId) this.#questions.delete(key);
-    else if (Number(event.ts) > pending.after) return pending;
+    const key = `question:${slackChatId(event)}${suffix}`;
+    const pending = await this.#host.store?.get<PendingQuestion>(key);
+    if (pending && pending.expires > Date.now() && pending.bot === this.#botUserId && Number(event.ts) > pending.after) {
+      return { key, pending };
+    }
   }
 
-  // Consume once, after the live checks. Never infer a pending draft from thread history.
-  #draftEvent(event: SlackMessage, suffix: string, target: string, verify: Draft["verify"]): Draft | undefined {
-    const pending = this.#pendingQuestion(event, suffix);
-    if (pending) {
-      this.#questions.delete(slackChatId(event) + suffix);
-      if (pending.target === target) return { channel: event.channel, target, verify, root: pending.root, clarification: pending.clarification };
+  // Only a posted, still-pending question can admit an untagged reply. Claim once across gateways.
+  async #draftEvent(event: SlackMessage, suffix: string, target: string, verify: Draft["verify"]): Promise<Draft | undefined> {
+    const found = await this.#pendingQuestion(event, suffix);
+    if (found && await this.#host.store?.deleteIfEqual(found.key, found.pending)) {
+      const { session, target: prior, root, clarification } = found.pending;
+      if (ownerOffer.test(clarification.at(-1)!.question.trim()) && !acceptsOffer.test(event.text.replaceAll(`<@${this.#botUserId}>`, "").trim())) {
+        return this.#mentioned(event) ? { channel: event.channel, target, verify } : undefined;
+      }
+      const chat = await this.#host.chats.find("slack", slackChatId(event) + suffix);
+      if (prior === target && chat?.id === session) return { channel: event.channel, target, verify, root, clarification };
     }
     if (this.#mentioned(event)) return { channel: event.channel, target, verify };
   }
 
-  #rememberQuestion(message: Inbound, question: string, posted?: string) {
+  async #rememberQuestion(session: string, message: Inbound, question: string, posted?: string) {
     const event = message.slackEvent;
     const draft = event?.draft;
-    if (!event || !draft?.noProposal || !timestamp.safeParse(posted).success || !/[?？]$/.test(question.trim())) return;
+    const store = this.#host.store;
+    if (!store || !event || !draft || !timestamp.safeParse(posted).success || !/[?？]$/.test(question.trim())) return;
+    if (!draft.noProposal && !(draft.clarification && ownerOffer.test(question.trim()) && !message.chatId.includes(":draft:"))) return;
     const human = message.platformMessage!.text;
     const clarification = [...(draft.clarification ?? []), { human, question }];
     if (JSON.stringify(clarification).length > 16000) return;
-    const key = `${draft.channel}:${message.replyThread}${REQUESTER_SUFFIX.exec(message.chatId)![0]}`;
-    this.#questions.set(key, {
-      bot: event.bot, target: draft.target, root: draft.root, clarification,
+    const key = `question:${draft.channel}:${message.replyThread}${REQUESTER_SUFFIX.exec(message.chatId)![0]}`;
+    await store.set(key, {
+      session, bot: event.bot, target: draft.target, root: draft.root, clarification,
       after: Math.max(Number(event.ts), Number(posted)), expires: Date.now() + 60 * 60 * 1000,
-    });
-    if (this.#questions.size > 256) this.#questions.delete(this.#questions.keys().next().value!);
+    } satisfies PendingQuestion);
+    const rows = await store.list<PendingQuestion>("question:");
+    for (const [index, row] of rows.toSorted((a, b) => b.value.expires - a.value.expires).entries()) {
+      if (index >= 256 || row.value.expires <= Date.now()) await store.deleteIfEqual(row.key, row.value);
+    }
   }
 
   async #feedback(event: SlackMessage, team: string, slack: AppConfig["slack"], internal: boolean, suffix: string) {
@@ -1140,7 +1153,7 @@ export class SlackTransport {
     const target = slack?.draft_channels?.[event.channel];
     if (target?.team !== team) return;
     const draftOnly = suffix.startsWith(":draft:");
-    const addressed = this.#mentioned(event) || this.#pendingQuestion(event, suffix);
+    const addressed = this.#mentioned(event) || await this.#pendingQuestion(event, suffix);
     const eligible = addressed && !suffix.startsWith(":owner") && !suffix.includes(":p") &&
       draftRequester(target, event.user!, draftOnly) && (await this.#host.access("slack-users")).includes(event.user!) !== draftOnly;
     if (!eligible && !(event.thread_ts && target.feedback_bot)) return;
@@ -1148,7 +1161,7 @@ export class SlackTransport {
     const feedbackBot = target.feedback_bot;
     const verify = async () => this.#team === team && !!(await this.#human(event.user!))?.internal &&
       (await this.#host.access("slack-users")).includes(event.user!) !== draftOnly && await this.#internalChannel(event);
-    return { feedbackBot, draft: eligible ? this.#draftEvent(event, suffix, JSON.stringify(target), verify) : undefined };
+    return { feedbackBot, draft: eligible ? await this.#draftEvent(event, suffix, JSON.stringify(target), verify) : undefined };
   }
 
   async #verifiedChannel(channel: string, privateOnly = false) {
@@ -1370,8 +1383,9 @@ export class SlackTransport {
           const links = message?.slackEvent?.threadLinks;
           if (links && !await links.canReply()) return;
           const ids = await this.post(channel, result.text, threadTs, { uploads: owner, noPreviews: chatId.includes(":p") || !!links, chatId });
-          if (message) this.#rememberQuestion(message, result.text, ids.at(-1));
-          for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied" });
+          const raw = draftReceipt(message);
+          for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });
+          if (message) await this.#rememberQuestion(session.id, message, result.text, ids.at(-1));
           await this.#host.votes.rememberSent("slack", channel, ids, session.id);
           if (!threadTs) {
             for (const id of ids) await this.#host.kv.set(this.#replyKey(channel, id), base);

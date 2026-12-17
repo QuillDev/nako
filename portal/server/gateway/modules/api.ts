@@ -25,6 +25,7 @@ export { driveProvider } from "../docs/sync-drive.ts";
 export { erpProvider, erpConfigured } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
+export { acceptsOffer, draftStamp, ownerOffer } from "../delegation/slack-followup.ts";
 export { draftRequester, profileScope, slackProfile } from "../delegation/slack-profiles.ts";
 export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
 export { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
@@ -96,6 +97,7 @@ export type ModuleStore = {
   get<T>(key: string): Promise<T | null>;
   set(key: string, value: unknown): Promise<void>;
   delete(key: string): Promise<void>;
+  deleteIfEqual(key: string, value: unknown): Promise<boolean>;
   list<T>(prefix: string): Promise<Array<{ key: string; value: T }>>;
 };
 

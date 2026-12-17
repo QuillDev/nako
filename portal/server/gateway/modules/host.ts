@@ -110,7 +110,7 @@ function legacyKey(module: NakoModule, key: string): string {
 }
 
 /** The kv rows under `prefix`, as JSON values. */
-export function prefixedStore(store: Pick<NakoRuntime["store"], "getKv" | "setKv" | "deleteKv" | "kvWithPrefix">, prefix: string): ModuleStore {
+export function prefixedStore(store: Pick<NakoRuntime["store"], "getKv" | "setKv" | "deleteKv" | "kvWithPrefix" | "db">, prefix: string): ModuleStore {
   return {
     get: async <T>(key: string) => {
       const raw = await store.getKv(prefix + key);
@@ -118,6 +118,8 @@ export function prefixedStore(store: Pick<NakoRuntime["store"], "getKv" | "setKv
     },
     set: (key, value) => store.setKv(prefix + key, JSON.stringify(value)),
     delete: (key) => store.deleteKv(prefix + key),
+    deleteIfEqual: async (key, value) => !!await store.db.deleteFrom("kv").where("key", "=", prefix + key)
+      .where("value", "=", JSON.stringify(value)).returning("key").executeTakeFirst(),
     list: async <T>(under: string) => (await store.kvWithPrefix(prefix + under))
       // kvWithPrefix matches with LIKE, where _ stands for any character.
       .filter((row) => row.key.startsWith(prefix + under))

@@ -465,6 +465,7 @@ export class CoreAgent implements CoreFacade {
   }
 
   async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    if (policy.guest && policy.reply) return { reply: { text: policy.reply, outcome: "success" as const } };
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#isolatedModel(request, config, policy);
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"

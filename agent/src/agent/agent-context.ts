@@ -61,7 +61,7 @@ export type AgentContext = ModelContext & {
 /** Only the application resolves external identities. The core enforces the resulting scope. */
 export type TurnPolicy = { instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
   | { guest: false; turnTools?: RegisteredTool[]; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
-  | { guest: true; workProfile?: boolean; tools: ReadonlySet<string>; isolated?: true; delegatedTools?: RegisteredTool[] }
+  | { guest: true; reply?: string; workProfile?: boolean; tools: ReadonlySet<string>; isolated?: true; delegatedTools?: RegisteredTool[] }
 );
 
 export type AgentFacadeOptions = {

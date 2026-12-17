@@ -31,13 +31,21 @@ export function slackProfile(config: AppConfig, sender: string, useDefault: bool
   return useDefault ? assignedSlackProfile(slack, sender) ?? slack?.default_profile : slack?.profiles?.[sender];
 }
 
+function workPool(slack: Slack | undefined) {
+  return { ...slack?.work_tools, ...slack?.private_work_tools };
+}
+
+export function workSources(config: AppConfig) {
+  return Object.keys(workPool(config.slack)).map(name => config.mcp_servers?.[name]);
+}
+
 // Keep both the identity binding and the policy in the conversation key. Changing either
 // invalidates in-flight delivery and can't expose the previous conversation's tool results.
 export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string }) {
   const slack = config.slack;
   if (!profile || !slack) return "";
-  const servers = Object.keys(slack.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
-  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, servers, config.modules?.erp, config.delegation];
+  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp, config.delegation];
+  if (slack.private_work_tools) policy.push(slack.private_work_tools);
   if (profile === slack.default_profile) policy.push("default");
   if (slack.team_workspace && !workspace) policy.push("outside-workspace");
   if (workspace) {
@@ -104,13 +112,16 @@ function workServer(server: McpServerConfig | undefined, teamWorkspace: boolean)
 }
 
 /** Bind exact server/tool pairs before deriving any registry names. */
-export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServers, teamWorkspace = false): RegisteredTool[] {
-  const pool = config.slack?.work_tools;
-  if (!pool || !modules) return [];
+export function workTools(ctx: Delegation, config: AppConfig, modules: WorkServers | undefined, direct: boolean): RegisteredTool[] {
+  const { slack } = config;
+  if (!modules || (!slack?.work_tools && !slack?.private_work_tools)) return [];
+  const teamWorkspace = !!ctx.teamWorkspace;
   const managed = modules(config);
   const aliases = new Map<string, RegisteredTool | null>();
   const operations = new Map<string, (args?: Record<string, unknown>, signal?: AbortSignal) => Promise<unknown>>();
-  for (const [name, tools] of Object.entries(pool)) {
+  for (const [name, tools] of Object.entries(workPool(slack))) {
+    // A private entry reserves the whole server, including discovery and exact reads.
+    if (Object.hasOwn(slack.private_work_tools ?? {}, name) && !(teamWorkspace && direct)) continue;
     const module = managed.find(server => server.name === name);
     const server = module ? module.config : config.mcp_servers?.[name];
     if (!workServer(server, teamWorkspace)) continue;

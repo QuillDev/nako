@@ -48,6 +48,7 @@ const TerminalSchema = z.object({
 
 const authority = z.string().regex(/^[UW][A-Z0-9]+$/);
 const workName = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
+const workPool = z.record(workName, z.array(workName));
 const team = z.string().regex(/^T[A-Z0-9]+$/);
 const permissions = z.string().trim().min(1).max(8000);
 const repoTarget = {
@@ -85,7 +86,8 @@ const SlackSchema = z.object({
   }, "Assign each Portal account to only one profile").optional(),
   team_workspace: z.boolean().optional(),
   team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
-  work_tools: z.record(workName, z.array(workName)).optional(),
+  work_tools: workPool.optional(),
+  private_work_tools: workPool.optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   capabilities: z.strictObject({
     enabled: z.boolean(),

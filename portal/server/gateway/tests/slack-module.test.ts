@@ -725,6 +725,42 @@ test("only a verified teammate's own Slack files and live thread reach the turn,
   expect(slack.downloads).toHaveLength(3);
 });
 
+test("private work reads stay in workspace DMs and Portal, even when a shared server becomes private", async () => {
+  const { runtime, slack, responses } = await team({ guest: true, work: true });
+  const requests: string[] = [];
+  const server = warehouse([], async () => {}, requests);
+  await runtime.config.update(config => {
+    config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
+    config.slack = { team_workspace: true, guest_preset: "shared", work_tools: { warehouse: ["orders", "lookup-order"] },
+      default_profile: { team: "TTEST", permissions: "Help with orders." } };
+  });
+  const ask = async (ts: string, text: string, thread?: string) => {
+    const before = slack.posts.length;
+    slack.say("C1", ts, `<@UBOT> ${text}`, thread, "ULOCAL");
+    await until(() => slack.posts.length > before);
+    return slack.posts.at(-1)!.text;
+  };
+  expect(await ask("80.0", "run shipments", "64.0")).toBe("found");
+  await runtime.config.update(config => {
+    config.slack!.private_work_tools = { warehouse: ["orders", "lookup-order"] };
+  });
+  const before = responses.length;
+  requests.length = 0;
+  expect(await ask("81.0", "run shipments", "64.0")).toBe("waiting");
+  expect(await ask("82.0", "warehouse/orders")).toBe("waiting");
+  await ask("83.0", "find shipments", "64.0");
+  await runtime.config.update(config => { delete config.slack!.work_tools; });
+  expect(await ask("83.1", "run shipments", "64.0")).toBe("waiting");
+  expect(requests).toEqual([]);
+  expect(responses.slice(before).join("")).not.toMatch(/order-789|Get dispatch details/);
+
+  slack.say("DULOCAL", "84.0", "warehouse/orders", undefined, "ULOCAL");
+  await until(() => slack.posts.length > 5);
+  expect(slack.posts.at(-1)).toEqual({ channel: "DULOCAL", text: "found" });
+  const portal = await runtime.handleInbound({ platform: "portal", chatId: "shipping", accountId: "member-USTAFF", userId: "member", text: "run shipments" });
+  expect(portal.text).toBe("found");
+});
+
 test("a new internal Slack member gets help on first contact and a private owner grant on the next turn", async () => {
   const { runtime, slack, live, responses } = await team({ guest: true, work: true });
   const server = warehouse([], async () => {});

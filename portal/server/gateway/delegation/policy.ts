@@ -13,7 +13,7 @@ import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
-import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
+import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, workSources, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { teamRepoTools } from "./team-repos.ts";
 import { draftTool } from "./slack-draft.ts";
 import { slackReadTools, threadLinkTools } from "./slack-reads.ts";
@@ -236,6 +236,10 @@ function draftAccess(config: AppConfig, request: TurnRequest, scope: ChatAudienc
   if (scope.draftOnly) throw new Error("Chat unavailable");
 }
 
+function directChat(scope: ChatAudience | "member") {
+  return scope === "member" || scope.scope === "dm";
+}
+
 async function workAccess(store: SessionStore, config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
   if (scope === "member") {
     const teamWorkspace = portalTeamWorkspace(config, request.accountId);
@@ -278,9 +282,8 @@ async function requestActions(ctx: Delegation, request: TurnRequest, config: App
 // Model routing, work sources and grants affect access. An unrelated desktop or terminal
 // setting changing mid-turn should not discard a verified teammate's result.
 function workSettings(config: AppConfig) {
-  const { slack, delegation, model, fallback_model, custom_providers, modules, mcp_servers } = config;
-  const sources = Object.keys(slack?.work_tools ?? {}).map(name => mcp_servers?.[name]);
-  return JSON.stringify([slack, delegation, model, fallback_model, custom_providers, modules, sources]);
+  const { slack, delegation, model, fallback_model, custom_providers, modules } = config;
+  return JSON.stringify([slack, delegation, model, fallback_model, custom_providers, modules, workSources(config)]);
 }
 
 async function currentSettings(store: SessionStore, initial: AppConfig) {
@@ -349,7 +352,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   if (actions.reply) return { guest: true, isolated: true, tools: new Set(), reply: actions.reply };
   const tools = [...codeTools(ctx), ...gitTools(ctx), ...actions.tools, ...links];
   if (teamWorkspace) tools.push(...teamRepoTools(ctx, config));
-  if (work) tools.push(...workTools(ctx, config, workServers, teamWorkspace));
+  if (work) tools.push(...workTools(ctx, config, workServers, directChat(scope)));
   if (trusted) tools.push(...slackReadTools(ctx, config, request, modules, trusted === "linkedDm", messageId, preset));
   if (grant.erp?.length) tools.push(...modules?.delegatedTools?.(config, ctx) ?? []);
   if (webAllowed(grant, request, [member, listed, profile].some(Boolean))) {

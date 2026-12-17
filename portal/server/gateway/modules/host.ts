@@ -655,7 +655,7 @@ export class ModuleHost {
       // Never redirect an old queue to a member, or a named queue to the owner's inbox.
       if (live && (live.account_id !== "default" || live.user_id === "member" || live.source !== "portal")) return;
       if (!live) throw new Error("that thread doesn't exist");
-      await assertTrustedOrigin(store, live.id);
+      await assertTrustedOrigin(store, live.id, entry.module === "review" && entry.notifyOnly ? "review-notice" : "work");
       if (!(await this.#chatHas(live, entry.marker))) {
         if (entry.notifyOnly) await this.#deps.post(`portal:${live.id}`, entry.text);
         else await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });

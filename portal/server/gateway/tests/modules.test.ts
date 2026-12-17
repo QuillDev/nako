@@ -482,20 +482,44 @@ test("the scripts' open watches and first reviews carry over on the upgrade befo
   w.host.stop();
 });
 
-test("a push on an old automatic watch starts a clean review without reviving its unverified thread", async () => {
+test("a review notice still refuses a thread with another user's messages", async () => {
+  const w = await reviewWorld();
+  const session = (await w.thread()).id;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "wait" }, session);
+  await w.runtime.store.appendMessage({ sessionId: session, role: "user", content: "old request", sender: { type: "user", id: "U1" } });
+  w.pr.pull.head.sha = "bbbbbbbbbb";
+  await w.check();
+  w.clock.now += 61 * 60_000;
+  await w.host.flush();
+  expect(await w.messages(session)).toEqual(["old request"]);
+  expect(w.inbox[0]).toContain("new head bbbbbbb");
+  w.host.stop();
+});
+
+test("an old automatic watch gets passive notices but starts a clean thread for the next review", async () => {
   const w = await reviewWorld();
   await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull });
   const { session } = w.started[0]!;
   await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "old request" }, session);
   await w.runtime.store.appendMessage({ sessionId: session, role: "user", content: "old request\n\n(review:0123456789abcdef01234567)" });
   w.pr.pull.head.sha = "bbbbbbbbbb";
+  w.pr.pull.draft = true;
+  await w.check();
+  w.clock.now += 61 * 60_000;
+  await w.host.flush();
+  expect(w.inbox).toEqual([]);
+  const notice = (await w.runtime.store.getMessages(session))[2];
+  expect(notice?.role).toBe("assistant");
+  expect(notice?.content).toContain("new head bbbbbbb");
+
+  w.pr.pull.draft = false;
   w.pr.checks = [{ name: "tests", bucket: "fail", at: "t" }];
   await w.check();
   await w.check();
   expect(w.started).toHaveLength(2);
   expect(w.started[1]!.text).toContain("bbbbbbbbbb");
   expect(w.started[1]!.text).not.toContain("old request");
-  expect(await w.messages(session)).toHaveLength(2);
+  expect(await w.messages(session)).toHaveLength(3);
   const messages = await w.runtime.store.getMessages(w.started[1]!.session);
   expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);
   expect(messages[1]?.content).toContain("1 failed");

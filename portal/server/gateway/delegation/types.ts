@@ -6,5 +6,4 @@ export type Delegation = {
   sessionId: string;
   grant: { code?: boolean; github?: unknown; erp?: string[] };
   check: () => Promise<void>;
-  notify?: (message: string) => Promise<void>;
 };

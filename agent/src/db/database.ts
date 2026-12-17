@@ -140,6 +140,15 @@ const PORTAL_CACHE_SCHEMA = [
 
 // Agent-owned chat groups, thread metadata, and PR links shared with Portal (SQLite + Postgres).
 const PORTAL_STATE_SCHEMA = [
+  `CREATE TABLE IF NOT EXISTS owner_requests (
+    id TEXT PRIMARY KEY, session_id TEXT NOT NULL, origin TEXT NOT NULL,
+    requester TEXT NOT NULL, place TEXT NOT NULL, ask TEXT NOT NULL,
+    created DOUBLE PRECISION NOT NULL, expires DOUBLE PRECISION,
+    decision TEXT, response TEXT, answered DOUBLE PRECISION,
+    delivery TEXT, attempt DOUBLE PRECISION
+  )`,
+  `CREATE INDEX IF NOT EXISTS owner_requests_pending ON owner_requests(decision, expires)`,
+  `CREATE INDEX IF NOT EXISTS owner_requests_outbox ON owner_requests(delivery, attempt)`,
   `CREATE TABLE IF NOT EXISTS chat_groups (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,

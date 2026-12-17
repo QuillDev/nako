@@ -5,6 +5,7 @@
  */
 
 export const BACKEND_SYNC = [
+  "owner_requests", "request_count", "request_conversation", "answer_owner_request",
   "member_sessions", "member_model", "member_edit", "member_model_options", "member_set_model",
   "member_set_provider_key", "member_remove_provider_key", "member_set_custom_provider",
   "member_providers", "member_start_signin", "member_finish_signin", "member_signin", "member_cancel_signin", "member_remove_account",

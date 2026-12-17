@@ -396,15 +396,15 @@ export class CoreAgent implements CoreFacade {
     } catch { /* A missing or inaccessible file still needs a decision. */ }
   }
 
-  #agyHost(request: TurnRequest, ctx: AgentContext, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: AgentContext, registry: ToolRegistry, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
     const { source, user_id } = request.session;
     const ownerChat = nativeTools && source === "portal" && (user_id === null || user_id === "owner");
     const providerTools = new ToolRegistry();
-    const all = ctx.tools.registry.list();
-    const enabled = this.#toolSpecs(request, ctx, all.map(t => ctx.tools.registry.spec(t)));
+    const all = registry.list();
+    const enabled = this.#toolSpecs(request, ctx, all.map(t => registry.spec(t)));
     const names = new Set(enabled.map(t => t.name));
     const native = new Set(["file", "terminal", "web", "vision", "code_execution", "todo"]);
     providerTools.registerAll(all.filter(t => names.has(t.name) && !(nativeTools && native.has(TOOLSET_BY_TOOL[t.name] ?? ""))));
@@ -530,12 +530,18 @@ export class CoreAgent implements CoreFacade {
     // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    const specs = this.#toolSpecs(request, ctx, ctx.tools.registry.specs());
+    let tools = ctx.tools.registry;
+    if (policy.turnTools?.length) {
+      tools = new ToolRegistry();
+      tools.registerAll(ctx.tools.registry.list());
+      tools.registerAll(policy.turnTools);
+    }
+    const specs = this.#toolSpecs(request, ctx, tools.specs());
     return {
-      ctx, request, policy, routes, tools: ctx.tools.registry, specs, isolated: false, cwd, systemPrompt, reasoningEffort,
+      ctx, request, policy, routes, tools, specs, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
       handoff: await this.#handoffFor(request, ctx),
-      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, cwd, callbacks) : undefined,
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks) : undefined,
     };
   }
 

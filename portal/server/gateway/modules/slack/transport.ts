@@ -5,10 +5,11 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type AppConfig, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type AppConfig, type InboundMessage, type LogEvent, type RequestReply, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
+class SlackDenied extends Error {}
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
 const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members", "conversations.info"]);
 export const SLACK_LIMIT = 3900;
@@ -291,6 +292,7 @@ async function slackUser(connection: Pick<SlackOptions, "apiUrl" | "fetch">, tok
     method: "POST", headers: { Authorization: `Bearer ${token}` }, body: new URLSearchParams({ user: id }),
     redirect: "error", signal: AbortSignal.timeout(10_000),
   });
+  if (res.status === 429 || res.status >= 500) throw new Error("Slack user lookup unavailable");
   const result = res.ok && z.object({ ok: z.literal(true), user: z.object({
     id: z.literal(id), name: z.string().optional(), real_name: z.string().optional(),
     is_bot: z.literal(false), deleted: z.literal(false), is_app_user: z.literal(false).optional(),
@@ -563,6 +565,30 @@ export class SlackTransport {
     return false;
   }
 
+  // Old receipts have no installation. Require Slack itself to confirm the message and sender here.
+  async #legacySource(channel: string, user: string, thread: string | null, id?: string) {
+    if (!id) return false;
+    const page = await this.#historyPage("conversations.replies", new URLSearchParams({ channel, ts: thread ?? id,
+      oldest: id, latest: id, inclusive: "true", limit: "2" }), AbortSignal.timeout(10_000)).catch(error => {
+      if (error instanceof SlackDenied) return null;
+      throw error;
+    });
+    return page?.messages.some(m => m.ts === id && m.user === user && (m.thread_ts ?? (channel.startsWith("D") ? null : m.ts)) === thread);
+  }
+
+  async replyToRequest({ id, chat, user, text, thread, external, claim }: RequestReply) {
+    if (!this.#running || !this.#team || !this.#botUserId) return "queued" as const;
+    const channel = chat.split(":")[0];
+    if (external?.workspace && (external.workspace !== this.#team || external.bot !== this.#botUserId)) return "blocked" as const;
+    const sender = await this.#admitted(user, undefined, true, true);
+    if (!sender || !await this.#member(user, channel)) return "blocked" as const;
+    if (!external?.workspace && !await this.#legacySource(channel, user, thread, external?.id)) return "blocked" as const;
+    if (!await this.#current(chat, sender.internal)) return "blocked" as const;
+    if (!this.#running || !await claim()) return "queued" as const;
+    const sent = await this.#call("chat.postMessage", { channel, thread_ts: thread ?? undefined, client_msg_id: id, ...plain(text) }, { read: true });
+    return sent.rateLimited ? "queued" as const : "sent" as const;
+  }
+
   #delivery(): ReadDelivery | undefined {
     if (!this.#running || !this.#team || !this.#botUserId) return;
     return {
@@ -744,8 +770,8 @@ export class SlackTransport {
     return allowGuest && config?.slack?.guest_preset ? "guest" : null;
   }
 
-  async #human(sender: string) {
-    const user = await slackUser(this.#options, this.#options.botToken, sender).catch(() => null);
+  async #human(sender: string, retry = false) {
+    const user = await slackUser(this.#options, this.#options.botToken, sender).catch(error => { if (retry) throw error; return null; });
     if (!user) return null;
     const name = user.profile?.display_name || user.real_name || user.name;
     if (name && !await this.#includesLink(name)) this.#names.set(sender, name);
@@ -755,10 +781,10 @@ export class SlackTransport {
     return { internal };
   }
 
-  async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event) {
+  async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event, retry = false) {
     const identity = await this.#identity(sender, allowGuest);
     if (!identity || (identity === "guest" && !await this.#allowed(sender, identity))) return null;
-    const human = await this.#human(sender);
+    const human = await this.#human(sender, retry);
     if (!human || await this.#identity(sender, allowGuest) !== identity) return null;
     if (await this.#allowed(sender, identity)) return { identity, internal: human.internal };
     if (event) await this.#tellNoAccess(event, sender);
@@ -898,12 +924,14 @@ export class SlackTransport {
     const res = await this.#fetch(`${this.#api}/${method}`, {
       method: "POST", headers: { Authorization: `Bearer ${this.#options.botToken}` }, body, signal,
     });
+    const data = await res.json().catch(() => null);
+    if (res.ok && data?.ok === false && data.error !== "ratelimited") throw new SlackDenied(`Slack ${method} failed`);
     const json = z.looseObject({
       ok: z.literal(true), response_metadata: z.object({ next_cursor: z.string().optional() }).optional(),
       messages: z.array(z.looseObject({
         ts: z.string(), user: z.string().optional(), bot_id: z.string().optional(), text: z.string().default(""), thread_ts: z.string().optional(),
       })).default([]),
-    }).safeParse(await res.json().catch(() => null));
+    }).safeParse(data);
     if (!json.success) throw new Error(`Slack ${method} failed`);
     return json.data;
   }
@@ -1096,7 +1124,7 @@ export class SlackTransport {
     const base = route.chatId;
     const chatId = `${base}${suffix}`;
     if (!await this.#current(chatId, internal)) return;
-    const said = unalias((this.#botUserId ? event.text.replaceAll(`<@${this.#botUserId}>`, "") : event.text).trim());
+    const said = unalias(event.text.replaceAll(`<@${this.#botUserId}>`, "").trim());
     const files = owner ? await this.#download(event.files) : [];
     if (!said && files.length === 0) {
       await this.#decided(event, "ignored", "empty");
@@ -1123,6 +1151,8 @@ export class SlackTransport {
         userId,
         displayName,
         replyThread: threadTs,
+        sender: owner ? { type: "user", id: userId } : undefined,
+        platformMessage: { id: event.ts, workspace: this.#team, bot: this.#botUserId, text: said },
         channelType: event.channel_type,
         slackEvent,
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",

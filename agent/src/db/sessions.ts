@@ -618,7 +618,7 @@ export class SessionStore {
     const ts = input.timestamp ?? Date.now() / 1000;
     const isToolCall = input.role === "tool";
 
-    const inserted = await tally("db write", () => this.#appDb.db.transaction().execute(async (trx) => {
+    const insert = async (trx: AppDatabase["db"]) => {
       const row = await trx
         .insertInto("messages")
         .values({
@@ -655,9 +655,8 @@ export class SessionStore {
         .execute();
 
       return MessageRowSchema.parse(row);
-    }));
-
-    return inserted;
+    };
+    return tally("db write", () => this.db.isTransaction ? insert(this.db) : this.db.transaction().execute(insert));
   }
 
   async snapshotMessageImages(id: number, images: string): Promise<string> {

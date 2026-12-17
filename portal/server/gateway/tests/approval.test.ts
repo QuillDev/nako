@@ -8,11 +8,11 @@ import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { approvalTools } from "../delegation/approval.ts";
 import type { Delegation } from "../delegation/types.ts";
 import { NakoRuntime } from "../runtime.ts";
-import { PortalLink } from "../transports/portal-link.ts";
+import { answerRequest, requestInbox } from "../delegation/requests.ts";
 
 const merge = { kind: "merge", repo: "example/app", pr: 17, base: "main", sha: "a".repeat(40) };
 const spend = { kind: "spend", payee: "supplier-123", amount: "12.34", currency: "USD", reference: "order-42" };
-const receipt = z.object({ id: z.uuid(), status: z.literal("requested"), expires: z.iso.datetime() });
+const receipt = z.object({ status: z.literal("requested"), expires: z.iso.datetime() });
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   setSystemTime();
@@ -26,55 +26,44 @@ async function setup() {
     await runtime.close();
     rmSync(rootHome, { recursive: true, force: true });
   });
-  const portal = new PortalLink(runtime);
-  const home = await runtime.ensureChat("portal", "inbox");
-  const inbox = async () => (await runtime.store.getMessages(home.id)).map(row => row.content);
-  const notify = async (message: string) => { await portal.post("inbox", message); };
-  function request(action: unknown, overrides: Partial<Delegation> = {}, sessionId = "thread") {
+  async function request(action: unknown, overrides: Partial<Delegation> = {}, chat = "thread", accountId = "artist") {
     const registry = new ToolRegistry();
-    registry.registerAll(approvalTools({ runtime, sessionId, requester: "slack:UONE", grant: {}, check: async () => {}, notify, ...overrides }));
-    return registry.call("request_owner_approval", { action }, { sessionId, accountId: "default", rootHome, cwd: rootHome });
+    await runtime.store.setKv(`portal:name:${accountId}`, accountId === "artist" ? "Mira Lee" : "Jules");
+    const session = await runtime.ensureChat("portal", chat, { accountId, userId: "member" });
+    const text = "please ask";
+    const row = await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: text, sender: { type: "user", id: "member" } });
+    const ctx = { runtime, sessionId: session.id, requester: `portal:${accountId}`, grant: {}, check: async () => {}, ...overrides };
+    registry.registerAll(approvalTools(ctx, {
+      session, accountId, text, history: [row], requesterId: "member", rootHome, attachments: [], signal: new AbortController().signal,
+    }));
+    return registry.call("request_owner_approval", { action }, { sessionId: session.id, accountId, rootHome, cwd: rootHome });
   }
-  return { inbox, request, notify };
+  return { runtime, inbox: async () => (await requestInbox(runtime.store)).items, request };
 }
 
 test("the owner gets one exact, attributed request per action and requester until expiration", async () => {
-  const { request, inbox } = await setup();
+  const { request, inbox, runtime } = await setup();
   setSystemTime(new Date("2030-06-01T12:00:00Z"));
-  await Promise.all([request(merge), request(merge)]);
+  await Promise.all([request(merge), request(merge, {}, "second")]);
   const first = receipt.parse(await request(merge));
   expect(first.expires).toBe("2030-06-02T12:00:00.000Z");
   expect(await request({ ...merge, repo: "Example/App", sha: merge.sha.toUpperCase() }, {}, "follow-up")).toEqual(first);
   const notices = await inbox();
   expect(notices).toHaveLength(1);
-  expect(notices[0]).toContain(first.id);
-  expect(notices[0]).toContain("slack:UONE");
-  expect(notices[0]).toContain("2030-06-02T12:00:00.000Z");
-  for (const value of [merge.kind, merge.repo, merge.sha, merge.base]) expect(notices[0]).toContain(value);
-  expect(notices[0]).toMatch(/\b17\b/);
-  await request(merge, { requester: "discord:123" });
-  await request({ ...merge, sha: "b".repeat(40) });
+  expect(notices[0].requester).toBe("Mira Lee");
+  for (const value of [merge.repo, merge.sha, merge.base, "#17"]) expect(notices[0].ask).toContain(value);
+  await request(merge, {}, "thread", "writer");
+  await request(spend);
   const updated = await inbox();
-  expect(updated[1]).toContain("discord:123");
-  expect(updated[2]).toContain("b".repeat(40));
-  setSystemTime(new Date("2030-06-02T12:01:00Z"));
-  expect(receipt.parse(await request(merge)).id).not.toBe(first.id);
+  expect(updated.some(item => item.requester === "Jules")).toBe(true);
+  const payment = updated.find(item => item.ask.includes("supplier-123"))!;
+  for (const value of ["12.34", "USD", "order-42"]) expect(payment.ask).toContain(value);
+  setSystemTime(new Date("2030-06-02T12:00:00Z"));
+  await expect(answerRequest(runtime, undefined, payment.id, { decision: "accept", text: "" })).rejects.toThrow();
+  expect(await requestInbox(runtime.store)).toMatchObject({ pending: 0 });
+  await request(merge);
   expect(await inbox()).toHaveLength(4);
-});
-
-test("an interrupted delivery cannot post twice or expose the owner's error", async () => {
-  const { request, inbox, notify } = await setup();
-  const failed = await request(spend, { notify: async text => {
-    await notify(text);
-    await request(spend);
-    throw new Error("private connection details");
-  } });
-  expect(JSON.stringify(failed)).not.toContain("private connection details");
-  expect(failed).toEqual({ error: expect.stringContaining("unconfirmed") });
-  expect(await request(spend)).toEqual(failed);
-  const notices = await inbox();
-  expect(notices).toHaveLength(1);
-  for (const value of Object.values(spend)) expect(notices[0]).toContain(value);
+  expect((await inbox()).find(item => item.id === payment.id)).toMatchObject({ expired: true, decision: null, delivery: null });
 });
 
 test("incomplete, forged and revoked requests never reach the inbox", async () => {

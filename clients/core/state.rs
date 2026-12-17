@@ -92,6 +92,7 @@ pub enum ActiveRoute {
     Chat(String),
     Settings(SettingsPage),
     Desktops,
+    Requests,
     Docs,
 }
 
@@ -517,6 +518,20 @@ pub struct DesktopsState {
     refresh_at: f64,
 }
 
+#[derive(Default)]
+pub struct RequestsState {
+    pub pending: i64,
+    pub items: Option<Vec<contracts::OwnerRequest>>,
+    pub replying: Option<String>,
+    pub draft: TextEdit,
+    pub sending: bool,
+    pub error: Option<String>,
+    pub expanded: Option<String>,
+    pub lines: Option<Vec<String>>,
+    seq: u64,
+    conversation_seq: u64,
+}
+
 pub struct DocsState {
     pub list: Option<DocsListResponse>,
     pub loading_list: bool,
@@ -701,6 +716,7 @@ pub struct AppState {
     // Settings & Docs
     pub settings: SettingsState,
     pub docs: DocsState,
+    pub requests: RequestsState,
     pub desktops: DesktopsState,
 
     // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
@@ -851,6 +867,7 @@ impl AppState {
             lightbox: LightboxState::new(),
             settings: SettingsState::default(),
             docs: DocsState::default(),
+            requests: RequestsState::default(),
             desktops: DesktopsState::default(),
             image_cache,
             avatar_image,
@@ -1124,6 +1141,8 @@ impl AppState {
         crate::web_auth::clear_page_hash();
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
+        fresh.requests.seq = self.requests.seq + 1;
+        fresh.requests.conversation_seq = self.requests.conversation_seq + 1;
         fresh.backend = self.backend.take();
         fresh.screen = Screen::SignIn;
         fresh.app_update = self.app_update.clone();
@@ -2122,6 +2141,46 @@ impl AppState {
         self.refresh_desktops();
     }
 
+    pub fn open_requests(&mut self, tx: &mut Tx) {
+        if !self.owner() { return; }
+        self.open_page(ActiveRoute::Requests, "Requests", tx);
+        self.refresh_requests();
+    }
+
+    pub fn refresh_requests(&mut self) {
+        if self.owner() && !self.requests.sending && !self.demo_mode {
+            self.requests.seq += 1;
+            self.send_cmd(BackendCmd::LoadRequests { seq: self.requests.seq, count_only: self.route != ActiveRoute::Requests });
+        }
+    }
+
+    pub fn request_conversation(&mut self, id: String) {
+        self.requests.conversation_seq += 1;
+        self.requests.lines = None;
+        if self.requests.expanded.as_ref() == Some(&id) {
+            self.requests.expanded = None;
+        } else if self.owner() {
+            self.requests.expanded = Some(id.clone());
+            self.send_cmd(BackendCmd::RequestConversation { seq: self.requests.conversation_seq, id });
+        }
+    }
+
+    pub fn answer_owner_request(&mut self, id: String, decision: contracts::RequestDecision) {
+        if !self.owner() || self.requests.sending { return; }
+        let text = if self.requests.replying.as_ref() == Some(&id) {
+            self.requests.draft.text.trim().to_owned()
+        } else {
+            String::new()
+        };
+        if decision == contracts::RequestDecision::Reply && text.is_empty() { return; }
+        self.requests.seq += 1;
+        self.requests.sending = true;
+        self.requests.error = None;
+        self.send_cmd(BackendCmd::AnswerOwnerRequest {
+            seq: self.requests.seq, id, body: contracts::OwnerAnswer { decision, text },
+        });
+    }
+
     pub fn open_docs(&mut self, tx: &mut Tx) {
         self.open_page(ActiveRoute::Docs, "Docs", tx);
         if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
@@ -2193,12 +2252,13 @@ impl AppState {
             return;
         }
         match crate::links::parse_portal_target(url, &origin) {
-            Some(crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Desktops | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
+            Some(crate::links::PortalTarget::Requests | crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Desktops | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
             Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
             Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
             Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
             Some(crate::links::PortalTarget::Settings(page)) => self.open_settings(page, tx),
             Some(crate::links::PortalTarget::Desktops) => self.open_desktops(tx),
+            Some(crate::links::PortalTarget::Requests) => self.open_requests(tx),
             Some(crate::links::PortalTarget::Docs { id, tab }) => {
                 self.open_docs(tx);
                 if let Some(doc_id) = id {
@@ -2399,7 +2459,7 @@ impl AppState {
         match &self.route {
             ActiveRoute::NewChat => Some("new".to_owned()),
             ActiveRoute::Chat(id) => Some(id.clone()),
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => None,
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => None,
         }
     }
 
@@ -2725,7 +2785,7 @@ impl AppState {
                 }
                 Some(base)
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => self.default_model.clone(),
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => self.default_model.clone(),
         }
     }
 
@@ -3202,7 +3262,7 @@ impl AppState {
                 }
                 tx.scroll_to_bottom("chat-scroll");
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => {}
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => {}
         }
     }
 
@@ -4947,6 +5007,35 @@ impl AppState {
                 self.setting_result(setting, result, tx);
             }
 
+            BackendEvent::PollRequests => self.refresh_requests(),
+            BackendEvent::RequestCount(seq, count) => {
+                if self.owner() && seq == self.requests.seq && let Some(n) = count {
+                    self.requests.pending = n;
+                }
+            }
+            BackendEvent::RequestsLoaded(seq, result) => {
+                if !self.owner() || seq != self.requests.seq { return; }
+                self.requests.sending = false;
+                match result {
+                    Ok(inbox) => {
+                        self.requests.pending = inbox.pending;
+                        self.requests.error = None;
+                        if let Some(id) = &self.requests.replying && !inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired) {
+                            self.requests.replying = None;
+                            self.requests.draft = TextEdit::default();
+                        }
+                        self.requests.items = Some(inbox.items);
+                    }
+                    Err(error) => {
+                        self.requests.error = Some(error);
+                    }
+                }
+            }
+            BackendEvent::RequestConversation(seq, result) => {
+                if self.owner() && seq == self.requests.conversation_seq {
+                    self.requests.lines = Some(result.map(|r| r.lines).unwrap_or_default());
+                }
+            }
             // Docs events
             BackendEvent::DocsListLoaded(list) => {
                 self.docs.loading_list = false;

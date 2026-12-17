@@ -1,3 +1,4 @@
+import { ownerTools } from "./delegation/owner-tool.ts";
 import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
@@ -33,6 +34,7 @@ export async function memberChat(runtime: NakoRuntime, accountId: string, source
 
 /** What enabled modules say about one chat: their prompt hints, and whether one limits it to guest tools. */
 export type ModulePolicy = {
+  flushReplies?(): Promise<void>;
   delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
@@ -67,6 +69,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
   return {
     guest: false,
+    turnTools: ownerTools(runtime, request, modules, !!origin),
     sharedPresetId: slackChannel ? config.slack?.shared_preset : undefined,
     checkAccess: slackChannel ? async () => {
       const row = await runtime.store.getSession(session);

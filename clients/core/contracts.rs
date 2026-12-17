@@ -2144,8 +2144,38 @@ pub struct Origin {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerAnswer {
+    pub decision: RequestDecision,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct OwnerName {
     pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct OwnerRequest {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    pub requester: String,
+    pub place: String,
+    pub ask: String,
+    #[serde(deserialize_with = "required")]
+    pub link: Option<String>,
+    pub created: f64,
+    #[serde(deserialize_with = "required")]
+    pub expires: Option<f64>,
+    #[serde(deserialize_with = "required")]
+    pub decision: Option<RequestDecision>,
+    #[serde(deserialize_with = "required")]
+    pub response: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pub answered: Option<f64>,
+    pub expired: bool,
+    #[serde(deserialize_with = "required")]
+    pub delivery: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2575,6 +2605,44 @@ pub enum RequestAnswer {
     SecretAnswer(SecretAnswer),
     ApprovalChoice(ApprovalChoice),
     ClarifyAnswers(ClarifyAnswers),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RequestConversation {
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RequestCount {
+    #[serde(deserialize_with = "integer")]
+    pub pending: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum RequestDecision {
+    #[serde(rename = "accept")]
+    Accept,
+    #[serde(rename = "decline")]
+    Decline,
+    #[serde(rename = "reply")]
+    Reply,
+}
+
+impl RequestDecision {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Accept => "accept",
+            Self::Decline => "decline",
+            Self::Reply => "reply",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct RequestInbox {
+    #[serde(deserialize_with = "integer")]
+    pub pending: i64,
+    pub items: Vec<OwnerRequest>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

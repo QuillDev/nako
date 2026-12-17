@@ -6,6 +6,7 @@ mod connect;
 mod desktops;
 mod dialogs;
 mod docs;
+mod requests;
 mod group_dock;
 pub(crate) mod lightbox;
 pub(crate) use nako_rune_ui::modal;
@@ -262,6 +263,7 @@ fn main_shell(
     let right_pane = match s.route {
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
+        ActiveRoute::Requests => requests::view(s, k, cx),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()

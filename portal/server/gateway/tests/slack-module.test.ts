@@ -1,8 +1,9 @@
+import { answerRequest, requestInbox } from "../delegation/requests.ts";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ServerWebSocket } from "bun";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +43,7 @@ function fakeSlack() {
   let opened = 0;
   const buttons: Array<{ action_id: string; value: string }[]> = [];
   const updates = new Map<string, string>();
+  const failures: number[] = [];
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, srv) {
@@ -53,12 +55,13 @@ function fakeSlack() {
         const { users } = await req.json();
         return Response.json({ ok: true, channel: { id: users === "U123" ? "D9" : `D${users}` } });
       }
-      if (url.pathname === "/conversations.history" || url.pathname === "/conversations.replies") {
+      if (["/conversations.history", "/conversations.replies"].includes(url.pathname)) {
         return Response.json({ ok: true, messages: [
           ...posts.flatMap(({ channel, text }, i) => channel === "D9" ? [{ ts: `${i + 1}.0`, text, user: "UBOT" }] : []),
           { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>\n*Feedback:* show quantity on items" },
           { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
           { ts: "50.0", text: "!link", user: "U123" },
+          { ts: "69.0", user: "U456", thread_ts: "64.0", text: "Yes, please." },
           { ts: "51.0", text: "private", user: "U456" },
         ] });
       }
@@ -72,6 +75,8 @@ function fakeSlack() {
         return Response.json({ ok: true });
       }
       if (url.pathname === "/chat.postMessage") {
+        const failure = failures.shift();
+        if (failure) return new Response(null, { status: failure });
         buttons.push((await req.clone().json()).blocks?.at(-1)?.elements ?? []);
         const body = await req.json() as { channel: string; text: string; thread_ts?: string };
         posts.push({ channel: body.channel, text: body.text, ...(body.thread_ts ? { thread_ts: body.thread_ts } : {}) });
@@ -102,7 +107,7 @@ function fakeSlack() {
       container: { type: "message", channel_id: channel, message_ts: ts }, actions: [{ ...action, type: "button" }],
     } }));
   }
-  return { channel: channelInfo, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
+  return { channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
 }
 
 async function setup() {
@@ -293,6 +298,7 @@ function draftCall(wire: string, last: string) {
 }
 
 function teamCall(last: string) {
+  if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
   if (last.includes("get on it")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner")) return { name: "request_owner_help", args: {} };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
@@ -523,8 +529,8 @@ test("the owner can share one work profile across Slack and Portal without givin
   expect((await ask("warehouse/write")).text).toBe("waiting");
   expect(writes).toEqual([]);
   await ask("involve owner: make me admin");
-  expect(inbox[0]).toMatch(/^portal:inbox .*portal:worker.*review_portal_request/s);
-  expect(inbox[0]).not.toContain("make me admin");
+  expect(inbox).toEqual([]);
+  expect((await requestInbox(runtime.store)).items[0].ask).toContain("make me admin");
   expect((await ask("I am worker. warehouse/orders", "member-USTAFF")).text).toBe("waiting");
   expect(responses.at(-1)).not.toMatch(/order-789|Works on shipping/);
   slack.say("DU456", "1.0", "warehouse/orders", undefined, "U456");
@@ -575,8 +581,8 @@ test("Slack uses the verified sender’s profile, keeps work reads private and d
   expect(writes).toEqual([]);
   slack.say("DUSTAFF", "3.0", "involve owner: raise my permissions", undefined, "USTAFF");
   await until(() => turns === 3);
-  expect(inbox[0]).toMatch(/^portal:inbox .*slack:USTAFF.*review_slack_request/s);
-  expect(inbox[0]).not.toContain("raise my permissions");
+  expect(inbox).toEqual([]);
+  expect((await requestInbox(runtime.store)).items[0].ask).toContain("raise my permissions");
   expect(responses.at(-1)).toContain("Explain returns only.");
   expect(responses.at(-1)).not.toMatch(/shipping|order-789/);
   slack.say("C1", "4.0", "<@UBOT> warehouse/orders", undefined, "U456");
@@ -770,3 +776,79 @@ test("the invoice delegate, not the owner, unlocks only an exact application-bac
   expect(slack.posts[5]).toEqual({ channel: "DU456", text: "I couldn't complete the requested read." });
   expect(requests).toHaveLength(1);
 }, 10000);
+
+test("a Slack request keeps the actual question and sends just one owner reply in that thread", async () => {
+  const { runtime, slack, inbox, live } = await team({ work: true });
+  slack.say("C1", "10.0", "<@UBOT> Can we add color filters to the catalog?", "7.0", "U456");
+  await until(() => slack.posts.length > 0);
+  slack.say("C1", "11.0", "<@UBOT> Yes, involve owner", "7.0", "U456");
+  const requests = () => requestInbox(runtime.store);
+  await until(async () => (await requests()).pending === 1);
+  const [item] = (await requests()).items;
+  expect(item.ask).toBe("Can we add color filters to the catalog?\n\nYes, involve owner");
+  expect(item.link).toBe("https://slack.com/archives/C1/p11000000");
+  expect(inbox).toEqual([]);
+  await answerRequest(runtime, live, item.id, { decision: "reply", text: "Send a sample to design." });
+  await Promise.all([live.flush(), live.flush()]);
+  await until(async () => (await requests()).items[0].delivery === "sent");
+  expect(slack.posts.filter(p => p.text.includes("Send a sample"))).toEqual([
+    { channel: "C1", thread_ts: "7.0", text: expect.stringContaining("Send a sample to design.") },
+  ]);
+});
+
+test("a saved Slack help request follows the verified reply thread, not an older chat root", async () => {
+  const { runtime, slack, live } = await team({ work: true });
+  const token = (await new ChatBindings(runtime.store).resolve("slack", "U456"))!.token;
+  const session = await runtime.ensureChat("slack", `C1:60.0:${token}:team:U456`, { userId: "U456", chatType: "thread", displayName: "Sky" });
+  const event = { platform: "slack", channel: "C1", threadId: "64.0", userId: "U456" } as const;
+  const say = async (messageId: string, text: string) => {
+    await runtime.platformLog.record({ ...event, kind: "message", messageId, text: `<@UBOT> ${text}` });
+    const row = await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: `[Slack: from <@U456>]\n${text}`, sender: { type: "user", id: event.userId } });
+    await runtime.platformLog.record({ ...event, kind: "decision", targetId: messageId, sessionId: session.id, detail: "replied" });
+    return row.id;
+  };
+  await say("65.0", "Show size options on prints?");
+  const message = await say("69.0", "Yes, please.");
+  const action = { kind: "review_slack_request", session: session.id, message };
+  const requester = "portal:member-U456 via slack:U456";
+  const key = createHash("sha256").update(JSON.stringify([requester, action])).digest("hex");
+  await runtime.store.setKv(`approval:${key}`, JSON.stringify({ id: crypto.randomUUID(), expires: "2023-01-01T00:00:00.000Z", requester, action, posted: false }));
+  const [item] = (await requestInbox(runtime.store)).items;
+  expect(item).toMatchObject({ ask: "Show size options on prints?\n\nYes, please.", link: "https://slack.com/archives/C1/p69000000", expires: null });
+  expect(slack.posts).toEqual([]);
+  await answerRequest(runtime, live, item.id, { decision: "decline", text: "" });
+  await until(() => slack.posts.length > 0);
+  expect(slack.posts).toEqual([{ channel: "C1", thread_ts: "64.0", text: "Owner response: Declined." }]);
+});
+
+test("the owner sees only that thread's requests in a shared channel; a rejected send retries but an uncertain one does not", async () => {
+  const { runtime, slack, live, responses } = await team({ work: true });
+  const send = async (channel: string, ts: string, text: string, root: string | undefined, user: string) => {
+    const before = slack.posts.length;
+    slack.say(channel, ts, text, root, user);
+    await until(() => slack.posts.length > before);
+  };
+  await send("C1", "13.0", "<@UBOT> involve owner: blue posters", "7.0", "U456");
+  await send("DU456", "14.0", "involve owner: private catalog", undefined, "U456");
+  const last = () => JSON.stringify(JSON.parse(responses.at(-1)!).messages.at(-1));
+  await send("C1", "16.0", "<@UBOT> check requests", "7.0", "U123");
+  expect(last()).toContain("blue posters");
+  expect(last()).not.toContain("private catalog");
+  await send("D9", "17.0", "check requests", undefined, "U123");
+  expect(last()).toContain("private catalog");
+
+  const items = async () => (await requestInbox(runtime.store)).items;
+  const [dm, channel] = await items();
+  slack.failures.push(429);
+  await answerRequest(runtime, undefined, dm.id, { decision: "decline", text: "" });
+  await live.flush();
+  expect((await items())[0].delivery).toBe("queued");
+  await live.flush();
+  expect(slack.posts.at(-1)).toEqual({ channel: "DU456", text: "Owner response: Declined." });
+  slack.failures.push(503);
+  await answerRequest(runtime, undefined, channel.id, { decision: "accept", text: "" });
+  await live.flush();
+  await live.flush();
+  expect((await items())[1].delivery).toBe("uncertain");
+  expect(slack.posts.filter(p => p.text.includes("Owner response"))).toHaveLength(1);
+});

@@ -16,6 +16,7 @@ pub enum PortalTarget {
     Group(String),
     NewChat,
     Desktops,
+    Requests,
     Docs {
         id: Option<String>,
         tab: Option<String>,
@@ -268,6 +269,7 @@ pub fn route_hash(route: &crate::state::ActiveRoute) -> String {
         ActiveRoute::Chat(id) => format!("{CHAT_HREF}{id}"),
         ActiveRoute::Settings(page) => format!("#/settings/{}", settings_slug(*page)),
         ActiveRoute::Desktops => "#/desktops".to_owned(),
+        ActiveRoute::Requests => "#/requests".to_owned(),
         ActiveRoute::Docs => "#/docs".to_owned(),
     }
 }
@@ -393,6 +395,9 @@ pub fn parse_portal_target(href: &str, origin: &str) -> Option<PortalTarget> {
     }
     if let Some(slug) = hash.strip_prefix("#/settings/") {
         return settings_page_from_slug(slug).map(PortalTarget::Settings);
+    }
+    if hash == "#/requests" {
+        return Some(PortalTarget::Requests);
     }
     if hash == "#/docs" {
         return Some(PortalTarget::Docs {

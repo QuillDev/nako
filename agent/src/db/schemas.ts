@@ -184,6 +184,11 @@ export interface Database {
   portal_cache_usage: { profile_name: string; provider: string; recorded_at: number; input_tokens: number; cache_read_tokens: number };
   session_model_usage: SessionUsageRow;
   kv: KvRow;
+  owner_requests: {
+    id: string; session_id: string; origin: string; requester: string; place: string; ask: string;
+    created: number; expires: number | null; decision: string | null; response: string | null; answered: number | null;
+    delivery: "queued" | "sending" | "sent" | "blocked" | "uncertain" | null; attempt: number | null;
+  };
   turn_traces: Omit<TurnTraceRow, "id" | "account_id"> & { id: Generated<number>; profile: string };
   turn_spans: TurnSpanRow;
   reply_messages: { platform: string; channel: string; message_id: string; session_id: string; row_id: number | null };

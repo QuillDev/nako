@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type LogEvent, type ModuleContext, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type LogEvent, type RequestReply, type ModuleContext, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 export const DISCORD_LIMIT = 2000;
 const API = "https://discord.com/api/v10";
@@ -478,6 +478,8 @@ export class DiscordTransport {
         displayName: author.username,
         chatType: direct ? "dm" : "channel",
         replyThread: message.id,
+        sender: owner ? { type: "user", id: userId } : undefined,
+        platformMessage: { id: message.id, workspace: message.guild_id ?? null, bot: this.#botId, text },
       },
       this.resumeSink(chatId, message.id),
     );
@@ -490,6 +492,20 @@ export class DiscordTransport {
     const name = ` (${message.author.username})`;
     const where = !direct ? `channel ${message.channel_id}` : `DM ${message.channel_id}`;
     return `[Discord: from <@${message.author.id}>${linked ? ", the owner" : ""}${name}, ${owner ? "full access" : "a guest"}; ${where}; you are <@${this.#botId ?? "unknown"}>]\n${text}`;
+  }
+
+  async replyToRequest({ id, chat, user, text, external, claim }: RequestReply) {
+    if (!this.#running || !this.#botId) return "queued" as const;
+    const scope = scopedChat(chat);
+    if (!scope || scope.owner || scope.sender !== user || external?.bot !== this.#botId || !snowflake.safeParse(external.id).success ||
+        !await this.#current(scope)) return "blocked" as const;
+    if (!this.#running || !await claim()) return "queued" as const;
+    await this.#rest("POST", `/channels/${scope.channel}/messages`, {
+      content: text, nonce: id.replaceAll("-", "").slice(0, 25), enforce_nonce: true,
+      allowed_mentions: { parse: [], replied_user: false }, flags: 4,
+      message_reference: { message_id: external.id, fail_if_not_exists: true },
+    }, scope);
+    return "sent" as const;
   }
 
   /** Where a turn resumed after a restart replies. */

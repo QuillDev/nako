@@ -12,6 +12,7 @@ import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import { flushReplies } from "../delegation/requests.ts";
 import { slackReads } from "../delegation/slack-reads.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
@@ -628,9 +629,14 @@ export class ModuleHost {
     await this.#deliver(id);
   }
 
+  async flushReplies() {
+    if (this.#active) await flushReplies(this.#deps.runtime, platform => this.#connectors().get(platform)?.connector);
+  }
+
   /** Sends every message still waiting. */
   async flush(): Promise<void> {
     const { store } = this.#deps.runtime;
+    await this.flushReplies();
     for (const row of await store.kvWithPrefix(OUTBOX)) await this.#deliver(row.key.slice(OUTBOX.length));
     for (const row of await store.kvWithPrefix(SENT)) if (this.#now() - Number(row.value) > SENT_KEPT_MS) await store.deleteKv(row.key);
   }

@@ -86,6 +86,7 @@ export type TurnRequest = {
   channelType?: string;
   replyThread?: string | null;
   slackEvent?: InboundMessage["slackEvent"];
+  platformMessage?: InboundMessage["platformMessage"];
   signal: AbortSignal;
   /** True while Nako is restarting: the turn stops after its running tools finish, to be resumed later. */
   shouldPause?: () => boolean;
@@ -207,6 +208,7 @@ export type InboundMessage = {
     /** Only a live, addressed channel event can verify the audience again before publishing. */
     draft?: { channel: string; feedbackBot?: string; root?: string; verify: () => Promise<boolean> };
   };
+  platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string };
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */
@@ -252,7 +254,7 @@ function senderOf(message: InboundMessage): MessageSender {
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -657,6 +659,7 @@ export class CoreRuntime {
           channelType: settings.channelType,
           replyThread: settings.replyThread,
           slackEvent: settings.slackEvent,
+          platformMessage: settings.platformMessage,
           sender: entry.sender,
           rootHome: this.rootHome,
           text: input.text,

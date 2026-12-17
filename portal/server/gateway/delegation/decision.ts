@@ -1,0 +1,4 @@
+import { z } from "zod";
+
+export const RequestDecision = z.enum(["accept", "decline", "reply"]);
+export const OwnerAnswer = z.strictObject({ decision: RequestDecision, text: z.string() });

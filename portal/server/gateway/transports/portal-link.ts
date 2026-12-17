@@ -28,6 +28,7 @@ import { startTally } from "../../../../agent/src/trace.ts";
 import { groupBy, phasesOf, timedTurns, turnSteps } from "../../../../agent/src/trace-report.ts";
 
 import { LinkConnectionError, Peer, ValueError } from "../../../protocol/portal-peer.ts";
+import { requestMethods } from "../delegation/requests.ts";
 import type { ModuleHost } from "../modules/host.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../protocol/portal-peer.ts";
 import type { BackendMethod, HubCall, HubCallArgs } from "../../../protocol/rpc.ts";
@@ -186,12 +187,14 @@ export class PortalLink {
   start(): void {
     if (this.#running) return;
     this.#running = true;
+    this.runtime.memberReply = (account, chat, text) => this.tell("outgoing", streamKey(chat, account), randomUUID(), text);
     this.#unsubscribe = this.runtime.on((event: RuntimeEvent) => this.tell(event));
     this.#dial();
   }
 
   async stop(): Promise<void> {
     this.#running = false;
+    this.runtime.memberReply = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = null;
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
@@ -498,6 +501,7 @@ export class PortalLink {
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
+      ...requestMethods(rt, this.#options.modules),
       agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors("default", before ?? null, includeShell ?? true),
       // Recent turns of one chat, or of all owner chats, each with where its time went.
       turn_timings: async (session?: string | null, before?: number | null) => {

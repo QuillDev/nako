@@ -1,6 +1,8 @@
 /** Sign-in, passkeys, the owner's name, push and inbox routes shared with Rune. */
 import { z } from "zod";
 import { Acknowledged, Me, PortalRole } from "../contracts.ts";
+import { OwnerAnswer, RequestDecision } from "../gateway/delegation/decision.ts";
+export { OwnerAnswer, RequestDecision };
 
 const text = z.string();
 const id = text.min(1);
@@ -9,6 +11,14 @@ const time = z.number();
 export const Passkey = z.object({ id, label: text, created_at: time, last_used_at: time.nullable(), current: z.boolean() });
 export const SetOwnerName = z.object({ name: text });
 export const OwnerName = z.object({ name: text });
+export const OwnerRequest = z.object({
+  id, requester: text, place: text, ask: text, link: text.nullable(), created: time, expires: time.nullable(),
+  decision: RequestDecision.nullable(), response: text.nullable(), answered: time.nullable(), expired: z.boolean(),
+  delivery: text.nullable(),
+});
+export const RequestCount = z.object({ pending: z.int() });
+export const RequestInbox = z.object({ pending: z.int(), items: OwnerRequest.array() });
+export const RequestConversation = z.object({ lines: text.array() });
 export const InboxItem = z.object({ id: z.int(), chat: text, text, created_at: time });
 
 export const PushKey = z.object({ key: text });
@@ -91,6 +101,10 @@ export const endpoints = {
   "GET /api/passkeys": { name: "list_passkeys", response: Passkey.array() },
   "POST /api/passkeys/{id}/remove": { name: "remove_passkey", response: Acknowledged },
   "POST /api/logout": { name: "logout", response: Acknowledged },
+  "GET /api/owner-requests": { name: "owner_requests", response: RequestInbox },
+  "GET /api/owner-requests/count": { name: "request_count", response: RequestCount },
+  "GET /api/owner-requests/{id}/conversation": { name: "request_conversation", response: RequestConversation },
+  "POST /api/owner-requests/{id}": { name: "answer_owner_request", body: OwnerAnswer, response: RequestInbox },
   "GET /api/inbox": { name: "get_inbox", response: InboxItem.array() },
   "GET /api/push/key": { name: "get_push_key", response: PushKey },
   "POST /api/push/subscribe": { name: "subscribe_push", body: PushSubscription, response: Acknowledged },

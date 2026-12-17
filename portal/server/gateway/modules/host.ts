@@ -11,6 +11,7 @@ import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import { slackReads } from "../delegation/slack-reads.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
@@ -439,6 +440,7 @@ export class ModuleHost {
     const chatPlatform = module.name;
     return {
       ...this.#actions(module, settings),
+      slackReads: chatPlatform === "slack" ? slackReads(runtime, this) : undefined,
       binding: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? (await bindings.resolve(chatPlatform, userId))?.token ?? null : null,
       containsCode: text => bindings.containsCode(text),
       linkCode: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? bindings.issue(chatPlatform, userId) : null,

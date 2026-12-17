@@ -46,7 +46,13 @@ const TerminalSchema = z.object({
   timeout: z.number().optional(),
 });
 
+const authority = z.string().regex(/^[UW][A-Z0-9]+$/);
 const SlackSchema = z.object({
+  capabilities: z.strictObject({
+    enabled: z.boolean(),
+    invoice_read: z.boolean().optional(),
+    authorities: z.strictObject({ search_published: authority.optional(), invoice_read: authority.optional() }).optional(),
+  }).optional(),
   guest_preset: z.string().trim().min(1).optional(),
   shared_preset: z.string().trim().min(1).optional(),
   shared_preset_include_linked: z.boolean().optional(),

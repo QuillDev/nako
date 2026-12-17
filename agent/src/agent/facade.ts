@@ -430,7 +430,7 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  async #sharedPick(id: string, config: AppConfig) {
+  protected async sharedPick(id: string, config: AppConfig) {
     const matches = (await this.#models.presets()).filter(p => p.id === id);
     const pick = matches.length === 1 ? matches[0]!.pick : undefined;
     // A router or proxy can choose another model even when the preset names a single route.
@@ -448,7 +448,7 @@ export class CoreAgent implements CoreFacade {
       const personal = await this.#members.turn(request, policy.checkAccess);
       if (personal) return personal;
     }
-    const shared = !member && policy.guest && policy.sharedPresetId ? await this.#sharedPick(policy.sharedPresetId, config) : undefined;
+    const shared = !member && policy.guest && policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config) : undefined;
     const ctx = this.getModelContext(config);
     const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
       : policy.guest ? ctx.registry.completionRoutes()
@@ -495,7 +495,7 @@ export class CoreAgent implements CoreFacade {
 
   async #ownerModel(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy) {
     if (policy.sharedPresetId) {
-      const pick = await this.#sharedPick(policy.sharedPresetId, ctx.config);
+      const pick = await this.sharedPick(policy.sharedPresetId, ctx.config);
       return { routes: ctx.registry.ownerCompletionRoutes(pick), preset: undefined, reasoningEffort: pick.effort, speed: pick.speed };
     }
     const { pick, preset } = await this.#models.turnPreset(request, ctx);

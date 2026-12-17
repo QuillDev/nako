@@ -54,6 +54,18 @@ Slack shares recent visible messages across speakers, not tool history or permis
 
 to allow basic Slack chat without Portal accounts, set `slack.guest_preset` to an exact preset ID and add verified Slack user IDs to `slack-users`. this enables restricted replies in DMs, channels and threads using that preset's model, not its instructions. an empty list admits no guests. linking switches to separate member chats and permissions. disconnecting or revoking a Portal account doesn't remove Slack guest access. remove the ID from `slack-users` to stop guest access, or unset `slack.guest_preset` to disable it for everyone.
 
+for a small trusted Slack list, optionally enable sandbox analysis and published-copy search. linked members can search directly in their own DMs. in channels or for guests, the agent asks for approval of the exact phrase. it searches excerpts of published copies only, not private sources or chats. external web search is off alongside these tools. an explicit Portal delegation on a linked account takes precedence instead. group DMs don't get the new tools.
+
+```sh
+nako config set slack.capabilities '{"enabled":true}'
+nako config set slack.capabilities '{"enabled":true,"invoice_read":true,"authorities":{"invoice_read":"UREVIEWER"}}'
+nako config unset slack.capabilities
+```
+
+use the first example for published context only. the second also allows requests for invoice status and total by exact reference, with the ERP module enabled and application credentials configured. enable Interactivity in the Slack app with Socket Mode. channel requests need `channels:read` or `groups:read` to check membership. explicitly list both requester and approver in `slack-users`. each authority (`search_published` or `invoice_read`) defaults to the verified owner. overrides must be admitted Slack users and can't approve their own requests.
+
+the approver gets a DM with the read and audience. only the buttons count. approve once, deny, or always allow that exact read for that sender and conversation for 30 days. revoke from the same DM. requests and denials expire after a day. the agent finishes with the original question and result on the configured model without tools, then posts back to the DM or thread. everyone in a channel can see thread replies. use only models and audiences approved for those results. previous replies aren't recalled. unrelated settings changes leave approvals intact. changing the read's authority, model route or invoice connection stops pending work with a generic failure only if the requester and audience still have access. turning this off stops pending work, so revoke standing grants before turning it on again. after an uncertain Slack send, the agent won't retry the post automatically. approvals never authorize writes or owner tools.
+
 use the owner's local CLI to grant permissions to a Portal account. its linked DMs inherit these grants, not Portal history search. `platforms` can only narrow the grants: omit a platform to inherit, or use `[]` for none. shared Slack channels additionally require an explicit `slack_channels` entry on that person's grant. only allow actions whose results are safe for everyone in that channel. the first example allows code but not invoices in Slack DMs and channel `CEXAMPLE`, and neither on Discord. old `slack:` and `discord:` grants are ignored. setting an entry replaces it. remove it before re-inviting or reassigning an account.
 
 ```sh

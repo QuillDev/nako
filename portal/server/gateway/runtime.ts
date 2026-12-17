@@ -1,4 +1,5 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
+import type { AppConfig } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { audience } from "./delegation/policy.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
@@ -13,6 +14,8 @@ import { memberChat } from "./policy.ts";
 export * from "../../../agent/src/agent/runtime.ts";
 
 export interface AgentRuntimeFacade extends CoreFacade {
+  slackReadModel?: (config: AppConfig, preset: string) => Promise<string>;
+  finishSlackRead?: (config: AppConfig, preset: string | undefined, input: string, check: () => Promise<void>) => Promise<string>;
   /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */
   judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;
   /** The preset the Slack judge runs on (none means each chat's own model) and the names Nako goes by in Slack. */

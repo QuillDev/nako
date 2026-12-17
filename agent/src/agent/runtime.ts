@@ -83,6 +83,7 @@ export type TurnRequest = {
   preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
+  channelType?: string;
   signal: AbortSignal;
   /** True while Nako is restarting: the turn stops after its running tools finish, to be resumed later. */
   shouldPause?: () => boolean;
@@ -195,6 +196,7 @@ export type InboundMessage = {
   preset?: string | null;
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
+  channelType?: string;
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */
@@ -240,7 +242,7 @@ function senderOf(message: InboundMessage): MessageSender {
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
+type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 
@@ -589,8 +591,8 @@ export class CoreRuntime {
   }
 
   async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
-    const { platform, chatId, userId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
-    const record = { accountId, platform, chatId, userId, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
+    const { platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
+    const record = { accountId, platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -642,6 +644,7 @@ export class CoreRuntime {
           session,
           accountId,
           requesterId: entry.requesterId,
+          channelType: settings.channelType,
           sender: entry.sender,
           rootHome: this.rootHome,
           text: input.text,

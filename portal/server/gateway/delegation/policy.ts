@@ -88,6 +88,16 @@ function memberGrant(config: AppConfig, source: string, accountId: string): Dele
   };
 }
 
+function sharedSlackPreset(config: AppConfig, request: TurnRequest, scope: ChatAudience | "member") {
+  const { source, user_id, chat_id } = request.session;
+  if (source !== "slack" || scope === "member" || scope.scope !== "team") return;
+  if (user_id !== config.modules?.slack?.settings?.my_account && !config.slack?.shared_preset_include_linked) return;
+  // Group DMs also have team scope and a G id. Only use a G channel with Slack's explicit channel type.
+  if (request.channelType === "channel" || request.channelType === "group" || (!request.channelType && chat_id?.startsWith("C"))) {
+    return config.slack?.shared_preset;
+  }
+}
+
 export async function restrictedPolicy(runtime: NakoRuntime, request: TurnRequest, scope: ChatAudience | "member",
   modules?: ModulePolicy, send?: SendMessageFn): Promise<TurnPolicy> {
   const { store } = runtime;
@@ -125,6 +135,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
     tools.push(...createWebTools({ rootHome: "", env: {}, fetch: (url, init) => fetch(url, { ...init, redirect: "error" }) }).filter(t => t.name === "web_search"));
   }
   return {
+    sharedPresetId: sharedSlackPreset(config, request, scope),
     guest: true, isolated: true, checkAccess: check, tools: new Set(member ? ["search_context"] : []),
     delegatedTools: tools.map(tool => guarded(tool, check)),
     instructions: [

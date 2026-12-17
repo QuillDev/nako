@@ -17,16 +17,17 @@ async function until(check: () => boolean) {
   throw new Error("timed out waiting");
 }
 
-type ModelCall = { instructions: string; said: string; history: string; model: string; tools: string[] };
+type ModelCall = { url: string; effort?: string; instructions: string; said: string; history: string; model: string; tools: string[] };
 type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\n");
+  writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "test" } } } }));
   const initialConfig: AppConfig = {
     model: { provider: "openai", default: "gpt-5.4" },
-    modules: { slack: { enabled: true } },
+    modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } },
     slack: {
       free_response_channels: "CWORK",
       channel_prompts: { CFREE: "FREE-CHANNEL-RULES", CWORK: "WORK-CHANNEL-RULES" },
@@ -47,7 +48,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   const judged: string[] = [];
   const judgePrompts: string[] = [];
   const judgeModels: string[] = [];
-  const fetch: FetchLike = async (_url, init) => {
+  const fetch: FetchLike = async (url, init) => {
     const body = JSON.parse(String(init?.body));
     const last = JSON.stringify(body.input.at(-1));
     const said = JSON.parse(last).content?.[0]?.text ?? last;
@@ -60,7 +61,10 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       judgeModels.push(body.model);
       reply = said.includes("lunch") ? "SKIP\nnot for nako" : "RESPOND\na question";
     } else {
-      calls.push({ instructions: body.instructions, said, history: JSON.stringify(body.input), model: body.model, tools: (body.tools ?? []).map((t: { name: string }) => t.name) });
+      calls.push({
+        url: String(url), effort: body.reasoning?.effort, instructions: body.instructions, said, history: JSON.stringify(body.input),
+        model: body.model, tools: (body.tools ?? []).map((t: { name: string }) => t.name),
+      });
       reply = said.includes("NO_REPLY-BAIT") ? "NO_REPLY" : `heard ${calls.length}`;
     }
     return new Response([
@@ -72,6 +76,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   await runtime.config.set(initialConfig);
   await linkSlack(runtime, "UALEX");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
+    { id: "shared", name: "Team", instructions: "PRIVATE-PRESET", pick: { provider: "openai-codex", model: "gpt-5.5", effort: "high", speed: "" } },
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
     { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
   ] });
@@ -94,7 +99,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
     }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
   });
   const slack = new SlackTransport(slackHost(runtime), {
-    botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
+    myAccount: "UOWNER", botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`,
     live: async () => slackSettings(await runtime.config.get()),
   });
   await runtime.access.seed({ "slack-users": ["UALEX"], "slack-admins": slackSettings(await runtime.config.get()).adminUsers, "discord-users": [], "discord-owners": [] });
@@ -249,6 +254,43 @@ test("a Slack admin cannot switch a shared chat to a private preset", async () =
     world.send({ user: "UALEX", channel: "CFREE", text: "and staging?" });
     await until(() => world.posts.length === 2);
     expect(world.calls[0]!.instructions).not.toContain("CHECK-RESULT");
+  } finally { await world.stop(); }
+});
+
+test("the shared Slack preset only covers the owner until linked senders are included, never DMs or the judge", async () => {
+  const world = await slackWorld({}, { shared_preset: "shared" });
+  const send = async (user: string, channel: string, channel_type = "channel", thread_ts?: string) => {
+    const before = world.posts.length;
+    world.send({ user, channel, channel_type, thread_ts, text: "<@UBOT> hello" });
+    await until(() => world.posts.length > before);
+    expect(world.posts[before]).toMatchObject({ channel, text: `heard ${before + 1}`, ...(thread_ts ? { thread_ts } : {}) });
+    return world.calls[before]!;
+  };
+  try {
+    await world.runtime.access.add("slack-users", ["UOWNER"]);
+    await world.runtime.access.add("slack-admins", ["UOWNER", "UALEX"]);
+    const owner = await send("UOWNER", "CFREE");
+    expect(owner.url).toContain("/codex/responses");
+    expect(owner).toMatchObject({ model: "gpt-5.5", effort: "high" });
+    expect(owner.instructions).not.toContain("PRIVATE-PRESET");
+    expect(owner.tools).not.toContain("terminal");
+    expect((await send("UALEX", "CFREE")).model).toBe("gpt-5.4");
+    await world.runtime.config.update(draft => { draft.slack!.shared_preset_include_linked = true; });
+    const linked = await send("UALEX", "CWORK", "channel", "55.1");
+    expect(linked.model).toBe("gpt-5.5");
+    expect(linked.tools).not.toContain("search_context");
+    expect(world.judgeModels).toEqual(["gpt-5.4", "gpt-5.4", "gpt-5.4"]);
+    expect((await send("UALEX", "DUSER", "im")).model).toBe("gpt-5.4");
+    expect((await send("UALEX", "GCHAT", "mpim")).model).toBe("gpt-5.4");
+  } finally { await world.stop(); }
+});
+
+test("a shared preset name instead of its ID fails without sending the chat to the default model", async () => {
+  const world = await slackWorld({}, { shared_preset: "Team", shared_preset_include_linked: true });
+  try {
+    world.send({ user: "UALEX", channel: "CFREE", text: "<@UBOT> hello" });
+    await until(() => world.posts.length > 0);
+    expect(world.calls).toHaveLength(0);
   } finally { await world.stop(); }
 });
 

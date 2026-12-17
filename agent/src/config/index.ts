@@ -47,6 +47,8 @@ const TerminalSchema = z.object({
 });
 
 const SlackSchema = z.object({
+  shared_preset: z.string().trim().min(1).optional(),
+  shared_preset_include_linked: z.boolean().optional(),
   channel_prompts: z.record(z.string(), z.string()).optional(),
   channel_models: z.record(z.string(), z.object({
     provider: z.string(),

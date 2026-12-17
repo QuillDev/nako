@@ -427,10 +427,20 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+  async #sharedPick(id: string) {
+    const matches = (await this.#models.presets()).filter(p => p.id === id);
+    const pick = matches.length === 1 ? matches[0]!.pick : undefined;
+    // A missing or invalid selection must never send this chat to a fallback model.
+    if (!pick?.provider.trim() || !pick.model.trim() || /deepseek/i.test(`${pick.provider}/${pick.model}`)
+        || /(^|\/)auto($|:)/i.test(pick.model.trim())) throw new Error("Shared preset unavailable");
+    return pick;
+  }
+
+  async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    const shared = policy.guest && policy.sharedPresetId ? await this.#sharedPick(policy.sharedPresetId) : undefined;
     const ctx = this.getModelContext(config);
-    // Only configured routes, never an arbitrary signed-in provider when the configured CLI is missing.
-    const routes = policy.guest ? ctx.registry.completionRoutes()
+    const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
+      : policy.guest ? ctx.registry.completionRoutes()
       : ctx.registry.ownerCompletionRoutes(this.#models.turnModel(request, ctx));
     if (policy.guest) {
       for (const route of routes) route.checkAccess = policy.checkAccess;
@@ -459,7 +469,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort: config.model?.reasoning_effort, presetInstructions: undefined, agentHost: undefined,
+      reasoningEffort: shared?.effort ?? config.model?.reasoning_effort, presetInstructions: undefined, agentHost: undefined,
     };
   }
 

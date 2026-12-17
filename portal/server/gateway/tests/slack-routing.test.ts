@@ -66,7 +66,7 @@ test("Slack replies in place, including threaded DMs, and ignores redelivery aft
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("a reply under a cron post never brings other people’s history into the turn", async () => {
+test("a reply under a cron post sees the bot’s post but not messages from unadmitted people", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-thread-"));
   const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -83,7 +83,7 @@ test("a reply under a cron post never brings other people’s history into the t
       const url = new URL(req.url);
       if (url.pathname === "/socket" && local.upgrade(req)) return;
       if (url.pathname === "/users.info") return slackUser(req);
-      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "B1" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/conversations.replies") {
         if (req.headers.get("content-type")?.includes("json")) return Response.json({ ok: false, error: "invalid_arguments" });
@@ -113,10 +113,10 @@ test("a reply under a cron post never brings other people’s history into the t
     await slack.start(); await until(() => sockets.length === 1);
     reply("a", "can you order one?"); await until(() => prompts.length === 1);
     reply("b", "the cheapest plan"); await until(() => prompts.length === 2);
-    expect(prompts).toEqual([
-      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\ncan you order one?",
-      "[Slack: from <@UHUMAN>; thread 100.1 in channel C1; you are <@UBOT>]\nthe cheapest plan",
-    ]);
+    expect(prompts[0]).toContain("vps-4 is in stock");
+    expect(prompts[0]).toEndWith("can you order one?");
+    expect(prompts[1]).toEndWith("the cheapest plan");
+    expect(prompts.join("")).not.toContain("nice");
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

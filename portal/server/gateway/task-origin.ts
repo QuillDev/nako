@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isOwnerDM } from "./delegation/policy.ts";
+import { isOwnerChat } from "./delegation/policy.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { MessageSender, SessionStore } from "../../../agent/src/db/sessions.ts";
 
@@ -56,7 +56,7 @@ export async function assertTrustedOrigin(store: SessionStore, sessionId: string
     if (!row || row.account_id !== "default") throw new Error("Unknown thread");
     if (row.source === "portal" || row.source === "cli" || row.source === "cron") {
       if (row.user_id !== null && row.user_id !== "owner") throw new Error("Not an owner thread");
-    } else if (!await isOwnerDM(store, row)) throw new Error("Not an owner DM");
+    } else if (!await isOwnerChat(store, row)) throw new Error("Not an owner chat");
     await readTaskOrigin(store, id);
     if (row.parent_session_id) pending.add(row.parent_session_id);
     else {

@@ -13,7 +13,7 @@ async function until(check: () => boolean) {
   throw new Error("Slack did not deliver the message to the agent");
 }
 
-test("every Slack message names its real sender without importing other peopleâ€™s messages", async () => {
+test("every Slack message names its real sender and separates earlier speakers", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-sender-"));
   const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -59,7 +59,7 @@ test("every Slack message names its real sender without importing other peopleâ€
       await until(() => prompts.length > i);
     }
     expect(prompts.map((p) => p.split("\n")[0])).toEqual(cases.map(([, origin]) => origin));
-    expect(prompts.at(-1)).not.toContain("nice");
+    expect(prompts.at(-1)).toMatch(/UOWNER.*Alex.*nice/);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

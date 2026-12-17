@@ -27,6 +27,7 @@ export function slackHost(runtime: NakoRuntime): SlackHost {
     linkCode: id => bindings.issue("slack", id),
     config: () => runtime.config.get(),
     access: (list) => runtime.access.get(list),
+    recentEvents: (channel, thread) => runtime.platformLog.query({ platform: "slack", channel, thread }),
     log: (event) => runtime.platformLog.record(event),
     votes: {
       cast: (vote) => runtime.votes.cast(vote),

@@ -1,5 +1,5 @@
 /** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
-import { isOwnerDM } from "./delegation/policy.ts";
+import { isOwnerChat } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
 import type { GatewayState } from "./handover.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
@@ -12,7 +12,7 @@ import { makePortalCaller } from "./tools/groups.ts";
 import { PortalLink } from "./transports/portal-link.ts";
 
 function originTarget(platform: string, id?: string) {
-  const chatId = platformChat(platform) ? id?.replace(/:owner:[A-Z0-9]+$/, "") : id;
+  const chatId = platformChat(platform) ? id?.replace(/:owner(?:-channel)?:[A-Z0-9]+$/, "") : id;
   return chatId ? `${platform}:${chatId}` : platform;
 }
 
@@ -60,7 +60,7 @@ async function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, cha
   if (!chatId || platform !== exit.platform || chatId !== exit.chatId) return;
   const sink = resumeSink(platform, chatId);
   if (!sink) return;
-  if (platformChat(platform) && !await isOwnerDM(runtime.store, session)) return;
+  if (platformChat(platform) && !await isOwnerChat(runtime.store, session)) return;
   await runtime.handleInbound({ platform, chatId, chatType: session.chat_type ?? undefined, userId: session.user_id, text: exit.text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink);
 }
 

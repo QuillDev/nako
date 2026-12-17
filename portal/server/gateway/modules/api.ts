@@ -1,4 +1,6 @@
 /** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
+import type { slackReads } from "../delegation/slack-reads.ts";
+export type { ReadDelivery, ReadClick } from "../delegation/slack-reads.ts";
 import type { Delegation } from "../delegation/types.ts";
 export type { Delegation };
 import type { z } from "zod";
@@ -126,6 +128,7 @@ export type ModuleActions<S = Record<string, unknown>> = {
 };
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
+  slackReads?: ReturnType<typeof slackReads>;
   /** A current member's chat generation, never an owner credential. */
   binding(userId: string): Promise<string | null>;
   /** Only deliver directly to the verified sender, never through the agent or platform log. */

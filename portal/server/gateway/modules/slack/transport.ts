@@ -5,12 +5,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, saysName, SLACK_NO_REPLY, slackNames, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
-const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
+const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members"]);
 export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:owner(?:-channel)?|(?:self|guest|[a-f0-9]{32}):(?:dm|team)):([UW][A-Z0-9]+)$/;
 
@@ -48,6 +48,32 @@ const EnvelopeSchema = z.looseObject({
   envelope_id: z.string().optional(),
   payload: z.unknown().optional(),
 });
+
+const timestamp = z.string().regex(/^\d{1,12}\.\d{1,6}$/);
+const clickSchema = z.object({
+  type: z.literal("block_actions"), team: z.object({ id: z.string() }),
+  user: z.object({ id: z.string() }), channel: z.object({ id: z.string().regex(/^D[A-Z0-9]+$/) }),
+  container: z.object({ type: z.literal("message"), channel_id: z.string(), message_ts: timestamp }),
+  actions: z.tuple([z.object({
+    type: z.literal("button"), value: z.string().regex(/^[0-9a-f]{64}:[0-9a-f-]{36}$/),
+    action_id: z.enum(["team_read_once", "team_read_always", "team_read_deny", "team_read_revoke"]),
+  })]),
+});
+
+function plain(text: string) {
+  return {
+    text, mrkdwn: false, parse: "none", unfurl_links: false, unfurl_media: false,
+    blocks: [{ type: "section", text: { type: "plain_text", text, emoji: false } }],
+  };
+}
+
+function prompt(text: string, value: string, choices: Record<string, string>) {
+  const message = plain(text);
+  const elements = Object.entries(choices).map(([id, label]) => ({
+    type: "button", action_id: `team_read_${id}`, value, text: { type: "plain_text", text: label },
+  }));
+  return { ...message, blocks: [...message.blocks, { type: "actions", elements }] };
+}
 
 const MessageEventSchema = z.looseObject({
   type: z.string(),
@@ -253,7 +279,7 @@ export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type"
 }
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "config" | "binding" | "linkCode" | "recentEvents">> & { bot(id: string): void };
+export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "config" | "binding" | "linkCode" | "recentEvents" | "slackReads">> & { bot(id: string): void };
 
 /** Platform messages use the default workspace; the sender determines access. */
 type Inbound = Omit<InboundMessage, "accountId">;
@@ -288,6 +314,7 @@ export class SlackTransport {
   #ws: WebSocket | null = null;
   #running = false;
   #attempt = 0;
+  #team: string | null = null;
   #botUserId: string | null = null;
   #botId: string | null = null;
   readonly #seen = new Set<string>();
@@ -306,17 +333,20 @@ export class SlackTransport {
     return { ...this.#options, ...(await this.#options.live?.()) };
   }
 
-  async #call(method: string, body: Record<string, unknown>, { token = this.#options.botToken, chatId }: { token?: string; chatId?: string } = {}): Promise<Record<string, unknown>> {
+  async #call(method: string, body: Record<string, unknown>, { token = this.#options.botToken, chatId, read = false }: { token?: string; chatId?: string; read?: boolean } = {}): Promise<Record<string, unknown>> {
     for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (read && !this.#running) throw new Error("Slack stopped");
       if (chatId && !await this.#current(chatId)) throw new Error("Slack chat unavailable");
       const res = await this.#fetch(`${this.#api}/${method}`, {
         method: "POST",
         redirect: "error",
+        ...(read ? { signal: AbortSignal.timeout(10_000) } : {}),
         ...(FORM_METHODS.has(method)
           ? { headers: { Authorization: `Bearer ${token}` }, body: new URLSearchParams(Object.entries(body).map(([k, v]) => [k, String(v)])) }
           : { headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json; charset=utf-8" }, body: JSON.stringify(body) }),
       });
       if (res.status === 429) {
+        if (read) return { rateLimited: true };
         await Bun.sleep(Number(res.headers.get("retry-after") ?? "1") * 1000);
         continue;
       }
@@ -331,6 +361,7 @@ export class SlackTransport {
     if (this.#running) return;
     this.#running = true;
     const auth = await this.#call("auth.test", {});
+    this.#team = typeof auth.team_id === "string" ? auth.team_id : null;
     this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
     this.#botId = typeof auth.bot_id === "string" ? auth.bot_id : null;
     if (this.#botUserId) this.#host.bot(this.#botUserId);
@@ -519,11 +550,67 @@ export class SlackTransport {
     setTimeout(() => void this.#connect(), delay);
   }
 
+  async #member(user: string, channel: string) {
+    if (channel.startsWith("D")) return await this.directMessage(user) === channel;
+    let cursor: string | undefined;
+    do {
+      const page = await this.#call("conversations.members", { channel, cursor: cursor ?? "", limit: 200 }, { read: true });
+      if (z.array(z.string()).parse(page.members).includes(user)) return true;
+      cursor = z.object({ next_cursor: z.string().optional() }).optional().parse(page.response_metadata)?.next_cursor;
+    } while (cursor);
+    return false;
+  }
+
+  #delivery(): ReadDelivery | undefined {
+    if (!this.#running || !this.#team || !this.#botUserId) return;
+    return {
+      team: this.#team, bot: this.#botUserId, active: () => this.#running,
+      verify: async (user, channel) => !!await this.#admitted(user, undefined, true) && (!channel || await this.#member(user, channel)),
+      dm: user => this.directMessage(user),
+      request: async (channel, id, text) => {
+        const body = prompt(text, id, { once: "Approve once", always: "Always allow", deny: "Deny" });
+        const sent = await this.#call("chat.postMessage", { channel, ...body }, { read: true });
+        return sent.rateLimited ? null : timestamp.parse(sent.ts);
+      },
+      update: async (channel, ts, id, text, revoke) => {
+        const body = revoke ? prompt(text, id, { revoke: "Revoke" }) : plain(text);
+        const sent = await this.#call("chat.update", { channel, ts, ...body }, { read: true });
+        if (sent.rateLimited) throw Error();
+      },
+      reply: async (channel, thread, text) => {
+        const sent = await this.#call("chat.postMessage", { channel, thread_ts: thread ?? undefined, ...plain(text) }, { read: true });
+        return !sent.rateLimited;
+      },
+    };
+  }
+
+  async flushReads() {
+    const delivery = this.#delivery();
+    if (delivery && (await this.#host.config?.())?.slack?.capabilities?.enabled) await this.#host.slackReads?.flush(delivery);
+  }
+
+  async #interactive(payload: unknown) {
+    const delivery = this.#delivery();
+    const parsed = clickSchema.safeParse(payload);
+    if (!parsed.success || !delivery) return;
+    const { team, user, channel, container, actions: [button] } = parsed.data;
+    if (team.id !== delivery.team || container.channel_id !== channel.id) return;
+    await this.#host.slackReads?.decide(delivery, {
+      id: button.value, channel: channel.id, ts: container.message_ts, user: user.id,
+      decision: z.enum(["once", "always", "deny", "revoke"]).parse(button.action_id.slice("team_read_".length)),
+    });
+  }
+
   #onFrame(ws: WebSocket, data: string): void {
     const parsed = EnvelopeSchema.safeParse(JSON.parse(data));
     if (!parsed.success) return;
     const envelope = parsed.data;
-    if (envelope.envelope_id) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
+    const ack = () => { if (envelope.envelope_id && this.#ws === ws) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id })); };
+    if (envelope.type === "interactive") {
+      void this.#interactive(envelope.payload).then(ack).catch(() => console.error("slack: read decision unavailable"));
+      return;
+    }
+    ack();
     if (envelope.type === "hello") {
       this.#attempt = 0;
       return;
@@ -533,7 +620,7 @@ export class SlackTransport {
       return;
     }
     if (envelope.type !== "events_api") return;
-    const event = z.looseObject({ event: z.unknown() }).safeParse(envelope.payload);
+    const event = z.looseObject({ event: z.unknown(), team_id: z.string().optional() }).safeParse(envelope.payload);
     const reaction = event.success ? ReactionEventSchema.safeParse(event.data.event) : null;
     if (reaction?.success) {
       void this.#onReaction(reaction.data).catch(() => console.error("slack: saving a vote failed"));
@@ -545,7 +632,7 @@ export class SlackTransport {
       return;
     }
     const message = event.success ? MessageEventSchema.safeParse(event.data.event) : null;
-    if (message?.success) void this.#onMessage(message.data).catch((error: unknown) => console.error("slack: handling a message failed", error));
+    if (message?.success) void this.#onMessage(message.data, event.success ? event.data.team_id : undefined).catch((error: unknown) => console.error("slack: handling a message failed", error));
   }
 
   /** Logs someone's edit or delete; the bot's own were logged when it made them. */
@@ -921,7 +1008,7 @@ export class SlackTransport {
     return /!link\b/i.test(JSON.stringify(message)) || this.#host.containsCode(message);
   }
 
-  async #onMessage(event: SlackMessage): Promise<void> {
+  async #onMessage(event: SlackMessage, team?: string): Promise<void> {
     const userId = event.user;
     if (!userId || !/^[UW][A-Z0-9]+$/.test(userId) || userId === this.#botUserId || !humanMessage(event)) return;
     if (event.type !== "message" && event.type !== "app_mention") return;
@@ -934,10 +1021,18 @@ export class SlackTransport {
     }
 
     const identity = await this.#admitted(userId, event);
-    if (identity) await this.#route(event, userId, identity);
+    if (identity) await this.#route(event, userId, identity, team);
   }
 
-  async #route(event: SlackMessage, userId: string, identity: string) {
+  async #readEvent(event: SlackMessage, team: string | undefined, length: number, owner: boolean) {
+    if (owner || !team || team !== this.#team || !this.#botUserId || !["im", "channel", "group"].includes(event.channel_type ?? "") ||
+        !timestamp.safeParse(event.ts).success || !timestamp.optional().safeParse(event.thread_ts).success ||
+        !(await this.#host.config?.())?.slack?.capabilities?.enabled) return;
+    if (event.channel_type === "im" && await this.directMessage(event.user!) !== event.channel) throw new Error("Unexpected DM");
+    return { team, bot: this.#botUserId, ts: event.ts, length };
+  }
+
+  async #route(event: SlackMessage, userId: string, identity: string, team?: string) {
     const isDm = event.channel_type === "im";
     const channel = ["channel", "group"].includes(event.channel_type ?? "");
     const suffix = requester(identity, isDm, userId, channel);
@@ -966,6 +1061,7 @@ export class SlackTransport {
     // Commands go through bare so the command handler sees them; everything else names its sender.
     const text = command ? said : `${await this.#origin(event, displayName)}${said}`;
     const threadTs = event.thread_ts ?? null;
+    const slackEvent = await this.#readEvent(event, team, said.length, owner);
     await this.#settled(
       event,
       {
@@ -977,6 +1073,7 @@ export class SlackTransport {
         displayName,
         replyThread: threadTs,
         channelType: event.channel_type,
+        slackEvent,
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",
       },
       this.#sink(chatId, threadTs, await this.#addressed(event), event.ts),

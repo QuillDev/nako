@@ -96,6 +96,22 @@ export class SnapshotStore {
     this.#store = new SessionStore(appDb);
   }
 
+  /** Search copies, not list()'s private source picker. Never return source IDs or channel names. */
+  async searchPublished(query: string) {
+    const hits = [];
+    const needle = query.toLowerCase();
+    for (const { key, value } of await this.#store.kvWithPrefix(PREFIX)) {
+      if (!key.startsWith(PREFIX)) continue;
+      const { title, text } = JSON.parse(value) as Copy;
+      const at = text.toLowerCase().indexOf(needle);
+      if (at < 0 && !title.toLowerCase().includes(needle)) continue;
+      const start = Math.max(0, at - 400);
+      if (hits.length === 10) return { error: "More than ten matching copies. Narrow the phrase." };
+      hits.push({ title: title.slice(0, 200), excerpt: text.slice(start, start + 1200) });
+    }
+    return hits;
+  }
+
   async list(home: string, query: string) {
     const shared = await this.#store.kvWithPrefix(PREFIX);
     if (!query) return shared.map(({ key, value }) => {

@@ -27,7 +27,10 @@ async function userInfo(req: Request) {
   const id = (await req.formData()).get("user");
   if (id === "UAPP") return Response.json({ ok: true, user: { id, deleted: false, is_bot: true } });
   if (id === "UUNKNOWN") return Response.json({ ok: true, user: { id, deleted: false } });
-  if (id === "U123" || id === "U456" || id === "USTAFF") return Response.json({ ok: true, user: { id, name: "sky", is_bot: false, deleted: false } });
+  if (typeof id === "string" && ["U123", "U456", "USTAFF", "UEXTERNAL", "UGUEST", "UMISSING"].includes(id)) {
+    return Response.json({ ok: true, user: { id, name: "sky", is_bot: false, deleted: false,
+      team_id: id === "UEXTERNAL" ? "TOTHER" : "TTEST", is_restricted: id === "UMISSING" ? undefined : id === "UGUEST", is_ultra_restricted: false } });
+  }
   return Response.json({ ok: false });
 }
 
@@ -346,6 +349,51 @@ function warehouse(writes: string[], beforeRead: () => Promise<void>) {
   cleanups.push(() => void server.stop(true));
   return server;
 }
+
+test("default work reads follow new Portal members and listed internal Slack DMs, not guests or channels", async () => {
+  const { runtime, slack, responses } = await team({ guest: true, work: true });
+  const writes: string[] = [];
+  const server = warehouse(writes, async () => {});
+  await runtime.config.update(config => {
+    config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
+    config.slack = { guest_preset: "shared", work_tools: { warehouse: ["orders"] },
+      default_profile: { team: "TTEST", permissions: "Read team orders." },
+      profiles: { USTAFF: { team: "TTEST", portal_account: "member-USTAFF", permissions: "Read totals only." } } };
+  });
+  await runtime.store.setKv("portal:role:new", "user");
+  const ask = (text: string, accountId = "new") => runtime.handleInbound({ platform: "portal", chatId: "orders", accountId, userId: "member", text });
+  expect((await ask("warehouse/orders")).text).toBe("found");
+  expect(responses.at(-1)).toContain("Read team orders.");
+  await ask("warehouse/write");
+  expect(writes).toEqual([]);
+  await ask("hello", "member-USTAFF");
+  expect(responses.at(-1)).toContain("Read totals only.");
+  expect(responses.at(-1)).not.toContain("Read team orders.");
+
+  const send = async (user: string, channel = `D${user}`) => {
+    const count = slack.posts.length;
+    slack.say(channel, `${count + 1}.0`, "<@UBOT> warehouse/orders", undefined, user);
+    await until(() => slack.posts.length > count);
+    return slack.posts.at(-1)?.text;
+  };
+  expect(await send("U456")).toBe("found");
+  expect(responses.at(-1)).toContain("Read team orders.");
+  expect(await send("USTAFF")).toBe("found");
+  expect(responses.at(-1)).toContain("Read totals only.");
+  expect(responses.at(-1)).not.toContain("Read team orders.");
+  expect(await send("U456", "C1")).toBe("waiting");
+  expect(responses.at(-1)).not.toMatch(/order-789|Read team orders/);
+  for (const sender of ["UGUEST", "UEXTERNAL", "UMISSING"]) {
+    await runtime.access.add("slack-users", [sender]);
+    expect(await send(sender)).toBe("waiting");
+    expect(responses.at(-1)).not.toMatch(/order-789|Read team orders/);
+  }
+  await runtime.config.update(config => { delete config.slack!.default_profile; });
+  expect((await ask("warehouse/orders")).text).toBe("waiting");
+  expect(responses.at(-1)).not.toMatch(/order-789|Read team orders/);
+  expect(await send("U456")).toBe("waiting");
+  expect(responses.at(-1)).not.toMatch(/order-789|Read team orders/);
+});
 
 test("the owner can share one work profile across Slack and Portal without giving other members its reads", async () => {
   const { runtime, slack, responses, inbox } = await team({ work: true });

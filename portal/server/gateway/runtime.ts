@@ -58,7 +58,7 @@ export class NakoRuntime extends CoreRuntime {
     const member = await memberChat(this, accountId, message.platform, message.userId ?? null, message.chatId);
     if (platformChat(message.platform)) {
       const config = await new ConfigStore(this.store).get();
-      const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null);
+      const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null, message.slackEvent);
       if (!scope) throw new Error("Chat unavailable");
       if (message.platform === "slack" && scope === "owner" && message.chatType !== "dm" &&
           message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");

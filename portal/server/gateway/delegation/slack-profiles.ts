@@ -13,14 +13,19 @@ type Slack = NonNullable<AppConfig["slack"]>;
 export type SlackProfile = NonNullable<Slack["profiles"]>[string];
 export type WorkServers = (config: AppConfig) => ModuleMcpServer[];
 
+export function slackProfile(config: AppConfig, sender: string, internalDm: boolean) {
+  const slack = config.slack;
+  return slack?.profiles?.[sender] ?? (internalDm ? slack?.default_profile : undefined);
+}
+
 // Keep both the identity binding and the policy in the conversation key. Changing either
 // invalidates in-flight delivery and can't expose the previous conversation's tool results.
-export function profileScope(config: AppConfig, sender: string) {
+export function profileScope(config: AppConfig, profile: SlackProfile | undefined) {
   const slack = config.slack;
-  const profile = slack?.profiles?.[sender];
-  if (!profile) return "";
+  if (!profile || !slack) return "";
   const servers = Object.keys(slack.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
   const policy = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, servers, config.modules?.erp, config.delegation];
+  if (profile === slack.default_profile) policy.push("default");
   return ":p" + createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }
 
@@ -29,7 +34,8 @@ export function profileScope(config: AppConfig, sender: string) {
 export async function portalProfile(store: SessionStore, config: AppConfig, account: string, session: string, message?: number) {
   const match = Object.entries(config.slack?.profiles ?? {}).find(([, profile]) => profile.portal_account === account);
   const key = `portal:work-scope:${session}`;
-  const scope = match ? match[0] + profileScope(config, match[0]) : null;
+  const profile = match?.[1] ?? config.slack?.default_profile;
+  const scope = profile ? (match?.[0] ?? "default") + profileScope(config, profile) : null;
   if (await store.getKv(key) !== scope) {
     if (!message) throw new Error("Profile changed. Send a new message.");
     await store.db.transaction().execute(async trx => {
@@ -40,7 +46,7 @@ export async function portalProfile(store: SessionStore, config: AppConfig, acco
       else await trx.deleteFrom("kv").where("key", "=", key).execute();
     });
   }
-  return match?.[1];
+  return profile;
 }
 
 export function profileInstructions(voice: string, instructions: string | undefined, profile: SlackProfile, sender: string, channel?: string) {

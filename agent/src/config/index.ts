@@ -48,12 +48,15 @@ const TerminalSchema = z.object({
 
 const authority = z.string().regex(/^[UW][A-Z0-9]+$/);
 const workName = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
+const team = z.string().regex(/^T[A-Z0-9]+$/);
+const permissions = z.string().trim().min(1).max(8000);
 const SlackSchema = z.object({
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
+  default_profile: z.strictObject({ team, permissions }).optional(),
   profiles: z.record(authority, z.strictObject({
-    team: z.string().regex(/^T[A-Z0-9]+$/),
+    team,
     portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default").optional(),
-    permissions: z.string().trim().min(1).max(8000),
+    permissions,
     context: z.string().trim().max(8000).optional(),
   })).refine(profiles => {
     const accounts = Object.values(profiles).flatMap(p => p.portal_account ?? []);

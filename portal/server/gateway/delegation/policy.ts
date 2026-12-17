@@ -13,7 +13,7 @@ import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
-import { portalProfile, profileInstructions, profileScope, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
+import { portalProfile, profileInstructions, profileScope, slackProfile, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { slackReadTools } from "./slack-reads.ts";
 import { approvalTools } from "./approval.ts";
 import { codeTools } from "./code.ts";
@@ -43,7 +43,7 @@ function chatMatcher(source: "slack" | "discord", type: string | null, sender: s
 
 /** Scope is part of the chat key so an ACL or account change can never upgrade existing history. */
 export async function audience(store: SessionStore, config: AppConfig, source: string, chat: string | null,
-  type: string | null, sender: string | null): Promise<"owner" | ChatAudience | null> {
+  type: string | null, sender: string | null, event?: TurnRequest["slackEvent"]): Promise<"owner" | ChatAudience | null> {
   if (!platformChat(source) || !sender || !chat || !config.modules?.[source]?.enabled) return null;
   const matches = chatMatcher(source, type, sender, chat);
   if (!matches) return null;
@@ -56,17 +56,18 @@ export async function audience(store: SessionStore, config: AppConfig, source: s
     if (!admins.includes(sender)) return null;
     return ownerAudience(source, scope, matches);
   }
-  return teammateAudience(store, config, source, sender, allowed.includes(sender), scope, matches);
+  const internal = event?.internal === true && event.team === config.slack?.default_profile?.team;
+  return teammateAudience(store, config, source, sender, allowed.includes(sender), scope, matches, internal);
 }
 
 async function teammateAudience(store: SessionStore, config: AppConfig, source: "slack" | "discord", sender: string,
-  listed: boolean, scope: ChatAudience["scope"], matches: (suffix: string) => boolean): Promise<ChatAudience | null> {
-  const profile = source === "slack" ? config.slack?.profiles?.[sender] : undefined;
+  listed: boolean, scope: ChatAudience["scope"], matches: (suffix: string) => boolean, internal: boolean): Promise<ChatAudience | null> {
+  const profile = source === "slack" ? slackProfile(config, sender, listed && internal && scope === "dm") : undefined;
   if (profile && !listed) return null;
   const binding = await new ChatBindings(store).resolve(source, sender);
   if (!binding && (source !== "slack" || !listed || !config.slack?.guest_preset)) return null;
   const identity = binding?.token ?? "guest";
-  if (!matches(`${identity}${profile ? profileScope(config, sender) : ""}:${scope}`)) return null;
+  if (!matches(`${identity}${profileScope(config, profile)}:${scope}`)) return null;
   return { scope, profile, accountId: binding?.accountId ?? null, guest: binding ? undefined : true };
 }
 
@@ -86,7 +87,7 @@ export async function chatScope(runtime: NakoRuntime, request: TurnRequest) {
   const { source, chat_id, chat_type, user_id } = request.session;
   if (!platformChat(source)) return null;
   if (!user_id || user_id !== request.requesterId) throw new Error("Missing chat identity");
-  const scope = await audience(runtime.store, await new ConfigStore(runtime.store).get(), source, chat_id, chat_type, user_id);
+  const scope = await audience(runtime.store, await new ConfigStore(runtime.store).get(), source, chat_id, chat_type, user_id, request.slackEvent);
   if (!scope) throw new Error("Chat unavailable");
   return scope;
 }
@@ -205,7 +206,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
       const role = await store.getKv(`portal:role:${account_id}`);
       if (role !== "admin" && role !== "user") throw new Error("Member chat unavailable");
     } else {
-      const current = await audience(store, live, source, chat_id, row.chat_type, user_id);
+      const current = await audience(store, live, source, chat_id, row.chat_type, user_id, request.slackEvent);
       if (!current || current === "owner" || current.scope !== scope.scope || current.accountId !== principal ||
           JSON.stringify(current.profile) !== JSON.stringify(profile)) throw new Error("Chat unavailable");
     }

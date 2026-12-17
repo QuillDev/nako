@@ -48,7 +48,7 @@ export async function writeTaskOrigin(store: SessionStore, sessionId: string, or
 }
 
 /** Follow handoffs and the thread that started the work, not every thread that reported back. */
-export async function assertTrustedOrigin(store: SessionStore, sessionId: string): Promise<void> {
+export async function assertTrustedOrigin(store: SessionStore, sessionId: string, purpose: "work" | "review-notice" = "work"): Promise<void> {
   if (await store.getKv("portal:role:default") !== null) throw new Error("Not an owner account");
   const pending = new Set([sessionId]);
   for (const id of pending) {
@@ -68,11 +68,11 @@ export async function assertTrustedOrigin(store: SessionStore, sessionId: string
         pending.add(first.sender_id);
       }
     }
-    await checkSenders(store, id, row.user_id ?? "owner");
+    await checkSenders(store, id, row.user_id ?? "owner", purpose === "review-notice");
   }
 }
 
-async function checkSenders(store: SessionStore, id: string, user: string) {
+async function checkSenders(store: SessionStore, id: string, user: string, reviewNotice: boolean) {
   // Old automatic reviews could be started or steered by strangers. Reject the
   // legacy watcher's sender and the module's exact delivery suffix, never grant by text.
   const messages = await store.db.selectFrom("messages").select(["sender_type", "sender_id"])
@@ -84,8 +84,10 @@ async function checkSenders(store: SessionStore, id: string, user: string) {
       eb("content", "like", "%\n\n(review:________________________)"),
     ])).execute();
   for (const { sender_type: type, sender_id: sender, text } of messages) {
-    if ((type === "user" && sender !== null && sender !== user) || (type === "process" && sender === "review-followups")
-      || /\n\n\(review:[0-9a-f]{24}\)$/.test(text ?? "")) throw new Error("Unverified thread origin");
+    if (type === "user" && sender !== null && sender !== user) throw new Error("Unverified thread origin");
+    // A passive review update can land in an old review without authorizing a turn there.
+    if (reviewNotice) continue;
+    if ((type === "process" && sender === "review-followups") || /\n\n\(review:[0-9a-f]{24}\)$/.test(text ?? "")) throw new Error("Unverified thread origin");
   }
 }
 

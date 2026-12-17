@@ -176,12 +176,16 @@ export class OpenAIResponsesClient implements ProviderClient {
 
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const converted = toResponsesInput(req.messages);
-    const instructions = [req.systemPrompt ?? "", ...converted.instructions].filter(Boolean).join("\n\n");
+    const instructions = [req.systemPrompt, ...converted.instructions].filter(Boolean).join("\n\n");
+    // Codex caches the input prefix, but not the top-level instructions.
+    if (this.#codex && instructions) {
+      converted.input.unshift({ role: "developer", content: [{ type: "input_text", text: instructions }] });
+    }
     const body: Json = {
       model: req.model,
       stream: true,
       store: false,
-      instructions,
+      instructions: this.#codex ? "" : instructions,
       input: converted.input,
     };
     if (req.sessionId) body.prompt_cache_key = req.sessionId;

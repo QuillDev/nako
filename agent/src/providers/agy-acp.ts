@@ -172,6 +172,7 @@ async function permissionOutcome(
 
 export type AgySessionOptions = {
   command: string[];
+  member?: boolean;
   cwd: string;
   env: Record<string, string | undefined>;
   model: string;
@@ -206,7 +207,8 @@ export class AgySession {
     this.#systemPrompt = options.systemPrompt;
     this.#bridge = options.tools.length ? serveAgyTools(() => this.#turn, options.tools) : undefined;
     this.#geminiDir = privateGeminiDir(options.env, this.#bridge, options.tools);
-    this.#proc = Bun.spawn([...options.command, "acp", "--include-default-customizations=false", ...this.#geminiDir.args], {
+    const args = options.member ? ["--agent=nako", "--disable-telemetry"] : this.#geminiDir.args;
+    this.#proc = Bun.spawn([...options.command, "acp", "--include-default-customizations=false", ...args], {
       cwd: options.cwd,
       env: options.env,
       stdin: "pipe",
@@ -235,8 +237,12 @@ export class AgySession {
   async #start(options: AgySessionOptions): Promise<void> {
     const signal = options.signal ?? new AbortController().signal;
     const init = await this.#call("initialize", { protocolVersion: 1, clientCapabilities: {} }, signal, options.timeoutMs);
+    const version = init.agentInfo?.name === "Antigravity ACP Server" ? init.agentInfo.version ?? "" : "";
+    if (options.member && !Bun.semver.satisfies(version, ">=1.5.32")) {
+      throw new Error("Antigravity does not support isolated chat");
+    }
     // Earlier versions could offer persistent choices on forced asks and hang a steered prompt.
-    if (init.agentInfo?.name === "Antigravity ACP Server" && Bun.semver.satisfies(init.agentInfo.version ?? "", ">=1.5.31")) {
+    if (Bun.semver.satisfies(version, ">=1.5.31")) {
       this.#supportsLiveActions = true;
       this.#reads = new Set();
     }

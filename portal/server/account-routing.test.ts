@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -6,6 +6,7 @@ import { ChatBindings } from "../../agent/src/db/bindings.ts";
 import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
+import type { FetchLike } from "../../agent/src/providers/http.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
@@ -195,9 +196,6 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   const [login] = await accounts(alice);
   expect(login?.signed_in).toBe(true);
   expect((await request(bob, `/api/${path}/${login!.id}/remove`, {})).ok).toBe(false);
-  expect((await request(alice, "/api/providers/openai/key", { value: "mine" })).status).toBe(403);
-  expect((await request(alice, "/api/providers/custom", {})).status).toBe(403);
-  expect((await request(alice, "/api/providers/antigravity/accounts/signin", {})).ok).toBe(false);
   expect((await request(bob, "/api/model", pick)).ok).toBe(false);
   expect(await api(alice)("model/refresh", {})).toMatchObject({ providers: [{ provider: pick.provider }] });
   expect(await api(alice)(`model/options?provider=${pick.provider}&model=${pick.model}`)).toHaveProperty("contextWindow");
@@ -232,6 +230,65 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   expect(await accounts(restored)).toEqual([]);
   expect(await api(restored)("model")).toMatchObject({ provider: "", model: "", providers: [] });
   expect((await request(alice, "/api/providers")).status).toBe(401);
+});
+
+test("a member's keys and custom endpoints serve their own chats and cannot be reused by another account", async () => {
+  const { request, api, owner, invite, runtime } = await memberPortal();
+  const alice = await invite("Alice");
+  const bob = await invite("Bob");
+  const mine = api(alice);
+  const base = "https://gateway.example.test/v1";
+  const sent: Array<{ url: string; auth: string | null }> = [];
+  const upstream: FetchLike = async (url, init) => {
+    const headers = new Headers(init?.headers);
+    const auth = headers.get("authorization");
+    if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "team/chat" }] });
+    const target = new URL(String(url));
+    target.host = headers.get("host") ?? target.host;
+    sent.push({ url: target.href, auth });
+    return new Response('data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\n',
+      { headers: { "content-type": "text/event-stream" } });
+  };
+  const dns = spyOn(Bun.dns, "lookup").mockResolvedValue([{ address: "8.8.8.8", family: 4, ttl: 0 }]);
+  const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(upstream);
+  cleanups.push(() => { dns.mockRestore(); network.mockRestore(); });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: upstream });
+  await owner("providers/openrouter/key", { value: "owner-only" });
+  await mine("providers/openrouter/key", { value: "first-key" });
+  expect(await mine("model")).toMatchObject({ provider: "openrouter", model: "team/chat" });
+  await mine("providers/openrouter/key", { value: "personal-key" });
+  const draft = { label: "Gateway", base_url: base, api_key: "custom-key" };
+  await mine("providers/custom", draft);
+  const rows = ProviderInfo.array().parse(await mine("providers"));
+  expect(JSON.stringify(rows)).not.toMatch(/personal-key|custom-key/);
+  const slug = rows.find(p => p.label === draft.label)!.slug;
+  expect(await api(bob)("model")).toMatchObject({ providers: [] });
+  expect((await request(bob, "/api/model", { provider: slug, model: "team/chat" })).ok).toBe(false);
+  expect((await request(bob, `/api/providers/${slug}/remove`, {})).ok).toBe(false);
+  expect((await request(bob, "/api/providers/custom", { ...draft, slug })).ok).toBe(false);
+  expect((await request(alice, "/api/providers/custom", { ...draft, base_url: "https://127.0.0.1", models: ["manual"] })).ok).toBe(false);
+  expect((await request(alice, "/api/providers/custom", { ...draft, slug, base_url: "https://other.example.test", api_key: undefined })).ok).toBe(false);
+  const chat = async (provider: string) => {
+    const form = new FormData();
+    form.set("text", "hi");
+    form.set("model", JSON.stringify({ provider, model: "team/chat" }));
+    const { session } = await mine("sessions", form);
+    await until(() => runtime.turns().length === 0);
+    expect(await messagesOf(runtime, String(session))).toContainEqual(["assistant", "hello"]);
+  };
+  await chat("openrouter");
+  await chat(slug);
+  await mine("providers/custom", { ...draft, slug, api_key: "" });
+  await chat(slug);
+  expect(sent).toEqual([
+    { url: "https://openrouter.ai/api/v1/chat/completions", auth: "Bearer personal-key" },
+    { url: `${base}/chat/completions`, auth: "Bearer custom-key" },
+    { url: `${base}/chat/completions`, auth: null },
+  ]);
+  await mine("providers/openrouter/remove", {});
+  await mine(`providers/${slug}/remove`, {});
+  expect(await mine("model")).toMatchObject({ providers: [] });
+  expect(await owner("providers")).toContainEqual(expect.objectContaining({ slug: "openrouter", connected: true }));
 });
 
 test("only the signed-in owner can reply in a legacy Slack task in Portal", async () => {

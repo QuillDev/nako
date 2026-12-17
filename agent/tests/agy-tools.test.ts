@@ -6,6 +6,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { type AgyToolTurn, serveAgyTools } from "../src/providers/agy-mcp.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
+import { listMemberAgyModels, memberAgyAccount, memberAgyClient, removeMemberAgy } from "../src/providers/member-agy.ts";
+import { ProviderSignIns } from "../src/providers/signin.ts";
 import type { AgentToolHost, StreamEvent } from "../src/providers/types.ts";
 
 const receipt = { name: "receipt", description: "Read receipt", inputSchema: { type: "object" } };
@@ -176,5 +178,77 @@ for await(const line of createInterface({input:process.stdin})) {
     expect(events.at(-1)).toEqual({ type: "done", finishReason: "stop" });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test.skipIf(process.platform !== "linux")("personal Antigravity uses only its member login and cannot approve host tools or run an old CLI", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-agy-member-"));
+  const home = join(root, "member");
+  const fake = join(root, "agy");
+  const version = join(root, "version");
+  const provider = "antigravity";
+  const logins = new ProviderSignIns(() => {}, { antigravity: fake });
+  const start = (allowed: boolean) => logins.startMember(home, provider, async () => allowed);
+  const host: AgentToolHost = { cwd: root, nativeTools: true, tools: [receipt], approve: async () => true, execute: async () => "host" };
+  const client = memberAgyClient(home, fake);
+  const send = async () => {
+    const stream = client.stream({ agentHost: host, tools: [receipt], sessionId: "chat", model: "test", messages: [{ role: "user", content: "hello" }] });
+    let text = "";
+    for await (const event of stream) if (event.type === "text-delta") text += event.text;
+    return text;
+  };
+  try {
+    writeFileSync(fake, `#!${process.execPath}
+import { createInterface } from "node:readline";
+const { HOME, AGY_CLI_FORCE_FILE_TOKEN_STORAGE, NAKO_BUN_HOME, DBUS_SESSION_BUS_ADDRESS } = process.env;
+if (![HOME,process.cwd()].every(p => p.startsWith(${JSON.stringify(home + "/")})) || NAKO_BUN_HOME || DBUS_SESSION_BUS_ADDRESS || AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true") process.exit(1);
+const version = await Bun.file(${JSON.stringify(version)}).text();
+const account = Bun.file(HOME + "/login");
+const cmd = process.argv[2];
+if (cmd === "--version") console.log(version);
+else if (cmd === "login" && process.argv.includes("--no-browser")) {
+  console.log("https://accounts.google.com/o/oauth2/auth?state=test");
+  await Bun.write(account, (await Bun.stdin.text()).trim());
+} else if (cmd === "login") console.log("Signed in as " + await account.text() + "@example.test");
+else if (cmd === "models") console.log("test\\t" + await account.text());
+else if (cmd === "agents") console.log("nako");
+else if (cmd === "acp") {
+  const emit = frame => console.log(JSON.stringify(frame));
+  let promptId;
+  for await (const line of createInterface({ input: process.stdin })) {
+    const { id, method, params, result } = JSON.parse(line);
+    if (method === "initialize") emit({ id, result: { agentInfo: { name: "Antigravity ACP Server", version } } });
+    if (method === "session/new" && params.cwd === process.cwd()) emit({ id, result: { sessionId: "s", models: { currentModelId: "test" } } });
+    if (method === "session/prompt") {
+      promptId = id;
+      emit({ id: 99, method: "session/request_permission", params: { sessionId: "s", toolCall: { title: "Run mcp_nako_receipt" },
+        options: [{ kind: "allow_once", optionId: "allow" }, { kind: "reject_once", optionId: "deny" }] } });
+    }
+    if (id === 99) {
+      const text = result.outcome.optionId === "deny" ? await account.text() : "host";
+      emit({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+      emit({ id: promptId, result: { stopReason: "end_turn" } });
+    }
+  }
+}`, { mode: 0o700 });
+    writeFileSync(version, "1.0.0");
+    await expect(start(true)).rejects.toThrow(/requires agy/);
+    writeFileSync(version, "1.5.32");
+    const { attempt } = await start(true);
+    await logins.finish(home, provider, attempt, "personal");
+    const revoked = await start(false);
+    await expect(logins.finish(home, provider, revoked.attempt, "revoked")).rejects.toThrow();
+    expect(memberAgyAccount(home)?.email).toBe("personal@example.test");
+    expect(memberAgyAccount(join(root, "other"))).toBeNull();
+    expect(await listMemberAgyModels(home, fake)).toEqual([{ id: "test", name: "personal" }]);
+    expect(await send()).toBe("personal");
+    writeFileSync(version, "1.0.0");
+    await expect(send()).rejects.toThrow(/requires agy/);
+    removeMemberAgy(home, provider);
+    expect(memberAgyAccount(home)).toBeNull();
+    await expect(send()).rejects.toThrow(/login unavailable/);
+  } finally {
+    logins.shutdown();
+    rmSync(root, { recursive: true, force: true });
   }
 });

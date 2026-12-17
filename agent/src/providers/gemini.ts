@@ -297,9 +297,22 @@ function checkPromptBytes(id: string, prompt: AcpPromptPart[], instructions: str
   if (bytes > AGY_PROMPT_LIMIT_BYTES) throw new PromptByteLimitError(id, AGY_PROMPT_LIMIT_BYTES, bytes);
 }
 
+/** A fresh chat-only conversation, with no workspace, tools or process shared with another turn. */
+export async function* streamMemberAgy(req: CompletionRequest, command: string, env: NodeJS.ProcessEnv, cwd: string) {
+  const prompt = formatAgyPrompt(req.messages);
+  checkPromptBytes("antigravity", prompt, req.systemPrompt ?? "");
+  const session = await AgySession.open({ command: [command], cwd, env, member: true, tools: [], model: req.model,
+    systemPrompt: req.systemPrompt, timeoutMs: 180_000, signal: req.signal });
+  try {
+    yield* session.prompt(prompt, undefined, req.signal);
+  } finally {
+    await session.close();
+  }
+}
+
 /** `agy models` → exact ids and names, or [] when the CLI is missing or signed out. */
-export async function listAgyModels(command: string, timeoutMs = 20_000): Promise<Array<{ id: string; name: string }>> {
-  const proc = Bun.spawn([command, "models"], { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+export async function listAgyModels(command: string, timeoutMs = 20_000, options?: { cwd: string; env: NodeJS.ProcessEnv }): Promise<Array<{ id: string; name: string }>> {
+  const proc = Bun.spawn([command, "models"], { ...options, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
   const timer = setTimeout(() => proc.kill("SIGKILL"), timeoutMs);
   try {
     const text = await new Response(proc.stdout).text();

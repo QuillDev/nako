@@ -1484,7 +1484,7 @@ impl AppState {
 
     pub fn open_provider_detail(&mut self, slug: String) {
         self.reset_form();
-        if slug == "antigravity" {
+        if self.owner() && slug == "antigravity" {
             self.start_account_signin(slug);
             return;
         }

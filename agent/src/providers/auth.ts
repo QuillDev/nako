@@ -6,6 +6,7 @@
  */
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { memberAgyAccount } from "./member-agy.ts";
 import { claudeDirectories } from "./claude-logins.ts";
 import { type AppConfig, loadEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
@@ -34,6 +35,7 @@ const REFRESH_SKEW_MS = 5 * 60 * 1000;
 
 export type AuthLoaderOptions = {
   member?: boolean;
+  memberKey?: (name: string) => string | undefined;
   rootHome: string;
   config?: AppConfig;
   /** Extra env layered under the root .env (defaults to process.env). */
@@ -111,6 +113,7 @@ function nonEmpty(value: unknown): string | undefined {
 
 export class AuthLoader {
   readonly member: boolean;
+  readonly #memberKey: AuthLoaderOptions["memberKey"];
   readonly rootHome: string;
   #config: AppConfig;
   readonly #fetch: FetchLike;
@@ -125,6 +128,7 @@ export class AuthLoader {
   constructor(options: AuthLoaderOptions) {
     this.rootHome = options.rootHome;
     this.member = options.member ?? false;
+    this.#memberKey = options.memberKey;
     this.#config = options.config ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
@@ -149,6 +153,8 @@ export class AuthLoader {
 
   #envKey(names: string[]): Credential | null {
     for (const name of names) {
+      const key = this.member && this.#memberKey?.(name);
+      if (key) return { kind: "api-key", apiKey: key, source: "vault" };
       const value = this.env(name);
       if (value) return { kind: "api-key", apiKey: value, source: `env:${name}` };
     }
@@ -186,7 +192,7 @@ export class AuthLoader {
       case "gemini":
         return this.#envKey(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
       case "antigravity": {
-        if (this.member) return null;
+        if (this.member && !memberAgyAccount(this.rootHome)) return null;
         const command = this.#agyOverride === undefined ? Bun.which("agy") : this.#agyOverride;
         return command ? { kind: "cli", command, source: command } : null;
       }

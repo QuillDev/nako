@@ -40,7 +40,7 @@ dev setup and rolling releases live in [docs/development.md](docs/development.md
 
 ## teammate access
 
-invited users and admins can connect their own ChatGPT or Claude subscriptions in Portal under settings → providers. each person has their own sign-ins, model choices, presets and favorites. credentials are stored on the host, so only sign in on a host you trust. revoking access disconnects that person's subscriptions. connecting a model doesn't grant any new permissions.
+invited users and admins can connect their own chat providers in Portal under settings → providers. each person has their own sign-ins, API keys, custom providers, model choices, presets and favorites. personal custom providers require a public HTTPS endpoint. personal Antigravity chat requires Linux and agy 1.5.32 or newer and runs without tools. credentials are stored on the host, so only sign in on a host you trust. revoking access disconnects that person's providers. connecting a model doesn't grant any new permissions.
 
 for new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model (primary or fallback), never the owner's personal subscription. disconnecting a subscription won't move its chats to the shared model. the service pays for shared calls. use a provider approved for the data you share and set usage limits there.
 

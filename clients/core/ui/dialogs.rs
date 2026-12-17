@@ -1216,7 +1216,7 @@ fn build_provider_detail_dialog(
                                     .width(None)
                                     .placeholder(format!(
                                         "Paste {}",
-                                        prov.env_var.as_deref().unwrap_or("")
+                                        prov.env_var.as_deref().unwrap_or("API key")
                                     ))
                                     .label(format!("API key for {}", prov.label))
                                     .secure()
@@ -1333,7 +1333,7 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
         .to_ascii_lowercase();
     let mut list = col()
         .w_full()
-        .max_h(320.0)
+        .max_h(if s.owner() { 320.0 } else { 360.0 })
         .gap(2.0)
         .scroll(ScrollSpec::default());
 
@@ -1353,6 +1353,9 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
 
         for prov in matching {
             let slug = prov.slug.clone();
+            let sign_in = !s.owner()
+                && prov.kind == ProviderKind::Signin
+                && prov.accounts.as_ref().is_none_or(Vec::is_empty);
             let mut item = row()
                 .key(format!("add-prov-{}", prov.slug))
                 .role("button")
@@ -1365,9 +1368,17 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
                 .py(8.0)
                 .radius(6.0)
                 .hover_fill(k.c.hover)
-                .on_press(move |s: &mut AppState| s.open_provider_detail(slug.clone()));
+                .on_press(move |s: &mut AppState| {
+                    if sign_in {
+                        s.start_account_signin(slug.clone());
+                    } else {
+                        s.open_provider_detail(slug.clone());
+                    }
+                });
             if let Some(mark) = icons::provider_mark(s, &prov.slug, 18.0, k) {
                 item = item.child(mark);
+            } else if !s.owner() {
+                item = item.child(icon(&icons::PLUG, 18.0).color(k.c.icon_muted));
             }
             item = item.child(
                 text(&prov.label)
@@ -1384,7 +1395,10 @@ fn build_add_provider_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &m
         }
     }
 
-    if "openai-compatible".contains(&q) || "openai compatible".contains(&q) {
+    if "openai-compatible".contains(&q)
+        || "openai compatible".contains(&q)
+        || (!s.owner() && "custom".contains(&q))
+    {
         list = list.child(el().w_full().h(1.0).my(4.0).fill(k.c.border_base)).child(
             row()
                 .key("add-prov-openai-compatible")

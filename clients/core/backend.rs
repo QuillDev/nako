@@ -2700,6 +2700,9 @@ async fn run_worker(
                         {
                             Ok(_) => {
                                 emit(BackendEvent::FormSaved(form, Ok(())));
+                                if !owner {
+                                    spawn_default_model_load(c.clone(), emit.clone(), true);
+                                }
                                 if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
@@ -2716,7 +2719,7 @@ async fn run_worker(
                     spawn_task(async move {
                         match c.call(api::remove_provider_key(&slug)).await {
                             Ok(_) => {
-                                if slug.starts_with("custom-") {
+                                if !owner || slug.starts_with("custom-") {
                                     spawn_default_model_load(c.clone(), emit.clone(), false);
                                 }
                                 if let Ok(list) = c.call(api::get_providers()).await {

@@ -33,6 +33,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       let transport: SlackTransport | null = null;
       const link = ctx.connect("slack", {
         deliver: (to, text, blocks) => transport!.send(to.chatId, text, to.threadId, blocks),
+        replyToRequest: reply => transport!.replyToRequest(reply),
         sink: (chatId, replyThread) => transport!.resumeSink(chatId, replyThread),
         directMessage: (id) => transport!.directMessage(id),
         dmChannel: (chatId) => /^(D[A-Z0-9]+)(?::(?:owner|[a-f0-9]{32}(?::p[a-f0-9]{32})?:dm):[UW][A-Z0-9]+)?$/.exec(chatId)?.[1] ?? null,

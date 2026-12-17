@@ -1,3 +1,4 @@
+import { requestInbox } from "../delegation/requests.ts";
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1008,27 +1009,25 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   });
   const ask = () => runtime.handleInbound({ platform: "portal", accountId: "reader", userId: "member", chatId: `request-${pr}`, text: "merge it" });
   await ask();
-  expect(sent).toHaveLength(1);
-  expect(sent[0]).toStartWith("portal:inbox ");
-  expect(sent[0]).toContain("portal:reader");
-  expect(sent[0]).toContain(sha);
+  const inbox = () => requestInbox(runtime.store);
+  expect((await inbox()).items[0].ask).toContain(sha);
   pr++;
   await ask();
-  expect(sent).toHaveLength(1);
+  expect((await inbox()).pending).toBe(1);
 
   await runtime.store.setKv("portal:role:reader", "user");
   await runtime.config.set({ ...await runtime.config.get(), modules: { discord: { enabled: true } } });
   await links.assign("reader", "discord", "22");
   const token = (await links.resolve("discord", "22"))!.token;
-  const dm = () => runtime.handleInbound({ platform: "discord", userId: "22", chatId: `${pr}:${token}:dm:22`, chatType: "dm", text: "merge it" });
+  const dm = () => runtime.handleInbound({ platform: "discord", userId: "22", chatId: `${pr}:${token}:dm:22`, chatType: "dm", text: "merge it",
+    platformMessage: { id: "445", workspace: null, bot: "55", text: "merge it" } });
   pr++;
   await dm();
-  expect(sent[1]).toContain("portal:reader");
-  expect(sent[1]).toContain("discord:22");
+  expect((await inbox()).items[0].link).toBe("https://discord.com/channels/@me/3/445");
   pr++;
   requests = 0;
   await dm();
-  expect(sent).toHaveLength(2);
+  expect((await inbox()).pending).toBe(2);
   expect(requests).toBe(1);
 
   await runtime.config.set({ ...await runtime.config.get(), modules: { slack: { enabled: true } } });
@@ -1038,8 +1037,7 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   const chatId = `C1:200.1:${slack}:team:U2`;
   await runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "thread", channelType: "channel",
     chatId, text: "review this sensitive request" });
-  expect(sent[2]).toContain("portal:reader via slack:U2");
-  expect(sent[2]).toContain((await runtime.findChat("slack", chatId))!.id);
-  expect(sent[2]).not.toContain("sensitive request");
-  expect(sent[2]).not.toContain(slack);
+  expect((await inbox()).items[0]).toMatchObject({ ask: "review this sensitive request", link: "https://slack.com/archives/C1/p200100000" });
+  expect(JSON.stringify(await inbox())).not.toContain(slack);
+  expect(sent).toEqual([]);
 });

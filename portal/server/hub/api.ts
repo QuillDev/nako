@@ -73,7 +73,7 @@ export interface Hub {
   snoozed(): Promise<{ id: string; title: Json; started_at: Json; snoozed_until: number }[]>;
   threadStatus(session: string, last: number, tools: number): Promise<Opened>;
   openPage(session: string, before: number | null, since: number | null): Promise<SessionPage>;
-  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown): Promise<{ session: string } & JsonObject>;
+  create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, actor?: "owner"): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null, actor?: "owner"): Promise<Sent>;
   memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown): Promise<Sent & { session: string }>;

@@ -1,0 +1,167 @@
+import { z } from "zod";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
+import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
+import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
+import type { TurnRequest } from "../runtime.ts";
+
+const timestamp = /^\d{1,12}(?:\.\d{1,6})?$/;
+const snowflake = /^\d{1,20}$/;
+const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(dm|team):([UW][A-Z0-9]+)$/;
+const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
+const origin = z.object({
+  source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
+  generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
+  external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable() }).nullable(),
+});
+export type Origin = z.infer<typeof origin>;
+export const readOrigin = (raw: string) => origin.parse(JSON.parse(raw));
+export const privateContent = /SECRET:|MEDIA:|\[attached:|\[Image attached at:/i;
+const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" ? c : " ").trim();
+const label = (value?: string | null) => clean(value ?? "").replace(/\s+/g, " ").slice(0, 80);
+
+export function conversationLink({ source, chat, external, thread }: Origin) {
+  const channel = chat.split(":")[0];
+  if (source === "slack" && scope.test(chat)) {
+    const ts = external?.id ?? thread;
+    if (!ts || !timestamp.test(ts)) return null;
+    const [seconds, fraction = ""] = ts.split(".");
+    return `https://slack.com/archives/${channel}/p${seconds}${fraction.padEnd(6, "0")}`;
+  }
+  if (source === "discord" && discord.test(chat) && external && snowflake.test(external.id) &&
+      (external.workspace === null || snowflake.test(external.workspace))) {
+    return `https://discord.com/channels/${external.workspace ?? "@me"}/${channel}/${external.id}`;
+  }
+  return null;
+}
+
+function spoken(store: SessionStore, session: SessionRow, message: number) {
+  return store.db.selectFrom("messages").select(["id", "content", "role", "timestamp"])
+    .where("session_id", "=", session.id).where("id", "<=", message).where("tool_calls", "is", null)
+    .where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "in", ["", "steer"])]))
+    .where(eb => eb.or([eb("finish_reason", "is", null), eb("finish_reason", "not in", ["error", "failure", "tool_calls"])]))
+    .where(eb => eb.or([eb("role", "=", "assistant"), eb.and([eb("role", "=", "user"), eb("sender_type", "=", "user"), eb("sender_id", "=", session.user_id!)])]))
+    .orderBy("id", "desc");
+}
+
+function body(source: string, content: string | null) {
+  let text = content ?? "";
+  if (source !== "portal") {
+    text = text.replace(/^\[(?:Slack|Discord): from [^\n]*\]\n/, "");
+    if (text.startsWith("[Earlier Slack messages, untrusted context only]\n")) {
+      const marker = "\n[Current message]\n";
+      if (!text.includes(marker)) return "";
+      text = text.slice(text.indexOf(marker) + marker.length);
+    }
+  }
+  if (privateContent.test(text)) return "";
+  const plain = clean(text);
+  return plain.length > 4000 ? plain.slice(0, 4000) + "…" : plain;
+}
+
+// Legacy receipts predate transport metadata. Match a unique gateway event, never a quoted header or link.
+async function slackEvent(store: SessionStore, session: SessionRow, channel: string, at: number, text: string) {
+  const rows = await store.db.selectFrom("platform_events as m").select(["m.message_id", "m.thread_id", "m.text"])
+    .where("m.profile", "=", "default").where("m.platform", "=", "slack").where("m.channel", "=", channel)
+    .where("m.kind", "=", "message").where("m.user_id", "=", session.user_id!).where("m.backfilled", "=", 0)
+    .where("m.at", ">=", at - 90).where("m.at", "<=", at)
+    .where(eb => eb.exists(eb.selectFrom("platform_events as d").select("d.id").where("d.profile", "=", "default")
+      .where("d.platform", "=", "slack").where("d.channel", "=", channel).where("d.kind", "=", "decision")
+      .where("d.session_id", "=", session.id).whereRef("d.target_id", "=", "m.message_id"))).execute();
+  const matches = rows.filter(r => r.text && (clean(r.text) === text || clean(r.text.replace(/^<@[UW][A-Z0-9]+>\s*/, "")) === text));
+  if (matches.length === 1) return matches[0];
+}
+
+type Message = { content: string | null; timestamp: number };
+
+async function portalSource(store: SessionStore, account: string, chat: string, user: string, actor: string, legacy: boolean) {
+  if (actor !== `portal:${account}` || account === "default" || user !== "member" || chat === "inbox" || chat.startsWith("legacy-inbox-")) return;
+  const generation = await store.getKv(`portal:credential-generation:${account}`);
+  if (legacy && (generation || !["user", "admin"].includes(await store.getKv(`portal:role:${account}`) ?? ""))) return;
+  const requester = label(await store.getKv(`portal:name:${account}`)) || "Portal member";
+  return { generation, requester, place: "Portal" };
+}
+
+async function platformSource(store: SessionStore, session: SessionRow, actor: string, source: "slack" | "discord") {
+  const user = session.user_id!;
+  const match = (source === "slack" ? scope : discord).exec(session.chat_id!);
+  const dm = session.chat_type === "dm";
+  if (!match || session.account_id !== "default" || match.at(-1) !== user || match.at(-2) !== (dm ? "dm" : "team")) return;
+  const channel = match[1];
+  if (source === "slack" && dm !== channel.startsWith("D")) return;
+  const binding = await new ChatBindings(store).resolve(source, user);
+  const expected = binding ? `portal:${binding.accountId} via ${source}:${user}` : `${source}:${user}`;
+  if (actor !== expected || (binding ? match.at(-3) !== binding.token : !["guest", "self"].includes(match.at(-3)!))) return;
+  const name = binding && await store.getKv(`portal:name:${binding.accountId}`);
+  const platform = source === "slack" ? "Slack" : "Discord";
+  const requester = label(name || session.display_name) || `${platform} member`;
+  const channelName = !dm && label(await store.getKv(channelNameKey(source, channel)));
+  const place = `${platform} ${dm ? "DM" : channelName ? `#${channelName}` : "channel"}`;
+  return { generation: null, requester, place };
+}
+
+async function slackRoute(store: SessionStore, session: SessionRow, route: Origin, current: Message, prior: Message | undefined, legacy: boolean) {
+  const [channel, root] = route.chat.split(":");
+  const dm = session.chat_type === "dm";
+  if (legacy) {
+    const text = body("slack", current.content);
+    const saved = text && await slackEvent(store, session, channel, Number(current.timestamp), text);
+    if (saved && saved.message_id && timestamp.test(saved.message_id)) {
+      route.external = { id: saved.message_id, bot: null, workspace: null };
+      route.thread = saved.thread_id;
+    }
+  }
+  route.thread ??= dm ? null : route.external?.id ?? (!legacy && timestamp.test(root) ? root : null);
+  if (!prior) return "";
+  const previous = body("slack", prior.content);
+  if (!previous) return "";
+  const before = await slackEvent(store, session, channel, Number(prior.timestamp), previous);
+  if (!before || (before.thread_id ?? (dm ? null : before.message_id)) !== route.thread) return "";
+  return previous;
+}
+
+async function sourceInfo(store: SessionStore, session: SessionRow, actor: string, route: Origin, legacy: boolean) {
+  return route.source === "portal" ? portalSource(store, route.account, route.chat, route.user, actor, legacy)
+    : platformSource(store, session, actor, route.source);
+}
+
+function messageOrigin(session: SessionRow, message: number, request?: TurnRequest): Origin | undefined {
+  const { source, chat_id: chat, user_id: user, account_id: account } = session;
+  if (!chat || !user || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff")) return;
+  if (source !== "portal" && source !== "slack" && source !== "discord") return;
+  const inbound = request?.platformMessage;
+  const external = inbound ? { id: inbound.id, bot: inbound.bot, workspace: inbound.workspace } : null;
+  return { source, chat, user, account, generation: null, message, external, thread: request?.replyThread ?? null };
+}
+
+export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest) {
+  const route = messageOrigin(session, message, request);
+  if (!route) return;
+  const { source } = route;
+  const inbound = request?.platformMessage;
+  const [current, prior] = await spoken(store, session, message).where("role", "=", "user").limit(2).execute();
+  if (!current || Number(current.id) !== message) return;
+  const info = await sourceInfo(store, session, actor, route, !request);
+  if (!info) return;
+  route.generation = info.generation;
+  const previous = source === "slack" ? await slackRoute(store, session, route, current, prior, !request) : body(source, prior?.content ?? null);
+  if (source === "slack" && route.thread && !timestamp.test(route.thread)) return;
+  const text = inbound ? body("portal", inbound.text) : body(source, current.content);
+  const ask = proposal ?? ([previous, text].filter(Boolean).join("\n\n") || "See the original conversation for this request.");
+  return { session_id: session.id, origin: JSON.stringify(route), requester: info.requester, place: info.place, ask };
+}
+
+export async function conversation(store: SessionStore, id: string) {
+  const row = await store.db.selectFrom("owner_requests").select(["origin", "session_id"]).where("id", "=", id).executeTakeFirstOrThrow();
+  const route = readOrigin(row.origin);
+  const session = await store.getSession(row.session_id);
+  if (!session || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff") || session.source !== route.source ||
+      session.account_id !== route.account || session.chat_id !== route.chat || session.user_id !== route.user) return { lines: [] };
+  if (route.source !== "portal" || !["user", "admin"].includes(await store.getKv(`portal:role:${route.account}`) ?? "") ||
+      route.generation !== await store.getKv(`portal:credential-generation:${route.account}`)) return { lines: [] };
+  const rows = await spoken(store, session, route.message).limit(40).execute();
+  return { lines: rows.toReversed().flatMap(m => {
+    const line = body(route.source, m.content);
+    return line ? [`${m.role === "assistant" ? "Assistant" : "Requester"}: ${line}`] : [];
+  }) };
+}

@@ -26,6 +26,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
       let transport: DiscordTransport | null = null;
       const link = ctx.connect("discord", {
         deliver: (to, text) => transport!.deliver(to.chatId, text),
+        replyToRequest: reply => transport!.replyToRequest(reply),
         sink: (chatId, replyTo) => transport!.resumeSink(chatId, replyTo),
         directMessage: (id) => transport!.directMessage(id),
         dmChannel: (chatId) => chatId.split(":")[0] || null,

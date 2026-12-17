@@ -225,13 +225,9 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
     }
   };
   await check();
-  const notify = send && (async (message: string) => {
-    await check();
-    const result = await send({ target: "portal:inbox", sessionId, message });
-    if (result.ok !== true) throw new Error("Inbox unavailable");
-  });
-  const ctx: Delegation = { runtime, sessionId, requester, grant, check, notify };
-  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvalTools(ctx, help, source)];
+  const ctx: Delegation = { runtime, sessionId, requester, grant, check };
+  const approvals = send ? approvalTools(ctx, request, help) : [];
+  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvals];
   if (draft) tools.push(draftTool(ctx, request, config, draft));
   if (work) tools.push(...workTools(ctx, config, workServers));
   if (trusted) tools.push(...slackReadTools(ctx, config, request, modules, trusted === "linkedDm", messageId, preset));

@@ -411,6 +411,9 @@ pub enum BackendCmd {
         name: String,
     },
 
+    LoadRequests { seq: u64, count_only: bool },
+    AnswerOwnerRequest { seq: u64, id: String, body: contracts::OwnerAnswer },
+    RequestConversation { seq: u64, id: String },
     // Docs
     LoadDocsList,
     SearchDocs {
@@ -722,6 +725,10 @@ pub enum BackendEvent {
     SettingChanged(Setting, Result<(), String>),
     FormSaved(u64, Result<(), String>),
 
+    PollRequests,
+    RequestCount(u64, Option<i64>),
+    RequestsLoaded(u64, Result<contracts::RequestInbox, String>),
+    RequestConversation(u64, Result<contracts::RequestConversation, String>),
     // Docs events
     DocsListLoaded(DocsListResponse),
     DocsSearchLoaded(DocsSearchResponse),
@@ -3100,6 +3107,37 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadRequests { seq, count_only } => {
+                if owner && let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        if count_only {
+                            let count = c.call(api::request_count()).await.ok().map(|r| r.pending);
+                            emit(BackendEvent::RequestCount(seq, count));
+                        } else {
+                            emit(BackendEvent::RequestsLoaded(seq, c.call(api::owner_requests()).await));
+                        }
+                    });
+                }
+            }
+            BackendCmd::AnswerOwnerRequest { seq, id, body } => {
+                if owner && let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let result = c.call(api::answer_owner_request(&id, body)).await;
+                        emit(BackendEvent::RequestsLoaded(seq, result));
+                    });
+                }
+            }
+            BackendCmd::RequestConversation { seq, id } => {
+                if owner && let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let result = c.call(api::request_conversation(&id)).await;
+                        emit(BackendEvent::RequestConversation(seq, result));
+                    });
+                }
+            }
             // ── Docs ────────────────────────────────────────────────────────
             BackendCmd::LoadDocsList => {
                 if let Some(c) = creds.clone() {
@@ -3408,6 +3446,7 @@ async fn run_load_poll(
     let mut tick: u32 = 0;
     loop {
         if tick == 0 || looking.load(std::sync::atomic::Ordering::Acquire) {
+            emit(BackendEvent::PollRequests);
             if machine_load {
                 match c.call_status(api::get_machine_load()).await {
                     Ok(load) => emit(BackendEvent::MachineLoadLoaded(Some(load))),

@@ -52,6 +52,7 @@ function handoffMessage(row: TranscriptRow): Record<string, unknown> {
 function rowMessage(row: TranscriptRow, calls: Map<string, CallInfo>, results: boolean): Record<string, unknown> | null {
   if (row.role === "tool") return toolMessage(row, row.tool_call_id ? calls.get(row.tool_call_id) : undefined, results);
   if (row.display_kind === HANDOFF_KIND) return handoffMessage(row);
+  if (row.display_kind === "owner_response" && row.role === "assistant") return { role: row.role, text: row.content, row_id: row.id, timestamp: row.timestamp };
   if ((row.role !== "user" && row.role !== "assistant") || !row.content?.trim()) return null;
   return {
     role: row.role,

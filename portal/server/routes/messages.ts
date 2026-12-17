@@ -81,7 +81,7 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
       const { text, files, modelRaw } = await readMessageForm(request);
       if (!text.trim() && !files.length) throw new BadRequestError("Write something first");
       const model = readInitialModel(text, modelRaw);
-      const created = await hub.create(text, files, null, null, false, false, null, model);
+      const created = await hub.create(text, files, null, null, false, false, null, model, "owner");
       return json(created);
     },
     "POST /api/sessions/{session}/messages": async (request, params) => {

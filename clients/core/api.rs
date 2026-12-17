@@ -269,6 +269,21 @@ pub fn list_modules() -> Call<Vec<ModuleInfo>> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn owner_requests() -> Call<RequestInbox> {
+    let path = "/api/owner-requests".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
+pub fn request_count() -> Call<RequestCount> {
+    let path = "/api/owner-requests/count".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
+pub fn request_conversation(id: &str) -> Call<RequestConversation> {
+    let path = format!("/api/owner-requests/{}/conversation", segment(id));
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn list_passkeys() -> Call<Vec<Passkey>> {
     let path = "/api/passkeys".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -637,6 +652,11 @@ pub fn set_module(name: &str, body: ModuleChange) -> Call<Vec<ModuleInfo>> {
 
 pub fn module_account(name: &str, body: ModuleAccountLookup) -> Call<ModuleAccount> {
     let path = format!("/api/modules/{}/account", segment(name));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn answer_owner_request(id: &str, body: OwnerAnswer) -> Call<RequestInbox> {
+    let path = format!("/api/owner-requests/{}", segment(id));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

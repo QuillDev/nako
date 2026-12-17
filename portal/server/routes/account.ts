@@ -2,7 +2,7 @@
 import { createPrivateKey } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { PushSubscription, SetOwnerName } from "../contracts/identity.ts";
+import { PushSubscription, OwnerAnswer, RequestConversation, RequestInbox, SetOwnerName } from "../contracts/identity.ts";
 import { BadRequestError, squash } from "../errors.ts";
 import { json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { ModelRoute, SaveModelPreset } from "../contracts/models.ts";
@@ -28,6 +28,10 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb, hub
     if (id === "default") return;
     if (!hub) throw new BadRequestError("Model selection is unavailable");
     await hub.backend("member_model_options", id, pick.provider, pick.model);
+  };
+  const gateway = () => {
+    if (!hub) throw new BadRequestError("Requests unavailable");
+    return hub;
   };
   let vapid: string | undefined;
 
@@ -63,6 +67,13 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb, hub
       const id = accountOf(request);
       const pick = await readBody(request, ModelRoute, "A model pick needs a provider and model");
       return json(await (await stateDb.portalState()).toggleModelFavorite(pick, id, () => validate(id, pick)));
+    },
+    "GET /api/owner-requests": () => gateway().backend("owner_requests").then(items => json(RequestInbox.parse(items))),
+    "GET /api/owner-requests/count": () => gateway().backend("request_count").then(count => json(count)),
+    "GET /api/owner-requests/{id}/conversation": async (_, { id }) => json(RequestConversation.parse(await gateway().backend("request_conversation", id))),
+    "POST /api/owner-requests/{id}": async (request, { id }) => {
+      const answer = await readBody(request, OwnerAnswer);
+      return json(RequestInbox.parse(await gateway().backend("answer_owner_request", id, answer)));
     },
     "GET /api/inbox": (request) => {
       signedIn(request);

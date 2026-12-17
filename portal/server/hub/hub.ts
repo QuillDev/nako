@@ -362,7 +362,7 @@ export class Hub {
     await this.broadcast({ kind: "session.moved", from, to });
   }
 
-  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null) {
+  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null, actor?: "owner") {
     const chat = this.#uuid().slice(0, 16);
     const session = (cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
     if (model) {
@@ -371,7 +371,7 @@ export class Hub {
     }
     if (archived) await this.backend("set_archived", session, true);
     if (yolo) await this.backend("set_yolo", chat);
-    const submitted = await this.send(session, text, files, sender);
+    const submitted = await this.send(session, text, files, sender, null, actor);
     await this.broadcast({ kind: "sessions.changed" });
     return { session, ...submitted };
   }

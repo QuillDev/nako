@@ -164,6 +164,19 @@ pub fn view(
             sb = sb.child(inbox_row(inbox, open_id == Some(inbox.id.as_str()), k));
         }
 
+        let mut requests = SidebarRow::new("Requests")
+            .icon(&icons::INBOX)
+            .selected(s.route == ActiveRoute::Requests)
+            .height(32.0)
+            .on_select(|s: &mut AppState, tx| s.open_requests(tx));
+        if s.requests.pending > 0 {
+            requests = requests.trailing(
+                el().min_w(20.0).h(20.0).px(5.0).radius(10.0).center().fill(k.c.bg_accent)
+                    .child(text(s.requests.pending.to_string()).font(k.ty.small).color(Color::WHITE)),
+            );
+        }
+        sb = sb.child(requests.build(k).key("sb-requests"));
+
         let docs_selected = matches!(s.route, ActiveRoute::Docs);
         sb = sb.child(
             SidebarRow::new("Docs")

@@ -42,6 +42,7 @@ function verifySlackEvent(message: InboundMessage, team: string) {
 
 export class NakoRuntime extends CoreRuntime {
   declare facade: AgentRuntimeFacade;
+  memberReply?: (account: string, chat: string, text: string) => void;
   readonly gatewayView: GatewayView;
   readonly votes: VoteStore;
   readonly access: AccessStore;

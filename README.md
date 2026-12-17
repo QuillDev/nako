@@ -81,6 +81,17 @@ profiled users share sandbox analysis and the same work tools in Portal and veri
 
 `slack.work_tools` starts empty. use exact server and operation names on existing HTTPS MCP connections with service credentials, not personal sign-ins. no local commands or OAuth. only add operations whose full inputs and outputs are safe for every profiled user and enabled channel. the connector must enforce read-only access and exclude secrets and admin actions. the model interprets individual permissions within that pool, not a per-user data filter. prompt injection or mistakes can still expose anything the pool can reach.
 
+to accept code requests in a non-shared Slack channel, map it to one private repository. only explicitly listed full workspace members who tag the bot can ask for a draft. personal profiles and explicit account grants take precedence. an optional feedback bot's thread root supplies context, never authority. the app needs access to channel info, members and thread history.
+
+```sh
+nako config set slack.draft_channels.CEXAMPLE '{"team":"TEXAMPLE","feedback_bot":"BEXAMPLE","repo":"example/project","id":101,"base":"develop","roots":["src/ui/"],"app_id":301,"installation":201,"key":"DRAFT_APP_PRIVATE_KEY","preset":"shared","allow_same_repo":true}' --profile default
+nako config unset slack.draft_channels.CEXAMPLE --profile default
+```
+
+use a GitHub App with contents and pull requests write access and a vault key. choose an exact preset allowed to see the source, request, and open PR titles. an isolated editor can change existing source files under the listed directories. it can't run code, merge, or deploy. Slack gets the link, not the source. one draft per thread. if delivery is uncertain, check GitHub before starting another thread.
+
+`allow_same_repo` means you trust those senders to propose code on new branches in that repository. the commit requests that GitHub skip push and pull request CI. this does **not** stop `pull_request_target`, webhooks or other automation. only enable it where unreviewed branches and drafts cannot run privileged jobs. review the patch and push a reviewed commit before running checks.
+
 for a small trusted Slack list, optionally enable sandbox analysis and published-copy search. linked members can search directly in their own DMs. in channels or for guests, the agent asks for approval of the exact phrase. it searches excerpts of published copies only, not private sources or chats. external web search is off alongside these tools. an explicit Portal delegation on a linked account takes precedence instead. group DMs don't get the new tools.
 
 ```sh

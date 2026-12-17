@@ -202,7 +202,11 @@ export type InboundMessage = {
   enabledToolsets?: string[] | null;
   reasoningEffort?: string | null;
   channelType?: string;
-  slackEvent?: { team: string; bot: string; ts: string; length: number; internal?: boolean };
+  slackEvent?: {
+    team: string; bot: string; ts: string; length: number; internal?: boolean;
+    /** Only a live, addressed channel event can verify the audience again before publishing. */
+    draft?: { channel: string; feedbackBot?: string; root?: string; verify: () => Promise<boolean> };
+  };
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */

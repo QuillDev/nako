@@ -66,6 +66,7 @@ export type CreateSessionInput = {
   cwd?: string | null;
   accountId?: string;
   archived?: boolean;
+  private?: boolean;
   parentSessionId?: string | null;
 };
 
@@ -222,7 +223,7 @@ export class SessionStore {
       woke_at: null,
     };
     const stored = { ...row, profile_name: row.account_id };
-    if (row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-") && !row.parent_session_id) {
+    if (!input.private && row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-") && !row.parent_session_id) {
       await this.db.transaction().execute(async (db) => {
         await db.insertInto("sessions").values(stored).execute();
         const store = new SessionStore({ ...this.#appDb, db });

@@ -17,7 +17,7 @@ export const OwnerRequest = z.object({
   delivery: text.nullable(),
 });
 export const RequestCount = z.object({ pending: z.int() });
-export const RequestInbox = z.object({ pending: z.int(), items: OwnerRequest.array() });
+export const RequestInbox = z.object({ pending: z.int(), items: OwnerRequest.array(), reply_session: id.optional() });
 export const RequestConversation = z.object({ lines: text.array() });
 export const InboxItem = z.object({ id: z.int(), chat: text, text, created_at: time });
 

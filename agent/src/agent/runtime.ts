@@ -794,6 +794,15 @@ export class CoreRuntime {
     return (await this.store.kvWithPrefix(RESUME_PREFIX)).map((row) => row.key.slice(RESUME_PREFIX.length));
   }
 
+  /** Run a first turn whose messages were committed atomically with the new chat. */
+  protected startSavedTurn(session: SessionRow, sink: TurnSink) {
+    const { id: sessionId, account_id: accountId, source, chat_id: chatId, user_id: userId } = session;
+    const trace = new TurnTrace();
+    return this.#enqueue(sessionId, () => runTraced(trace, () =>
+      this.#tracedTurn(trace, { sessionId, accountId, source, trigger: "message" }, () =>
+        this.#runTurn(sessionId, accountId, { platform: source, chatId: chatId!, userId }, sink, { text: "", attachments: [] }))));
+  }
+
   /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */
   async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null, accountId?: string) => TurnSink | undefined): Promise<string[]> {
     const resumed: string[] = [];

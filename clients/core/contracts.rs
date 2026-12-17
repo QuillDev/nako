@@ -2148,6 +2148,8 @@ pub struct Origin {
 pub struct OwnerAnswer {
     pub decision: RequestDecision,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub private_reply: Option<True>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2643,6 +2645,8 @@ pub struct RequestInbox {
     #[serde(deserialize_with = "integer")]
     pub pending: i64,
     pub items: Vec<OwnerRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub reply_session: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

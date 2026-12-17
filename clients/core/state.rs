@@ -2177,7 +2177,9 @@ impl AppState {
         self.requests.sending = true;
         self.requests.error = None;
         self.send_cmd(BackendCmd::AnswerOwnerRequest {
-            seq: self.requests.seq, id, body: contracts::OwnerAnswer { decision, text },
+            seq: self.requests.seq, id, body: contracts::OwnerAnswer {
+                decision, text, private_reply: (decision == contracts::RequestDecision::Reply).then_some(crate::wire::True),
+            },
         });
     }
 
@@ -5025,6 +5027,9 @@ impl AppState {
                             self.requests.draft = TextEdit::default();
                         }
                         self.requests.items = Some(inbox.items);
+                        if self.route == ActiveRoute::Requests && let Some(session) = inbox.reply_session {
+                            self.open_session(session, tx);
+                        }
                     }
                     Err(error) => {
                         self.requests.error = Some(error);

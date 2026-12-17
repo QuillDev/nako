@@ -460,7 +460,7 @@ test("members manage only their own connections; only the owner can assign activ
   expect(await bindings.resolve("slack", slack.user_id)).toBeNull();
 });
 
-test("only the owner can see or decide saved help requests, and racing decisions reach the member just once", async () => {
+test("only the owner can see or decide saved help requests, and racing replies create one private owner chat", async () => {
   const { request, api, owner, invite, runtime, cookie } = await memberPortal();
   const member = await invite("Mira Lee");
   const artist = Me.parse(await api(member)("me")).account_id!;
@@ -482,7 +482,7 @@ test("only the owner can see or decide saved help requests, and racing decisions
   const [item] = (await inbox()).items;
   expect(item).toMatchObject({ requester: "Mira Lee", ask: "Can we list poster sizes?\n\nYes, ask.", expires: null });
   const detail = `${path}/${item.id}`;
-  const answer = { decision: "reply", text: "Send a proof." };
+  const answer = { decision: "reply", text: "Send a proof.", private_reply: true };
   for (const role of ["user", "admin"]) {
     if (role === "admin") await owner(`users/${artist}/role`, { role });
     for (const read of [path, `${path}/count`, `${detail}/conversation`]) expect((await request(member, `/api/${read}`)).status).toBe(403);
@@ -490,12 +490,22 @@ test("only the owner can see or decide saved help requests, and racing decisions
   }
   expect(await owner(`${detail}/conversation`)).toEqual({ lines: ["Requester: Can we list poster sizes?", "Requester: Yes, ask."] });
   expect(await count()).toEqual({ pending: 1 });
+  await owner("me/publishing", { published: true });
   const decisions = await Promise.all([answer, answer].map(body => request(cookie, `/api/${detail}`, body)));
   expect(decisions.filter(r => r.status === 200)).toHaveLength(1);
   expect(await count()).toEqual({ pending: 0 });
-  expect((await inbox()).items).toMatchObject([{ decision: "reply", response: "Send a proof.", delivery: "sent" }]);
+  expect((await inbox()).items).toMatchObject([{ decision: "reply", response: "Send a proof.", delivery: "private" }]);
+  const result = RequestInbox.parse(await decisions.find(r => r.status === 200)!.json());
+  const privateChat = result.reply_session;
+  const chats = await owner("sessions");
+  expect(chats).toHaveLength(2);
+  const opened = await owner(`sessions/${privateChat}`);
+  expect(opened.published).toBe(false);
+  expect(JSON.stringify(opened.messages)).toContain("Can we list poster sizes?");
+  expect(JSON.stringify(opened.messages)).toContain(answer.text);
+  expect((await request(member, `/api/sessions/${privateChat}`)).status).toBe(404);
   const thread = await api(member)(`sessions/${session.id}`);
-  expect(JSON.stringify(thread.messages).match(/Send a proof\./g)).toHaveLength(1);
+  expect(JSON.stringify(thread.messages)).not.toContain(answer.text);
   expect(thread.running).toBe(false);
 });
 
@@ -560,7 +570,8 @@ test("only fresh owner instructions can answer requests through the agent, with 
   await ask(owner, "accept Mira’s request about posters if the proof is ready");
   expect(await owner("owner-requests/count")).toEqual({ pending: 2 });
   await ask(owner, "reply to Mira’s request about posters: do not print yet");
-  expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).toContain("do not print yet");
+  expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("do not print yet");
+  expect((await inbox()).items.find(item => item.ask.includes("posters?"))).toMatchObject({ decision: "reply", response: "do not print yet" });
   await ask(owner, "accept Mira’s request");
   const thread = await api(member)(`sessions/${shirts}`);
   expect(JSON.stringify(thread.messages)).toContain("Nothing was run or authorized.");

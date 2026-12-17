@@ -93,3 +93,34 @@ export function providersRoutes(store: Store, origin: Origin, hub: ProvidersHub)
     }),
   };
 }
+
+/** Personal subscriptions never call the owner's provider methods or broadcast account changes. */
+export function memberProviderRoutes(hub: Pick<Hub, "backend">, accountOf: (request: Request) => string): Record<string, Handler> {
+  return {
+    "GET /api/providers": async request => json(await hub.backend("member_providers", accountOf(request))),
+    "POST /api/providers/{slug}/accounts/signin": async (request, { slug }) => {
+      const id = accountOf(request);
+      return signin(() => hub.backend("member_start_signin", id, slug), "member sign-in failed to start", "That sign-in didn't start");
+    },
+    "GET /api/providers/{slug}/accounts/signin/{attempt}": (request, { slug, attempt }) => {
+      const id = accountOf(request);
+      return poll(() => hub.backend("member_signin", id, slug, attempt));
+    },
+    "POST /api/providers/{slug}/accounts/signin/{attempt}/code": async (request, { slug, attempt }) => {
+      const id = accountOf(request);
+      const { code } = await readBody(request, AccountSigninCode).catch(error => {
+        if (error instanceof BadRequestError) throw new BadRequestError("Paste the authorization code");
+        throw error;
+      });
+      return signin(() => hub.backend("member_finish_signin", id, slug, attempt, code), "member sign-in failed", "That sign-in failed", [code]);
+    },
+    "POST /api/providers/{slug}/accounts/signin/{attempt}/cancel": async (request, { slug, attempt }) => {
+      await hub.backend("member_cancel_signin", accountOf(request), slug, attempt);
+      return json({ ok: true });
+    },
+    "POST /api/providers/{slug}/accounts/{account}/remove": async (request, { slug, account }) => {
+      await hub.backend("member_remove_account", accountOf(request), slug, account);
+      return json({ ok: true });
+    },
+  };
+}

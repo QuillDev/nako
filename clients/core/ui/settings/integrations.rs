@@ -21,6 +21,10 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
             .color(k.c.text_muted);
     }
 
+    if !s.owner() {
+        return subscriptions(s, k);
+    }
+
     let header = row()
         .w_full()
         .center_y()
@@ -132,6 +136,58 @@ pub fn providers_page(s: &AppState, k: &Kit) -> El {
         }
     }
 
+    body
+}
+
+fn subscriptions(s: &AppState, k: &Kit) -> El {
+    let Some(providers) = &s.settings.providers else {
+        return skeleton::list_rows(2, true, k);
+    };
+    let mut body = col().w_full().gap(8.0);
+    for provider in providers.iter().filter(|p| p.kind == ProviderKind::Signin) {
+        let slug = provider.slug.clone();
+        let manage = provider.accounts.as_ref().is_some_and(|a| !a.is_empty());
+        body = body.child(
+            row()
+                .key(format!("prov-row-{slug}"))
+                .w_full()
+                .center_y()
+                .gap(10.0)
+                .min_h(36.0)
+                .children(icons::provider_mark(s, &slug, 18.0, k))
+                .child(
+                    text(&provider.label)
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .truncate(),
+                )
+                .child(
+                    Button::new(if manage { "Manage" } else { "Sign in" })
+                        .variant(ButtonVariant::Neutral)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut AppState| {
+                            if manage {
+                                s.open_provider_detail(slug.clone());
+                            } else {
+                                s.start_account_signin(slug.clone());
+                            }
+                        })
+                        .build(k),
+                ),
+        );
+    }
+    if s.default_model.is_some() && !s.needs_provider() {
+        body = body.child(
+            row().pt(8.0).child(
+                Button::new("New chat")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(AppState::open_new_chat)
+                    .build(k),
+            ),
+        );
+    }
     body
 }
 

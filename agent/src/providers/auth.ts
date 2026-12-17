@@ -33,6 +33,7 @@ export const CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 const REFRESH_SKEW_MS = 5 * 60 * 1000;
 
 export type AuthLoaderOptions = {
+  member?: boolean;
   rootHome: string;
   config?: AppConfig;
   /** Extra env layered under the root .env (defaults to process.env). */
@@ -109,6 +110,7 @@ function nonEmpty(value: unknown): string | undefined {
 }
 
 export class AuthLoader {
+  readonly member: boolean;
   readonly rootHome: string;
   #config: AppConfig;
   readonly #fetch: FetchLike;
@@ -122,11 +124,12 @@ export class AuthLoader {
 
   constructor(options: AuthLoaderOptions) {
     this.rootHome = options.rootHome;
+    this.member = options.member ?? false;
     this.#config = options.config ?? {};
     this.#fetch = options.fetch ?? fetch;
     this.#now = options.now ?? Date.now;
     this.#baseEnv = options.env ?? process.env;
-    this.#env = { ...this.#baseEnv, ...loadEnv(options.rootHome) };
+    this.#env = this.member ? {} : { ...this.#baseEnv, ...loadEnv(options.rootHome) };
     this.#anthropicTokenUrl = options.anthropicTokenUrl ?? ANTHROPIC_OAUTH_TOKEN_URL;
     this.#codexTokenUrl = options.codexTokenUrl ?? CODEX_OAUTH_TOKEN_URL;
     this.#agyOverride = options.agyCommand;
@@ -137,7 +140,7 @@ export class AuthLoader {
   }
 
   reload(): void {
-    this.#env = { ...this.#baseEnv, ...loadEnv(this.rootHome) };
+    if (!this.member) this.#env = { ...this.#baseEnv, ...loadEnv(this.rootHome) };
   }
 
   env(name: string): string | undefined {
@@ -156,7 +159,7 @@ export class AuthLoader {
   #claudeLogins(): Array<{ path: string; file: ClaudeLoginFile }> {
 
     const out: Array<{ path: string; file: ClaudeLoginFile }> = [];
-    for (const dir of claudeDirectories(this.rootHome, this.#config)) {
+    for (const dir of claudeDirectories(this.rootHome, this.member ? {} : this.#config)) {
       const path = join(dir, ".credentials.json");
       if (!existsSync(path) || !statSync(path).isFile()) continue;
       const file = readJson<ClaudeLoginFile>(path);
@@ -183,6 +186,7 @@ export class AuthLoader {
       case "gemini":
         return this.#envKey(["GEMINI_API_KEY", "GOOGLE_API_KEY"]);
       case "antigravity": {
+        if (this.member) return null;
         const command = this.#agyOverride === undefined ? Bun.which("agy") : this.#agyOverride;
         return command ? { kind: "cli", command, source: command } : null;
       }

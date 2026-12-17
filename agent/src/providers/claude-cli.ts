@@ -10,6 +10,7 @@ import { createInterface } from "node:readline";
 import { AnthropicStreamDecoder, fitAnthropicImages, toAnthropicMessages } from "./anthropic.ts";
 import { type CacheTtl, ClaudeCacheWarmer, MACHINE_SOURCES } from "./claude-cache-warmer.ts";
 import { ClaudePool, usageWindows } from "./claude-pool.ts";
+import { memberCliEnv, trackMemberCli } from "./member-cli.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent, UsageStats } from "./types.ts";
@@ -29,9 +30,10 @@ type ClaudeProcess = ChildProcessByStdio<Writable, Readable, null>;
 type CacheControl = { type: "ephemeral"; ttl?: "1h" };
 type History = ReturnType<typeof toAnthropicMessages>;
 
-function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.ProcessEnv {
+function loginEnvironment(auth: AuthLoader, credential: Credential, maxTokens?: number): NodeJS.ProcessEnv {
   if (credential.kind !== "oauth") throw new Error("Sign in to a Claude subscription in Providers");
-  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (auth.member && !auth.claudeCredentials().some(c => c.source === credential.source)) throw new Error("Claude login unavailable");
+  const env: NodeJS.ProcessEnv = auth.member ? memberCliEnv(dirname(credential.source)) : { ...process.env };
   for (const key of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY"]) delete env[key];
   if (credential.source.startsWith("env:")) env.CLAUDE_CODE_OAUTH_TOKEN = credential.accessToken;
@@ -43,11 +45,13 @@ function loginEnvironment(credential: Credential, maxTokens?: number): NodeJS.Pr
   return env;
 }
 
-async function queryCli(command: string, account: Credential, requestId: string, requestBody: object): Promise<unknown> {
+async function queryCli(command: string, auth: AuthLoader, account: Credential, requestId: string, requestBody: object): Promise<unknown> {
   const request = { type: "control_request", request_id: requestId, request: requestBody };
+  const env = loginEnvironment(auth, account);
   const proc = Bun.spawn([command, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
     "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"],
-    { env: loginEnvironment(account), cwd: tmpdir(), stdin: new Blob([JSON.stringify(request) + "\n"]), stdout: "pipe", stderr: "ignore" });
+    { env, cwd: auth.member ? env.HOME : tmpdir(), stdin: new Blob([JSON.stringify(request) + "\n"]), stdout: "pipe", stderr: "ignore" });
+  if (auth.member) trackMemberCli(dirname(account.source), proc.exited);
   const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
   try {
     const text = await new Response(proc.stdout).text();
@@ -61,8 +65,8 @@ async function queryCli(command: string, account: Credential, requestId: string,
   } finally { clearTimeout(timer); }
 }
 
-async function probeUsage(command: string, account: Credential) {
-  const reply = await queryCli(command, account, "usage", { subtype: "get_usage", skip_behaviors: true });
+async function probeUsage(command: string, auth: AuthLoader, account: Credential) {
+  const reply = await queryCli(command, auth, account, "usage", { subtype: "get_usage", skip_behaviors: true });
   const parsed = z.object({ rate_limits: z.record(z.string(), z.unknown()) }).safeParse(reply);
   return parsed.success ? usageWindows(parsed.data.rate_limits) : [];
 }
@@ -204,13 +208,13 @@ export class ClaudeCliClient implements ProviderClient {
   readonly pool: ClaudePool;
   readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
   constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool) {
-    this.pool = pool ?? new ClaudePool(account => probeUsage(command, account));
+    this.pool = pool ?? new ClaudePool(account => probeUsage(command, auth, account));
   }
 
   async listModels() {
     const account = this.auth.peek(this.id);
     if (!account) return [];
-    const reply = await queryCli(this.command, account, "models", { subtype: "initialize" });
+    const reply = await queryCli(this.command, this.auth, account, "models", { subtype: "initialize" });
     return CliCatalog.parse(reply).models.filter(row => row.value !== "default").map(row => ({
       id: row.value.endsWith("[1m]") ? row.value : row.resolvedModel ?? row.value,
       name: row.displayName,
@@ -282,7 +286,7 @@ export class ClaudeCliClient implements ProviderClient {
           if (event.type === "tool-call") toolCalled = true;
           yield event;
         }
-        this.warmer.after(req, ttl, usage, toolCalled);
+        if (!this.auth.member) this.warmer.after(req, ttl, usage, toolCalled);
         return;
       } catch (error) {
         if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
@@ -296,9 +300,9 @@ export class ClaudeCliClient implements ProviderClient {
   }
 
   private async *streamAccount(req: CompletionRequest, account: Credential, ttl: CacheTtl, firstOnly = false): AsyncIterable<StreamEvent> {
-    const env = loginEnvironment(account, req.maxTokens);
     const history = toAnthropicMessages(await fitAnthropicImages(req.messages), false);
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
+    const env = loginEnvironment(this.auth, account, req.maxTokens);
     // The first request lets the CLI cache shared tools and system instructions.
     // For growing history, reserve the breakpoint slots for Nako’s transcript.
     const cacheTranscript = history.messages.length > 1;
@@ -307,9 +311,20 @@ export class ClaudeCliClient implements ProviderClient {
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
     const cwd = join(this.auth.rootHome, "cache", "claude-workspace");
     mkdirSync(cwd, { recursive: true, mode: 0o700 });
-    const directory = mkdtempSync(join(tmpdir(), "nako-claude-"));
+    const directory = mkdtempSync(join(this.auth.member ? cwd : tmpdir(), "nako-claude-"));
     try {
       const args = cliArguments(req, history.system, directory);
+      if (this.auth.member && req.tools?.length) {
+        // Safe mode also suppresses the explicit Nako MCP server. Keep only its supplied tools.
+        delete env.CLAUDE_CODE_SAFE_MODE;
+        args.push("--restricted", "--settings", JSON.stringify({
+          disableAllHooks: true, claudeMdExcludes: ["/**"],
+          enabledPlugins: {
+            "cc-plugin-agents-md@builtin": false, "cc-plugin-privacy@builtin": false,
+            "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false,
+          },
+        }));
+      }
       const login = basename(dirname(account.source));
       const endSpawn = startSpan("claude spawn", { account: login });
       const endReady = startSpan("claude first output");
@@ -321,6 +336,7 @@ export class ClaudeCliClient implements ProviderClient {
         child.once("close", resolve);
         child.once("error", () => resolve(null));
       });
+      if (this.auth.member) trackMemberCli(dirname(account.source), exit);
       const stop = () => stopProcess(child);
       child.stdin.on("error", stop);
       req.signal?.addEventListener("abort", stop, { once: true });

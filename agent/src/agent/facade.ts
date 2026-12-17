@@ -21,6 +21,7 @@ import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
 import { McpService } from "./mcp-service.ts";
+import { MemberModels } from "./member-models.ts";
 import { ModelService } from "./model-service.ts";
 import {
   type AgentFacadeOptions,
@@ -77,6 +78,7 @@ export class CoreAgent implements CoreFacade {
   readonly #claudeResets: ClaudeResets;
   readonly #providers: ProvidersService;
   readonly #models: ModelService;
+  readonly #members: MemberModels;
   readonly #mcp: McpService;
 
   readonly signIns: ProviderSignIns;
@@ -95,6 +97,7 @@ export class CoreAgent implements CoreFacade {
       reloadAuth: () => this.#reloadAuth(),
     };
     this.#models = new ModelService(runtime, options, access);
+    this.#members = new MemberModels(runtime, this.#models.catalog, options.fetch);
     this.#providers = new ProvidersService(runtime, options, access, this.#models.catalog);
     this.#mcp = new McpService(runtime, options, access);
   }
@@ -438,8 +441,14 @@ export class CoreAgent implements CoreFacade {
     return pick;
   }
 
-  async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
-    const shared = policy.guest && policy.sharedPresetId ? await this.#sharedPick(policy.sharedPresetId, config) : undefined;
+  async #isolatedModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    const member = policy.guest && request.session.source === "portal";
+    if (member) {
+      if (!policy.checkAccess || request.accountId === "default") throw new Error("Member chat unavailable");
+      const personal = await this.#members.turn(request, policy.checkAccess);
+      if (personal) return personal;
+    }
+    const shared = !member && policy.guest && policy.sharedPresetId ? await this.#sharedPick(policy.sharedPresetId, config) : undefined;
     const ctx = this.getModelContext(config);
     const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
       : policy.guest ? ctx.registry.completionRoutes()
@@ -447,7 +456,16 @@ export class CoreAgent implements CoreFacade {
     if (policy.guest) {
       for (const route of routes) route.checkAccess = policy.checkAccess;
     }
-    if (!routes.length) return { reply: { text: "This chat needs an API model configured by the owner.", outcome: "failure" as const } };
+    return { ctx, routes, reasoningEffort: member ? undefined : shared?.effort ?? config.model?.reasoning_effort, presetInstructions: undefined };
+  }
+
+  async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    const { ctx, routes, reasoningEffort, presetInstructions } = await this.#isolatedModel(request, config, policy);
+    if (!routes.length) {
+      const text = policy.guest && request.session.source === "portal"
+        ? "Connect ChatGPT or Claude in Settings to start chatting." : "This chat needs an API model configured by the owner.";
+      return { reply: { text, outcome: "failure" as const } };
+    }
 
     // Never build the owner's tools, even when the first turn after startup is a member's.
     const tools = new ToolRegistry();
@@ -471,7 +489,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort: shared?.effort ?? config.model?.reasoning_effort, presetInstructions: undefined, agentHost: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined,
     };
   }
 
@@ -603,6 +621,10 @@ export class CoreAgent implements CoreFacade {
     const route = ctx.registry.completionRoutes()[0];
     return route ? { provider: route.provider, model: route.model } : null;
   }
+  memberModels(accountId: string, sessionId?: string, selection?: unknown, refresh = false) {
+    return this.#members.view(accountId, sessionId, selection, refresh, () => this.memberModel());
+  }
+  memberOptions(accountId: string, provider: string, model: string) { return this.#members.options(accountId, provider, model); }
   modelOptions(provider: string, model: string) { return this.#models.modelOptions(provider, model); }
   setModelOptions(body: unknown) { return this.#models.setModelOptions(body); }
   sessionModel(sessionId: string) { return this.#models.sessionModel(sessionId); }

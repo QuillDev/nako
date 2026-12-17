@@ -1,11 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatBindings } from "../../agent/src/db/bindings.ts";
 import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
+import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
+import { createAgentFacade } from "./gateway/facade.ts";
+import { ProviderInfo } from "./contracts/providers.ts";
 import { PortalLink } from "./gateway/transports/portal-link.ts";
 import { chatRefsForHub } from "./chat-refs.ts";
 import type { Hub as HubApi } from "./hub/api.ts";
@@ -150,6 +153,86 @@ async function memberPortal() {
   }
   return { app, request, api, owner, invite, cookie, store, runtime, defaultThread, loc };
 }
+
+test("a personal subscription and preset serve only the signed-in member's chats", async () => {
+  const { request, api, owner, invite, runtime, defaultThread } = await memberPortal();
+  const alice = await invite("Alice");
+  const bob = await invite("Bob");
+  const aliceId = String((await api(alice)("me")).account_id);
+  await owner(`users/${aliceId}/role`, { role: "admin" });
+  const pick = { provider: "openai-codex", model: "gpt-5.5" };
+  const sent: Array<{ auth: string | null; body: string }> = [];
+  const home = runtime.rootHome;
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "owner-only" } } } }));
+  await runtime.config.set({ model: { provider: pick.provider, default: pick.model } });
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    if (!String(url).endsWith("/responses")) return Response.json({ models: ["gpt-5.4", pick.model].map(slug => ({ slug, display_name: slug, visibility: "list" })) });
+    sent.push({ auth: new Headers(init?.headers).get("authorization"), body: String(init?.body) });
+    const events = [{ type: "response.output_text.delta", delta: "hello" }, { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }];
+    return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  } });
+  const codex = join(home, "mock-codex");
+  writeFileSync(codex, `#!/bin/sh
+echo 'https://auth.openai.com/codex/device'
+echo 'TEST-ABCDE'
+echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CODEX_HOME/auth.json"
+`, { mode: 0o700 });
+  runtime.facade.signIns = new ProviderSignIns(() => {}, { "openai-codex": codex });
+  const accounts = async (token: string) => ProviderInfo.array().parse(await api(token)("providers")).find(p => p.slug === pick.provider)!.accounts!;
+  expect(await accounts(alice)).toEqual([]);
+  expect(await api(alice)("model")).toMatchObject({ model: "", providers: [] });
+  const path = `providers/${pick.provider}/accounts`;
+  const { attempt } = await api(alice)(`${path}/signin`, {});
+  let status;
+  const deadline = Date.now() + 2_000;
+  do {
+    await Bun.sleep(5);
+    status = (await api(alice)(`${path}/signin/${attempt}`)).status;
+  } while (status === "pending" && Date.now() < deadline);
+  expect(status).toBe("done");
+  expect((await request(bob, `/api/${path}/signin/${attempt}`)).ok).toBe(false);
+  expect(await accounts(bob)).toEqual([]);
+  const [login] = await accounts(alice);
+  expect(login?.signed_in).toBe(true);
+  expect((await request(bob, `/api/${path}/${login!.id}/remove`, {})).ok).toBe(false);
+  expect((await request(alice, "/api/providers/openai/key", { value: "mine" })).status).toBe(403);
+  expect((await request(alice, "/api/providers/custom", {})).status).toBe(403);
+  expect((await request(alice, "/api/providers/antigravity/accounts/signin", {})).ok).toBe(false);
+  expect((await request(bob, "/api/model", pick)).ok).toBe(false);
+  expect(await api(alice)("model/refresh", {})).toMatchObject({ providers: [{ provider: pick.provider }] });
+  expect(await api(alice)(`model/options?provider=${pick.provider}&model=${pick.model}`)).toHaveProperty("contextWindow");
+  await api(alice)("model", { provider: pick.provider, model: "gpt-5.4" });
+  await api(alice)("model-picks/presets", { id: "preset", name: "Private", instructions: "Respond in rhyme", pick });
+  await api(alice)("model-picks/favorites", pick);
+  expect(await api(alice)("model-picks")).toMatchObject({ presets: [{ name: "Private" }], favorites: [pick] });
+  expect(await api(bob)("model-picks")).toEqual({ presets: [], favorites: [] });
+  expect(await owner("model-picks")).toMatchObject({ presets: [{ name: "Good Code" }], favorites: [] });
+  const form = new FormData();
+  form.set("text", "hi");
+  form.set("model", JSON.stringify({ presetId: "preset" }));
+  expect((await request(bob, "/api/sessions", form)).status).toBe(400);
+  const { session } = await api(alice)("sessions", form);
+  await until(() => runtime.turns().length === 0);
+  expect(await messagesOf(runtime, String(session))).toContainEqual(["assistant", "hello"]);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]!.auth).toBe("Bearer alice-only");
+  expect(sent[0]!.body).toContain("Respond in rhyme");
+  const completion = JSON.parse(sent[0]!.body);
+  expect(completion.model).toBe(pick.model);
+  const tools = completion.tools.map((tool: { name: string }) => tool.name);
+  expect(tools).toContain("search_context");
+  expect(tools).not.toContain("terminal");
+  expect(await api(alice)(`sessions/${session}/model`)).toMatchObject({ ...pick, presetId: "preset" });
+  for (const [token, target] of [[bob, session], [alice, defaultThread.id]] as const) {
+    expect((await request(token, `/api/sessions/${target}/model`, pick)).status).toBe(404);
+  }
+  expect(await api(alice)(`sessions/${session}/model`, { reset: true })).toMatchObject({ model: "gpt-5.4" });
+  await owner(`users/${aliceId}/revoke`, {});
+  const restored = await invite("Alice", aliceId);
+  expect(await accounts(restored)).toEqual([]);
+  expect(await api(restored)("model")).toMatchObject({ provider: "", model: "", providers: [] });
+  expect((await request(alice, "/api/providers")).status).toBe(401);
+});
 
 test("only the signed-in owner can reply in a legacy Slack task in Portal", async () => {
   const { request, owner, invite, runtime, defaultThread, loc, cookie } = await memberPortal();

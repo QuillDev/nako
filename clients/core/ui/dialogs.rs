@@ -1100,7 +1100,9 @@ fn build_provider_detail_dialog(
             .color(k.c.text_muted)
             .wrap(),
     );
-    body = body.child(hdr);
+    if s.owner() || prov.description.is_some() {
+        body = body.child(hdr);
+    }
 
     if prov.accounts.is_some() || prov.kind == ProviderKind::Signin || prov.login.is_some() {
         let accounts = prov.accounts.as_deref().unwrap_or_default();
@@ -1185,7 +1187,7 @@ fn build_provider_detail_dialog(
 
         let slug = prov.slug.clone();
         footer_row = footer_row.justify_end().child(
-            Button::new("Add an account")
+            Button::new(if s.owner() { "Add an account" } else { "Add or refresh account" })
                 .variant(ButtonVariant::Neutral)
                 .control_size(ControlSize::Large)
                 .on_press(move |s: &mut AppState| s.start_account_signin(slug.clone()))

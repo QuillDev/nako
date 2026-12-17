@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import { publicationKey, type SessionRow } from "../../../agent/src/state.ts";
 import { ChangeRole, ClaimConnection, ContextQuery, InviteUser, Publication, SetConnection } from "../contracts/identity.ts";
 import { BadRequestError } from "../errors.ts";
@@ -22,6 +25,7 @@ const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finis
 const sharedRoutes = new Set([
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
+  "GET /api/model-picks", "POST /api/model-picks/presets", "POST /api/model-picks/presets/{id}/remove", "POST /api/model-picks/favorites",
   "POST /api/me/publishing", "GET /api/context", "POST /api/context/{session}",
 ]);
 
@@ -53,7 +57,7 @@ export function authorizeRoutes(store: Store, cookie: string, db: StateDbPool, s
   }
 }
 
-export function userRoutes(store: Store, origin: Origin, db: StateDbPool, sockets: Sockets): Record<string, Handler> {
+export function userRoutes(store: Store, origin: Origin, db: StateDbPool, sockets: Sockets, activeHome: () => string): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const actor = (request: Request) => store.account(requireLogin(store, request, cookie));
   const disconnect = (accountId: string) => sockets.revoke(client => !client.revoked && store.account(client.credential).account_id === accountId);
@@ -112,10 +116,14 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       if (!accountId || !store.accounts().some(user => user.account_id === accountId && user.role !== "owner")) throw httpError(404);
       // A revoked account can be re-invited, so drop its chat access first.
       await sessions.setKv(`portal:role:${accountId}`, "revoked");
+      // Re-inviting this account restores chat history, never the previous sign-ins.
+      const oldHome = await activeMemberHome(activeHome(), sessions, accountId);
+      await sessions.setKv(`portal:credential-generation:${accountId}`, randomUUID());
       await bindings.clear(accountId);
       const closing = disconnect(accountId);
       store.revokeAccount(accountId);
       await closing;
+      await rm(oldHome, { recursive: true, force: true });
       return json({ ok: true });
     }),
     "POST /api/users/{account_id}/connect": async (request, params) => {

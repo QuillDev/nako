@@ -9,7 +9,8 @@
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
 import { randomUUID } from "node:crypto";
-import { contextWindowFor } from "../../../../agent/src/providers/registry.ts";
+import { activeMemberHome, memberProviders, removeMemberAccount } from "../../../../agent/src/providers/member.ts";
+import { BadRequestError } from "../../../../agent/src/errors.ts";
 import { readBuildInfo } from "../../../../agent/src/build-info.ts";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -680,24 +681,74 @@ export class PortalLink {
       }
       return row;
     };
+    const homeFor = async (accountId: string) => {
+      await check(accountId);
+      return activeMemberHome(rt.rootHome, rt.store, accountId);
+    };
+    // A failed CLI or filesystem operation can include host paths or credentials.
+    const personal = async (accountId: string, work: (home: string) => unknown) => {
+      const home = await homeFor(accountId);
+      try {
+        return await work(home);
+      } catch (error) {
+        throw new ValueError(error instanceof BadRequestError ? error.message : "Couldn't update this subscription. Try signing in again.");
+      }
+    };
+    const models = async (accountId: string, session: string | null, selection?: unknown, refresh = false) => {
+      await check(accountId);
+      const id = session == null ? undefined : (await thread(accountId, session)).id;
+      if (selection && id && rt.turns().some(turn => turn.session === id)) throw new ValueError("Wait for this turn to finish");
+      if (!rt.facade.memberModels) throw new ValueError("Model selection is unavailable");
+      try {
+        return await rt.facade.memberModels(accountId, id, selection, refresh);
+      } catch (error) {
+        throw new ValueError(error instanceof BadRequestError ? error.message : "Model unavailable");
+      }
+    };
+    const inbound = async (accountId: string, session: string | null, text: string, clientId?: string, model?: unknown) => {
+      await check(accountId);
+      const body = text.trim();
+      if (!body || (/^(?:\/|!model(?:\s|$))/.test(body) && !(session && body === "/stop"))) throw new ValueError("Send text only");
+      const row = session === null
+        ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { accountId, userId: "member" })
+        : await thread(accountId, session);
+      if (model !== undefined) {
+        try {
+          await models(accountId, row.id, model);
+        } catch (error) {
+          await rt.store.setArchived(row.id, true);
+          throw error;
+        }
+      }
+      return this.#startTurn(row.chat_id!, body, [], clientId, undefined, accountId);
+    };
     return {
       member_sessions: async (accountId: string, archived = false) => {
         await check(accountId);
         const rows = await rt.store.listSessions({ source: "portal", accountId, archived, limit: 300 });
         return this.#listRows(rows.filter(memberThread));
       },
-      member_model: async (accountId: string, session?: string) => {
+      member_providers: (accountId: string) => personal(accountId, memberProviders),
+      member_start_signin: (accountId: string, slug: string) => personal(accountId, home =>
+        this.#signIns().startMember(home, slug, async () => await homeFor(accountId) === home)),
+      member_signin: (accountId: string, slug: string, attempt: string) =>
+        personal(accountId, home => this.#signIns().poll(home, slug, attempt)),
+      member_finish_signin: (accountId: string, slug: string, attempt: string, code: string) =>
+        personal(accountId, home => this.#signIns().finish(home, slug, attempt, code)),
+      member_cancel_signin: (accountId: string, slug: string, attempt: string) =>
+        personal(accountId, home => this.#signIns().cancel(home, slug, attempt)),
+      member_remove_account: (accountId: string, slug: string, id: string) =>
+        personal(accountId, home => removeMemberAccount(home, slug, id)),
+      member_model: (accountId: string, session: string | null, refresh = false) => models(accountId, session, undefined, refresh),
+      member_set_model: (accountId: string, session: string | null, selection: unknown) => models(accountId, session, selection),
+      member_model_options: async (accountId: string, provider: string, model: string) => {
         await check(accountId);
-        // Model discovery can start local provider CLIs. Show only the configured route.
-        if (session) await thread(accountId, session);
-        const config = (await rt.config.get()).model;
-        const route = await rt.facade.memberModel?.();
-        const model = route?.model ?? "";
-        return {
-          model, provider: route?.provider ?? "", effort: config?.reasoning_effort, speed: "",
-          overridden: false, contextWindow: contextWindowFor(model),
-          efforts: [], speeds: [], providers: [], cacheRates6h: [],
-        };
+        if (!rt.facade.memberOptions) throw new ValueError("Model selection is unavailable");
+        try {
+          return await rt.facade.memberOptions(accountId, provider, model);
+        } catch {
+          throw new ValueError("Model unavailable");
+        }
       },
       member_edit: async (accountId: string, session: string, key: string, value: unknown) => {
         await check(accountId);
@@ -710,15 +761,10 @@ export class PortalLink {
         } else throw new ValueError("Invalid chat update");
         return id;
       },
-      member_inbound: async (accountId: string, session: string | null, text: string, clientId?: string) => {
-        await check(accountId);
-        const body = text.trim();
-        if (!body || (/^(?:\/|!model(?:\s|$))/.test(body) && !(session && body === "/stop"))) throw new ValueError("Send text only");
-        const row = session === null
-          ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { accountId, userId: "member" })
-          : await thread(accountId, session);
-        return this.#startTurn(row.chat_id!, body, [], clientId, undefined, accountId);
-      },
+      member_inbound: (accountId: string, session: string | null, text: string, clientId?: string) =>
+        inbound(accountId, session, text, clientId),
+      member_create_with_model: (accountId: string, text: string, clientId: string, model: unknown) =>
+        inbound(accountId, null, text, clientId, model),
     };
   }
 
@@ -816,12 +862,13 @@ export class PortalLink {
     return result;
   }
 
+  #signIns() {
+    if (!this.runtime.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
+    return this.runtime.facade.signIns;
+  }
+
   #settingsMethods() {
     const rt = this.runtime;
-    const signIns = () => {
-      if (!rt.facade.signIns) throw new ValueError("Provider sign-in is unavailable");
-      return rt.facade.signIns;
-    };
     return {
       models: (forceRefresh?: boolean) => rt.facade.models(forceRefresh === true),
       model: () => rt.facade.model(),
@@ -854,20 +901,20 @@ export class PortalLink {
         }),
       start_provider_signin: (slug: string) => refusing(async () => {
         if (slug !== "openai-codex") throw new ValueError("Open the provider's account panel to sign in");
-        const prompt = await signIns().start(rt.rootHome, slug);
+        const prompt = await this.#signIns().start(rt.rootHome, slug);
         if (prompt.mode !== "code") throw new ValueError("This provider requires an account sign-in");
         return { session_id: prompt.attempt, verification_url: prompt.verification_url, user_code: prompt.user_code,
           poll_interval: prompt.poll_interval, expires_in: 900 };
       }),
       provider_signin: (slug: string, attempt: string) => refusing(() => {
-        const state = signIns().poll(rt.rootHome, slug, attempt);
+        const state = this.#signIns().poll(rt.rootHome, slug, attempt);
         return { status: state.status === "done" ? "approved" : state.status, error: state.status === "error" ? state.error : null };
       }),
-      start_account_signin: (slug: string) => refusing(() => signIns().start(rt.rootHome, slug)),
+      start_account_signin: (slug: string) => refusing(() => this.#signIns().start(rt.rootHome, slug)),
       finish_account_signin: (slug: string, attempt: string, code: string) =>
-        refusing(() => signIns().finish(rt.rootHome, slug, attempt, String(code ?? ""))),
-      account_signin: (slug: string, attempt: string) => refusing(() => signIns().poll(rt.rootHome, slug, attempt)),
-      cancel_account_signin: (slug: string, attempt: string) => refusing(() => signIns().cancel(rt.rootHome, slug, attempt)),
+        refusing(() => this.#signIns().finish(rt.rootHome, slug, attempt, String(code ?? ""))),
+      account_signin: (slug: string, attempt: string) => refusing(() => this.#signIns().poll(rt.rootHome, slug, attempt)),
+      cancel_account_signin: (slug: string, attempt: string) => refusing(() => this.#signIns().cancel(rt.rootHome, slug, attempt)),
       remove_account: unsupported("Removing accounts"),
       mcp_servers: () => rt.facade.mcpServers(),
       mcp_catalog: () => [],

@@ -179,6 +179,7 @@ pub enum BackendCmd {
         session: String,
         title: String,
     },
+    LoadSessionModel(String),
     SetSessionModel {
         session: String,
         pick: ModelSelection,
@@ -190,6 +191,7 @@ pub enum BackendCmd {
         pick: ModelSelection,
     },
     RefreshModelPicks,
+    ToggleModelFavorite(contracts::ModelRoute),
     SaveModelPreset {
         form: u64,
         preset: ModelPreset,
@@ -782,6 +784,7 @@ pub(crate) struct SessionCreds {
     http: reqwest::Client,
     // Keep a slower page read from overwriting a refresh or a saved default.
     default_model_lock: tokio::sync::Mutex<()>,
+    model_picks_lock: tokio::sync::Mutex<()>,
 }
 
 async fn download_file(
@@ -884,6 +887,7 @@ impl SessionCreds {
             cookie,
             http,
             default_model_lock: tokio::sync::Mutex::new(()),
+            model_picks_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -893,6 +897,7 @@ impl SessionCreds {
             origin: origin.trim_end_matches('/').to_owned(),
             http: reqwest::Client::new(),
             default_model_lock: tokio::sync::Mutex::new(()),
+            model_picks_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -1440,14 +1445,14 @@ async fn run_worker(
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
-                        if !refresh {
+                        if owner && !refresh {
                             if let Ok(choice) = c.call(api::get_session_model(&id)).await {
                                 emit(BackendEvent::SessionModelLoaded {
                                     session_id: id.clone(),
                                     choice: choice.into(),
                                 });
                             }
-                            if owner && let Ok(procs) = c.call(api::list_processes(&id)).await {
+                            if let Ok(procs) = c.call(api::list_processes(&id)).await {
                                 emit(BackendEvent::ProcessesLoaded {
                                     session_id: id,
                                     processes: procs,
@@ -1782,10 +1787,27 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadSessionModel(session_id) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let _guard = c.default_model_lock.lock().await;
+                        match c.call(api::get_session_model(&session_id)).await {
+                            Ok(choice) => emit(BackendEvent::SessionModelLoaded {
+                                session_id,
+                                choice: choice.into(),
+                            }),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+
             BackendCmd::SetSessionModel { session, pick } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
+                        let _guard = c.default_model_lock.lock().await;
                         match c.call(api::set_session_model(&session, pick.clone())).await {
                             Ok(contracts::SessionModelResult::ModelConfirmation(prompt)) => {
                                 emit(BackendEvent::ModelConfirmationNeeded {
@@ -1826,10 +1848,18 @@ async fn run_worker(
 
             BackendCmd::RefreshModelPicks => {
                 if let Some(c) = creds.clone() {
+                    spawn_model_picks_load(c, emit.clone());
+                }
+            }
+
+            BackendCmd::ToggleModelFavorite(route) => {
+                if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        if let Ok(picks) = c.call(api::get_model_picks()).await {
-                            emit(BackendEvent::ModelPicksLoaded(picks));
+                        let _guard = c.model_picks_lock.lock().await;
+                        match c.call(api::toggle_model_favorite(route)).await {
+                            Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
+                            Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
                 }
@@ -1839,6 +1869,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
+                        let _guard = c.model_picks_lock.lock().await;
                         match c.call(api::save_model_preset(preset.into())).await {
                             Ok(picks) => {
                                 emit(BackendEvent::ModelPicksLoaded(picks));
@@ -1854,6 +1885,7 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
+                        let _guard = c.model_picks_lock.lock().await;
                         match c.call(api::remove_model_preset(&id)).await {
                             Ok(picks) => emit(BackendEvent::ModelPicksLoaded(picks)),
                             Err(e) => emit(BackendEvent::Error(e)),
@@ -2731,6 +2763,9 @@ async fn run_worker(
                     spawn_task(async move {
                         match c.call(api::remove_provider_account(&slug, &account)).await {
                             Ok(_) => {
+                                if !owner {
+                                    spawn_default_model_load(c.clone(), emit.clone(), false);
+                                }
                                 if let Ok(list) = c.call(api::get_providers()).await {
                                     emit(BackendEvent::ProvidersLoaded(Some(list)));
                                 }
@@ -3568,6 +3603,18 @@ async fn run_app_update_check(
     busy.store(false, Ordering::Release);
 }
 
+fn spawn_model_picks_load(
+    c: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+) {
+    spawn_task(async move {
+        let _guard = c.model_picks_lock.lock().await;
+        if let Ok(picks) = c.call(api::get_model_picks()).await {
+            emit(BackendEvent::ModelPicksLoaded(picks));
+        }
+    });
+}
+
 fn spawn_default_model_load(
     c: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
@@ -3611,6 +3658,7 @@ fn spawn_initial_loads(
     });
 
     spawn_default_model_load(c.clone(), emit.clone(), false);
+    spawn_model_picks_load(c.clone(), emit.clone());
     if !owner {
         return;
     }
@@ -3620,14 +3668,6 @@ fn spawn_initial_loads(
     spawn_task(async move {
         if let Ok(cmds) = c2.call(api::list_commands()).await {
             e2(BackendEvent::CommandsLoaded(cmds));
-        }
-    });
-
-    let c4 = c.clone();
-    let e4 = emit.clone();
-    spawn_task(async move {
-        if let Ok(picks) = c4.call(api::get_model_picks()).await {
-            e4(BackendEvent::ModelPicksLoaded(picks));
         }
     });
 

@@ -22,13 +22,23 @@ const VOICE_SPEEDS: [(f64, &str); 4] = [(0.9, "0.9x"), (1.0, "1.0x"), (1.15, "1.
 pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut out = col().w_full().gap(6.0);
 
-    // Default model picker (presets only)
+    if s.needs_provider() {
+        return out.child(setting_row(
+            "Default model",
+            k,
+            preset_picker::connect_provider(k),
+        ));
+    }
+
+    // Default model picker
     let def_preset = s
         .default_model
         .as_ref()
         .and_then(|m| m.preset_id.as_deref())
         .and_then(|pid| s.model_picks.presets.iter().find(|p| p.id == pid));
-    let def_label = if let Some(preset) = def_preset {
+    let def_label = if s.needs_model() {
+        "Choose model".to_owned()
+    } else if let Some(preset) = def_preset {
         preset.name.clone()
     } else {
         s.default_model
@@ -44,7 +54,11 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
     };
     let def_trigger = dropdown_trigger(
         "default-model-trigger",
-        "Choose default preset",
+        if s.owner() {
+            "Choose default preset"
+        } else {
+            "Choose default model"
+        },
         def_label,
         def_preset.and_then(|p| preset_picker::preset_icon_el(&p.icon, k)),
         k,
@@ -66,6 +80,10 @@ pub fn view(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(preset_picker_body(s, k, false))
         .build(k, layer);
     out = out.child(setting_row("Default model", k, def_picker));
+
+    if !s.owner() {
+        return out.child(presets_row(k));
+    }
 
     // Slack triage judge preset
     let judge_preset = s

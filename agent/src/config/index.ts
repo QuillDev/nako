@@ -52,9 +52,13 @@ const SlackSchema = z.object({
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   profiles: z.record(authority, z.strictObject({
     team: z.string().regex(/^T[A-Z0-9]+$/),
+    portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default").optional(),
     permissions: z.string().trim().min(1).max(8000),
     context: z.string().trim().max(8000).optional(),
-  })).optional(),
+  })).refine(profiles => {
+    const accounts = Object.values(profiles).flatMap(p => p.portal_account ?? []);
+    return new Set(accounts).size === accounts.length;
+  }, "Assign each Portal account to only one profile").optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   capabilities: z.strictObject({

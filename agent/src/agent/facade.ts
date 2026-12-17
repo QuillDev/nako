@@ -446,6 +446,11 @@ export class CoreAgent implements CoreFacade {
     if (member) {
       if (!policy.checkAccess || request.accountId === "default") throw new Error("Member chat unavailable");
       const personal = await this.#members.turn(request, policy.checkAccess);
+      if (personal && policy.workProfile) {
+        // A member's endpoint or preset must not supply the policy for shared work tools.
+        if (personal.ctx.registry.custom(personal.routes[0]!.provider)) throw new Error("Work profiles require a built-in provider");
+        return { ...personal, presetInstructions: undefined };
+      }
       if (personal) return personal;
     }
     const shared = !member && policy.guest && policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config) : undefined;
@@ -548,6 +553,7 @@ export class CoreAgent implements CoreFacade {
         routes,
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
+        checkReply: policy.guest && policy.workProfile ? policy.checkAccess : undefined,
         tools: specs,
         agentHost: prepared.agentHost,
         executor: {

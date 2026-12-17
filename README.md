@@ -58,12 +58,17 @@ for a tight allowlist, the owner can set a profile per Slack user ID with the lo
 
 ```sh
 nako config set slack.profile_instructions 'Use fiscal dates.' --profile default
-nako config set slack.profiles.UMEMBER '{"team":"TEXAMPLE","permissions":"Read and analyze order totals in DMs only. No writes or approvals.","context":"Works on returns."}' --profile default
+nako config set slack.profiles.UMEMBER '{"team":"TEXAMPLE","permissions":"Read and analyze order totals in direct chats only. No writes or approvals.","context":"Works on returns."}' --profile default
+nako config set slack.profiles.UMEMBER.portal_account example-member --profile default
 nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]}' --profile default
 nako config unset slack.profiles.UMEMBER --profile default
 ```
 
-profiled users share sandbox analysis and the same work tools in verified DMs. channels and threads get the prompt but not these tools unless the owner sets `slack.work_channels` to a list of channel IDs. channel requests need membership checks (`channels:read` or `groups:read`). everyone in that channel can see replies. no group DMs. profiles replace the optional Slack capabilities below. explicit Portal delegations still take precedence over the shared tools. removing the profile restores ordinary access, not a ban. changing the profile or pool separates chat histories; restoring the same settings can reopen the earlier conversation.
+optionally set `portal_account` to the verified Portal member ID to use that same profile in Portal. only the owner assigns it. linking a chat account alone never grants a profile. each app checks its own identity and admission rules. remove the assignment before reassigning or re-inviting a member. profile changes reset the model's context, not the visible Portal transcript or the member's ordinary search access.
+
+use only shareable data: the member's chosen built-in provider can see work instructions and results. personal preset instructions don't apply and member-defined custom endpoints can't serve a profiled chat. existing Portal sharing settings still apply to replies.
+
+profiled users share sandbox analysis and the same work tools in Portal and verified Slack DMs. channels and threads get the prompt but not these tools unless the owner sets `slack.work_channels` to a list of channel IDs. channel requests need membership checks (`channels:read` or `groups:read`). everyone in that channel can see replies. no group DMs. profiles replace the optional Slack capabilities below. explicit Portal delegations still take precedence over the shared tools. removing the profile restores ordinary access, not a ban. changing the profile or pool separates chat histories; restoring the same settings can reopen the earlier conversation.
 
 `slack.work_tools` starts empty. use exact server and operation names on existing HTTPS MCP connections with service credentials, not personal sign-ins. no local commands or OAuth. only add operations whose full inputs and outputs are safe for every profiled user and enabled channel. the connector must enforce read-only access and exclude secrets and admin actions. the model interprets individual permissions within that pool, not a per-user data filter. prompt injection or mistakes can still expose anything the pool can reach.
 

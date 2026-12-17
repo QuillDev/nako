@@ -194,10 +194,11 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...authLoginRoutes(store, config.origin, clock, ceremonies),
     ...signupRoutes(store, origin, ceremonies),
     ...accountRoutes(store, origin, {
+      hub: api,
       data: config.data,
       stateDb,
     }),
-    ...userRoutes(store, origin, stateDb, sockets),
+    ...userRoutes(store, origin, stateDb, sockets, activeHome),
     ...snapshotRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),

@@ -51,6 +51,20 @@ export async function readMessageForm(request: Request): Promise<{ text: string;
   return { text, files, clientId, modelRaw };
 }
 
+export function readInitialModel(text: string, modelRaw: string | null) {
+  let model: unknown = null;
+  if (modelRaw !== null) {
+    try {
+      model = JSON.parse(modelRaw);
+    } catch {
+      throw new BadRequestError("Invalid model JSON");
+    }
+  }
+  const parsed = CreateMessage.safeParse({ text, model: model ?? undefined });
+  if (!parsed.success) throw new BadRequestError("Pick model settings");
+  return parsed.data.model ?? null;
+}
+
 export type MessagesHub = Pick<Hub, "connected" | "create" | "send">;
 
 export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): Record<string, Handler> {
@@ -66,17 +80,8 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
       online();
       const { text, files, modelRaw } = await readMessageForm(request);
       if (!text.trim() && !files.length) throw new BadRequestError("Write something first");
-      let model: unknown = null;
-      if (modelRaw !== null) {
-        try {
-          model = JSON.parse(modelRaw);
-        } catch {
-          throw new BadRequestError("Invalid model JSON");
-        }
-      }
-      const parsed = CreateMessage.safeParse({ text, model: model ?? undefined });
-      if (!parsed.success) throw new BadRequestError("Pick model settings");
-      const created = await hub.create(text, files, null, null, false, false, null, parsed.data.model ?? null);
+      const model = readInitialModel(text, modelRaw);
+      const created = await hub.create(text, files, null, null, false, false, null, model);
       return json(created);
     },
     "POST /api/sessions/{session}/messages": async (request, params) => {

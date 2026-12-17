@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import { createCoreAgent } from "../src/agent/facade.ts";
 import { CoreRuntime, type TurnOutput } from "../src/agent/runtime.ts";
 import { openDatabase } from "../src/db/database.ts";
+import { PortalStateStore } from "../src/db/portal-state.ts";
+import { BadRequestError } from "../src/errors.ts";
+import { activeMemberHome } from "../src/providers/member.ts";
 
 let rootHome: string;
 let runtime: CoreRuntime;
@@ -123,4 +126,67 @@ test("a guest can use the delegated tool until revocation without seeing owner i
   expect(requests.join("")).not.toContain("private tool details");
   expect(requests.join("")).not.toContain("Private owner instructions");
   expect(requests.join("")).not.toContain("read_file");
+});
+
+async function connectMember(accountId: string) {
+  await runtime.store.setKv(`portal:role:${accountId}`, "user");
+  const home = await activeMemberHome(rootHome, runtime.store, accountId);
+  mkdirSync(home, { recursive: true });
+  const tokens = { access_token: "same" };
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens } } }));
+}
+
+test("a personal conversation never switches to the shared API after a disconnect and reset", async () => {
+  writeFileSync(join(rootHome, ".env"), "OPENAI_API_KEY=test\n");
+  await runtime.config.set({ model: { provider: "openai", default: "shared" } });
+  const sent: string[] = [];
+  const facade = createCoreAgent(runtime, {
+    policy: async () => ({ guest: true, tools: new Set(), checkAccess: async () => {}, instructions: "restricted" }),
+    fetch: async (_, init) => {
+      if (!init?.body) return Response.json({ models: [{ slug: "personal" }] });
+      sent.push(JSON.parse(String(init.body)).model);
+      return new Response('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n' +
+        'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+    },
+  });
+  runtime.facade = facade;
+  const message = { platform: "portal", accountId: "first", userId: "member", chatId: "one", text: "personal history" };
+  await connectMember("first");
+  const session = await runtime.ensureChat("portal", "one", message);
+  await facade.memberModels!("first", session.id, { provider: "openai-codex", model: "personal" });
+  expect((await runtime.handleInbound(message)).outcome).toBe("success");
+  await runtime.store.setKv("portal:credential-generation:first", crypto.randomUUID());
+  expect(await facade.memberModels!("first", session.id)).toMatchObject({ model: "" });
+  expect((await runtime.handleInbound(message)).outcome).toBe("failure");
+  expect(await facade.memberModels!("first", session.id, { reset: true })).toMatchObject({ model: "", overridden: false });
+  expect((await runtime.handleInbound(message)).outcome).toBe("failure");
+  expect((await runtime.handleInbound({ ...message, chatId: "new", text: "shared chat" })).outcome).toBe("success");
+  expect(sent).toEqual(["personal", "shared"]);
+  await connectMember("first");
+  expect((await runtime.handleInbound(message)).outcome).toBe("success");
+  expect(sent.at(-1)).toBe("personal");
+});
+
+test("Portal members on the same subscription keep separate catalogs, defaults and chat picks", async () => {
+  const provider = "openai-codex";
+  const picks = new PortalStateStore(runtime.database);
+  await connectMember("first");
+  await connectMember("second");
+  let offered = "private";
+  const facade = createCoreAgent(runtime, {
+    fetch: async () => Response.json({ models: [{ slug: "standard" }, { slug: offered }] }),
+  });
+  runtime.facade = facade;
+  const session = await runtime.ensureChat("portal", "one", { accountId: "first", userId: "member" });
+  await picks.putModelPreset({ id: "choice", name: "Choice", pick: { provider, model: "private" } }, "first");
+  await facade.memberModels!("first", undefined, { presetId: "choice" });
+  await facade.memberModels!("first", session.id, { provider, model: "standard" });
+  offered = "other";
+  expect(await facade.memberModels!("second")).toMatchObject({ model: "standard", providers: [{ models: ["standard", "other"] }] });
+  await expect(facade.memberOptions!("second", provider, "private")).rejects.toThrow(BadRequestError);
+  await expect(facade.memberModels!("second", undefined, { presetId: "choice" })).rejects.toThrow(BadRequestError);
+  await expect(facade.memberModels!("second", session.id, { reset: true })).rejects.toThrow(BadRequestError);
+  await expect(facade.memberModels!("first", session.id, { provider: "antigravity", model: "other" })).rejects.toThrow(BadRequestError);
+  expect(await facade.memberModels!("first", session.id)).toMatchObject({ model: "standard", overridden: true });
+  expect(await facade.memberModels!("first", session.id, { reset: true })).toMatchObject({ model: "private", presetId: "choice", overridden: false });
 });

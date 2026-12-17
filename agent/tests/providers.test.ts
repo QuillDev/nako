@@ -7,6 +7,9 @@ import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
 import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
+import { saveLogin } from "../src/providers/accounts.ts";
+import { memberContext, memberHome, memberProviders, removeMemberAccount } from "../src/providers/member.ts";
+import { ProviderSignIns } from "../src/providers/signin.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
 import { PromptByteLimitError } from "../src/providers/http.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
@@ -95,6 +98,101 @@ const TOOL_HISTORY: ChatMessage[] = [
   { role: "tool", content: "18C and sunny", toolCallId: "call_1", toolName: "get_weather" },
   { role: "user", content: "and tomorrow?" },
 ];
+
+test("a member can sign in and chat with Claude without inheriting host settings or exposing other logins", async () => {
+  const root = tempDir("nako-member-");
+  const home = memberHome(root, "team");
+  const other = memberHome(root, "TEAM");
+  const provider = "claude-subscription";
+  const path = process.env.PATH;
+  const hostKey = process.env.MEMBER_TEST_HOST_SECRET;
+  process.env.PATH = `${root}:${path}`;
+  process.env.MEMBER_TEST_HOST_SECRET = "host-only";
+  cleanups.push(() => {
+    process.env.PATH = path;
+    if (hostKey === undefined) delete process.env.MEMBER_TEST_HOST_SECRET;
+    else process.env.MEMBER_TEST_HOST_SECRET = hostKey;
+  });
+  writeFileSync(join(root, "claude"), `#!/usr/bin/env bun
+const { HOME, CLAUDE_CONFIG_DIR: dir, MEMBER_TEST_HOST_SECRET } = process.env;
+const member = ${JSON.stringify(home + "/")};
+if (MEMBER_TEST_HOST_SECRET || ![HOME, dir, process.cwd()].every(path => path.startsWith(member))) process.exit(1);
+if (process.argv.includes("login")) {
+  console.log("https://claude.ai/oauth/authorize?state=test");
+  const name = (await Bun.stdin.text()).trim();
+  await Bun.write(dir + "/.claude.json", JSON.stringify({oauthAccount:{emailAddress:name+"@example.test"}}));
+  await Bun.write(dir + "/.credentials.json", JSON.stringify({claudeAiOauth:{accessToken:name+"-token"}}));
+} else {
+  const {request_id} = await Bun.stdin.json();
+  const token = (await Bun.file(dir + "/.credentials.json").json()).claudeAiOauth.accessToken;
+  if (request_id) {
+    const response = request_id === "models" ? {models:[{value:"opus",displayName:"Opus"}]}
+      : {rate_limits:{five_hour:{utilization:token === "full-token" ? 100 : 10}}};
+    console.log(JSON.stringify({type:"control_response",response:{request_id,response}}));
+  } else {
+    console.log(JSON.stringify({type:"stream_event",event:{type:"content_block_delta",index:0,delta:{type:"text_delta",text:token.split("-")[0]}}}));
+    console.log(JSON.stringify({type:"stream_event",event:{type:"message_stop"}}));
+    console.log(JSON.stringify({type:"result",subtype:"success"}));
+  }
+}
+`, { mode: 0o700 });
+  const changes: string[] = [];
+  const logins = new ProviderSignIns(changed => changes.push(changed));
+  cleanups.push(() => logins.shutdown());
+  const start = (allowed = true) => logins.startMember(home, provider, async () => allowed);
+  const revoked = await start(false);
+  await expect(start()).rejects.toThrow();
+  await expect(logins.finish(home, provider, revoked.attempt, "revoked")).rejects.toThrow();
+  writeFileSync(join(home, ".env"), "OPENAI_API_KEY=host-only");
+  const { auth, registry } = memberContext(home);
+  expect(auth.peek(provider)).toBeNull();
+  expect(auth.peek("openai")).toBeNull();
+  for (const name of ["full", "available"]) {
+    const { attempt } = await start();
+    expect(() => logins.poll(other, provider, attempt)).toThrow();
+    await logins.finish(home, provider, attempt, name);
+  }
+  expect(changes).toEqual([]);
+  expect(memberContext(other).auth.peek(provider)).toBeNull();
+  const accounts = memberProviders(home).find(row => row.slug === provider)!.accounts;
+  expect(accounts).toHaveLength(2);
+  expect(JSON.stringify(accounts)).not.toContain("-token");
+  expect((await registry.listModels(provider)).some(row => row.id === "opus")).toBe(true);
+  const send = () => collect(registry.client(provider).stream({ model: "opus", messages: [{ role: "user", content: "hello" }] }));
+  expect(textOf(await send(), "text-delta")).toBe("available");
+  const id = accounts.find(account => account.email === "available@example.test")!.id;
+  expect(() => removeMemberAccount(home, provider, "..")).toThrow();
+  removeMemberAccount(home, provider, id);
+  await expect(send()).rejects.toMatchObject({ status: 429 });
+  expect(auth.peek(provider)).toMatchObject({ accessToken: "full-token" });
+});
+
+test("removing an active ChatGPT login during refresh leaves only the remaining member login usable", async () => {
+  const root = tempDir("nako-member-codex-");
+  const home = memberHome(root, "personal");
+  const provider = "openai-codex";
+  mkdirSync(home, { recursive: true });
+  for (const name of ["first", "second"]) {
+    const directory = tempDir("nako-login-");
+    const tokens = { access_token: name, refresh_token: `${name}-refresh`, account_id: `${name}-org` };
+    writeFileSync(join(directory, "auth.json"), JSON.stringify({ tokens }));
+    saveLogin(home, provider, directory);
+  }
+  const accounts = () => memberProviders(home).find(row => row.slug === provider)!.accounts;
+  const [first, second] = accounts();
+  const refresh = Promise.withResolvers<Response>();
+  const { auth } = memberContext(home, () => refresh.promise);
+  expect(auth.peek(provider)).toMatchObject({ accessToken: "second" });
+  const pending = auth.refresh(provider);
+  removeMemberAccount(home, provider, second!.id);
+  refresh.resolve(Response.json({ access_token: "rotated", refresh_token: "rotated-refresh" }));
+  expect(await pending).toMatchObject({ accessToken: "first" });
+  const next = memberContext(home, async () => Response.json({ access_token: "renewed" }));
+  await next.auth.refresh(provider);
+  expect(accounts()).toEqual([first!]);
+  removeMemberAccount(home, provider, first!.id);
+  expect(auth.peek(provider)).toBeNull();
+});
 
 test("routes by remaining model-specific quota, rotates equal accounts, and retries after cooldown", async () => {
   const accounts = ["A", "B", "C", "D"].map(source => ({ kind: "oauth" as const, accessToken: "test", source }));

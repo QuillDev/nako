@@ -1,4 +1,5 @@
 /** Provider catalog, status for Portal, client construction, and the primary → fallback route chain. */
+import { isAccountProvider } from "./accounts.ts";
 import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { ClaudePool } from "./claude-pool.ts";
 import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
@@ -178,7 +179,7 @@ export class ProviderRegistry {
 
   /** Routes built after this follow the new `model:` and `fallback_model:`. */
   useConfig(config: AppConfig): void {
-    this.#config = config;
+    if (!this.#auth.member) this.#config = config;
   }
 
   custom(id: string) {
@@ -190,7 +191,7 @@ export class ProviderRegistry {
   }
 
   status(): ProviderStatus[] {
-    return PROVIDERS.map((p) => {
+    return PROVIDERS.filter(p => !this.#auth.member || isAccountProvider(p.id)).map((p) => {
       const cred = this.#auth.peek(p.id);
       return {
         id: p.id,
@@ -208,6 +209,7 @@ export class ProviderRegistry {
   /** Live discovery only. Let the caller keep its last good catalog on empty or failed refreshes. */
   async listModels(providerId: string, draft?: { provider: CustomProvider; apiKey: string }): Promise<CatalogModel[]> {
     const id = canonicalProviderId(providerId);
+    if (this.#auth.member && (!isAccountProvider(id) || draft)) return [];
     const custom = draft?.provider ?? this.custom(id);
     if (!custom && !PROVIDERS.some(p => p.id === id)) return fallbackModels(id);
     const baseUrl = this.#baseUrls[id];
@@ -268,8 +270,16 @@ export class ProviderRegistry {
     });
   }
 
-  client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
+  #checkedProviderId(providerId: string, options?: { baseUrl?: string; apiKey?: string }): string {
     const id = canonicalProviderId(providerId);
+    if (this.#auth.member && (!isAccountProvider(id) || options?.baseUrl !== undefined || options?.apiKey !== undefined)) {
+      throw new Error("Unsupported member provider");
+    }
+    return id;
+  }
+
+  client(providerId: string, options?: { baseUrl?: string; apiKey?: string }): ProviderClient {
+    const id = this.#checkedProviderId(providerId, options);
     if (customSlug.test(id)) return this.#customClient(id);
     const baseUrl = options?.baseUrl ?? this.#baseUrls[id];
     const shared = { fetch: this.#fetch, baseUrl };

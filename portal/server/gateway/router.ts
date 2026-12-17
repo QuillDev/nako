@@ -30,7 +30,7 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
   const backend = async (method: string, args: unknown[]): Promise<unknown> => {
     // A turn accepted on the old process must be in its snapshot before the new one takes over.
     // Never wait for gateway_handoff itself here: it returns only after promotion.
-    const admission = method === "inbound" || method === "member_inbound" || method === "resolve";
+    const admission = method === "inbound" || method === "member_inbound" || method === "member_create_with_model" || method === "resolve";
     if (gate && admission) {
       await gate.promise;
       return backend(method, args);

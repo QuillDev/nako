@@ -6,6 +6,7 @@ import { PushSubscription, SetOwnerName } from "../contracts/identity.ts";
 import { BadRequestError, squash } from "../errors.ts";
 import { json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { ModelRoute, SaveModelPreset } from "../contracts/models.ts";
+import type { Hub } from "../hub/api.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { b64url } from "../webauthn.ts";
@@ -17,11 +18,17 @@ function vapidPublicKey(data: string) {
   return b64url(Buffer.concat([Buffer.from([4]), Buffer.from(jwk.x!, "base64url"), Buffer.from(jwk.y!, "base64url")]));
 }
 
-export type AccountConfig = { data: string; stateDb: StateDbPool };
+export type AccountConfig = { data: string; stateDb: StateDbPool; hub?: Pick<Hub, "backend"> };
 
-export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: AccountConfig): Record<string, Handler> {
+export function accountRoutes(store: Store, origin: Origin, { data, stateDb, hub }: AccountConfig): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
+  const accountOf = (request: Request) => store.account(signedIn(request)).account_id;
+  const validate = async (id: string, pick: { provider: string; model: string }) => {
+    if (id === "default") return;
+    if (!hub) throw new BadRequestError("Model selection is unavailable");
+    await hub.backend("member_model_options", id, pick.provider, pick.model);
+  };
   let vapid: string | undefined;
 
   return {
@@ -39,20 +46,23 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb }: A
       return json({ name });
     },
     "GET /api/model-picks": async (request) => {
-      signedIn(request);
-      return json(await (await stateDb.portalState()).modelPicks());
+      const id = accountOf(request);
+      return json(await (await stateDb.portalState()).modelPicks(id));
     },
     "POST /api/model-picks/presets": async (request) => {
-      signedIn(request);
-      return json(await (await stateDb.portalState()).putModelPreset(await readBody(request, SaveModelPreset, "A preset needs a name and a model")));
+      const id = accountOf(request);
+      const preset = await readBody(request, SaveModelPreset, "A preset needs a name and a model");
+      await validate(id, preset.pick);
+      return json(await (await stateDb.portalState()).putModelPreset(preset, id));
     },
     "POST /api/model-picks/presets/{id}/remove": async (request, params) => {
-      signedIn(request);
-      return json(await (await stateDb.portalState()).removeModelPreset(params.id));
+      const id = accountOf(request);
+      return json(await (await stateDb.portalState()).removeModelPreset(params.id, id));
     },
     "POST /api/model-picks/favorites": async (request) => {
-      signedIn(request);
-      return json(await (await stateDb.portalState()).toggleModelFavorite(await readBody(request, ModelRoute, "A model pick needs a provider and model")));
+      const id = accountOf(request);
+      const pick = await readBody(request, ModelRoute, "A model pick needs a provider and model");
+      return json(await (await stateDb.portalState()).toggleModelFavorite(pick, id, () => validate(id, pick)));
     },
     "GET /api/inbox": (request) => {
       signedIn(request);

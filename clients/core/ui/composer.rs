@@ -486,10 +486,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         })
         .build(k);
 
-    let model_btn = if s.owner() {
-        model_trigger(s, k, vw, layer, running)
+    let model_btn = if s.needs_provider() {
+        preset_picker::connect_provider(k)
     } else {
-        text(s.active_model_label()).font(k.ty.small).color(k.c.text_muted).truncate()
+        model_trigger(s, k, vw, layer, running)
     };
 
     let left_controls = row()
@@ -518,7 +518,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         );
     }
 
-    let send_enabled = has_text && !offline;
+    let send_enabled = has_text && !offline && !s.needs_model();
     let send_btn = el()
         .key("send-btn")
         .role("button")
@@ -905,7 +905,11 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
     let mut trigger = row()
         .key("model-picker-trigger")
         .role("button")
-        .label("Choose preset")
+        .label(if s.owner() {
+            "Choose preset"
+        } else {
+            "Choose model or preset"
+        })
         .focusable(!disabled)
         .center_y()
         .gap(6.0)
@@ -974,7 +978,11 @@ fn model_trigger(s: &AppState, k: &Kit, vw: f32, layer: &mut Vec<El>, disabled: 
             providers: choice.as_ref().and_then(|m| m.providers.as_deref()),
             reset: overridden.then(|| PresetPickerReset {
                 key: "model-picker-reset",
-                label: "Use default preset",
+                label: if s.owner() {
+                    "Use default preset"
+                } else {
+                    "Use default model"
+                },
                 on_press: Box::new(|s: &mut AppState| s.reset_chat_model()),
             }),
             show_manage: true,

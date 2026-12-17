@@ -138,6 +138,8 @@ export interface CoreFacade {
   models: (forceRefresh?: boolean) => Promise<unknown[]>;
   model: () => Promise<unknown>;
   memberModel?: () => Promise<{ provider: string; model: string } | null>;
+  memberModels?: (accountId: string, sessionId?: string, selection?: unknown, refresh?: boolean) => Promise<unknown>;
+  memberOptions?: (accountId: string, provider: string, model: string) => Promise<unknown>;
   modelOptions?: (provider: string, model: string) => Promise<unknown>;
   setModelOptions?: (body: unknown) => Promise<void>;
   sessionModel: (sessionId: string) => Promise<unknown>;

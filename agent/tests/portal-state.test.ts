@@ -56,6 +56,19 @@ test("PortalStateStore persists and validates groups, thread metadata, model pic
   expect(starred.favorites).toHaveLength(1);
   expect((await state.toggleModelFavorite({ provider: "openai", model: "gpt-4o-mini" })).favorites).toHaveLength(0);
 
+  const pick = { provider: "openai-codex", model: "personal" };
+  await state.putModelPreset({ id: "fast", name: "Private", pick }, "staff");
+  const personal = await state.toggleModelFavorite(pick, "staff");
+  expect(personal).toMatchObject({ presets: [{ name: "Private" }], favorites: [pick] });
+  expect(await state.removeModelPreset("fast", "editor")).toEqual({ presets: [], favorites: [] });
+  expect(await state.modelPicks("staff")).toEqual(personal);
+  expect(await state.removeModelPreset("fast", "staff")).toEqual({ presets: [], favorites: [pick] });
+  const disconnected = () => Promise.reject(new BadRequestError(`Sign in to ${pick.provider}`));
+  await expect(state.toggleModelFavorite(pick, "editor", disconnected)).rejects.toThrow(BadRequestError);
+  expect((await state.modelPicks("editor")).favorites).toEqual([]);
+  expect((await state.toggleModelFavorite(pick, "staff", disconnected)).favorites).toEqual([]);
+  expect(await state.modelPicks("default")).toEqual(picks);
+
   await state.deleteGroup(g.id);
   expect(await state.groups()).toHaveLength(0);
   expect((await state.chatGroups()).size).toBe(0);
@@ -98,6 +111,7 @@ test("migratePortalStateFromSqlite copies legacy portal.db rows once and is idem
   expect((await state.sessionPrs("chat-a"))[0]?.number).toBe(99);
   expect((await state.modelPicks()).presets).toMatchObject([{ name: "Daily" }]);
   expect((await state.modelPicks()).favorites).toHaveLength(1);
+  expect((await state.modelPicks("work")).presets).toEqual([]);
 });
 
 async function chatAccounts() {

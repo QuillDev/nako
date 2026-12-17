@@ -2,13 +2,14 @@
 import { publicationKey } from "../../../agent/src/state.ts";
 import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
-import { DefaultModel, SessionModel } from "../contracts/models.ts";
+import { DefaultModel, ModelOptionsQuery, ModelSelection, SessionModel } from "../contracts/models.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
-import { readMessageForm } from "./messages.ts";
+import { memberProviderRoutes } from "./providers.ts";
+import { readInitialModel, readMessageForm } from "./messages.ts";
 import { pageBounds, readTitle } from "./sessions.ts";
 import { memberChat } from "./users.ts";
 
@@ -16,8 +17,12 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const accountOf = (request: Request) => store.account(requireLogin(store, request, cookie)).account_id;
 
-  async function model(request: Request, session?: string) {
-    const current = await hub.backend("member_model", accountOf(request), session);
+  async function model(request: Request, session?: string, refresh = false) {
+    const update = request.method === "POST" && !refresh;
+    const current = update
+      ? await hub.backend("member_set_model", accountOf(request), session, await readBody(request, ModelSelection))
+      : await hub.backend("member_model", accountOf(request), session, refresh);
+    if (update && session) await hub.broadcast({ kind: "model.changed", session });
     const schema = session ? SessionModel : DefaultModel;
     return json(schema.parse(current));
   }
@@ -25,8 +30,8 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
   async function send(request: Request, session: string | null) {
     const { text, clientId, modelRaw, files } = await readMessageForm(request);
     if (!text.trim()) throw new BadRequestError("Write something first");
-    if (files.length || modelRaw !== null || /^(?:\/|!model(?:\s|$))/.test(text.trim())) throw httpError(403, "Send text only");
-    const sent = await hub.memberSend(accountOf(request), session, text, clientId);
+    if (files.length || (session && modelRaw !== null) || /^(?:\/|!model(?:\s|$))/.test(text.trim())) throw httpError(403, "Send text only");
+    const sent = await hub.memberSend(accountOf(request), session, text, clientId, readInitialModel(text, modelRaw));
     return json(session ? Delivery.parse(sent) : sent);
   }
 
@@ -40,7 +45,16 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
   }
 
   return {
+    ...memberProviderRoutes(hub, accountOf),
     "GET /api/model": request => model(request),
+    "POST /api/model": request => model(request),
+    "POST /api/model/refresh": request => model(request, undefined, true),
+    "GET /api/model/options": async request => {
+      const { provider, model: name } = readQuery(request, ModelOptionsQuery);
+      if (!provider || !name) throw httpError(400, "Pick a provider and model");
+      return json(await hub.backend("member_model_options", accountOf(request), provider, name));
+    },
+    "POST /api/sessions/{session}/model": (request, { session }) => model(request, session),
     "GET /api/sessions/{session}/model": (request, { session }) => model(request, session),
     "GET /api/sessions": async request => {
       const accountId = accountOf(request);

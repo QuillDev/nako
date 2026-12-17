@@ -1928,6 +1928,7 @@ impl AppState {
         }
         self.reset_chat_files();
         self.route = ActiveRoute::Chat(id.clone());
+        self.load_member_chat_model();
         self.show_route_in_address();
         self.last_chat_route = Some(id.clone());
         if !self.demo_mode {
@@ -2315,15 +2316,17 @@ impl AppState {
                 self.load_context(false);
             }
             SettingsPage::Models => {
-                self.send_cmd(BackendCmd::LoadSlackJudge);
                 self.send_cmd(BackendCmd::LoadDefaultModel {
                     force_refresh: manual,
                 });
                 self.send_cmd(BackendCmd::RefreshModelPicks);
-                self.send_cmd(BackendCmd::LoadVoice);
-                self.send_cmd(BackendCmd::LoadDictation {
-                    include_models: true,
-                });
+                if self.owner() {
+                    self.send_cmd(BackendCmd::LoadSlackJudge);
+                    self.send_cmd(BackendCmd::LoadVoice);
+                    self.send_cmd(BackendCmd::LoadDictation {
+                        include_models: true,
+                    });
+                }
             }
             SettingsPage::Errors => {
                 self.settings.errors_loading = true;
@@ -2648,8 +2651,55 @@ impl AppState {
         self.composer_menu_idx = 0;
     }
 
+    fn load_member_chat_model(&mut self) {
+        if !self.owner()
+            && let ActiveRoute::Chat(id) = &self.route
+        {
+            // A cached chat can have an override unavailable in the new catalog.
+            self.session_models.remove(id);
+            self.send_cmd(BackendCmd::LoadSessionModel(id.clone()));
+        }
+    }
+
+    pub fn needs_model(&self) -> bool {
+        if self.owner() {
+            return false;
+        }
+        if let ActiveRoute::Chat(id) = &self.route {
+            return self
+                .session_models
+                .get(id)
+                .is_none_or(|m| m.model.is_empty());
+        }
+        let Some(default) = &self.default_model else {
+            return true;
+        };
+        if self.route == ActiveRoute::NewChat
+            && let Some(pick) = &self.new_chat_model
+        {
+            // Never silently send a draft on the default when its explicit choice disappears.
+            return !default.providers.iter().flatten().any(|p| {
+                pick.provider.as_ref() == Some(&p.provider)
+                    && pick
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| p.models.contains(model))
+            });
+        }
+        default.model.is_empty()
+    }
+
+    pub fn needs_provider(&self) -> bool {
+        self.needs_model()
+            && self
+                .default_model
+                .as_ref()
+                .is_some_and(|m| m.providers.iter().flatten().all(|p| p.models.is_empty()))
+    }
+
     pub fn active_model_choice(&self) -> Option<ModelChoice> {
         match &self.route {
+            ActiveRoute::Chat(id) if !self.owner() => self.session_models.get(id).cloned(),
             ActiveRoute::Chat(id) => self
                 .session_models
                 .get(id)
@@ -2680,12 +2730,18 @@ impl AppState {
     }
 
     pub fn active_preset(&self) -> Option<&ModelPreset> {
+        if self.needs_model() {
+            return None;
+        }
         let mc = self.active_model_choice()?;
         let pid = mc.preset_id.as_deref()?;
         self.model_picks.presets.iter().find(|p| p.id == pid)
     }
 
     pub fn active_model_label(&self) -> String {
+        if self.needs_model() {
+            return "Choose model".to_owned();
+        }
         if let Some(preset) = self.active_preset() {
             return if preset.icon.is_empty() {
                 preset.name.clone()
@@ -2736,7 +2792,7 @@ impl AppState {
         }
     }
 
-    fn apply_chat_model_pick(&mut self, pick: ModelSelection) {
+    pub fn apply_chat_model_pick(&mut self, pick: ModelSelection) {
         self.close_popovers();
         match &self.route {
             ActiveRoute::Chat(id) => {
@@ -2953,6 +3009,14 @@ impl AppState {
         }
         let text = self.composer_text().trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
+            return;
+        }
+        if self.needs_model() {
+            if self.needs_provider() {
+                self.open_settings(SettingsPage::Providers, tx);
+            } else {
+                self.popover = ActivePopover::ModelPicker;
+            }
             return;
         }
         let files: Vec<UploadFile> = self
@@ -3932,6 +3996,9 @@ impl AppState {
                 self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
                     (p.provider.as_str(), p.icon.as_deref().unwrap_or_default())
                 }));
+                if self.default_model.is_some() {
+                    self.load_member_chat_model();
+                }
                 self.default_model = Some(choice);
             }
             BackendEvent::ModelPicksLoaded(picks) => {
@@ -4658,11 +4725,19 @@ impl AppState {
                 let ActiveModal::AccountSignin { step, .. } = &mut self.modal else { return };
                 if step.attempt() != Some(&attempt) { return; }
                 match result {
-                    Ok(AccountSigninState::Done { .. }) => {
-                        self.confirm("Signed in", tx);
+                    Ok(AccountSigninState::Done { result }) => {
+                        let message = match result.outcome {
+                            contracts::AccountSigninOutcome::Refreshed if !self.owner() => {
+                                "Account refreshed"
+                            }
+                            _ => "Signed in",
+                        };
+                        self.confirm(message, tx);
                         self.send_cmd(BackendCmd::LoadProviders);
                         self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
-                        self.reload_usage();
+                        if self.owner() {
+                            self.reload_usage();
+                        }
                     }
                     Ok(AccountSigninState::Error { error }) | Err(error) => self.account_signin_failed(error),
                     Ok(AccountSigninState::Pending) => step.schedule_poll(tx),

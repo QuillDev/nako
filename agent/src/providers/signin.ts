@@ -3,7 +3,9 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
-import { type AccountProvider, type LoginResult, saveLogin } from "./accounts.ts";
+import { BadRequestError } from "../errors.ts";
+import { type AccountProvider, type LoginResult, isAccountProvider, saveLogin } from "./accounts.ts";
+import { memberCliEnv } from "./member-cli.ts";
 
 type SigninProvider = AccountProvider | "antigravity";
 type Prompt = { attempt: string; mode: "paste"; url: string } |
@@ -59,24 +61,40 @@ export class ProviderSignIns {
   ) {}
 
   async start(home: string, provider: string): Promise<Prompt> {
-    if (provider !== "claude-subscription" && provider !== "openai-codex" && provider !== "antigravity") throw new Error("Unsupported sign-in provider");
+    if (!isAccountProvider(provider) && provider !== "antigravity") throw new Error("Unsupported sign-in provider");
+    return this.#start(home, provider);
+  }
+
+  async startMember(home: string, provider: string, canSave: () => Promise<boolean>): Promise<Prompt> {
+    if (!isAccountProvider(provider) || typeof canSave !== "function") throw new Error("Unsupported sign-in provider");
+    for (const attempt of this.#attempts.values()) {
+      if (attempt.home === home && attempt.provider === provider && attempt.state.status === "pending") {
+        throw new BadRequestError("Finish or cancel the pending sign-in first");
+      }
+    }
+    return this.#start(home, provider, canSave);
+  }
+
+  async #start(home: string, provider: SigninProvider, canSave?: () => Promise<boolean>): Promise<Prompt> {
     const agy = provider === "antigravity";
     const claude = provider === "claude-subscription";
-    const { antigravity = Bun.which("agy") } = this.commands;
-    const command = agy ? antigravity : this.commands[provider] ?? (claude ? "claude" : "codex");
+    const command = agy ? (this.commands.antigravity === undefined ? Bun.which("agy") : this.commands.antigravity)
+      : this.commands[provider] ?? (claude ? "claude" : "codex");
     if (!command) throw new Error("Install the Antigravity CLI (agy) on the host first.");
     const root = join(home, ".provider-signins");
     mkdirSync(root, { recursive: true, mode: 0o700 });
     const directory = mkdtempSync(join(root, "login-"));
     const id = randomUUID();
-    const env: NodeJS.ProcessEnv = { ...process.env, BROWSER: "/bin/true" };
+    const env = canSave ? memberCliEnv(directory) : { ...process.env };
+    env.BROWSER = "/bin/true";
     if (agy) env.AGY_CLI_DISABLE_AUTO_UPDATE = "true";
     else env[claude ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"] = directory;
     for (const name of ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY"]) delete env[name];
     const args = agy ? ["login", "--no-browser"]
       : claude ? ["auth", "login", "--claudeai"]
       : ["login", "--device-auth", "-c", 'cli_auth_credentials_store="file"'];
-    const child = spawn(command, args, { env, cwd: agy ? directory : undefined, detached: true, stdio: "pipe" });
+    if (claude && canSave) args.unshift("--setting-sources", "", "--strict-mcp-config");
+    const child = spawn(command, args, { env, cwd: agy || canSave ? directory : undefined, detached: true, stdio: "pipe" });
     const prompt = Promise.withResolvers<Prompt>();
     const completed = Promise.withResolvers<State>();
     let shown = false;
@@ -137,14 +155,15 @@ export class ProviderSignIns {
         if (exitCode !== 0 || !shown) throw new Error("Sign-in did not complete. Start it again.");
         const account = agy && submitted ? await agyAccount(command) : null;
         if (agy && !account) throw new Error("Antigravity is not signed in. Try again.");
+        if (canSave && !await canSave()) throw new Error("Sign-in expired");
         if (!this.#attempts.has(id)) throw new Error("This sign-in expired or was cancelled");
         const result: LoginResult = agy
           ? { label: "Antigravity", email: account?.email ?? "", plan: "", outcome: "refreshed" }
           : saveLogin(home, provider, directory);
         attempt.state = { status: "done", result };
-        this.changed(home);
+        if (!canSave) this.changed(home);
       } catch (error) {
-        const message = error instanceof Error ? error.message : "Sign-in failed";
+        const message = !canSave && error instanceof Error ? error.message : "Sign-in failed";
         attempt.state = { status: "error", error: message };
         if (!shown) {
           prompt.reject(new Error(message));

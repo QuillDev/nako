@@ -35,7 +35,8 @@ export class ModelCatalog {
       ? claudeAccountId(dirname(cred.source)) : undefined;
     const identity = cred.kind === "oauth" ? cred.accountId ?? account ?? cred.accessToken
       : cred.kind === "api-key" ? cred.apiKey : cred.command;
-    const hash = createHash("sha256").update(JSON.stringify([this.baseUrls?.[provider], identity])).digest("hex");
+    const scope = ctx.auth.member ? ["member", ctx.auth.rootHome] : this.baseUrls?.[provider];
+    const hash = createHash("sha256").update(JSON.stringify([scope, identity])).digest("hex");
     return `model_catalog:${provider}:${hash}`;
   }
 

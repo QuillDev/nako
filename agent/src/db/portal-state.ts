@@ -39,6 +39,11 @@ const MIGRATION_KEY = "portal:migrated_from_portal_db_v1";
 const PRESETS_KEY = "portal:model_presets";
 const FAVORITES_KEY = "portal:model_favorites";
 
+// Legacy owner profiles also have suffixed model_presets keys. Keep members in a distinct namespace.
+function picksKey(key: string, accountId = "default") {
+  return accountId === "default" ? key : `member:${accountId}:${key}`;
+}
+
 const sliceChars = (s: string, max: number) => Array.from(s).slice(0, max).join("");
 const charLen = (s: string) => Array.from(s).length;
 
@@ -220,29 +225,31 @@ export class PortalStateStore {
       .execute();
   }
 
-  async modelPicks(): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async modelPicks(accountId?: string): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const [presets, favorites] = await Promise.all([
-      this.#kvList(PRESETS_KEY),
-      this.#kvList(FAVORITES_KEY),
+      this.#kvList(picksKey(PRESETS_KEY, accountId)),
+      this.#kvList(picksKey(FAVORITES_KEY, accountId)),
     ]);
     return { presets, favorites };
   }
 
-  async putModelPreset(value: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async putModelPreset(value: unknown, accountId?: string): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const preset = modelPreset(value);
-    const presets = await this.#kvList(PRESETS_KEY);
+    const key = picksKey(PRESETS_KEY, accountId);
+    const presets = await this.#kvList(key);
     const at = presets.findIndex((p) => isRecord(p) && p.id === preset.id);
     if (at >= 0) presets[at] = preset;
     else if (presets.length >= MODEL_PICKS_MAX) throw new BadRequestError(`Keep it to ${MODEL_PICKS_MAX} presets`);
     else presets.push(preset);
-    await this.#setKv(PRESETS_KEY, presets);
-    return this.modelPicks();
+    await this.#setKv(key, presets);
+    return this.modelPicks(accountId);
   }
 
-  async removeModelPreset(presetId: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
-    const presets = await this.#kvList(PRESETS_KEY);
-    await this.#setKv(PRESETS_KEY, presets.filter((p) => !(isRecord(p) && p.id === presetId)));
-    return this.modelPicks();
+  async removeModelPreset(presetId: unknown, accountId?: string): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+    const key = picksKey(PRESETS_KEY, accountId);
+    const presets = await this.#kvList(key);
+    await this.#setKv(key, presets.filter((p) => !(isRecord(p) && p.id === presetId)));
+    return this.modelPicks(accountId);
   }
 
   async findPreset(name: unknown): Promise<ModelPreset> {
@@ -264,16 +271,18 @@ export class PortalStateStore {
     return this.#tokenHex(16);
   }
 
-  async toggleModelFavorite(value: unknown): Promise<{ presets: unknown[]; favorites: unknown[] }> {
+  async toggleModelFavorite(value: unknown, accountId?: string, validate?: () => Promise<void>): Promise<{ presets: unknown[]; favorites: unknown[] }> {
     const favorite = modelRoute(value, isRecord(value) && Object.hasOwn(value, "effort"));
-    const favorites = await this.#kvList(FAVORITES_KEY);
+    const key = picksKey(FAVORITES_KEY, accountId);
+    const favorites = await this.#kvList(key);
     const kept = favorites.filter((f) => !sameRoute(f, favorite));
     if (kept.length === favorites.length) {
       if (kept.length >= MODEL_PICKS_MAX) throw new BadRequestError(`Keep it to ${MODEL_PICKS_MAX} favorites`);
+      await validate?.();
       kept.push(favorite);
     }
-    await this.#setKv(FAVORITES_KEY, kept);
-    return this.modelPicks();
+    await this.#setKv(key, kept);
+    return this.modelPicks(accountId);
   }
 
   // Chat groups

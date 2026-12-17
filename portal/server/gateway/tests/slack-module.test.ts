@@ -2,6 +2,7 @@ import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ServerWebSocket } from "bun";
+import { generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -37,6 +38,7 @@ async function userInfo(req: Request) {
 /** A stand-in Slack: Socket Mode connections it can push events down, and a Web API that keeps what the bot posts. */
 function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
+  const channelInfo = { id: "C1", is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
   const buttons: Array<{ action_id: string; value: string }[]> = [];
   const updates = new Map<string, string>();
@@ -45,6 +47,7 @@ function fakeSlack() {
     async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/users.info") return userInfo(req);
+      if (url.pathname === "/conversations.info") return Response.json({ ok: true, channel: channelInfo });
       if (url.pathname === "/conversations.members") return Response.json({ ok: true, members: ["U456", "USTAFF"] });
       if (url.pathname === "/conversations.open") {
         const { users } = await req.json();
@@ -53,6 +56,8 @@ function fakeSlack() {
       if (url.pathname === "/conversations.history" || url.pathname === "/conversations.replies") {
         return Response.json({ ok: true, messages: [
           ...posts.flatMap(({ channel, text }, i) => channel === "D9" ? [{ ts: `${i + 1}.0`, text, user: "UBOT" }] : []),
+          { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>\n*Feedback:* show quantity on items" },
+          { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
           { ts: "50.0", text: "!link", user: "U123" },
           { ts: "51.0", text: "private", user: "U456" },
         ] });
@@ -97,7 +102,7 @@ function fakeSlack() {
       container: { type: "message", channel_id: channel, message_ts: ts }, actions: [{ ...action, type: "button" }],
     } }));
   }
-  return { sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
+  return { channel: channelInfo, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
 }
 
 async function setup() {
@@ -278,7 +283,24 @@ test("only a verified human's own DM gets a claimable !link code, kept out of ch
   expect((history?.[0] as { text: string } | undefined)?.text === "reply 1").toBe(true);
 });
 
-async function team(options: { guest?: boolean; api?: string; work?: boolean } = {}) {
+function draftCall(wire: string, last: string) {
+  if (wire.includes("earlier this week") && !wire.includes("show quantity on items")) throw Error("Missing feedback");
+  const path = wire.includes("outside scope") ? "infra/access.ts" : "src/items.ts";
+  if (!last.includes("privateMarker")) return { name: "read_source", args: { path } };
+  return { name: "propose_edits", args: {
+    title: "Show item quantity", edits: [{ path, before: "['name']", after: "['name', 'quantity']" }],
+  } };
+}
+
+function teamCall(last: string) {
+  if (last.includes("get on it")) return { name: "request_code_change", args: {} };
+  if (last.includes("involve owner")) return { name: "request_owner_help", args: {} };
+  if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
+  if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
+  return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
+}
+
+async function team(options: { guest?: boolean; api?: string; work?: boolean; github?: (url: string, init: RequestInit) => Promise<Response> } = {}) {
   const { runtime, slack, host } = await setup();
   const live = host();
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
@@ -305,7 +327,7 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean } =
   await runtime.store.appendMessage({ sessionId: owner.id, role: "user", content: "widgets ship secretly" });
   const responses: string[] = [];
   const inbox: string[] = [];
-  runtime.facade = createAgentFacade(runtime, { connectMcp: !!options.work, modules: live, moduleMcp: config => live.mcp(config),
+  runtime.facade = createAgentFacade(runtime, { githubFetch: options.github, connectMcp: !!options.work, modules: live, moduleMcp: config => live.mcp(config),
     onSendMessage: options.work ? async ({ target, message }) => { inbox.push(`${target} ${message}`); return { ok: true }; } : undefined,
     portalApiCall: async () => [
     { id: "shared", name: "Team", instructions: "owner-only", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" } },
@@ -314,16 +336,12 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean } =
     const body = JSON.parse(wire);
     const last = JSON.stringify(body.messages.at(-1));
     responses.push(wire);
-    const run = body.tools?.length && !last.includes("tool_result");
-    const invoice = last.includes("INV-42");
-    const work = last.includes("warehouse/");
-    const help = last.includes("involve owner");
-    const name = help ? "request_owner_help" : work ? "work_read" : invoice ? "erp_find_invoice" : "search_published";
-    const args = help ? {} : work ? { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} }
-      : invoice ? { reference: "INV-42" } : { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" };
+    const authoring = body.tools?.some((t: { name: string }) => t.name === "read_source");
+    const run = authoring ? !last.includes("proposed") : body.tools?.length && !last.includes("tool_result");
+    const { name, args } = authoring ? draftCall(wire, last) : teamCall(last);
     const block = run ? { type: "tool_use", id: `t${responses.length}`, name } : { type: "text" };
     const delta = run ? { type: "input_json_delta", partial_json: JSON.stringify(args) }
-      : { type: "text_delta", text: last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting" };
+      : { type: "text_delta", text: last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting" };
     const events = [{ type: "content_block_start", index: 0, content_block: block },
       { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
     return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -333,6 +351,94 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean } =
   const ask = (ts: string, query = "widgets", thread = "7.0") => slack.say("C1", ts, `<@UBOT> when do ${query} ship?`, thread, "U456");
   return { runtime, slack, live, host, responses, key, ask, inbox };
 }
+
+const created = (data: unknown) => Response.json(data, { status: 201 });
+
+test("an internal teammate tagging the bot under feedback gets one draft in that thread, never source or host access", async () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const sha = "a".repeat(40), head = "b".repeat(40), path = "src/items.ts";
+  const repo = { id: 1, full_name: "example/shop", default_branch: "develop", visibility: "private", private: true };
+  const pulls: { head: string; base: string; draft: boolean }[] = [];
+  const refs: string[] = [];
+  const trees: unknown[] = [];
+  const commits: string[] = [];
+  let loseResponse = false;
+  let beforeBlob: (() => void) | undefined;
+  const github = async (url: string, init: RequestInit) => {
+    const route = new URL(url).pathname.replace("/repos/example/shop", "");
+    const body = JSON.parse(String(init.body ?? "{}"));
+    switch (route) {
+      case "/app/installations/2/access_tokens": return created({ token: "ghs_test", permissions: body.permissions, repositories: [repo] });
+      case "": return Response.json(repo);
+      case "/git/ref/heads/develop": return Response.json({ ref: "refs/heads/develop", object: { type: "commit", sha } });
+      case `/git/commits/${sha}`: return Response.json({ sha, tree: { sha } });
+      case `/git/trees/${sha}`: return Response.json({ truncated: false, tree: [path, "infra/access.ts"].map(name => ({ path: name, type: "blob", mode: "100644", sha, size: 55 })) });
+      case `/git/blobs/${sha}`: beforeBlob?.(); return Response.json({ encoding: "base64", content: Buffer.from("const privateMarker = ['name'];").toString("base64") });
+      case "/git/trees": trees.push(body.tree); return created({ sha });
+      case "/git/commits": commits.push(body.message); return created({ sha: head });
+      case "/git/refs": refs.push(body.ref); return created({ ref: body.ref, object: { sha: head } });
+      case "/pulls":
+        if (init.method === "GET") return Response.json(Array.from({ length: 100 }, (_, i) => ({ title: `Update translations ${i}` })));
+        pulls.push(body);
+        if (loseResponse) throw Error("response lost");
+        return created({ number: 42, state: "open", draft: body.draft, head: { repo, ref: body.head, sha: head }, base: { repo, ref: body.base, sha } });
+      default: throw Error("Unexpected GitHub request");
+    }
+  };
+  const { runtime, slack, responses, inbox } = await team({ guest: true, work: true, github });
+  runtime.vault().put("SHOP_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString().replaceAll("\n", " "));
+  await runtime.config.update(config => {
+    config.slack = { guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Read team orders." }, draft_channels: { C1: {
+      team: "TTEST", feedback_bot: "BREPORT", repo: repo.full_name, id: 1, base: "develop", roots: ["src/"],
+      app_id: 123, key: "SHOP_KEY", installation: 2, preset: "shared", allow_same_repo: true,
+    } } };
+  });
+  await runtime.access.add("slack-users", ["UEXTERNAL"]);
+  const request = "Asked for that earlier this week too! <@UBOT> - get on it.";
+  slack.event({ type: "message", channel_type: "channel", channel: "C1", user: "U456", bot_id: "BREPORT", ts: "40.0", text: request });
+  slack.say("C1", "41.0", request, "40.0", "UEXTERNAL");
+  await until(() => slack.posts.length === 1);
+  slack.say("C2", "42.0", request, "40.0", "U456");
+  await until(() => slack.posts.length === 2);
+  expect(pulls).toEqual([]);
+  expect(responses.join("")).not.toContain("show quantity");
+  expect(responses.flatMap(wire => JSON.parse(wire).tools ?? []).map(tool => tool.name)).not.toContain("request_code_change");
+  slack.event({ type: "app_mention", channel: "C1", user: "U456", ts: "43.0", thread_ts: "40.0", text: request });
+  await until(() => slack.posts.length === 3);
+  expect(slack.posts[2]).toMatchObject({ channel: "C1", thread_ts: "40.0", text: expect.stringContaining("https://github.com/example/shop/pull/42") });
+  expect(pulls).toMatchObject([{ draft: true, base: "develop" }]);
+  expect(refs).toEqual([`refs/heads/${pulls[0]!.head}`]);
+  expect(commits).toEqual([expect.stringContaining("[skip ci]")]);
+  expect(pulls[0]!.head).not.toBe("develop");
+  expect(trees).toMatchObject([[{ path, content: "const privateMarker = ['name', 'quantity'];" }]]);
+  expect(inbox).toEqual([]);
+  expect(responses.join("")).not.toMatch(/infra\/access|terminal|spawn_thread|unrelated bot/);
+  expect(responses.at(-1)).not.toContain("privateMarker");
+  slack.say("C1", "44.0", request, "40.0", "U456");
+  await until(() => slack.posts.length === 4);
+  expect(slack.posts[3]!.text).toContain("/pull/42");
+  expect(pulls).toHaveLength(1);
+
+  const ask = async (ts: string, text: string, thread: string) => {
+    const count = slack.posts.length;
+    slack.say("C1", ts, text, thread, "U456");
+    await until(() => slack.posts.length > count);
+    expect(slack.posts[count]!.text).not.toContain("/pull/");
+  };
+  await ask("44.2", "get on it", "40.0");
+  await ask("45.0", "<@UBOT> get on it outside scope", "44.1");
+  beforeBlob = () => { slack.channel.is_shared = true; };
+  await ask("46.0", "<@UBOT> get on it", "45.1");
+  await ask("47.0", "<@UBOT> get on it", "46.1");
+  expect(trees).toHaveLength(1);
+  beforeBlob = undefined;
+  slack.channel.is_shared = false;
+  loseResponse = true;
+  await ask("48.0", "<@UBOT> get on it", "47.1");
+  await ask("49.0", "<@UBOT> get on it", "47.1");
+  expect(pulls).toHaveLength(2);
+  expect(refs).toHaveLength(2);
+});
 
 function warehouse(writes: string[], beforeRead: () => Promise<void>) {
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {

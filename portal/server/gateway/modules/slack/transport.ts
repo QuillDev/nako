@@ -5,12 +5,12 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type AppConfig, type InboundMessage, type LogEvent, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
-const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members"]);
+const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members", "conversations.info"]);
 export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:owner(?:-channel)?|(?:self|guest|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+)$/;
 
@@ -928,7 +928,7 @@ export class SlackTransport {
   }
 
   /** A channel's recent top-level messages, or one thread's, straight from Slack, newest first. */
-  async history(channel: string, threadTs?: string | null, limit = 50, before?: string): Promise<Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> {
+  async history(channel: string, threadTs?: string | null, limit = 50, before?: string, feedbackBot?: string): Promise<Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> {
     const messages = await this.#historyMessages(channel, threadTs, limit, before);
     const visible = [];
     const admitted = new Map<string, boolean>();
@@ -936,13 +936,14 @@ export class SlackTransport {
       if (visible.length >= limit && m.ts !== threadTs) continue;
       if (before && Number(m.ts) >= Number(before)) continue;
       if (await this.#includesLink(m)) continue;
-      if (m.user !== this.#botUserId || (m.bot_id && m.bot_id !== this.#botId)) {
+      const feedback = feedbackBot && m.bot_id === feedbackBot && m.ts === threadTs;
+      if (!feedback && (m.user !== this.#botUserId || (m.bot_id && m.bot_id !== this.#botId))) {
         if (!m.user || !humanMessage(m)) continue;
         if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user, undefined, !!before));
         if (!admitted.get(m.user)) continue;
       }
       if (visible.length === limit) visible.pop();
-      visible.push(m);
+      visible.push(feedback ? { ...m, user: feedbackBot } : m);
     }
     return visible.map((m) => ({ ts: m.ts, user: m.user ?? m.bot_id ?? null, text: m.text, thread_ts: m.thread_ts ?? null })).slice(0, limit);
   }
@@ -970,19 +971,21 @@ export class SlackTransport {
   }
 
   /** A top-level bot post can be the root of a new thread. Its delivery decision links it to the question. */
-  async #recent(event: SlackMessage) {
+  async #recent(event: SlackMessage, feedbackBot?: string) {
     const { channel, thread_ts: thread, ts } = event;
-    const recent = await this.history(channel, thread, 15, ts).catch(() => null);
+    const recent = await this.history(channel, thread, 15, ts, feedbackBot).catch(() => null);
     const rows = (thread || !recent) && this.#host.recentEvents ? await this.#host.recentEvents(channel, thread) : [];
     const source = thread && rows.find(r => r.kind === "decision" && r.detail === "replied" && r.message_id === thread)?.target_id;
     const messages = recent ?? await this.#loggedMessages(rows, ts, thread);
+    const root = messages.find(m => m.ts === thread && m.text.length <= 4000)?.text;
     if (source && this.#host.recentEvents) {
       const original = await this.#host.recentEvents(channel, source);
       messages.push(...await this.#loggedMessages(original.filter(r => r.message_id === source), ts));
     }
-    return messages.toSorted((a, b) => Number(a.ts) - Number(b.ts)).map(m => JSON.stringify({
+    const lines = messages.toSorted((a, b) => Number(a.ts) - Number(b.ts)).map(m => JSON.stringify({
       user: m.user, name: m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text: m.text.slice(0, 800),
     }).replaceAll("/skill:", "\\/skill:")).join("\n");
+    return { recent: lines, root };
   }
 
   /**
@@ -1043,15 +1046,40 @@ export class SlackTransport {
     if (sender) await this.#route(event, userId, sender.identity, sender.internal, team);
   }
 
-  async #readEvent(event: SlackMessage, team: string | undefined, length: number, owner: boolean, profiled: boolean) {
-    if (owner || !team || team !== this.#team || !this.#botUserId || !["im", "channel", "group"].includes(event.channel_type ?? "") ||
-        !timestamp.safeParse(event.ts).success || !timestamp.optional().safeParse(event.thread_ts).success ||
-        (!profiled && !(await this.#host.config?.())?.slack?.capabilities?.enabled)) {
+  async #draftEvent(event: SlackMessage, team: string, slack: AppConfig["slack"], internal: boolean, profiled: boolean) {
+    if (!internal || profiled) return;
+    const target = slack?.draft_channels?.[event.channel];
+    if (target?.team !== team || event.channel_type === "im" || !this.#mentioned(event)) return;
+    if (!await this.#draftAudience(event).catch(() => false)) return;
+    const verify = async () => this.#team === team && !!(await this.#human(event.user!))?.internal && await this.#draftAudience(event);
+    return { channel: event.channel, feedbackBot: target.feedback_bot, verify };
+  }
+
+  async #draftAudience({ channel, user }: SlackMessage) {
+    if (!(await this.#host.access("slack-users")).includes(user!)) return false;
+    const info = await this.#call("conversations.info", { channel }, { read: true });
+    const verified = z.object({ id: z.literal(channel), is_member: z.literal(true), is_shared: z.literal(false),
+      is_ext_shared: z.literal(false), is_mpim: z.literal(false) }).safeParse(info.channel);
+    return verified.success && await this.#member(user!, channel);
+  }
+
+  #validAudience(event: SlackMessage) {
+    // app_mention can win the race with message and omit channel_type. Confirm the channel with Slack before granting a draft.
+    return ["im", "channel", "group"].includes(event.channel_type ?? "") ||
+      (event.type === "app_mention" && !event.channel_type && event.channel.startsWith("C"));
+  }
+
+  async #readEvent(event: SlackMessage, team: string | undefined, length: number, owner: boolean, profiled: boolean, internal: boolean) {
+    if (owner || !team || team !== this.#team || !this.#botUserId || !this.#validAudience(event) ||
+        !timestamp.safeParse(event.ts).success || !timestamp.optional().safeParse(event.thread_ts).success) {
       if (profiled) throw new Error("Missing verified Slack event");
       return;
     }
+    const slack = (await this.#host.config?.())?.slack;
+    const draft = await this.#draftEvent(event, team, slack, internal, profiled);
+    if (!draft && !profiled && !(event.channel_type && slack?.capabilities?.enabled)) return;
     if ((profiled || event.channel_type === "im") && !await this.#member(event.user!, event.channel)) throw new Error("Unexpected Slack audience");
-    return { team, bot: this.#botUserId, ts: event.ts, length };
+    return { team, bot: this.#botUserId, ts: event.ts, length, internal, draft };
   }
 
   async #route(event: SlackMessage, userId: string, identity: string, internal: boolean, team?: string) {
@@ -1084,7 +1112,7 @@ export class SlackTransport {
     // Commands go through bare so the command handler sees them; everything else names its sender.
     const text = command ? said : `${await this.#origin(event, displayName)}${said}`;
     const threadTs = event.thread_ts ?? null;
-    const slackEvent = await this.#readEvent(event, team, said.length, owner, suffix.includes(":p"));
+    const slackEvent = await this.#readEvent(event, team, said.length, owner, suffix.includes(":p"), internal);
     await this.#settled(
       event,
       {
@@ -1096,12 +1124,21 @@ export class SlackTransport {
         displayName,
         replyThread: threadTs,
         channelType: event.channel_type,
-        slackEvent: slackEvent && { ...slackEvent, internal },
+        slackEvent,
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",
       },
       this.#sink(chatId, threadTs, await this.#addressed(event), event.ts),
       command,
     );
+  }
+
+  async #channelContext(event: SlackMessage, message: Inbound) {
+    const draft = message.slackEvent?.draft;
+    const context = await Promise.race([this.#recent(event, draft?.feedbackBot).catch(() => null), Bun.sleep(4000).then(() => null)]);
+    const recent = context?.recent ?? "";
+    if (draft) draft.root = context?.root;
+    const verdict = draft ? { respond: true } : await this.#judged(event, message, recent);
+    return { recent, verdict };
   }
 
   /**
@@ -1111,8 +1148,7 @@ export class SlackTransport {
    */
   async #settled(event: SlackMessage, message: Inbound, sink: TurnSink, command: boolean): Promise<void> {
     const direct = command || event.channel_type === "im";
-    const recent = direct ? "" : await Promise.race([this.#recent(event).catch(() => ""), Bun.sleep(4000).then(() => "")]);
-    const verdict = direct ? null : await this.#judged(event, message, recent);
+    const { recent, verdict } = direct ? { recent: "", verdict: null } : await this.#channelContext(event, message);
     if (verdict?.respond === false) {
       if (await this.#overheard(event, message)) await this.#host.chats.record(message);
       return;

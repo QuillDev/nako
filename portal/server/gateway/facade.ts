@@ -5,6 +5,8 @@ import type { ModelService } from "../../../agent/src/agent/model-service.ts";
 import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
 import { type AppConfig, slackSettings } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
+import { draftSlackChange, type DraftRequest } from "./delegation/slack-draft.ts";
+import type { GitFetch } from "./delegation/git.ts";
 import { audience } from "./delegation/policy.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
@@ -25,7 +27,7 @@ const SLACK_JUDGE_PROMPT = [
 type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
 export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "baseUrls" | "agyCommand" | "onProcessExit" | "moduleTools" | "moduleMcp"> &
-  Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy };
+  Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy; githubFetch?: GitFetch };
 
 const TOOLSETS = {
   browser_vault: "browser",
@@ -53,7 +55,7 @@ const TOOLSETS = {
 };
 
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
-  const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, ...core } = options;
+  const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, githubFetch, ...core } = options;
   const state = new PortalStateStore(runtime.database);
   const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
   const workServers = core.connectMcp === false ? undefined : core.moduleMcp ?? (() => []);
@@ -66,10 +68,21 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
-  });
+  }, githubFetch);
 }
 
 class PortalAgent extends CoreAgent {
+  constructor(runtime: NakoRuntime, options: AgentFacadeOptions, private readonly githubFetch?: GitFetch) {
+    super(runtime, options);
+  }
+
+  async draftSlackChange(config: AppConfig, input: DraftRequest) {
+    const pick = await this.sharedPick(input.target.preset, config);
+    const { registry } = this.getModelContext(config);
+    if (registry.custom(pick.provider)) throw Error();
+    return draftSlackChange(input, registry.ownerCompletionRoutes(pick), this.githubFetch);
+  }
+
   override async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     if (turn.accountId === "default" && turn.session.account_id === "default" && turn.session.user_id !== "member") return super.runTurn(turn, callbacks);
     try {

@@ -13,6 +13,11 @@ type Slack = NonNullable<AppConfig["slack"]>;
 export type SlackProfile = NonNullable<Slack["profiles"]>[string];
 export type WorkServers = (config: AppConfig) => ModuleMcpServer[];
 
+export function draftRequester(target: NonNullable<Slack["draft_channels"]>[string], sender: string, draftOnly: boolean) {
+  if (draftOnly) return target.draft_only?.includes(sender) === true;
+  return target.requesters?.includes(sender) ?? !target.draft_only;
+}
+
 export function slackProfile(config: AppConfig, sender: string, internalDm: boolean) {
   const slack = config.slack;
   return slack?.profiles?.[sender] ?? (internalDm ? slack?.default_profile : undefined);

@@ -76,6 +76,7 @@ export type TurnRequest = {
   systemPrompt?: string;
   text: string;
   attachments: string[];
+  inputs?: readonly InboundFile[];
   history: MessageRow[];
   steering?: SteeringQueue;
   workdir?: string | null;
@@ -525,7 +526,7 @@ export class CoreRuntime {
         // Time spent behind this chat's earlier work, before the turn could start.
         trace.record("wait for earlier turn", queuedAt);
         return this.#tracedTurn(trace, { sessionId: session.id, accountId, source: message.platform, trigger }, () =>
-          this.#runTurn(session.id, accountId, message, sink, { text: message.text, attachments: saved.attachments }, entry),
+          this.#runTurn(session.id, accountId, message, sink, { text: message.text, attachments: saved.attachments, inputs: entry.uploads?.inputs }, entry),
         );
       }),
     );
@@ -651,7 +652,7 @@ export class CoreRuntime {
     accountId: string,
     settings: TurnSettings,
     sink: TurnSink,
-    input: { text: string; attachments: string[] },
+    input: Pick<TurnRequest, "text" | "attachments" | "inputs">,
     existing?: ActiveTurn,
   ): Promise<TurnOutput> {
     try {
@@ -669,7 +670,7 @@ export class CoreRuntime {
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], accountId: string, settings: TurnSettings,
-    sink: TurnSink, input: { text: string; attachments: string[] }, existing?: ActiveTurn): Promise<TurnOutput> {
+    sink: TurnSink, input: Pick<TurnRequest, "text" | "attachments" | "inputs">, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const entry: ActiveTurn = existing ?? {
       accountId,
@@ -701,6 +702,7 @@ export class CoreRuntime {
           rootHome: this.rootHome,
           text: input.text,
           attachments: input.attachments,
+          inputs: input.inputs,
           history,
           steering,
           workdir: settings.workdir,

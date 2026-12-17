@@ -5,7 +5,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, type InboundFile, type InboundMessage, type LogEvent, type RequestReply, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, type ReadDelivery, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -613,7 +613,7 @@ export class SlackTransport {
     return page?.messages.some(m => m.ts === id && m.user === user && (m.thread_ts ?? (channel.startsWith("D") ? null : m.ts)) === thread);
   }
 
-  async replyToRequest({ id, chat, user, text, thread, external, claim }: RequestReply) {
+  async verifyRequest({ chat, user, thread, external }: RequestDestination) {
     if (!this.#running || !this.#team || !this.#botUserId) return "queued" as const;
     const channel = chat.split(":")[0];
     if (external?.workspace && (external.workspace !== this.#team || external.bot !== this.#botUserId)) return "blocked" as const;
@@ -621,8 +621,21 @@ export class SlackTransport {
     const sender = await this.#human(user, true);
     if (!sender || !await this.#member(user, channel)) return "blocked" as const;
     if (!external?.workspace && !await this.#legacySource(channel, user, thread, external?.id)) return "blocked" as const;
-    if (!await this.#current(chat, sender.internal)) return "blocked" as const;
-    if (!this.#running || !await claim()) return "queued" as const;
+    const audience = await this.#verifiedScope(chat, sender.internal);
+    if (!audience) return "blocked" as const;
+    return { audience: { team: this.#team, internal: sender.internal, workspace: audience.workspace } };
+  }
+
+  async replyToRequest(reply: RequestReply) {
+    const verified = await this.verifyRequest(reply);
+    if (typeof verified === "string") return verified;
+    const { chat, thread, id, text, files } = reply;
+    const channel = chat.split(":")[0];
+    if (!this.#running || !await reply.claim()) return "queued" as const;
+    if (files?.length) {
+      await this.#uploadFiles(channel, files, thread, text, chat);
+      return "sent" as const;
+    }
     const sent = await this.#call("chat.postMessage", { channel, thread_ts: thread ?? undefined, client_msg_id: id, ...plain(text) }, { read: true });
     return sent.rateLimited ? "queued" as const : "sent" as const;
   }
@@ -883,6 +896,10 @@ export class SlackTransport {
   }
 
   async #current(chatId: string, internal?: boolean, verified?: Workspace) {
+    return !!await this.#verifiedScope(chatId, internal, verified);
+  }
+
+  async #verifiedScope(chatId: string, internal?: boolean, verified?: Workspace) {
     const match = REQUESTER_SUFFIX.exec(chatId);
     if (!match) return false;
     const sender = match[1]!;
@@ -894,7 +911,7 @@ export class SlackTransport {
     const channel = !dm && (identity !== "self" || match[0].startsWith(":owner-channel:"));
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
     if (!workspace && !await this.#allowed(sender, identity)) return false;
-    return match[0] === await this.#suffix(identity, dm, sender, channel, internal, workspace);
+    return match[0] === await this.#suffix(identity, dm, sender, channel, internal, workspace) && { workspace };
   }
 
   /** Use the DM Slack opens for this exact human. Never pass a link secret through post(), even on error. */

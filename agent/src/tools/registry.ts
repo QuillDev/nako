@@ -186,6 +186,7 @@ export class ToolRegistry {
    * invalid input and execution failures come back as `{ error }` for the model to read.
    */
   async call(name: string, args: unknown, ctx: ToolContext): Promise<unknown> {
+    if (ctx.disabledTools?.has(name)) return { error: `Unknown tool "${name}"` };
     const registered = this.#tools.get(name);
     const tool = registered?.loadMetadata ? await this.#resolve(registered) : registered;
     if (!tool) return { error: `Unknown tool "${name}"` };

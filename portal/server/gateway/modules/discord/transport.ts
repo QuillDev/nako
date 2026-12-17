@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 import { z } from "zod";
-import { chunkText, extractMediaLines, type LogEvent, type RequestReply, type ModuleContext, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { chunkText, extractMediaLines, type LogEvent, type RequestDestination, type RequestReply, type ModuleContext, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
 
 export const DISCORD_LIMIT = 2000;
 const API = "https://discord.com/api/v10";
@@ -494,12 +494,20 @@ export class DiscordTransport {
     return `[Discord: from <@${message.author.id}>${linked ? ", the owner" : ""}${name}, ${owner ? "full access" : "a guest"}; ${where}; you are <@${this.#botId ?? "unknown"}>]\n${text}`;
   }
 
-  async replyToRequest({ id, chat, user, text, external, claim }: RequestReply) {
+  async verifyRequest({ chat, user, external }: RequestDestination) {
     if (!this.#running || !this.#botId) return "queued" as const;
     const scope = scopedChat(chat);
     if (!scope || scope.owner || scope.sender !== user || external?.bot !== this.#botId || !snowflake.safeParse(external.id).success ||
         !await this.#current(scope)) return "blocked" as const;
-    if (!this.#running || !await claim()) return "queued" as const;
+    return { scope, external, audience: undefined };
+  }
+
+  async replyToRequest(reply: RequestReply) {
+    const verified = await this.verifyRequest(reply);
+    if (typeof verified === "string") return verified;
+    const { scope, external } = verified;
+    if (!this.#running || !await reply.claim()) return "queued" as const;
+    const { id, text } = reply;
     await this.#rest("POST", `/channels/${scope.channel}/messages`, {
       content: text, nonce: id.replaceAll("-", "").slice(0, 25), enforce_nonce: true,
       allowed_mentions: { parse: [], replied_user: false }, flags: 4,

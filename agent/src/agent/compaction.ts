@@ -211,6 +211,20 @@ export type CompactionResult = {
   usage?: UsageStats;
 };
 
+// Preserve the approved input and the latest returned findings and answer verbatim.
+function helpContext(conversation: MessageRow[]) {
+  const preserve = new Set<number>();
+  const result = conversation.findLastIndex(row => row.sender_type === "agent" && row.sender_id === "help-result");
+  if (result >= 0) {
+    preserve.add(conversation[result]!.id);
+    const reply = conversation[result + 1];
+    if (reply?.role === "assistant" && !reply.tool_calls) preserve.add(reply.id);
+  }
+  const request = conversation.find(row => row.sender_type === "agent" && row.sender_id === "accepted-help");
+  if (request) preserve.add(request.id);
+  return preserve;
+}
+
 export async function compactIfNeeded(opts: CompactionOptions): Promise<CompactionResult> {
   const rows = await opts.store.getMessages(opts.sessionId, { activeOnly: true });
   const { summaries, conversation } = splitHistory(rows, opts.restricted);
@@ -235,9 +249,10 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
     cut = conversation.findIndex((row, i) => i > 0 && row.role !== "tool");
     if (cut < 0) cut = conversation.length;
   }
-  const preserveUser = latestUser >= 0 && latestUser < cut ? conversation[latestUser]!.id : undefined;
+  const preserve = helpContext(conversation);
+  if (latestUser >= 0 && latestUser < cut) preserve.add(conversation[latestUser]!.id);
   const region = conversation.slice(0, cut);
-  if (!region.some(row => row.id !== preserveUser)) return { compacted: false, tokensBefore };
+  if (!region.some(row => !preserve.has(row.id))) return { compacted: false, tokensBefore };
   const throughId = region.at(-1)!.id;
   const transcript = transcriptFor(summaries, region, Math.max(128, Math.min(64_000, Math.floor(opts.contextWindow * 0.6))));
 
@@ -259,6 +274,6 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   summary = summary.trim();
   if (!summary) throw new Error("Compaction produced an empty summary");
 
-  await opts.store.markMessagesCompacted(opts.sessionId, throughId, summary, preserveUser, summaries.map(row => row.id));
+  await opts.store.markMessagesCompacted(opts.sessionId, throughId, summary, [...preserve], summaries.map(row => row.id));
   return { compacted: true, tokensBefore, compactedThroughId: throughId, summary, usage };
 }

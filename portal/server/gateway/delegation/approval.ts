@@ -90,6 +90,10 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
         : oc.column("key").doUpdateSet({ value }).where("kv.value", "=", previous))
       .returning("key").executeTakeFirst();
     if (!claim) return unconfirmed();
+    if (!ask && ctx.teamWorkspace && request.inputs?.length) {
+      const files = request.inputs.map(file => ({ name: file.filename, data: Buffer.from(file.data).toString("base64") }));
+      await db.insertInto("kv").values({ key: `request-inputs:${id}`, value: JSON.stringify(files) }).execute();
+    }
     await db.insertInto("owner_requests").values({ ...row, id, created: created / 1000, expires: ask ? (created + day) / 1000 : null }).execute();
     return ask ? { status: "requested", expires } : { status: "requested" };
   });
@@ -119,7 +123,7 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
   if (message && identifier.safeParse(ctx.sessionId).success) tools.push(defineTool({
     name: "request_owner_help",
     description: ctx.teamWorkspace
-      ? "Send the current request to the owner's inbox when permission blocks the work. Do not wait for a second message. This grants no access. Use request_owner_approval for exact merges, deploys, production changes or spend instead."
+      ? "Send the current request and its uploads for owner help when permission blocks the work. Don't share private files unrelated to the request. Do not wait for a second message. This grants no access. Use request_owner_approval for exact merges, deploys, production changes or spend instead."
       : "When instructed to involve the owner for work you cannot do here, send a reference to this request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
     parameters: z.strictObject({}),
     execute: async (_, caller) => {

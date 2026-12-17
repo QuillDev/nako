@@ -99,6 +99,7 @@ export type ToolContext = {
   accountId: string;
   /** A restricted turn must never fall back to an unrestricted context reader. */
   restricted?: boolean;
+  disabledTools?: ReadonlySet<string>;
   rootHome: string;
   cwd: string;
   platform?: string;

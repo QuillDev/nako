@@ -95,7 +95,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const instructions = [extra, hints].filter(Boolean).join("\n\n");
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
-  if (work) return { ...work, instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n") };
+  if (work) return { instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"), ...work };
   const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
   const turnTools = ownerTools(runtime, request, modules, !!origin, await permissionCaller(runtime, request, config, portal));
   return {

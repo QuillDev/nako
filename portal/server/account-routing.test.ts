@@ -4,6 +4,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { compactIfNeeded } from "../../agent/src/agent/compaction.ts";
 import { ChatBindings } from "../../agent/src/db/bindings.ts";
 import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
@@ -516,6 +517,28 @@ test("only the owner can see or decide saved help requests, and racing replies c
   expect(thread.running).toBe(false);
 });
 
+async function compress(runtime: NakoRuntime, sessionId: string) {
+  const result = await compactIfNeeded({
+    store: runtime.store, sessionId, contextWindow: 4000, force: true, keepRatio: 0, restricted: true, systemPrompt: "",
+    routes: [{ provider: "mock", model: "mock", client: {
+      id: "mock", async *stream() { yield { type: "text-delta", text: "A work request was discussed." }; },
+    } }],
+  });
+  expect(result.compacted).toBe(true);
+}
+
+const continued = (messages: unknown, tools: string[]) => JSON.stringify(messages).includes("The new size is XL.") &&
+  JSON.stringify(messages).includes("batch 705") && tools.includes("request_owner_help") && !tools.includes("terminal");
+
+function helpModel(text: string, call?: { name: string; args: unknown }) {
+  const events = [
+    { type: "content_block_start", index: 0, content_block: call ? { type: "tool_use", id: "ticket", name: call.name } : { type: "text" } },
+    { type: "content_block_delta", index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text } },
+    { type: "content_block_stop", index: 0 },
+  ];
+  return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
 test("only fresh owner instructions can answer requests through the agent, with the same history as Portal", async () => {
   const { owner, api, invite, runtime, loc, defaultThread } = await memberPortal();
   const member = await invite("Mira Lee");
@@ -530,16 +553,15 @@ test("only fresh owner instructions can answer requests through the agent, with 
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }), fetch: async (_, init) => {
     const { messages, tools } = JSON.parse(String(init?.body));
     const last = JSON.stringify(messages.at(-1));
-    const target = tools?.find((t: { name: string }) => t.name === "send_message")?.input_schema.properties.target.const;
-    if (target && beforeWork === undefined) beforeWork = JSON.stringify((await api(member)(`sessions/${shirts}`)).messages);
-    const call = !last.includes("tool_result");
+    const names = tools?.map((t: { name: string }) => t.name) ?? [];
+    const worker = names.includes("return_result");
+    if (worker && beforeWork === undefined) beforeWork = JSON.stringify((await api(member)(`sessions/${shirts}`)).messages);
+    const returned = !tools?.length && last.includes("catalog: XL added") && last.includes("shirt sizes");
+    const followup = last.includes("which size and batch?");
+    const call = !last.includes("tool_result") && !returned && !followup && !last.includes("thank you");
     if (!call) result = last;
-    const events = [
-      { type: "content_block_start", index: 0, content_block: call ? { type: "tool_use", id: "ticket", name: target ? "send_message" : name } : { type: "text" } },
-      { type: "content_block_delta", index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(target ? { target, message: "New sizes are ready." } : args) } : { type: "text_delta", text: "done" } },
-      { type: "content_block_stop", index: 0 },
-    ];
-    return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    const text = returned ? "The new size is XL." : followup && continued(messages, names) ? "XL, batch 705." : worker ? "private supplier notes" : "done";
+    return helpModel(text, call ? { name: worker ? "return_result" : name, args: worker ? { message: "catalog: XL added, batch 705" } : args } : undefined);
   } });
   const ask = async (apiCall: typeof owner, text: string) => {
     const form = new FormData();
@@ -588,11 +610,92 @@ test("only fresh owner instructions can answer requests through the agent, with 
   await ask(owner, "accept Mira’s request");
   const thread = await api(member)(`sessions/${shirts}`);
   expect(beforeWork).toContain("✅ accepted, i’m on it");
-  expect(JSON.stringify(thread.messages)).toContain("New sizes are ready.");
+  expect(JSON.stringify(thread.messages)).toContain("The new size is XL.");
   expect(JSON.stringify(thread.messages)).not.toContain("Owner response:");
-  expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("New sizes are ready.");
-  expect((await runtime.store.getMessages(shirts, { activeOnly: true })).some(row => row.content?.includes("New sizes are ready."))).toBe(false);
+  expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("The new size is XL.");
+  const followup = new FormData();
+  followup.set("text", "thank you");
+  await api(member)(`sessions/${shirts}/messages`, followup);
+  await until(() => !runtime.busy);
+  await compress(runtime, shirts);
+  followup.set("text", "which size and batch?");
+  await api(member)(`sessions/${shirts}/messages`, followup);
+  await until(() => runtime.turns().length === 0);
+  const messages = JSON.stringify((await api(member)(`sessions/${shirts}`)).messages);
+  expect(messages).toContain("XL, batch 705.");
+  expect(messages).not.toMatch(/private supplier|catalog: XL added/);
   expect(await owner("owner-requests/count")).toEqual({ pending: 0 });
+});
+
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+
+function uploadHelp(messages: unknown[], tools: { name: string }[] = []) {
+  const input = JSON.stringify(messages);
+  const last = JSON.stringify(messages.at(-1));
+  if (last.includes("is the request closed?")) return helpModel(tools.length ? "still working" : "work finished");
+  if (last.includes("This thread is being handed off")) return helpModel("Continue the report.");
+  if (!tools.length && input.includes("earlier private conversation") && last.includes("total 42") && last.includes("proof.csv")) return helpModel("Your report is attached.");
+  if (tools.some(t => t.name === "return_result")) {
+    if (input.includes("earlier private conversation") || tools.some(t => t.name === "send_message")) return helpModel("wrong scope");
+    if (!input.includes("Continue the report.")) return helpModel("", { name: "thread_handoff", args: {} });
+    if (!input.includes("review these files")) return helpModel("missing request");
+    const file = input.match(/\/[^"\\ ]+\/attachments\/[^"\\ ]+-numbers.csv/)?.[0];
+    if (file && !last.includes("tool_result")) return helpModel("", { name: "read_file", args: { path: file } });
+    if (last.includes("quantity,42") && input.includes("image/jpeg")) return helpModel("", {
+      name: "return_result", args: { message: "total 42", files: [{ name: "proof.csv", data: "total\n42" }] },
+    });
+    return helpModel("private owner notes");
+  }
+  if (last.includes("review these files")) return helpModel("", { name: "request_owner_help", args: {} });
+  return helpModel("ok");
+}
+
+test("accepted help carries uploads through handoff and returns a download only to the requesting member after compression", async () => {
+  const { owner, api, request, invite, runtime } = await memberPortal();
+  const member = await invite("Alex");
+  const other = await invite("Robin");
+  const mine = api(member);
+  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
+  await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
+    team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review uploads." },
+  } });
+  writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false,
+    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", instructions: "owner-only", pick }],
+    fetch: async (_, init) => {
+      const { messages, tools } = JSON.parse(String(init?.body));
+      return uploadHelp(messages, tools);
+    },
+  });
+  const form = new FormData();
+  form.set("text", "earlier private conversation");
+  const { session } = await mine("sessions", form);
+  await until(() => !runtime.busy);
+  form.set("text", "review these files");
+  form.append("file", new Blob(["quantity,42"]), "numbers.csv");
+  form.append("file", new Blob([png]), "photo.png");
+  await mine(`sessions/${session}/messages`, form);
+  await until(() => !runtime.busy);
+  await compress(runtime, String(session));
+  const live = (await runtime.store.handOff(String(session)))!;
+  const [item] = RequestInbox.parse(await owner("owner-requests")).items;
+  await owner(`owner-requests/${item.id}`, { decision: "accept", text: "" });
+  await until(() => !runtime.busy);
+  const messages = JSON.stringify((await mine(`sessions/${live.id}`)).messages);
+  expect(messages).toContain("Your report is attached.");
+  const path = messages.match(/\/team-exports\/[^"\\ ]+\/proof.csv/)?.[0];
+  const url = `/api/file?session=${live.id}&path=${path}&download=1`;
+  expect(await (await request(member, url)).text()).toBe("total\n42");
+  expect((await request(other, url)).ok).toBe(false);
+
+  const chats = await owner("sessions") as unknown as { id: string; title: string }[];
+  const worker = chats.find(chat => chat.title === "Request from Alex")!;
+  const check = new FormData();
+  check.set("text", "is the request closed?");
+  await owner(`sessions/${worker.id}/messages`, check);
+  await until(() => !runtime.busy);
+  expect(JSON.stringify((await owner(`sessions/${worker.id}`)).messages)).toContain("work finished");
+  expect(JSON.stringify((await mine(`sessions/${live.id}`)).messages)).toBe(messages);
 });
 
 test("only opted-in members can attach files, and only real uploads reach the model in that chat", async () => {
@@ -600,7 +703,6 @@ test("only opted-in members can attach files, and only real uploads reach the mo
   const member = await invite("Alex");
   const other = await invite("Robin");
   const mine = api(member);
-  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
   const upload = new FormData();
   upload.set("file", new Blob([png]), "photo.png");
   expect((await request(member, "/api/sessions", upload)).status).toBe(403);

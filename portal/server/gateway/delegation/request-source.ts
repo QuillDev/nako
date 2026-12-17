@@ -11,6 +11,8 @@ const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0
 const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
 const origin = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
+  channelType: z.string().optional(), profile: z.string().nullable().optional(),
+  contextIds: z.array(z.int()).max(6).optional(),
   currentOnly: z.literal(true).optional(), noticeId: z.uuid().optional(),
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
   external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable() }).nullable(),
@@ -133,7 +135,14 @@ function messageOrigin(session: SessionRow, message: number, request?: TurnReque
   if (source !== "portal" && source !== "slack" && source !== "discord") return;
   const inbound = request?.platformMessage;
   const external = inbound ? { id: inbound.id, bot: inbound.bot, workspace: inbound.workspace } : null;
-  return { source, chat, user, account, generation: null, message, external, thread: request?.replyThread ?? null };
+  return { source, chat, user, account, generation: null, message, external, channelType: request?.channelType, thread: request?.replyThread ?? null };
+}
+
+async function portalContext(store: SessionStore, session: SessionRow, route: Origin, proposal: string | null) {
+  route.profile = await store.getKv(`portal:work-scope:${session.id}`);
+  if (proposal) return;
+  const recent = await spoken(store, session, route.message).where("id", "<", route.message).where("active", "=", 1).limit(6).execute();
+  route.contextIds = recent.map(row => Number(row.id));
 }
 
 export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest, { context, currentOnly }: { context?: string; currentOnly?: boolean } = {}) {
@@ -146,12 +155,25 @@ export async function snapshot(store: SessionStore, session: SessionRow, actor: 
   const info = await sourceInfo(store, session, actor, route, !request);
   if (!info) return;
   route.generation = info.generation;
+  if (source === "portal") await portalContext(store, session, route, proposal);
   if (currentOnly) route.currentOnly = true;
   const previous = source === "slack" ? await slackRoute(store, session, route, current, prior, !request) : body(source, prior?.content ?? null);
   if (source === "slack" && route.thread && !timestamp.test(route.thread)) return;
   const text = inbound ? body("portal", inbound.text) : body(source, current.content);
   const ask = proposal ?? ([context ? clean(context) : previous, text].filter(Boolean).join("\n\n") || "See the original conversation for this request.");
   return { session_id: session.id, origin: JSON.stringify(route), requester: info.requester, place: info.place, ask };
+}
+
+// Keep prior conversation in the member's own model context. The worker gets only the approved snapshot.
+export async function memberContext(store: SessionStore, original: string, { message, contextIds, source, chat, account, user }: Origin) {
+  if (source !== "portal" || !contextIds?.length) return;
+  const session = await store.getSession(original);
+  if (!session || session.hidden || session.source !== source || session.chat_id !== chat || session.account_id !== account || session.user_id !== user) return;
+  const rows = await spoken(store, session, message).where("id", "<", message).where("id", "in", contextIds).execute();
+  return rows.toReversed().flatMap(row => {
+    const line = body("portal", row.content);
+    return line ? [{ role: row.role, text: line }] : [];
+  });
 }
 
 export async function conversation(store: SessionStore, id: string) {

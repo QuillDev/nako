@@ -370,18 +370,27 @@ function teamCall(last: string) {
   return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
 }
 
-function replyTarget(tools: { name: string; input_schema: { properties: { target?: { const?: string } } } }[] = []) {
-  return tools.find(t => t.name === "send_message")?.input_schema.properties.target?.const;
-}
-
-function proofResponse(id: string, target: string, last: string, wire: string, home: string) {
-  if (last.includes("check the poster proof")) return modelResponse(id, "", { name: "read_file", args: { path: join(home, "proof.txt") } });
+function proofResponse(id: string, last: string, wire: string, home: string) {
+  if (last.includes("check the poster proof")) return modelResponse(id, "", { name: "tool_call", args: { calls: [
+    { name: "send_message", arguments: { target: "slack:C1", message: "Private notes" } },
+    { name: "return_result", arguments: { message: "MEDIA:/tmp/private" } },
+  ] } });
+  if (last.includes("tool_result") && !wire.includes("print approved")) return modelResponse(id, "", { name: "read_file", args: { path: join(home, "proof.txt") } });
   if (last.includes("print approved")) return modelResponse(id, "Private notes for the owner. The proof is ready.");
-  if (last.includes("posted nothing") && wire.includes("print approved")) {
-    const message = /question|decision/i.test(last) ? "Which ink?" : "The proof is ready.";
-    return modelResponse(id, "", { name: "send_message", args: { target, message } });
+  if (!last.includes("tool_result") && wire.includes("print approved")) {
+    return modelResponse(id, "", { name: "return_result", args: { message: "The proof is ready." } });
   }
   return modelResponse(id, "Done.");
+}
+
+function helpResponse(id: string, tools: { name: string }[] = [], last: string, wire: string, home: string) {
+  if (tools.some(t => t.name === "return_result")) return proofResponse(id, last, wire, home);
+  if (!tools.length && last.includes("The proof is ready.") && last.includes("poster proof") && !wire.includes("blue ink")) {
+    return modelResponse(id, "Your poster is ready.");
+  }
+  if (last.includes("proof status?") && wire.includes("Your poster is ready.") && !wire.includes("blue ink")) {
+    return modelResponse(id, "Still ready.");
+  }
 }
 
 function modelResponse(id: string, text: string, call?: { name: string; args: unknown }) {
@@ -429,8 +438,8 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
     const last = JSON.stringify(body.messages.at(-1));
     responses.push(wire);
     const id = `t${responses.length}`;
-    const target = replyTarget(body.tools);
-    if (target) return proofResponse(id, target, last, wire, runtime.rootHome);
+    const help = helpResponse(id, body.tools, last, wire, runtime.rootHome);
+    if (help) return help;
     const authoring = body.tools?.some((t: { name: string }) => t.name === "read_source");
     const clarify = (wire.includes("choose a quantity") || wire.includes("please")) && !wire.includes("available units");
     const stalled = !authoring && !last.includes("tool_result") && last.includes("available units,");
@@ -1306,9 +1315,40 @@ test("accepting Slack help acknowledges once before the result in the original t
   await Promise.all([live.flush(), live.flush()]);
   expect(slack.posts.slice(1)).toEqual([
     { channel: "C1", thread_ts: "7.0", text: "✅ accepted, i’m on it" },
-    { channel: "C1", thread_ts: "7.0", text: "The proof is ready." },
+    { channel: "C1", thread_ts: "7.0", text: "Your poster is ready." },
   ]);
   expect(inbox).toEqual([]);
+  slack.say("C1", "16.0", "<@UBOT> proof status?", "7.0", "U456");
+  await until(() => slack.posts.length > 3);
+  expect(slack.posts.at(-1)?.text).toBe("Still ready.");
+});
+
+test("one-time workspace help returns to an unlinked teammate, not a revoked chat", async () => {
+  const { runtime, live, slack, responses } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
+  });
+  writeFileSync(join(runtime.rootHome, "proof.txt"), "print approved. blue ink");
+  const accept = async (ts: string, rateLimit = false) => {
+    slack.say("DULOCAL", ts, "involve owner: check the poster proof", undefined, "ULOCAL");
+    await until(async () => (await requestInbox(runtime.store)).pending === 1 && !runtime.busy);
+    const [item] = (await requestInbox(runtime.store)).items;
+    if (rateLimit) slack.failures.push(0, 429);
+    await answerRequest(runtime, live, item.id, { decision: "accept", text: "" });
+    await until(async () => !runtime.busy && !slack.failures.length && (await requestInbox(runtime.store)).items[0].delivery === (rateLimit ? "result" : "sent"));
+  };
+  await accept("16.0");
+  expect(slack.posts.slice(1)).toEqual([
+    { channel: "DULOCAL", text: "✅ accepted, i’m on it" },
+    { channel: "DULOCAL", text: "Your poster is ready." },
+  ]);
+  expect(await runtime.access.get("slack-users")).not.toContain("ULOCAL");
+  await accept("17.0", true);
+  await runtime.access.add("slack-blocked", ["ULOCAL"]);
+  await live.flush();
+  expect((await requestInbox(runtime.store)).items[0].delivery).toBe("blocked");
+  expect(slack.posts.slice(4)).toEqual([{ channel: "DULOCAL", text: "✅ accepted, i’m on it" }]);
+  expect(responses.filter(wire => wire.includes("Review posters.") && wire.includes("blue ink"))).toEqual([]);
 });
 
 test("a saved Slack help request follows the verified reply thread, not an older chat root", async () => {

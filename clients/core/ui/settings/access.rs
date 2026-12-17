@@ -255,12 +255,17 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     list
 }
 
+fn team_workspace(s: &AppState) -> bool {
+    s.me.as_ref().is_some_and(|me| me.team_workspace == Some(true))
+}
+
 pub fn context(s: &AppState, k: &Kit) -> El {
     let a = &s.access;
     let mut list = col().w_full().gap(10.0);
     if s.me
         .as_ref()
-        .is_some_and(|me| matches!(me.role, Some(PortalRole::Owner | PortalRole::Admin)))
+        .is_some_and(|me| me.role == Some(PortalRole::Owner)
+            || (me.role == Some(PortalRole::Admin) && !team_workspace(s)))
     {
         list = list.child(
             SegmentedControl::new(&["Chats", "Docs & Slack"], Some(a.snapshots as usize))
@@ -281,7 +286,11 @@ pub fn context(s: &AppState, k: &Kit) -> El {
         )
     } else {
         (
-            "Everyone signed in can ask Nako about published chats, including future messages. Owners and admins can also search unpublished chats.",
+            if team_workspace(s) {
+                "Everyone signed in can ask Nako about published chats, including future messages. Only you and the owner can search your unpublished chats."
+            } else {
+                "Everyone signed in can ask Nako about published chats, including future messages. Owners and admins can also search unpublished chats."
+            },
             "Search chats",
         )
     };
@@ -429,10 +438,10 @@ fn user_form(
     })
     .build(k, layer);
     let scope = match role {
-        MemberRole::Admin => {
+        MemberRole::Admin if !team_workspace(s) => {
             "Can search and publish everyone’s context, but can’t manage users or gateway settings."
         }
-        MemberRole::User => "Can search their own context and anything published to everyone.",
+        MemberRole::Admin | MemberRole::User => "Can search their own context and anything published to everyone.",
     };
     body = body
         .child(setting_row("Role", k, picker))
@@ -636,7 +645,8 @@ pub fn dialog(
                     "Unpublish",
                     note(
                         &format!(
-                            "Stop sharing “{title}” through Nako. Owners and admins can still search it."
+                            "Stop sharing “{title}” through Nako. {} can still search it.",
+                            if team_workspace(s) { "The owner" } else { "Owners and admins" }
                         ),
                         k,
                     ),

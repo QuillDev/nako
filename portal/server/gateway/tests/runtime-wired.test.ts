@@ -1,4 +1,5 @@
 import { requestInbox } from "../delegation/requests.ts";
+import { conversation } from "../delegation/request-source.ts";
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -273,6 +274,73 @@ test.each(["user", "admin"])("Portal %s gets context search but cannot use owner
   await expect(say("unrestricted now?")).rejects.toThrow();
   const chat = await runtime.findChat("portal", "chat", "work");
   expect((await runtime.store.getMessages(chat!.id)).filter(m => m.role === "user").map(m => m.content)).toEqual(["write it"]);
+});
+
+test("a teammate can use shared skills and search in Portal without inheriting the owner's chats or credentials", async () => {
+  const root = makeTempDir("nako-team-");
+  ensureRootDirs(root);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  writeFileSync(join(root, "SOUL.md"), "Private owner notes");
+  const skill = join(root, "team-skills", "shipping");
+  mkdirSync(skill, { recursive: true });
+  writeFileSync(join(skill, "SKILL.md"), "---\nname: shipping\ndescription: Check a shipment.\n---\n\nAsk for the tracking number.\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
+  cleanups.push(() => runtime.close());
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
+    team_workspace: true, guest_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
+  } });
+  await runtime.store.setKv("portal:role:work", "admin");
+  const privateChat = await runtime.store.createSession({ source: "portal", chatId: "private", accountId: "default" });
+  await runtime.store.appendMessage({ sessionId: privateChat.id, role: "user", content: "courier private destination" });
+  const own = await runtime.store.createSession({ source: "portal", chatId: "mine", userId: "member", accountId: "work" });
+  await runtime.store.appendMessage({ sessionId: own.id, role: "user", content: "courier depot address" });
+  const calls: { name: string; args: object }[] = [
+    { name: "skill_view", args: { name: "shipping" } },
+    { name: "search_context", args: { query: "courier" } },
+    { name: "read_file", args: { path: join(root, ".env") } },
+  ];
+  const preset = { id: "staff", name: "Staff", instructions: "Private preset", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  let wire = "";
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async (_, path) =>
+    path === "/team-members" ? [{ account_id: "work", name: "River", role: "admin" }] : [preset], fetch: async (_url, init) => {
+    wire = String(init?.body);
+    const call = calls.shift();
+    const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
+    const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text: "ok" };
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "shipping", title: "named", accountId: "work", userId: "member", text });
+  expect((await say("check a shipment")).text).toBe("ok");
+  expect(JSON.parse(wire).model).toBe("claude-test-shared");
+  expect(wire).not.toContain("Private preset");
+  expect(wire).toContain("Help with shipping.");
+  expect(wire).toContain("Ask for the tracking number.");
+  expect(wire).toContain("depot address");
+  expect(wire).not.toContain("private destination");
+  expect(wire).not.toContain("Private owner notes");
+  expect(wire).not.toContain("sk-ant-test-key");
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+  calls.push({ name: "request_owner_help", args: {} }, { name: "request_owner_help", args: {} });
+  await say("Can I check returns?");
+  const inbox = await requestInbox(runtime.store);
+  expect(inbox.pending).toBe(1);
+  expect(inbox.items[0].ask).toBe("Can I check returns?");
+  expect((await conversation(runtime.store, inbox.items[0].id)).lines).toEqual(["Requester: Can I check returns?"]);
+  calls.push({ name: "tool_call", args: { calls: [{ name: "team_permissions", arguments: {
+    action: "set", portal_account: "work", permissions: "Only discuss returns.",
+  } }] } });
+  const change = await runtime.handleInbound({ platform: "portal", chatId: "settings", userId: "owner", title: "settings",
+    sender: { type: "user", id: "owner" }, text: "Only let River discuss returns." });
+  expect(change.text).toBe("ok");
+  expect((await say("/skill:shipping what can we do?")).text).toBe("ok");
+  expect(wire).toContain("Ask for the tracking number.");
+  expect(wire).toContain("Only discuss returns.");
+  expect(wire).not.toContain("depot address");
+  expect(wire).not.toContain("Help with shipping.");
 });
 
 describe("Skills named in a message", () => {

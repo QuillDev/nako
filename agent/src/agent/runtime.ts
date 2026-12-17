@@ -1,3 +1,4 @@
+import { TeamUploads } from "./team-uploads.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
@@ -101,6 +102,8 @@ export type TurnCallbacks = {
 };
 
 export type TurnOutput = {
+  /** Virtual paths to turn-local bytes for delivery by the verified Slack sink only. */
+  exports?: ReadonlyMap<string, Buffer<ArrayBuffer>>;
   text: string;
   outcome: TurnOutcome;
   /** True when the facade already persisted assistant/tool messages and usage to SessionStore. */
@@ -207,6 +210,8 @@ export type InboundMessage = {
   channelType?: string;
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean;
+    workspace?: { channel: string; user: string; verify: () => Promise<boolean> };
+    teamHistory?: () => Promise<string[]>;
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;
       find: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<string[]>;
@@ -302,7 +307,12 @@ export type TurnSink = {
   finished?: (session: SessionRow, result: TurnOutput) => void | Promise<void>;
 };
 
+function usesTeamUploads(message: InboundMessage) {
+  return (message.platform === "portal" && message.userId === "member") || (message.platform === "slack" && !!message.slackEvent?.workspace);
+}
+
 type ActiveTurn = {
+  uploads?: TeamUploads;
   accountId: string;
   requesterId: string | null;
   sender?: MessageSender;
@@ -468,17 +478,15 @@ export class CoreRuntime {
     return session;
   }
 
-  /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
-  async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
-    message = { ...message };
-    const accountId = message.accountId ?? "default";
-    const session = await this.#inboundSession(message, accountId);
-    const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
-    if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
-    const joined = this.#joinTurn(session.id, message);
-    if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
-    const entry: ActiveTurn = {
-      accountId,
+  #discardTurn(id: string, entry: ActiveTurn) {
+    if (this.#turns.get(id) === entry) this.#turns.delete(id);
+    entry.uploads?.cleanup();
+  }
+
+  #openTurn(session: SessionRow, message: InboundMessage): ActiveTurn {
+    return {
+      uploads: usesTeamUploads(message) ? new TeamUploads(this.rootHome, session.id) : undefined,
+      accountId: session.account_id,
       requesterId: message.userId ?? null,
       sender: freshSender(message),
       controller: new AbortController(),
@@ -488,13 +496,25 @@ export class CoreRuntime {
       tools: new Map(),
       queued: [],
     };
+  }
+
+  /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
+  async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
+    message = { ...message };
+    const accountId = message.accountId ?? "default";
+    const session = await this.#inboundSession(message, accountId);
+    const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
+    if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
+    const joined = this.#joinTurn(session.id, message);
+    if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
+    const entry = this.#openTurn(session, message);
     this.#turns.set(session.id, entry);
     const trace = new TurnTrace();
     let saved: { row: MessageRow; attachments: string[] };
     try {
-      saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, message)));
+      saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, message, entry.uploads)));
     } catch (error) {
-      if (this.#turns.get(session.id) === entry) this.#turns.delete(session.id);
+      this.#discardTurn(session.id, entry);
       throw error;
     }
     const policy = this.sourcePolicy(message.platform);
@@ -543,8 +563,8 @@ export class CoreRuntime {
       return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
     }
     if (!active) return null;
-    const attachments = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(file) }));
-    const steered = attachmentMessage(message.text, attachments);
+    if (message.files?.length && usesTeamUploads(message) !== !!active.uploads) throw new Error("Upload unavailable");
+    const steered = this.#attachments(message, active.uploads);
     const id = message.id || randomUUID();
     const timestamp = Date.now() / 1000;
     if (steered.content.trim()) {
@@ -606,10 +626,18 @@ export class CoreRuntime {
     }
   }
 
-  async #saveUserMessage(sessionId: string, message: InboundMessage): Promise<{ row: MessageRow; attachments: string[] }> {
-    const saved = (message.files ?? []).map((file) => ({ file, path: this.#saveAttachment(file) }));
-    const row = await this.store.appendMessage({ sessionId, role: "user", ...attachmentMessage(message.text, saved), sender: senderOf(message) });
-    return { row, attachments: saved.map((a) => a.path) };
+  #attachments(message: InboundMessage, uploads?: TeamUploads) {
+    const files = message.files ?? [];
+    if (uploads) return { ...uploads.save(message.text, files), attachments: uploads.paths };
+    if (files.length && usesTeamUploads(message)) throw new Error("Upload unavailable");
+    const saved = files.map(file => ({ file, path: this.#saveAttachment(file) }));
+    return { ...attachmentMessage(message.text, saved), attachments: saved.map(a => a.path) };
+  }
+
+  async #saveUserMessage(sessionId: string, message: InboundMessage, uploads?: TeamUploads) {
+    const { attachments, ...body } = this.#attachments(message, uploads);
+    const row = await this.store.appendMessage({ sessionId, role: "user", ...body, sender: senderOf(message) });
+    return { row, attachments };
   }
 
   async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
@@ -631,9 +659,8 @@ export class CoreRuntime {
       checkSession(session, accountId, settings);
       const history = await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
       return await this.#executeTurn(session, history, accountId, settings, sink, input, existing);
-    } catch (error) {
-      if (existing && this.#turns.get(sessionId) === existing) this.#turns.delete(sessionId);
-      throw error;
+    } finally {
+      if (existing) this.#discardTurn(sessionId, existing);
     }
   }
 

@@ -15,8 +15,10 @@ import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import { createCoreContextTools } from "../tools/context-core.ts";
-import { createCoreTools } from "../tools/core.ts";
+import { coreRegistry, createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
+import { teamSkills, teamSourceInstructions, teamSourceTools } from "../tools/team-sources.ts";
+import { publishTeamFiles, teamWorkspaceTools } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -39,6 +41,7 @@ import { ProvidersService } from "./providers-service.ts";
 
 export type { AgentFacadeOptions };
 
+type TeamPolicy = TurnPolicy & { teamWorkspace: true };
 type OwnerPolicy = TurnPolicy & { guest: false };
 
 // Background requests have no inbound identity to authorize external chats.
@@ -441,32 +444,83 @@ export class CoreAgent implements CoreFacade {
     return pick;
   }
 
-  async #isolatedModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
-    const member = policy.guest && request.session.source === "portal";
+  async #personalModel(request: TurnRequest, policy: TurnPolicy) {
+    if (!policy.checkAccess || request.accountId === "default") throw new Error("Member chat unavailable");
+    const personal = await this.#members.turn(request, policy.checkAccess);
+    if (!personal || !(policy.teamWorkspace || (policy.guest && policy.workProfile))) return personal;
+    // A member's endpoint or preset must not supply the policy for shared work tools.
+    if (personal.ctx.registry.custom(personal.routes[0]!.provider)) throw new Error("Work profiles require a built-in provider");
+    return { ...personal, presetInstructions: undefined };
+  }
+
+  async #completionModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    const member = policy.guest !== false && request.session.source === "portal";
     if (member) {
-      if (!policy.checkAccess || request.accountId === "default") throw new Error("Member chat unavailable");
-      const personal = await this.#members.turn(request, policy.checkAccess);
-      if (personal && policy.workProfile) {
-        // A member's endpoint or preset must not supply the policy for shared work tools.
-        if (personal.ctx.registry.custom(personal.routes[0]!.provider)) throw new Error("Work profiles require a built-in provider");
-        return { ...personal, presetInstructions: undefined };
-      }
+      const personal = await this.#personalModel(request, policy);
       if (personal) return personal;
     }
-    const shared = !member && policy.guest && policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config) : undefined;
+    const shared = (policy.teamWorkspace || (policy.guest && !member)) && policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config) : undefined;
+    if (policy.teamWorkspace && !shared) throw new Error("Select a shared workspace model");
     const ctx = this.getModelContext(config);
     const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
-      : policy.guest ? ctx.registry.completionRoutes()
+      : policy.guest !== false ? ctx.registry.completionRoutes()
       : ctx.registry.ownerCompletionRoutes(this.#models.turnModel(request, ctx));
-    if (policy.guest) {
+    if (policy.guest !== false) {
+      if (policy.teamWorkspace && routes.some(route => ctx.registry.custom(route.provider))) throw new Error("Work profiles require a built-in provider");
       for (const route of routes) route.checkAccess = policy.checkAccess;
     }
-    return { ctx, routes, reasoningEffort: member ? undefined : shared?.effort ?? config.model?.reasoning_effort, presetInstructions: undefined };
+    return { ctx, routes, reasoningEffort: shared?.effort ?? (member ? undefined : config.model?.reasoning_effort), presetInstructions: undefined };
+  }
+
+  // Same prompt, tool discovery and model loop as a local workspace. Only the resource
+  // providers differ: no process environment, host tools, owner history or personal MCPs.
+  async #teamTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy) {
+    const check = policy.checkAccess;
+    if (!check || !policy.instructions || !config.slack?.team_workspace ||
+        !["portal", "slack"].includes(request.session.source)) throw new Error("Workspace unavailable");
+    await check();
+    const model = await this.#completionModel(request, config, policy);
+    if (!model.routes.length) return { reply: { text: "This workspace needs a shared model or a connected provider.", outcome: "failure" as const } };
+    const skills = teamSkills(config, request.rootHome);
+    const { source } = request.session;
+    const text = source === "slack" ? request.platformMessage?.text ?? "" : request.text;
+    const named = new Set([...text.matchAll(SKILL_REF)].map(match => match[1]!));
+    const systemPrompt = buildSystemPrompt({
+      rootHome: request.rootHome, soul: policy.instructions, skills,
+      extra: [teamSourceInstructions(config), ...[...named].map(name => skills.view(name)?.content)].filter(Boolean).join("\n\n"),
+    });
+    const files = new Map<string, Buffer<ArrayBuffer>>();
+    const builtins = [
+      ...teamWorkspaceTools(request, files),
+      ...teamSourceTools(request, config, this.#runtime.database, skills),
+    ];
+    if (source === "portal" && this.#options.contextPolicy) {
+      builtins.push(...createCoreContextTools({ rootHome: request.rootHome, path: this.#historyPath(), policy: {
+        ...this.#options.contextPolicy, description: "Search your Portal chats and published chats, Slack excerpts and documents with a plain text query. No SQL or direct document reads.",
+      } }).filter(tool => tool.name === "search_context"));
+    }
+    const tools = coreRegistry(() => [...builtins, ...policy.turnTools], tool => ({
+      ...tool,
+      async execute(args, context) {
+        if (!context.restricted || context.sessionId !== request.session.id || context.accountId !== request.accountId) return { error: "Workspace unavailable" };
+        try {
+          await check();
+          const result = await tool.execute(args, context);
+          await check();
+          return result;
+        } catch { return { error: "Tool unavailable" }; }
+      },
+    }));
+    await check();
+    return {
+      ...model, request, policy, tools, files, specs: tools.specs(), isolated: true, cwd: "/work", systemPrompt,
+      handoff: false as const, agentHost: undefined, checkReply: check,
+    };
   }
 
   async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
     if (policy.guest && policy.reply) return { reply: { text: policy.reply, outcome: "success" as const } };
-    const { ctx, routes, reasoningEffort, presetInstructions } = await this.#isolatedModel(request, config, policy);
+    const { ctx, routes, reasoningEffort, presetInstructions } = await this.#completionModel(request, config, policy);
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"
         ? "Connect a provider in Settings to start chatting." : "This chat needs an API model configured by the owner.";
@@ -495,7 +549,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, checkReply: policy.guest && policy.workProfile ? policy.checkAccess : undefined,
     };
   }
 
@@ -516,7 +570,12 @@ export class CoreAgent implements CoreFacade {
     if (platformChat(request.session.source) && !this.#options.policy) throw new Error("Chat policy required");
     const config = await this.#runtime.config.get();
     const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(request, config) : { guest: false };
-    if (policy.guest) return this.#isolatedTurn(request, config, policy);
+    if (policy.guest !== false) return policy.teamWorkspace
+      ? this.#teamTurn(request, config, policy) : this.#isolatedTurn(request, config, policy);
+    return this.#ownerTurn(request, config, policy, callbacks);
+  }
+
+  async #ownerTurn(request: TurnRequest, config: AppConfig, policy: OwnerPolicy, callbacks: TurnCallbacks) {
     if (request.accountId !== "default" || request.session.user_id === "member") throw new Error("Isolated chat policy required");
 
     if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
@@ -539,7 +598,7 @@ export class CoreAgent implements CoreFacade {
     }
     const specs = this.#toolSpecs(request, ctx, tools.specs());
     return {
-      ctx, request, policy, routes, tools, specs, isolated: false, cwd, systemPrompt, reasoningEffort,
+      ctx, request, policy, routes, tools, specs, files: undefined, checkReply: undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
       handoff: await this.#handoffFor(request, ctx),
       agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks) : undefined,
@@ -560,7 +619,7 @@ export class CoreAgent implements CoreFacade {
         routes,
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
-        checkReply: policy.guest && policy.workProfile ? policy.checkAccess : undefined,
+        checkReply: prepared.checkReply,
         tools: specs,
         agentHost: prepared.agentHost,
         executor: {
@@ -585,7 +644,7 @@ export class CoreAgent implements CoreFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
-        checkDelivery: isolated || policy.guest ? undefined : policy.checkDelivery,
+        checkDelivery: isolated || policy.guest !== false ? undefined : policy.checkDelivery,
         callbacks: {
           onTextDelta: (delta) => {
             roundText += delta;
@@ -621,7 +680,8 @@ export class CoreAgent implements CoreFacade {
         const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
         return { text: `The turn failed: ${reason}`, outcome, persisted: false };
       }
-      return { text: result.text, outcome, persisted: true };
+      const exports = outcome === "success" && prepared.files ? publishTeamFiles(request, prepared.files, result.text) : undefined;
+      return { text: result.text, outcome, persisted: true, exports };
     } finally {
       if (!isolated) {
         this.#activeAsks.delete(request.session.id);
@@ -641,14 +701,14 @@ export class CoreAgent implements CoreFacade {
 
   models(forceRefresh = false) { return this.#models.models(forceRefresh); }
   model() { return this.#models.model(); }
-  async memberModel() {
+  async memberModel(_accountId?: string) {
     const ctx = this.getModelContext(await this.#runtime.config.get());
     const route = ctx.registry.completionRoutes()[0];
     return route ? { provider: route.provider, model: route.model } : null;
   }
   setMemberCustomProvider(accountId: string, body: unknown) { return this.#members.setCustomProvider(accountId, body); }
   memberModels(accountId: string, sessionId?: string, selection?: unknown, refresh = false) {
-    return this.#members.view(accountId, sessionId, selection, refresh, () => this.memberModel());
+    return this.#members.view(accountId, sessionId, selection, refresh, () => this.memberModel(accountId));
   }
   memberOptions(accountId: string, provider: string, model: string) { return this.#members.options(accountId, provider, model); }
   modelOptions(provider: string, model: string) { return this.#models.modelOptions(provider, model); }

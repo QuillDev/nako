@@ -2690,6 +2690,9 @@ impl AppState {
     }
 
     fn save_current_draft(&mut self) {
+        if !self.owner() {
+            self.attachments.clear();
+        }
         let Some(key) = self.current_draft_key() else {
             return;
         };
@@ -3314,8 +3317,12 @@ impl AppState {
         None
     }
 
+    pub fn can_attach(&self) -> bool {
+        self.owner() || self.me.as_ref().is_some_and(|me| me.signed_in && me.attachments == Some(true))
+    }
+
     pub fn add_attachments(&mut self, paths: &[PathBuf]) {
-        if !self.owner() {
+        if !self.can_attach() {
             return;
         }
         for path in paths {
@@ -3340,7 +3347,7 @@ impl AppState {
     }
 
     pub fn add_attachment_handles(&mut self, handles: &[FileHandle]) {
-        if !self.owner() {
+        if !self.can_attach() {
             return;
         }
         static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -3397,7 +3404,7 @@ impl AppState {
     }
 
     pub fn can_paste_attachment(&self) -> bool {
-        if !self.owner() {
+        if !self.can_attach() {
             return false;
         }
         if self.screen != Screen::Main || !matches!(self.modal, ActiveModal::None) {
@@ -3414,7 +3421,7 @@ impl AppState {
     }
 
     pub fn handle_clipboard_paste(&mut self, content: &ClipboardContent) -> bool {
-        if !self.owner() {
+        if !self.can_attach() {
             return false;
         }
         let mut attached = false;
@@ -3921,7 +3928,23 @@ impl AppState {
                 if let Some(ref name) = me.name {
                     self.settings.name_input = TextEdit::new(name.clone());
                 }
+                if me.team_workspace == Some(true)
+                    && me.role == Some(contracts::PortalRole::Admin)
+                    && !self.me.as_ref().is_some_and(|old| old.team_workspace == Some(true))
+                {
+                    self.access.snapshots = false;
+                    self.access.query = Default::default();
+                    if matches!(self.modal, ActiveModal::Access(_)) {
+                        self.modal = ActiveModal::None;
+                    }
+                    if self.route == ActiveRoute::Settings(SettingsPage::Context) {
+                        self.load_context(false);
+                    }
+                }
                 self.me = Some(me);
+                if !self.can_attach() {
+                    self.attachments.clear();
+                }
                 if signed_in && matches!(self.auth_link, Some(crate::links::AuthLink::Desktop(_))) {
                     self.screen = Screen::ApproveDesktop;
                     self.signing_in = false;
@@ -5252,6 +5275,8 @@ impl AppState {
             account_id: Some("default".into()),
             role: Some(contracts::PortalRole::Owner),
             publish_default: Some(false),
+            attachments: None,
+            team_workspace: None,
         });
         self.settings.name_input = TextEdit::new("Alex");
         self.agent = Some(AgentBuild {

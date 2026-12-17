@@ -7,13 +7,14 @@ import type { Hub } from "../hub/api.ts";
 import type { LocationTracker } from "../location.ts";
 import { parsePrRef } from "../pr-ref.ts";
 import { HttpError, compile, find, json, jsonObject as object, readBody, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
+import type { Store } from "../store/store.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { ringFrom, type WakeAlarm } from "../wake.ts";
 import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm };
+export type LocalDeps = { stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm; accounts?: Store["accounts"] };
 
 const Spawn = z.strictObject({
   text: z.string(), preset: z.string(), title: z.string().nullish(), cwd: z.string().nullish(),
@@ -157,6 +158,10 @@ function sessionRoutes({ stateDb, hub, groups, chatRefs, location }: LocalDeps):
 
 export function localApp(token: string, deps: LocalDeps) {
   const routes = sessionRoutes(deps);
+  const { accounts } = deps;
+  if (accounts) routes["GET /team-members"] = () => json(accounts()
+    .filter(user => user.status === "active" && user.role !== "owner")
+    .map(({ account_id, name, role }) => ({ account_id, name, role })));
   if (deps.gateway) routes["GET /gateway"] = deps.gateway;
   const { wake } = deps;
   if (wake) {

@@ -86,6 +86,37 @@ export async function sourceTree(base: Api, sha: string) {
   return { tree, treeSha: commit.tree.sha };
 }
 
+export const sourceLimit = 256 * 1024;
+const SourceText = sourceText(sourceLimit);
+export const Proposal = z.strictObject({
+  title: z.string().trim().min(1).max(100).regex(/^[\w .,():+/-]+$/),
+  edits: z.array(z.strictObject({ path: Path, before: z.string().min(1).max(8192), after: z.string().max(16384) })).min(1).max(20),
+});
+
+export function applyEdits(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>) {
+  const files = new Map<string, string>();
+  const vault = ctx.runtime.vault();
+  if (vault.redact(proposal.title) !== SourceText.parse(proposal.title)) throw Error();
+  for (const { path, before, after } of proposal.edits) {
+    const text = files.get(path) ?? originals.get(path);
+    if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
+    const content = SourceText.parse(text.replace(before, () => after));
+    if (!content.trim() || vault.redact(content) !== content) throw Error();
+    files.set(path, content);
+  }
+  if (files.size > 8) throw Error();
+  return Array.from(files, ([path, content]) => {
+    if (content === originals.get(path)) throw Error();
+    return { path, content };
+  });
+}
+
+export function sourcePaths(tree: Awaited<ReturnType<typeof sourceTree>>["tree"], roots: string[]) {
+  return new Map(tree.filter(entry => entry.type === "blob" && entry.mode === "100644" && (entry.size ?? Infinity) <= sourceLimit &&
+    roots.some(root => entry.path.startsWith(root)) && Path.safeParse(entry.path).success && !/\.(?:config\.[^.]+|md)$/i.test(entry.path))
+    .map(entry => [entry.path, entry.sha]));
+}
+
 export async function readBlob(ctx: Delegation, base: Api, sha: string, limit = maxBytes) {
   const blob = z.object({ encoding: z.literal("base64"), content: z.string() }).parse(await base(`/git/blobs/${sha}`));
   const content = sourceText(limit).parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.from(blob.content, "base64")));
@@ -138,6 +169,7 @@ export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, sc
   // One atomic claim across gateways. A lost response leaves the intent for manual reconciliation, never a second dispatch.
   const branch = `delegated/${crypto.randomUUID()}`;
   const intent = { requester, sessionId, repo, id, base, parent: scope.sha, fork: draft.repo, branch, paths, at: Date.now() };
+  await ctx.checkWrite?.();
   await ctx.check();
   const claim = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
     .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
@@ -148,9 +180,11 @@ export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, sc
   // A draft still triggers Actions. Same-repo proposals must wait for a human-reviewed commit to run push/PR CI.
   const message = draft.id === id ? `${title}\n\n[skip ci]` : title;
   const commit = GitObject.parse(await fork("/git/commits", { tree: tree.sha, parents: [scope.sha], message }));
+  await ctx.checkWrite?.();
   const ref = `refs/heads/${branch}`;
   z.object({ ref: z.literal(ref), object: z.object({ sha: z.literal(commit.sha) }) }).parse(await fork("/git/refs", { ref, sha: commit.sha }));
   await pinned(upstream, scope);
+  await ctx.checkWrite?.();
   const pull = z.object({
     number: z.int().positive(), draft: z.literal(true), state: z.literal("open"),
     head: z.object({ repo: z.object({ id: z.literal(draft.id) }), ref: z.literal(branch), sha: z.literal(commit.sha) }),

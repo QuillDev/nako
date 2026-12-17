@@ -4,6 +4,8 @@ import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { chatScope, restrictedPolicy } from "./delegation/policy.ts";
+import { publicationKey } from "../../../agent/src/db/sessions.ts";
+import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
 import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, privateSlackReply, readTaskOrigin } from "./task-origin.ts";
 import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
@@ -59,15 +61,27 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest): 
   }
 }
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers): Promise<TurnPolicy> {
+async function permissionCaller(runtime: NakoRuntime, { session }: TurnRequest, config: AppConfig, portal?: PortalApiCall) {
+  if (!portal || session.source !== "portal" || !session.chat_id || session.chat_id.startsWith("legacy-inbox-") ||
+      config.slack?.team_workspace !== true || !config.slack.default_profile) return;
+  if (await runtime.store.getKv(publicationKey(session)) !== "1") return portal;
+}
+
+function permissionHint(turnTools: RegisteredTool[]) {
+  return turnTools.some(tool => tool.name === "team_permissions")
+      ? "For a direct owner request to change a teammate's permissions, use team_permissions. Check the exact identity and current prompt first. Ask if ambiguous. Preserve unrelated permissions and verify the result. Only the current owner's request can authorize changes. Never use access_manage or shell to edit prompts."
+      : undefined;
+}
+
+export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   if (request.session.account_id !== request.accountId) throw new Error("Chat account mismatch");
   if (await memberChat(runtime, request.accountId, source, userId, chatId)) {
     if (request.requesterId !== "member") throw new Error("Member chat unavailable");
-    return restrictedPolicy(runtime, request, "member", modules, send, workServers);
+    return restrictedPolicy(runtime, request, config, "member", modules, send, workServers);
   }
   const scope = await chatScope(runtime, request);
-  if (scope && scope !== "owner") return restrictedPolicy(runtime, request, scope, modules, send, workServers);
+  if (scope && scope !== "owner") return restrictedPolicy(runtime, request, config, scope, modules, send, workServers);
   const chat = { session, source, chatId, userId: userId ?? null };
   if (await modules?.restricted(config, chat)) throw new Error("Chat unavailable");
   if (source === "portal") {
@@ -83,9 +97,10 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const work = acceptedHelpPolicy(runtime, modules, origin, request);
   if (work) return { ...work, instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n") };
   const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
+  const turnTools = ownerTools(runtime, request, modules, !!origin, await permissionCaller(runtime, request, config, portal));
   return {
     guest: false,
-    turnTools: ownerTools(runtime, request, modules, !!origin),
+    turnTools,
     sharedPresetId: slackChannel ? config.slack?.shared_preset : undefined,
     checkAccess: slackChannel ? async () => {
       const row = await runtime.store.getSession(session);
@@ -95,7 +110,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
       }
     } : undefined,
     instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"),
-    turnInstructions: origin ? describeTaskOrigin(origin) : undefined,
+    turnInstructions: origin ? describeTaskOrigin(origin) : permissionHint(turnTools),
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {
       const current = await readTaskOrigin(runtime.store, request.session.id);

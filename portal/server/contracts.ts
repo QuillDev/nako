@@ -13,6 +13,7 @@ export const Me = z.object({
   signed_in: flag, has_passkeys: flag, connected: flag, origin: text.optional(),
   name: text.optional(), environments: flag.optional(), machine_load: flag.optional(),
   account_id: text.optional(), role: PortalRole.optional(), publish_default: flag.optional(),
+  attachments: flag.optional(), team_workspace: flag.optional(),
 });
 export const RetiringThread = z.object({ id, title: text, platform: text, tools: text.array() });
 export const RetiringSlot = z.object({ instance: id, version: text, threads: RetiringThread.array() });

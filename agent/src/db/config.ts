@@ -74,12 +74,14 @@ export function unsetConfigPath(config: AppConfig, path: string): { config: AppC
   return { config: AppConfigSchema.parse(root), removed: true };
 }
 
+type ConfigStorage = Pick<SessionStore, "getKv" | "setKv">;
+
 export class ConfigStore {
-  readonly #store: SessionStore;
+  readonly #store: ConfigStorage;
   #cache?: { raw: string; config: AppConfig };
   #write: Promise<unknown> = Promise.resolve();
 
-  constructor(store: SessionStore) {
+  constructor(store: ConfigStorage) {
     this.#store = store;
   }
 

@@ -7,7 +7,7 @@ import type { ModelRoute } from "../../../../agent/src/providers/registry.ts";
 import { defineTool, ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { runTraced, TurnTrace } from "../../../../agent/src/trace.ts";
 import type { DraftClarification, TurnRequest } from "../runtime.ts";
-import { branchTip, github, type GitFetch, Path, privateRepo, publishDraft, readBlob, sourceText, sourceTree } from "./git.ts";
+import { applyEdits, branchTip, github, type GitFetch, Path, privateRepo, Proposal, publishDraft, readBlob, sourceLimit, sourcePaths, sourceTree } from "./git.ts";
 import type { Delegation } from "./types.ts";
 
 type Target = NonNullable<NonNullable<AppConfig["slack"]>["draft_channels"]>[string];
@@ -42,31 +42,6 @@ export function draftTool(ctx: Delegation, request: TurnRequest, config: AppConf
       draft.noProposal = !pr;
       return pr ? { url: `https://github.com/${target.repo}/pull/${pr}` } : { error: "No draft. Clarify the change or check for an existing PR." };
     },
-  });
-}
-
-const maxBytes = 256 * 1024;
-const SourceText = sourceText(maxBytes);
-const Proposal = z.strictObject({
-  title: z.string().trim().min(1).max(100).regex(/^[\w .,():+/-]+$/),
-  edits: z.array(z.strictObject({ path: Path, before: z.string().min(1).max(8192), after: z.string().max(16384) })).min(1).max(20),
-});
-
-function apply(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>) {
-  const files = new Map<string, string>();
-  const vault = ctx.runtime.vault();
-  if (vault.redact(proposal.title) !== SourceText.parse(proposal.title)) throw Error();
-  for (const { path, before, after } of proposal.edits) {
-    const text = files.get(path) ?? originals.get(path);
-    if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
-    const content = SourceText.parse(text.replace(before, () => after));
-    if (!content.trim() || vault.redact(content) !== content) throw Error();
-    files.set(path, content);
-  }
-  if (files.size > 8) throw Error();
-  return Array.from(files, ([path, content]) => {
-    if (content === originals.get(path)) throw Error();
-    return { path, content };
   });
 }
 
@@ -114,14 +89,12 @@ export async function draftSlackChange(input: DraftRequest, routes: ModelRoute[]
   privateRepo(target.id, target.base).parse(await read(""));
   const sha = await branchTip(read, target.base);
   const { tree, treeSha } = await sourceTree(read, sha);
-  const paths = new Map(tree.filter(entry => entry.type === "blob" && entry.mode === "100644" && (entry.size ?? Infinity) <= maxBytes &&
-    target.roots.some(root => entry.path.startsWith(root)) && Path.safeParse(entry.path).success && !/\.(?:config\.[^.]+|md)$/i.test(entry.path))
-    .map(entry => [entry.path, entry.sha]));
+  const paths = sourcePaths(tree, target.roots);
   const pulls = z.array(z.object({ title: z.string() })).parse(await read("/pulls?state=open&per_page=100"));
   const openPulls = { titles: pulls.map(pull => pull.title), possiblyIncomplete: pulls.length === 100 };
   const originals = new Map<string, string>();
   const reads = new Map<string, Promise<string>>();
-  let proposal: { title: string; files: ReturnType<typeof apply> } | undefined;
+  let proposal: { title: string; files: ReturnType<typeof applyEdits> } | undefined;
   const tools = new ToolRegistry();
   tools.registerAll([
     defineTool({
@@ -138,7 +111,7 @@ export async function draftSlackChange(input: DraftRequest, routes: ModelRoute[]
       execute: async ({ path, offset = 0 }) => {
         const blob = paths.get(path);
         if (!blob || (!reads.has(path) && reads.size >= 16)) return { error: "Unavailable or 16-file limit reached" };
-        if (!reads.has(path)) reads.set(path, readBlob(ctx, read, blob, maxBytes));
+        if (!reads.has(path)) reads.set(path, readBlob(ctx, read, blob, sourceLimit));
         const text = await reads.get(path)!;
         originals.set(path, text);
         const end = offset + 40_000;
@@ -150,7 +123,7 @@ export async function draftSlackChange(input: DraftRequest, routes: ModelRoute[]
       parameters: Proposal,
       execute: async args => {
         if (proposal) throw Error();
-        proposal = { title: args.title, files: apply(ctx, originals, args) };
+        proposal = { title: args.title, files: applyEdits(ctx, originals, args) };
         return { proposed: true };
       },
     }),

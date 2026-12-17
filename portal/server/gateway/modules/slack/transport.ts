@@ -12,7 +12,7 @@ const FILES_ORIGIN = "https://files.slack.com";
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
 const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info"]);
 export const SLACK_LIMIT = 3900;
-const REQUESTER_SUFFIX = /:(?:owner|(?:self|[a-f0-9]{32}):(?:dm|team)):([UW][A-Z0-9]+)$/;
+const REQUESTER_SUFFIX = /:(?:owner|(?:self|guest|[a-f0-9]{32}):(?:dm|team)):([UW][A-Z0-9]+)$/;
 
 function requester(identity: string, dm: boolean, id: string) {
   if (identity === "self" && dm) return `:owner:${id}`;
@@ -632,21 +632,26 @@ export class SlackTransport {
     return this.#log({ kind: "decision", channel: event.channel, threadId: event.thread_ts, targetId: event.ts, userId: event.user, detail, reason });
   }
 
-  async #allowed(sender: string) {
+  async #allowed(sender: string, identity: string) {
     const allowed = z.array(z.string()).parse(await this.#host.access("slack-users"));
-    return !allowed.length || allowed.includes(sender);
+    return allowed.includes(sender) || (identity !== "guest" && !allowed.length);
   }
 
   /** The configured owner can never fall through to a member binding, even after losing admin. */
-  async #identity(sender: string) {
+  async #identity(sender: string, allowGuest: boolean) {
     if (sender === this.#botUserId || !/^[UW][A-Z0-9]+$/.test(sender)) return null;
-    const slack = (await this.#host.config?.())?.modules?.slack;
+    const config = await this.#host.config?.();
+    const slack = config?.modules?.slack;
     if (!slack?.enabled) return null;
-    if (sender === slack.settings?.my_account || sender === this.#options.myAccount) {
-      return sender === this.#options.myAccount && sender === slack.settings?.my_account &&
+    const owner = slack.settings?.my_account;
+    if (sender === owner || sender === this.#options.myAccount) {
+      return sender === this.#options.myAccount && sender === owner &&
         z.array(z.string()).parse(await this.#host.access("slack-admins")).includes(sender) ? "self" : null;
     }
-    return await this.#host.binding?.(sender) ?? null;
+    if (!this.#host.binding) return null;
+    const binding = await this.#host.binding(sender);
+    if (binding) return binding;
+    return allowGuest && config?.slack?.guest_preset ? "guest" : null;
   }
 
   async #human(sender: string) {
@@ -659,9 +664,10 @@ export class SlackTransport {
   }
 
   async #admitted(sender: string, event?: SlackMessage) {
-    const identity = await this.#identity(sender);
-    if (!identity || !await this.#human(sender) || await this.#identity(sender) !== identity) return null;
-    if (await this.#allowed(sender)) return identity;
+    const identity = await this.#identity(sender, !!event);
+    if (!identity || (identity === "guest" && !await this.#allowed(sender, identity))) return null;
+    if (!await this.#human(sender) || await this.#identity(sender, !!event) !== identity) return null;
+    if (await this.#allowed(sender, identity)) return identity;
     if (event) await this.#tellNoAccess(event, sender);
     return null;
   }
@@ -673,8 +679,8 @@ export class SlackTransport {
     const base = chatId.slice(0, match.index);
     const dm = base.startsWith("D");
     if (!/^[CDG][A-Z0-9]+(?::\d+(?:\.\d+)?)?$/.test(base)) return false;
-    const identity = await this.#identity(sender);
-    return !!identity && match[0] === requester(identity, dm, sender) && await this.#allowed(sender);
+    const identity = await this.#identity(sender, true);
+    return !!identity && match[0] === requester(identity, dm, sender) && await this.#allowed(sender, identity);
   }
 
   /** Use the DM Slack opens for this exact human. Never pass a link secret through post(), even on error. */

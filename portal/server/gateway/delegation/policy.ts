@@ -23,7 +23,7 @@ const grants = z.record(z.string(), z.strictObject({
   platforms: z.strictObject({ slack: permissions.optional(), discord: permissions.optional() }).optional(),
 }));
 
-type ChatAudience = { scope: "team" | "dm"; accountId: string | null };
+type ChatAudience = { scope: "team" | "dm"; accountId: string | null; guest?: true };
 
 function chatMatcher(source: "slack" | "discord", type: string | null, sender: string, chat: string) {
   const slack = source === "slack";
@@ -54,10 +54,16 @@ export async function audience(store: SessionStore, config: AppConfig, source: s
     return scope === "dm" ? "owner" : { scope, accountId: null };
   }
   const binding = await new ChatBindings(store).resolve(source, sender);
-  if (!binding) return null;
+  if (!binding) return slackGuest(config, source, allowed.includes(sender), scope, matches);
   const suffix = `${binding.token}:${scope}`;
   if (!matches(suffix)) return null;
   return { scope, accountId: binding.accountId };
+}
+
+function slackGuest(config: AppConfig, source: string, listed: boolean, scope: ChatAudience["scope"],
+  matches: (suffix: string) => boolean): ChatAudience | null {
+  if (source !== "slack" || !listed || !config.slack?.guest_preset || !matches(`guest:${scope}`)) return null;
+  return { scope, accountId: null, guest: true };
 }
 
 export async function isOwnerDM(store: SessionStore, row: SessionRow) {
@@ -90,7 +96,9 @@ function memberGrant(config: AppConfig, source: string, accountId: string): Dele
 
 function sharedSlackPreset(config: AppConfig, request: TurnRequest, scope: ChatAudience | "member") {
   const { source, user_id, chat_id } = request.session;
-  if (source !== "slack" || scope === "member" || scope.scope !== "team") return;
+  if (source !== "slack" || scope === "member") return;
+  if (scope.guest) return config.slack?.guest_preset;
+  if (scope.scope !== "team") return;
   if (user_id !== config.modules?.slack?.settings?.my_account && !config.slack?.shared_preset_include_linked) return;
   // Group DMs also have team scope and a G id. Only use a G channel with Slack's explicit channel type.
   if (request.channelType === "channel" || request.channelType === "group" || (!request.channelType && chat_id?.startsWith("C"))) {

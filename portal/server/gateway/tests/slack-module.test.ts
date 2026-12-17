@@ -319,7 +319,8 @@ function draftCall(wire: string, last: string) {
 
 const helpOffer = "that change is blocked. would you like me to ask the owner for help?";
 
-function teamReply(last: string) {
+function teamReply(last: string, stalled: boolean) {
+  if (stalled) return last.includes("blocked") ? helpOffer : "try again?";
   const link = last.match(/https:\/\/slack\.com\/archives\/[^"\\]+/)?.[0];
   return link ?? (last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting");
 }
@@ -332,6 +333,28 @@ function teamCall(last: string) {
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
   if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
   return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
+}
+
+function replyTarget(tools: { name: string; input_schema: { properties: { target?: { const?: string } } } }[] = []) {
+  return tools.find(t => t.name === "send_message")?.input_schema.properties.target?.const;
+}
+
+function proofResponse(id: string, target: string, last: string, wire: string, home: string) {
+  if (last.includes("check the poster proof")) return modelResponse(id, "", { name: "read_file", args: { path: join(home, "proof.txt") } });
+  if (last.includes("print approved")) return modelResponse(id, "Private notes for the owner. The proof is ready.");
+  if (last.includes("posted nothing") && wire.includes("print approved")) {
+    const message = /question|decision/i.test(last) ? "Which ink?" : "The proof is ready.";
+    return modelResponse(id, "", { name: "send_message", args: { target, message } });
+  }
+  return modelResponse(id, "Done.");
+}
+
+function modelResponse(id: string, text: string, call?: { name: string; args: unknown }) {
+  const block = call ? { type: "tool_use", id, name: call.name } : { type: "text" };
+  const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text };
+  const events = [{ type: "content_block_start", index: 0, content_block: block },
+    { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
+  return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
 async function team(options: { guest?: boolean; api?: string; work?: boolean; github?: (url: string, init: RequestInit) => Promise<Response> } = {}) {
@@ -370,6 +393,9 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
     const body = JSON.parse(wire);
     const last = JSON.stringify(body.messages.at(-1));
     responses.push(wire);
+    const id = `t${responses.length}`;
+    const target = replyTarget(body.tools);
+    if (target) return proofResponse(id, target, last, wire, runtime.rootHome);
     const authoring = body.tools?.some((t: { name: string }) => t.name === "read_source");
     const clarify = (wire.includes("choose a quantity") || wire.includes("please")) && !wire.includes("available units");
     const stalled = !authoring && !last.includes("tool_result") && last.includes("available units,");
@@ -377,13 +403,8 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
       throw Error("Missing draft context");
     }
     const run = authoring ? !clarify && !last.includes("proposed") : !stalled && body.tools?.length && !last.includes("tool_result");
-    const { name, args } = authoring ? draftCall(wire, last) : teamCall(last);
-    const block = run ? { type: "tool_use", id: `t${responses.length}`, name } : { type: "text" };
-    const delta = run ? { type: "input_json_delta", partial_json: JSON.stringify(args) }
-      : { type: "text_delta", text: stalled ? (last.includes("blocked") ? helpOffer : "try again?") : teamReply(last) };
-    const events = [{ type: "content_block_start", index: 0, content_block: block },
-      { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
-    return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    const text = teamReply(last, stalled);
+    return modelResponse(id, text, run ? (authoring ? draftCall(wire, last) : teamCall(last)) : undefined);
   } });
   live.start();
   await until(() => slack.sockets.length === 1);
@@ -992,6 +1013,22 @@ test("a Slack request opens a private Portal turn with the question instead of p
   expect(turn.tools ?? []).toEqual([]);
 });
 
+test("accepting Slack help once starts work and sends only the result to the original thread", async () => {
+  const { runtime, slack, live, inbox } = await team({ work: true });
+  slack.say("C1", "15.0", "<@UBOT> involve owner: check the poster proof", "7.0", "U456");
+  await until(() => slack.posts.length === 1);
+  const [item] = (await requestInbox(runtime.store)).items;
+  const accept = () => answerRequest(runtime, live, item.id, { decision: "accept", text: "" });
+  writeFileSync(join(runtime.rootHome, "proof.txt"), "print approved. private notes: use the blue ink");
+  slack.failures.push(429);
+  await accept();
+  await expect(accept()).rejects.toThrow("already been answered");
+  await until(async () => !runtime.busy && !slack.failures.length && (await requestInbox(runtime.store)).items[0].delivery !== "sending");
+  await Promise.all([live.flush(), live.flush()]);
+  expect(slack.posts.slice(1)).toEqual([{ channel: "C1", thread_ts: "7.0", text: "The proof is ready." }]);
+  expect(inbox).toEqual([]);
+});
+
 test("a saved Slack help request follows the verified reply thread, not an older chat root", async () => {
   const { runtime, slack, live } = await team({ work: true });
   const token = (await new ChatBindings(runtime.store).resolve("slack", "U456"))!.token;
@@ -1053,7 +1090,7 @@ test("the owner sees only that thread's requests in a shared channel; a rejected
   await live.flush();
   expect(slack.posts.at(-1)).toEqual({ channel: "DU456", text: "Owner response: Declined." });
   slack.failures.push(503);
-  await answerRequest(runtime, undefined, channel.id, { decision: "accept", text: "" });
+  await answerRequest(runtime, undefined, channel.id, { decision: "decline", text: "" });
   await live.flush();
   await live.flush();
   expect((await items())[1].delivery).toBe("uncertain");

@@ -520,12 +520,14 @@ test("only fresh owner instructions can answer requests through the agent, with 
   let args: Record<string, string> = {};
   let result = "";
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }), fetch: async (_, init) => {
-    const last = JSON.stringify(JSON.parse(String(init?.body)).messages.at(-1));
+    const { messages, tools } = JSON.parse(String(init?.body));
+    const last = JSON.stringify(messages.at(-1));
+    const target = tools?.find((t: { name: string }) => t.name === "send_message")?.input_schema.properties.target.const;
     const call = !last.includes("tool_result");
     if (!call) result = last;
     const events = [
-      { type: "content_block_start", index: 0, content_block: call ? { type: "tool_use", id: "ticket", name } : { type: "text" } },
-      { type: "content_block_delta", index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(args) } : { type: "text_delta", text: "done" } },
+      { type: "content_block_start", index: 0, content_block: call ? { type: "tool_use", id: "ticket", name: target ? "send_message" : name } : { type: "text" } },
+      { type: "content_block_delta", index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(target ? { target, message: "New sizes are ready." } : args) } : { type: "text_delta", text: "done" } },
       { type: "content_block_stop", index: 0 },
     ];
     return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -572,9 +574,13 @@ test("only fresh owner instructions can answer requests through the agent, with 
   await ask(owner, "reply to Mira’s request about posters: do not print yet");
   expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("do not print yet");
   expect((await inbox()).items.find(item => item.ask.includes("posters?"))).toMatchObject({ decision: "reply", response: "do not print yet" });
+  await ask(owner, "accept Mira’s request and tell her not yet");
+  expect(await owner("owner-requests/count")).toEqual({ pending: 1 });
   await ask(owner, "accept Mira’s request");
   const thread = await api(member)(`sessions/${shirts}`);
-  expect(JSON.stringify(thread.messages)).toContain("Nothing was run or authorized.");
-  expect((await runtime.store.getMessages(shirts, { activeOnly: true })).some(row => row.content?.includes("Owner response:"))).toBe(false);
+  expect(JSON.stringify(thread.messages)).toContain("New sizes are ready.");
+  expect(JSON.stringify(thread.messages)).not.toContain("Owner response:");
+  expect(JSON.stringify((await api(member)(`sessions/${prints}`)).messages)).not.toContain("New sizes are ready.");
+  expect((await runtime.store.getMessages(shirts, { activeOnly: true })).some(row => row.content?.includes("New sizes are ready."))).toBe(false);
   expect(await owner("owner-requests/count")).toEqual({ pending: 0 });
 });

@@ -304,7 +304,7 @@ fn main_shell(
                 .w_full()
                 .h_full()
                 .on_drop_hover(|s: &mut AppState, hovering, _| {
-                    s.drop_hover = hovering;
+                    s.drop_hover = hovering && s.can_attach();
                 })
                 .on_drop_file_handles(|s: &mut AppState, handles, _| {
                     s.drop_hover = false;

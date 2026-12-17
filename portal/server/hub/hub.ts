@@ -420,10 +420,16 @@ export class Hub {
     return this.delivery(session, body, clientId, ack);
   }
 
-  async memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown) {
-    const ack = session === null && model != null
-      ? await this.backend("member_create_with_model", accountId, text, clientId, model)
-      : await this.backend("member_inbound", accountId, session, text, clientId);
+  async memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files: Upload[] = []) {
+    let ack: unknown;
+    if (files.length) {
+      const encoded = files.map(file => ({ ...file, data: Buffer.from(file.data).toString("base64") }));
+      ack = await this.backend("member_upload", accountId, session, text, clientId, model, encoded);
+    } else if (session === null && model != null) {
+      ack = await this.backend("member_create_with_model", accountId, text, clientId, model);
+    } else {
+      ack = await this.backend("member_inbound", accountId, session, text, clientId);
+    }
     if (!isRecord(ack) || typeof ack.session !== "string") throw new BadRequestError("Message not accepted");
     const submitted = await this.delivery(session ?? ack.session, text, clientId, ack);
     if (session === null) await this.broadcast({ kind: "sessions.changed" });

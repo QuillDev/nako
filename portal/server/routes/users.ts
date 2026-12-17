@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
-import { publicationKey, type SessionRow } from "../../../agent/src/state.ts";
+import { publicationKey, teamWorkspaceEnabled, type SessionRow } from "../../../agent/src/state.ts";
 import { ChangeRole, ClaimConnection, ContextQuery, InviteUser, Publication, SetConnection } from "../contracts/identity.ts";
 import { BadRequestError } from "../errors.ts";
 import { cookies, httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
@@ -157,7 +157,9 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       const names = new Map(store.accounts().map(user => [user.account_id, user.name || "Owner"]));
       const search = q?.trim() ?? "";
       const matching = search ? [...names].filter(([, name]) => name.toLowerCase().includes(search.toLowerCase())).map(([id]) => id) : [];
-      const rows = await (await db.portalState()).contextChats(role === "user" ? account_id : null, search, before, matching);
+      const { portalState, sessions } = await db.get();
+      const ownOnly = role === "user" || (role === "admin" && await teamWorkspaceEnabled(sessions));
+      const rows = await portalState.contextChats(ownOnly ? account_id : null, search, before, matching);
       return json(rows.map(({ account_id, ...row }) => ({ ...row, name: names.get(account_id) ?? "Member" })));
     },
     "POST /api/context/{session}": async (request, params) => {
@@ -167,7 +169,7 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       const { account_id: accountId, role } = actor(request);
       if (!row?.chat_id || row.chat_id === "inbox" || row.chat_id.startsWith("legacy-inbox-") || row.hidden) throw httpError(404);
       if (!memberChat(row, row.account_id) && !ownerChat(row)) throw httpError(404);
-      if (role === "user" && row.account_id !== accountId) throw httpError(404);
+      if (row.account_id !== accountId && (role === "user" || (role === "admin" && await teamWorkspaceEnabled(sessions)))) throw httpError(404);
       await sessions.setKv(publicationKey(row), body.published ? "1" : "0");
       return json(body);
     },

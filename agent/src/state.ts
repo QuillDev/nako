@@ -6,12 +6,14 @@
 import type { Database as BunSqlite } from "bun:sqlite";
 import { join } from "node:path";
 import { resolveDatabaseTarget } from "./config/index.ts";
+import { ConfigStore } from "./db/config.ts";
 import { ChatBindings } from "./db/bindings.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
 import { SnapshotStore } from "./db/snapshots.ts";
 import { SessionStore } from "./db/sessions.ts";
+import { hasMediaLine } from "./transcript/media.ts";
 import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
 
 export type { AppDatabase } from "./db/database.ts";
@@ -27,12 +29,17 @@ export type SessionReads = Pick<
   SessionStore,
   "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
 > & {
+  hasExport(session: string, path: string, row?: number): Promise<boolean>;
   legacyUploads(id: string, rootHome: string): Promise<string | null>;
   /** A transcript page of the chat's live session, with `moved_to` when the session was handed off. */
   threadPage(row: SessionRow, before: number | null, since: number | null): Promise<Awaited<ReturnType<typeof readThreadPage>> & { moved_to?: string }>;
   /** Live turn status of the chat's live session. */
   threadStatus(row: SessionRow, last: number, tools: number): ReturnType<typeof readThreadStatus>;
 };
+
+export async function teamWorkspaceEnabled(sessions: Pick<SessionReads, "getKv" | "setKv">) {
+  return (await new ConfigStore(sessions).get()).slack?.team_workspace === true;
+}
 
 export type AgentState = {
   readonly bindings: ChatBindings;
@@ -58,6 +65,13 @@ export function attachmentsDir(rootHome: string): string {
 
 function sessionReads(store: SessionStore): SessionReads {
   return {
+    hasExport: async (session, path, row) => {
+      let query = store.db.selectFrom("messages").select("content").where("session_id", "=", session)
+        .where("role", "=", "assistant").where("display_kind", "is", null);
+      query = row === undefined ? query.where("content", "like", `%MEDIA:${path}%`) : query.where("id", "=", row);
+      const messages = await query.orderBy("id", "desc").limit(10).execute();
+      return messages.some(({ content }) => content && hasMediaLine(content, path));
+    },
     legacyUploads: async (id, rootHome) => {
       // Old upload markers still name files under the original home. Never take that home from the message.
       const row = await store.db.selectFrom("sessions").select("profile_name").where("id", "=", id)

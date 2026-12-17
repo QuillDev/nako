@@ -1,7 +1,13 @@
 /** Dedicated member handlers. Never expand linked resources. */
+import { constants } from "node:fs";
+import { open, readlink } from "node:fs/promises";
+import { resolve } from "node:path";
+import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
+import { TEAM_EXPORT } from "../../../agent/src/transcript/media.ts";
 import { publicationKey } from "../../../agent/src/state.ts";
 import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
+import { FileQuery } from "../contracts/chat.ts";
 import { DefaultModel, ModelOptionsQuery, ModelSelection, SessionModel } from "../contracts/models.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
@@ -9,11 +15,24 @@ import { httpError, json, readBody, readQuery, requireLogin, type Handler, type 
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { memberProviderRoutes } from "./providers.ts";
-import { readInitialModel, readMessageForm } from "./messages.ts";
+import { MAX_FILE, readInitialModel, readMessageForm } from "./messages.ts";
 import { pageBounds, readTitle } from "./sessions.ts";
 import { memberChat } from "./users.ts";
 
-export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: StateDbPool): Record<string, Handler> {
+async function readExport(path: string) {
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > 8 * 1024 ** 2) return null;
+    if (await readlink(`/proc/self/fd/${file.fd}`) !== path) return null;
+    const data = Buffer.alloc(stat.size);
+    return (await file.read(data)).bytesRead === stat.size ? data : null;
+  } finally {
+    await file.close();
+  }
+}
+
+export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: StateDbPool, activeHome: () => string): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const accountOf = (request: Request) => store.account(requireLogin(store, request, cookie)).account_id;
 
@@ -29,9 +48,14 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
 
   async function send(request: Request, session: string | null) {
     const { text, clientId, modelRaw, files } = await readMessageForm(request);
-    if (!text.trim()) throw new BadRequestError("Write something first");
-    if (files.length || (session && modelRaw !== null) || /^(?:\/|!model(?:\s|$))/.test(text.trim())) throw httpError(403, "Send text only");
-    const sent = await hub.memberSend(accountOf(request), session, text, clientId, readInitialModel(text, modelRaw));
+    const account = accountOf(request);
+    const body = text.trim();
+    if (!body && !files.length) throw new BadRequestError("Write something first");
+    const skill = TEAM_SKILL.test(body);
+    if ((session && modelRaw !== null) || (MEMBER_COMMAND.test(body) && !skill)) throw httpError(403, "Send text only");
+    if ((files.length || skill) && await hub.backend("member_team_workspace", account).catch(() => false) !== true) throw httpError(403, "Send text only");
+    if (files.length > 10 || files.reduce((sum, file) => sum + file.data.length, 0) > MAX_FILE) throw new BadRequestError("Send up to 10 files totaling 25 MiB");
+    const sent = await hub.memberSend(account, session, text, clientId, readInitialModel(text, modelRaw), files);
     return json(session ? Delivery.parse(sent) : sent);
   }
 
@@ -46,6 +70,28 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
 
   return {
     ...memberProviderRoutes(hub, accountOf),
+    "GET /api/file": async request => {
+      const { session, path, row, download, thumbnail } = readQuery(request, FileQuery, () => httpError(403));
+      const match = TEAM_EXPORT.exec(path);
+      if (!match || session !== match[1] || download !== "1" || thumbnail !== undefined) throw httpError(403);
+      if (row !== undefined && (!/^[1-9]\d*$/.test(row) || !Number.isSafeInteger(Number(row)))) throw httpError(403);
+      const account = accountOf(request);
+      const home = activeHome();
+      const db = await stateDb.sessions();
+      const chat = await db.getSession(session);
+      if (!chat || !memberChat(chat, account) || chat.archived || chat.ended_at !== null) throw httpError(404);
+      if (!await db.hasExport(session, path, row === undefined ? undefined : Number(row))) throw httpError(404);
+      const data = await readExport(resolve(home, `.${path}`)).catch(() => null);
+      if (!data) throw httpError(404);
+      if (await hub.backend("member_team_workspace", account).catch(() => false) !== true || activeHome() !== home || accountOf(request) !== account) throw httpError(403);
+      return new Response(request.method === "HEAD" ? null : data, { headers: {
+        "Content-Type": "application/octet-stream",
+        "Content-Length": String(data.length),
+        "Content-Disposition": `attachment; filename="${match[3]}"`,
+        "Content-Security-Policy": "sandbox; default-src 'none'",
+        "Cache-Control": "private, no-store",
+      } });
+    },
     "GET /api/model": request => model(request),
     "POST /api/model": request => model(request),
     "POST /api/model/refresh": request => model(request, undefined, true),

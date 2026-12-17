@@ -497,7 +497,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .shrink()
         .center_y()
         .gap(4.0)
-        .children(s.owner().then_some(attach_btn))
+        .children(s.can_attach().then_some(attach_btn))
         .child(model_btn);
 
     let mut right_btns = row().center_y().gap(6.0);

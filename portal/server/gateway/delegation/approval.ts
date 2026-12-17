@@ -77,9 +77,9 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
     if (!ask || Date.parse(expires) > Date.now()) return !posted ? unconfirmed() :
       ask ? { status: "requested", expires } : { status: "requested" };
   }
-  const row = await snapshot(store, request.session, requester, last.id, ask, request, context);
+  const row = await snapshot(store, request.session, requester, last.id, ask, request, { context, currentOnly: ctx.teamWorkspace });
   if (!row) return unconfirmed();
-  await ctx.check();
+  await (ctx.checkWrite ?? ctx.check)();
   const id = randomUUID();
   const created = Date.now();
   const expires = new Date(created + day).toISOString();
@@ -118,7 +118,9 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
   })];
   if (message && identifier.safeParse(ctx.sessionId).success) tools.push(defineTool({
     name: "request_owner_help",
-    description: "When instructed to involve the owner for work you cannot do here, send a reference to this request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
+    description: ctx.teamWorkspace
+      ? "Send the current request to the owner's inbox when permission blocks the work. Do not wait for a second message. This grants no access. Use request_owner_approval for exact merges, deploys, production changes or spend instead."
+      : "When instructed to involve the owner for work you cannot do here, send a reference to this request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
     parameters: z.strictObject({}),
     execute: async (_, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };

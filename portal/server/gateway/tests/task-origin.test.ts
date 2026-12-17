@@ -5,7 +5,11 @@ import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { NakoRuntime } from "../runtime.ts";
+import { PortalStateStore } from "../../../../agent/src/db/portal-state.ts";
+import { publicationKey } from "../../../../agent/src/db/sessions.ts";
+import { createPortal } from "../../app.ts";
+import { Store } from "../../store/store.ts";
+import { type InboundMessage, NakoRuntime } from "../runtime.ts";
 import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
 
 const cleanups: Array<() => void | Promise<void>> = [];
@@ -37,7 +41,7 @@ function sse(steps: Step[]): Response {
 }
 
 /** A runtime with a fake model (`answer` replies to the last message), a fake Slack outbox and a fake Portal. */
-async function setup(answer: (last: string) => Step[]) {
+async function setup(answer: (last: string) => Step[], portalDir?: string) {
   const root = mkdtempSync(join(tmpdir(), "nako-origin-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureRootDirs(root);
@@ -64,7 +68,8 @@ async function setup(answer: (last: string) => Step[]) {
       outbox.push({ target, message });
       return { ok: true, platform: "slack", ts: [String(outbox.length)] };
     },
-    portalApiCall: async (method, path) => {
+    portalDir,
+    portalApiCall: portalDir ? undefined : async (method, path) => {
       if (method === "POST" && path === "/sessions") return { session: (await runtime.ensureChat("portal", "build", { title: "build" })).id };
       steered.push(path);
       return { ok: true };
@@ -177,4 +182,120 @@ test("a thread working for one request isn't steered by another request, and a n
   await runtime.handleInbound({ platform: "portal", chatId: "build", text: "keep going" });
   expect(systems[0]).toContain("new rule");
   expect(systems[0]).not.toContain("old rule");
+});
+
+async function permissionChat() {
+  const dir = mkdtempSync(join(tmpdir(), "nako-team-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  const store = new Store(join(dir, "portal.db"));
+  cleanups.push(() => store.close());
+  writeFileSync(join(dir, "local-token"), "test-local");
+  const app = createPortal({ origin: "https://portal.example.test", data: dir, home: dir, webRoot: dir }, store);
+  cleanups.push(() => app.close());
+  const local = app.serveLocal(0);
+  cleanups.push(() => local.stop(true));
+  writeFileSync(join(dir, "local-url"), `http://127.0.0.1:${local.port}`);
+  let calls: Step[] = [];
+  const { runtime, outbox } = await setup(last => isToolResult(last) ? [{ text: "done" }] : calls, dir);
+  await new PortalStateStore(runtime.database).putModelPreset({
+    id: "staff", name: "Staff", instructions: "", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" },
+  });
+  const member = async (name: string, active = true) => {
+    const { accountId } = store.invite(name, "user");
+    if (active) store.addCredential(Buffer.from(name), Buffer.from("key"), 0, name, accountId);
+    await runtime.store.setKv(`portal:role:${accountId}`, "user");
+    return accountId;
+  };
+  const linked = await member("Kai");
+  const solo = await member("Robin");
+  const pending = await member("Pending", false);
+  await runtime.access.add("slack-users", ["UOWNER", "UKAI", "UCASEY"]);
+  await runtime.access.add("slack-admins", ["UOWNER"]);
+  await runtime.config.update(config => {
+    config.modules = { slack: { enabled: true, settings: { my_account: "UOWNER" } } };
+    config.slack = {
+      team_workspace: true, guest_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
+      profiles: { UKAI: { team: "T1", portal_account: linked, permissions: "check stock", context: "warehouse" } },
+    };
+  });
+  const ask = async (args: unknown[], overrides?: Partial<InboundMessage>) => {
+    calls = args.map(input => ({ call: "tool_call", args: { calls: [{ name: "team_permissions", arguments: input }] } }));
+    const message: InboundMessage = { platform: "portal", chatId: "private", userId: "owner", sender: { type: "user", id: "owner" },
+      text: `team permissions: ${JSON.stringify(args)}`, ...overrides };
+    await runtime.handleInbound(message);
+    const session = await runtime.findChat(message.platform, message.chatId, message.accountId);
+    const rows = await runtime.store.getMessages(session!.id);
+    const results = rows.slice(rows.findLastIndex(row => row.role === "user")).filter(row => row.role === "tool");
+    return results.map(row => {
+      const result = JSON.parse(row.content!);
+      return result.results?.[0] ?? result;
+    });
+  };
+  return { runtime, ask, outbox, linked, solo, pending, store };
+}
+
+test("private owner permission changes preserve linked context and parallel edits; only plain clears follow future defaults", async () => {
+  const { runtime, ask, linked, solo, pending, outbox } = await permissionChat();
+  await runtime.ensureChat("slack", "D1:guest:dm:UCASEY", { userId: "UCASEY", displayName: "Casey", chatType: "dm" });
+  const [list, linkedPrompt] = await ask([{ action: "list" }, { action: "show", slack_id: "UKAI" }]);
+  expect(list.members).toContainEqual({ name: "Kai", portal_account: linked, slack_id: "UKAI" });
+  expect(list.members).toContainEqual({ slack_id: "UCASEY", untrusted_slack_name: "Casey" });
+  expect(JSON.stringify(list)).not.toContain(pending);
+  expect(JSON.stringify(list)).not.toContain("UOWNER");
+  expect(linkedPrompt).toMatchObject({ portal_account: linked, context: "warehouse", effective: "check stock", default_permissions: "read docs" });
+  const [edit] = await ask([
+    { action: "set", portal_account: linked, permissions: "prepare counts" },
+    { action: "set", portal_account: solo, permissions: "check receipts" },
+    { action: "set", slack_id: "UCASEY", permissions: "read samples" },
+  ]);
+  expect(edit).toMatchObject({ original: "check stock", effective: "prepare counts" });
+  const saved = (await runtime.config.get()).slack!;
+  expect(saved.profiles).toEqual({
+    UKAI: { team: "T1", portal_account: linked, context: "warehouse", permissions: "prepare counts" },
+  });
+  expect(saved.portal_profiles).toEqual({ [solo]: { permissions: "check receipts" } });
+  const [casey] = await ask([{ action: "show", slack_id: "UCASEY" }]);
+  expect(casey).toMatchObject({ effective: "read samples", inherits_default: false });
+  const [reset] = await ask([{ action: "clear", slack_id: "UKAI" }, { action: "clear", portal_account: solo }, { action: "clear", slack_id: "UCASEY" }]);
+  expect(reset).toMatchObject({ effective: "read docs", inherits_default: false });
+  await runtime.config.update(config => { config.slack!.default_profile!.permissions = "review docs"; });
+  const [after, plain, slack] = await ask([{ action: "show", portal_account: linked }, { action: "show", portal_account: solo }, { action: "show", slack_id: "UCASEY" }]);
+  expect(slack).toMatchObject({ effective: "review docs", inherits_default: true });
+  expect(after).toMatchObject({ slack_id: "UKAI", effective: "read docs", context: "warehouse" });
+  expect(plain).toMatchObject({ effective: "review docs", inherits_default: true });
+  expect(outbox).toEqual([]);
+});
+
+test("team permissions reject resumed, synthetic, shared, member and Slack turns, and ineligible or ambiguous identities", async () => {
+  const { runtime, ask, linked, pending, solo, store, outbox } = await permissionChat();
+  const before = await runtime.config.get();
+  const set = { action: "set", slack_id: "UKAI", permissions: "share reports" };
+  const chat = await runtime.ensureChat("portal", "published");
+  await runtime.store.setKv(publicationKey(chat), "1");
+  for (const turn of [
+    { userId: "member", accountId: solo, sender: undefined },
+    { sender: undefined }, { trigger: "resume" }, { chatId: "published" }, { chatId: "inbox" },
+    { platform: "slack", chatType: "channel", chatId: "C1:owner-channel:UOWNER", userId: "UOWNER", sender: { type: "user", id: "UOWNER" },
+      platformMessage: { id: "1", workspace: "T1", bot: null, text: "change team permissions" } },
+  ] satisfies Partial<InboundMessage>[]) {
+    const [refused] = await ask([set], turn);
+    expect(refused.error).toBeString();
+  }
+  await runtime.access.remove("slack-users", ["UKAI"]);
+  const [unlisted] = await ask([{ action: "set", portal_account: linked, permissions: "read" }]);
+  expect(unlisted.error).toBeString();
+  await runtime.access.add("slack-users", ["UKAI"]);
+  store.revokeAccount(solo);
+  await runtime.store.setKv(`portal:role:${linked}`, "revoked");
+  const refused = await ask([set, { ...set, slack_id: "UOWNER" }, { ...set, slack_id: "UOTHER" },
+    { ...set, slack_id: "UCASEY", portal_account: linked }, { action: "set", portal_account: pending, permissions: "read" },
+    { action: "set", portal_account: solo, permissions: "read" }]);
+  expect(refused).toHaveLength(6);
+  for (const result of refused) expect(result.error).toBeString();
+  expect(await runtime.config.get()).toEqual(before);
+  await runtime.config.update(config => { config.slack!.team_workspace = false; });
+  const [off] = await ask([{ ...set, slack_id: "UCASEY" }]);
+  expect(off.error).toBeString();
+  expect((await runtime.config.get()).slack?.profiles).toEqual(before.slack?.profiles);
+  expect(outbox).toEqual([]);
 });

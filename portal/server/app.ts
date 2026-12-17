@@ -238,14 +238,14 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   };
 
   checkRoutes(routes);
-  authorizeRoutes(store, cookie, stateDb, sockets, routes, memberRoutes(store, origin, api, stateDb));
+  authorizeRoutes(store, cookie, stateDb, sockets, routes, memberRoutes(store, origin, api, stateDb, activeHome));
   const handler = portal(origin, routes);
 
   function serveLocal(port: number) {
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { stateDb, hub: api, groups, chatRefs, gateway, location, wake });
+    const app = localApp(token, { stateDb, hub: api, groups, chatRefs, gateway, location, wake, accounts: () => store.accounts() });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,

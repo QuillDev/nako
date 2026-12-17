@@ -1,7 +1,9 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
-import { audience } from "./delegation/policy.ts";
+import { prepareTeamUploads } from "../../../agent/src/agent/team-uploads.ts";
+import { audience, portalTeamWorkspace } from "./delegation/policy.ts";
+import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { assertTrustedOrigin, privateSlackReply } from "./task-origin.ts";
 import { CoreRuntime, freshSender, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
@@ -31,7 +33,7 @@ export interface AgentRuntimeFacade extends CoreFacade {
 }
 
 /** `sessionId` is null while the message has no chat yet; `chatId` is the one it would get. */
-export type SlackJudgeInput = { userId: string; sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
+export type SlackJudgeInput = { slackEvent?: InboundMessage["slackEvent"]; userId: string; sessionId: string | null; chatId: string; channel: string; recent: string; message: string; tagged: boolean };
 export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };
@@ -68,7 +70,7 @@ export class NakoRuntime extends CoreRuntime {
           message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");
       if (scope !== "owner") {
         if (scope.profile) verifySlackEvent(message, scope.profile.team);
-        await this.#checkRestricted(message, accountId);
+        await this.#checkRestricted(message, accountId, scope.teamWorkspace);
       }
     }
     if (!member && message.platform === "portal") {
@@ -81,16 +83,23 @@ export class NakoRuntime extends CoreRuntime {
         }
       }
     }
-    if (member) await this.#checkRestricted(message, accountId);
+    if (member) await this.#checkRestricted(message, accountId, portalTeamWorkspace(await new ConfigStore(this.store).get(), accountId));
   }
 
-  async #checkRestricted(message: InboundMessage, accountId: string) {
+  async #checkRestricted(message: InboundMessage, accountId: string, teamWorkspace = false) {
     const command = message.text.trim();
-    if (message.files?.length || message.sender || message.workdir || message.provider || message.model || message.preset ||
+    if (message.sender || message.workdir || message.provider || message.model || message.preset ||
         message.enabledToolsets || message.reasoningEffort || (message.trigger && message.trigger !== "message") ||
-        (command !== "/stop" && /^(?:\/|!model(?:\s|$))/.test(command))) throw new Error("Send text only");
+        (command !== "/stop" && MEMBER_COMMAND.test(command) && !(teamWorkspace && TEAM_SKILL.test(command)))) throw new Error("Send text only");
     const session = await this.findChat(message.platform, message.chatId, accountId);
     if (session?.hidden) throw new Error("Chat unavailable");
+    if (message.files?.length) await this.#checkUploads(message, teamWorkspace);
+  }
+
+  async #checkUploads(message: InboundMessage, teamWorkspace: boolean) {
+    if (!teamWorkspace) throw new Error("Send text only");
+    if (message.platform === "slack" && !await message.slackEvent?.workspace?.verify()) throw new Error("Chat unavailable");
+    await prepareTeamUploads(message.files!);
   }
 
   override async recordInbound(message: InboundMessage) {

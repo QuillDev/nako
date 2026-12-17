@@ -67,6 +67,12 @@ function cut(text: string, found: Found[]): string {
   return out.replace(/[^\S\n]+$/gm, "").replace(/\n{3,}/g, "\n\n").trim();
 }
 
+export const TEAM_EXPORT = /^\/team-exports\/([a-zA-Z0-9_-]{1,120})\/([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})\/([A-Za-z0-9][A-Za-z0-9_.-]{0,119})$/;
+
+export function hasMediaLine(text: string, path: string): boolean {
+  return masked(text).split(/\r?\n/).includes(`MEDIA:${path}`);
+}
+
 export function mediaPaths(text: unknown): string[] {
   if (typeof text !== "string" || !text) return [];
   return Array.from(masked(text).matchAll(MEDIA), (m) => unquoteMediaPath(m.groups!.path ?? m.groups!.line!));

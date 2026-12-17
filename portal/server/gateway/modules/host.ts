@@ -13,6 +13,7 @@ import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { flushReplies } from "../delegation/requests.ts";
+import { slackWorkspace } from "../delegation/policy.ts";
 import { slackReads } from "../delegation/slack-reads.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
@@ -444,6 +445,10 @@ export class ModuleHost {
     const chatPlatform = module.name;
     return {
       ...this.#actions(module, settings),
+      slackWorkspace: chatPlatform === "slack" ? async (config, user, identity, channel) => {
+        const binding = await bindings.resolve("slack", user);
+        return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel, binding?.accountId ?? null);
+      } : undefined,
       slackReads: chatPlatform === "slack" ? slackReads(runtime, this) : undefined,
       binding: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? (await bindings.resolve(chatPlatform, userId))?.token ?? null : null,
       containsCode: text => bindings.containsCode(text),

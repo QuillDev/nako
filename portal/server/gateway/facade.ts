@@ -3,14 +3,15 @@ import { z } from "zod";
 import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/facade.ts";
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
 import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
-import { type AppConfig, slackSettings } from "../../../agent/src/config/index.ts";
+import { type AppConfig, OWNER_ONLY_MARK, slackSettings } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { draftSlackChange, type DraftRequest } from "./delegation/slack-draft.ts";
 import type { GitFetch } from "./delegation/git.ts";
-import { audience } from "./delegation/policy.ts";
+import { audience, portalTeamWorkspace } from "./delegation/policy.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
+import { makePortalCaller } from "./tools/groups.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "./transports/slack-names.ts";
 import { portalContextPolicy } from "./context.ts";
@@ -58,13 +59,14 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
   const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, githubFetch, ...core } = options;
   const state = new PortalStateStore(runtime.database);
   const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
+  const portal = portalApiCall ?? (portalDir ? makePortalCaller(portalDir) : undefined);
   const workServers = core.connectMcp === false ? undefined : core.moduleMcp ?? (() => []);
   return new PortalAgent(runtime, {
     ...core,
     createTools,
     contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
-    policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage, workServers),
+    policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage, workServers, portal),
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",
     channelModel: (session, config) => session.source === "slack" ? slackSettings(config).channelModels[(session.chat_id ?? "").split(":")[0]!] : undefined,
     presets: async () => portalApiCall ? portalApiCall("GET", "/presets") : (await state.modelPicks()).presets,
@@ -74,6 +76,13 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
 class PortalAgent extends CoreAgent {
   constructor(runtime: NakoRuntime, options: AgentFacadeOptions, private readonly githubFetch?: GitFetch) {
     super(runtime, options);
+  }
+
+  override async memberModel(accountId?: string) {
+    const config = await new ConfigStore(this.runtime.store).get();
+    if (!accountId || !config.slack?.guest_preset || !portalTeamWorkspace(config, accountId)) return super.memberModel();
+    const { provider, model } = await this.sharedPick(config.slack.guest_preset, config);
+    return { provider, model };
   }
 
   async draftSlackChange(config: AppConfig, input: DraftRequest) {
@@ -124,7 +133,9 @@ class PortalAgent extends CoreAgent {
     const names = await slackNames(this.runtime.store);
     const routes = ctx.registry.completionRoutes(pick);
     if (routes.length === 0) return null;
-    const rules = [slack.append, slack.channelPrompts[input.channel]].filter(Boolean).join("\n\n");
+    const channel = slack.channelPrompts[input.channel];
+    const rules = input.slackEvent?.workspace ? this.runtime.vault().redact(channel?.split(OWNER_ONLY_MARK)[0] ?? "")
+      : [slack.append, channel].filter(Boolean).join("\n\n");
     const prompt = [
       `[How it reached Nako]\n${input.tagged ? "It tagged Nako." : `It didn't tag Nako. It says one of Nako's names (${names.join(", ") || "none set"}), or it's in a channel Nako watches or a thread Nako is part of.`}`,
       `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
@@ -134,7 +145,7 @@ class PortalAgent extends CoreAgent {
     if (!input.chatId.startsWith(`${input.channel}:`)) return null;
     const checkAccess = async () => {
       const config = await new ConfigStore(this.runtime.store).get();
-      if (!await audience(this.runtime.store, config, "slack", input.chatId, "channel", input.userId)) throw new Error("Chat unavailable");
+      if (!await audience(this.runtime.store, config, "slack", input.chatId, "channel", input.userId, input.slackEvent)) throw new Error("Chat unavailable");
     };
     for (const route of routes) route.checkAccess = checkAccess;
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);

@@ -1,17 +1,18 @@
 /** Builds the system prompt: the assistant instructions, skills index and platform instructions for a new conversation. */
 import { loadSoulPrompt } from "../config/index.ts";
-import type { SkillsStore } from "../skills/store.ts";
+
+type SkillIndex = { list(): { name: string; description: string; category?: string | null }[] };
 
 export type BuildSystemPromptOptions = {
   rootHome: string;
-  skills?: SkillsStore;
+  skills?: SkillIndex;
   /** Defaults to SOUL.md in the root home. */
   soul?: string;
   /** Appended verbatim after everything else (platform hints, caller additions). */
   extra?: string;
 };
 
-function skillsIndex(skills: SkillsStore): string {
+function skillsIndex(skills: SkillIndex): string {
   const list = skills.list();
   if (list.length === 0) return "";
   const groups = new Map<string, string[]>();

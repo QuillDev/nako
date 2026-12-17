@@ -1865,6 +1865,10 @@ pub struct Me {
     pub role: Option<PortalRole>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub publish_default: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub attachments: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub team_workspace: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

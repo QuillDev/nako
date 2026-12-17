@@ -5,7 +5,8 @@
 import type { SessionStore } from "./sessions.ts";
 
 export const ACCESS_LISTS = {
-  "slack-users": "Limit Slack access to these IDs; empty allows all linked members and the configured owner",
+  "slack-users": "Legacy Slack access; empty allows all linked members and the configured owner. Does not limit the team workspace",
+  "slack-blocked": "Block these Slack IDs from chat, including the team workspace. Use this to revoke access, not removal from slack-users",
   "slack-admins": "Full access in DMs and channels requires My account, allowed by slack-users and listed here; commands are DM only; empty grants nobody",
   "discord-users": "Limit Discord access to these IDs; empty allows all linked members and the configured owner",
   "discord-owners": "Full access requires a DM from My account, allowed by discord-users and listed here; empty grants nobody",
@@ -40,7 +41,7 @@ export class AccessStore {
   }
 
   /** Copies each list's old file value in once; a list already in the database is left alone. */
-  async seed(lists: Record<AccessList, string[]>): Promise<void> {
+  async seed(lists: Record<Exclude<AccessList, "slack-blocked">, string[]>): Promise<void> {
     for (const [list, ids] of Object.entries(lists) as Array<[AccessList, string[]]>) {
       if (await this.#store.getKv(key(list)) === null) await this.#store.setKv(key(list), JSON.stringify(ids));
     }

@@ -1,5 +1,6 @@
 /** What Portal adds to core context search: its integration sources (Slack, Discord, GitHub) and who on them may read what. */
 import { isOwnerChat } from "./delegation/policy.ts";
+import { teamWorkspaceEnabled } from "../../../agent/src/state.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../agent/src/db/sessions.ts";
@@ -33,7 +34,9 @@ async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: Acces
   const session = await sessions.getSession(ctx.sessionId);
   if (session && session.account_id !== ctx.accountId) return denied;
   const role = await sessions.getKv(`portal:role:${ctx.accountId}`);
-  if (ctx.accountId !== "default" || role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) return memberReader(ctx, session, role);
+  if (ctx.accountId !== "default" || role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) {
+    return memberReader(ctx, session, role === "admin" && await teamWorkspaceEnabled(sessions) ? "user" : role);
+  }
   if (ctx.platform === "portal") return session?.source === "portal" ? { all: true, portal: "owner" } : denied;
   if (ctx.platform === "cron" || ctx.platform === undefined) return { all: true };
   if (!access) return denied;

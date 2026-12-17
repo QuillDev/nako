@@ -50,6 +50,12 @@ const authority = z.string().regex(/^[UW][A-Z0-9]+$/);
 const workName = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
 const team = z.string().regex(/^T[A-Z0-9]+$/);
 const permissions = z.string().trim().min(1).max(8000);
+const repoTarget = {
+  repo: z.string().max(140).regex(/^[a-zA-Z0-9-]+\/[\w-][\w.-]*$/), id: z.int().positive(),
+  base: z.string().max(120).regex(/^[\w-]+(?:\/[\w-]+)*$/),
+  roots: z.array(z.string().max(200).regex(/^(?:[\w-]+\/)+$/)).min(1).max(10),
+  app_id: z.int().positive(), installation: z.int().positive(), key: workName,
+};
 const SlackSchema = z.object({
   thread_links: z.array(z.strictObject({
     team, user: authority, channel: z.string().regex(/^C[A-Z0-9]+$/), source: z.string().regex(/^C[A-Z0-9]+$/),
@@ -57,14 +63,17 @@ const SlackSchema = z.object({
   draft_channels: z.record(z.string().regex(/^[CG][A-Z0-9]+$/), z.strictObject({
     team, feedback_bot: z.string().regex(/^B[A-Z0-9]+$/).optional(),
     requesters: z.array(authority).min(1).optional(), draft_only: z.array(authority).min(1).optional(),
-    repo: z.string().max(140).regex(/^[a-zA-Z0-9-]+\/[\w-][\w.-]*$/), id: z.int().positive(),
-    base: z.string().max(120).regex(/^[\w-]+(?:\/[\w-]+)*$/),
-    roots: z.array(z.string().max(200).regex(/^(?:[\w-]+\/)+$/)).min(1).max(10),
-    app_id: z.int().positive(), installation: z.int().positive(), key: workName,
+    ...repoTarget,
     preset: z.string().trim().min(1), allow_same_repo: z.literal(true),
   })).optional(),
+  team_repos: z.array(z.strictObject({ team, ...repoTarget, allow_same_repo: z.literal(true).optional() })).max(50)
+    .refine(items => new Set(items.map(item => item.repo.toLowerCase())).size === items.length, "Duplicate shared repository").optional(),
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   default_profile: z.strictObject({ team, permissions }).optional(),
+  team_profiles: z.record(authority, z.strictObject({ team, permissions })).optional(),
+  portal_profiles: z.record(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default"), z.strictObject({
+    permissions, context: z.string().trim().max(8000).optional(),
+  })).optional(),
   profiles: z.record(authority, z.strictObject({
     team,
     portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default").optional(),
@@ -74,6 +83,8 @@ const SlackSchema = z.object({
     const accounts = Object.values(profiles).flatMap(p => p.portal_account ?? []);
     return new Set(accounts).size === accounts.length;
   }, "Assign each Portal account to only one profile").optional(),
+  team_workspace: z.boolean().optional(),
+  team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   capabilities: z.strictObject({

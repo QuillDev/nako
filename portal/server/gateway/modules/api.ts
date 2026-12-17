@@ -139,6 +139,7 @@ export type ModuleActions<S = Record<string, unknown>> = {
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   slackReads?: ReturnType<typeof slackReads>;
+  slackWorkspace?: (config: AppConfig, user: string, identity: string, channel: string) => Promise<boolean>;
   /** A current member's chat generation, never an owner credential. */
   binding(userId: string): Promise<string | null>;
   /** Only deliver directly to the verified sender, never through the agent or platform log. */

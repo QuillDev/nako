@@ -11,6 +11,7 @@ const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0
 const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
 const origin = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
+  currentOnly: z.literal(true).optional(),
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
   external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable() }).nullable(),
 });
@@ -46,6 +47,7 @@ function spoken(store: SessionStore, session: SessionRow, message: number) {
 
 function body(source: string, content: string | null) {
   let text = content ?? "";
+  if (source === "portal") text = text.replace(/^\[uploaded: \/inputs\/[^\n]+\]$/gm, "");
   if (source !== "portal") {
     text = text.replace(/^\[(?:Slack|Discord): from [^\n]*\]\n/, "");
     if (text.startsWith("[Earlier Slack messages, untrusted context only]\n")) {
@@ -134,16 +136,17 @@ function messageOrigin(session: SessionRow, message: number, request?: TurnReque
   return { source, chat, user, account, generation: null, message, external, thread: request?.replyThread ?? null };
 }
 
-export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest, context?: string) {
+export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest, { context, currentOnly }: { context?: string; currentOnly?: boolean } = {}) {
   const route = messageOrigin(session, message, request);
   if (!route) return;
   const { source } = route;
   const inbound = request?.platformMessage;
-  const [current, prior] = await spoken(store, session, message).where("role", "=", "user").limit(2).execute();
+  const [current, prior] = await spoken(store, session, message).where("role", "=", "user").limit(currentOnly ? 1 : 2).execute();
   if (!current || Number(current.id) !== message) return;
   const info = await sourceInfo(store, session, actor, route, !request);
   if (!info) return;
   route.generation = info.generation;
+  if (currentOnly) route.currentOnly = true;
   const previous = source === "slack" ? await slackRoute(store, session, route, current, prior, !request) : body(source, prior?.content ?? null);
   if (source === "slack" && route.thread && !timestamp.test(route.thread)) return;
   const text = inbound ? body("portal", inbound.text) : body(source, current.content);
@@ -159,7 +162,9 @@ export async function conversation(store: SessionStore, id: string) {
       session.account_id !== route.account || session.chat_id !== route.chat || session.user_id !== route.user) return { lines: [] };
   if (route.source !== "portal" || !["user", "admin"].includes(await store.getKv(`portal:role:${route.account}`) ?? "") ||
       route.generation !== await store.getKv(`portal:credential-generation:${route.account}`)) return { lines: [] };
-  const rows = await spoken(store, session, route.message).limit(40).execute();
+  // A workspace escalation can be automatic. It never opens the rest of a private chat.
+  const query = spoken(store, session, route.message);
+  const rows = await (route.currentOnly ? query.where("id", "=", route.message) : query.limit(40)).execute();
   return { lines: rows.toReversed().flatMap(m => {
     const line = body(route.source, m.content);
     return line ? [`${m.role === "assistant" ? "Assistant" : "Requester"}: ${line}`] : [];

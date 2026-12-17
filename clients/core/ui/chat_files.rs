@@ -106,6 +106,9 @@ impl AppState {
     }
 
     pub fn sync_chat_files(&mut self) {
+        if !self.owner() {
+            return;
+        }
         let Some(cur) = &self.current else { return };
         let mut outputs = Vec::new();
         let mut sources = Vec::new();
@@ -483,6 +486,23 @@ fn gallery<'a>(
     )
 }
 
+fn export_name<'a>(session: &str, path: &'a str) -> Option<&'a str> {
+    let path = path.strip_prefix("/team-exports/")?;
+    let (chat, path) = path.split_once('/')?;
+    let (id, name) = path.split_once('/')?;
+    if chat != session || id.len() != 36 || !id.bytes().enumerate().all(|(i, c)| match i {
+        8 | 13 | 18 | 23 => c == b'-',
+        14 => c == b'4',
+        19 => matches!(c, b'8' | b'9' | b'a' | b'b'),
+        _ => c.is_ascii_hexdigit(),
+    }) {
+        return None;
+    }
+    (name.len() <= 120 && name.as_bytes().first()?.is_ascii_alphanumeric()
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c)))
+        .then_some(name)
+}
+
 pub(super) fn media_strip(
     s: &AppState,
     session: &str,
@@ -491,6 +511,25 @@ pub(super) fn media_strip(
     user: bool,
     k: &Kit,
 ) -> El {
+    if !s.owner() {
+        let mut downloads = col().gap(6.0).min_w(0.0);
+        if !user && s.can_attach() {
+            for path in paths {
+                let Some(name) = export_name(session, path) else { continue };
+                let name = name.to_owned();
+                let url = file_api_url(session, path, row_id);
+                downloads = downloads.child(
+                    Button::new(&name)
+                        .icon(&icons::ARROW_DOWN_TO_LINE)
+                        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                            s.download_chat_file(url.clone(), name.clone(), tx);
+                        })
+                        .build(k),
+                );
+            }
+        }
+        return downloads;
+    }
     let files: Vec<_> = paths.iter().map(|p| item(session, p, row_id)).collect();
     let images = gallery(s, files.iter());
     let mut reel = col().gap(6.0).min_w(0.0);

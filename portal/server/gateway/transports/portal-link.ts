@@ -18,6 +18,9 @@ import { z } from "zod";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import { UNTITLED } from "../../../../agent/src/db/sessions.ts";
 import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
+import { ConfigStore } from "../../../../agent/src/db/config.ts";
+import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, prepareTeamUploads } from "../../../../agent/src/agent/team-uploads.ts";
+import { portalTeamWorkspace } from "../delegation/policy.ts";
 import { activeMember } from "../policy.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
 import type { GatewayState } from "../handover.ts";
@@ -31,7 +34,7 @@ import { LinkConnectionError, Peer, ValueError } from "../../../protocol/portal-
 import { requestMethods } from "../delegation/requests.ts";
 import type { ModuleHost } from "../modules/host.ts";
 export { CALL_TIMEOUT_MS, LinkConnectionError, Peer, ValueError } from "../../../protocol/portal-peer.ts";
-import type { BackendMethod, HubCall, HubCallArgs } from "../../../protocol/rpc.ts";
+import { MEMBER_COMMAND, TEAM_SKILL, type BackendMethod, type HubCall, type HubCallArgs } from "../../../protocol/rpc.ts";
 export { BACKEND_ASYNC, BACKEND_SYNC, HUB_CALLS, type BackendMethod, type HubCall } from "../../../protocol/rpc.ts";
 export const HOME_CHANNEL = "inbox";
 export const NEW_THREAD = "new";
@@ -711,10 +714,16 @@ export class PortalLink {
         throw new ValueError(error instanceof BadRequestError ? error.message : "Model unavailable");
       }
     };
-    const inbound = async (accountId: string, session: string | null, text: string, clientId?: string, model?: unknown) => {
+    const teamMember = async (accountId: string) => {
+      await check(accountId);
+      return portalTeamWorkspace(await new ConfigStore(rt.store).get(), accountId);
+    };
+    const inbound = async (accountId: string, session: string | null, text: string, clientId?: string, model?: unknown, files: InboundFile[] = []) => {
       await check(accountId);
       const body = text.trim();
-      if (!body || (/^(?:\/|!model(?:\s|$))/.test(body) && !(session && body === "/stop"))) throw new ValueError("Send text only");
+      const stop = session && !files.length && body === "/stop";
+      if ((!body && !files.length) || (session !== null && model !== undefined) ||
+          (MEMBER_COMMAND.test(body) && !stop && !(TEAM_SKILL.test(body) && await teamMember(accountId)))) throw new ValueError("Send text only");
       const row = session === null
         ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { accountId, userId: "member" })
         : await thread(accountId, session);
@@ -726,7 +735,7 @@ export class PortalLink {
           throw error;
         }
       }
-      return this.#startTurn(row.chat_id!, body, [], clientId, undefined, accountId);
+      return this.#startTurn(row.chat_id!, body, files, clientId, undefined, accountId);
     };
     return {
       member_sessions: async (accountId: string, archived = false) => {
@@ -774,6 +783,25 @@ export class PortalLink {
           if (value) rt.emitThread({ event: "session_archived", accountId, session: id });
         } else throw new ValueError("Invalid chat update");
         return id;
+      },
+      member_team_workspace: teamMember,
+      member_upload: async (accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files: PortalFile[]) => {
+        if (!await teamMember(accountId)) throw new ValueError("Send text only");
+        if (!Array.isArray(files) || !files.length || files.length > MAX_UPLOAD_FILES) throw new ValueError("Invalid uploads");
+        try {
+          let remaining = MAX_UPLOAD_BYTES;
+          const decoded = files.map(({ filename, content_type, data }) => {
+            if (typeof data !== "string" || data.length > 4 * Math.ceil(remaining / 3)) throw new ValueError("Invalid upload");
+            const bytes = Buffer.from(data, "base64");
+            if (bytes.toString("base64") !== data) throw new ValueError("Invalid upload");
+            remaining -= bytes.length;
+            return { filename, content_type, data: bytes };
+          });
+          await prepareTeamUploads(decoded);
+          return await inbound(accountId, session, text, clientId ?? undefined, model ?? undefined, decoded);
+        } catch (error) {
+          throw error instanceof ValueError ? error : new ValueError("Couldn't attach these files. Check the file types and sizes.");
+        }
       },
       member_inbound: (accountId: string, session: string | null, text: string, clientId?: string) =>
         inbound(accountId, session, text, clientId),

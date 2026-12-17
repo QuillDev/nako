@@ -4,9 +4,12 @@
  * from here so neither end can drift silently.
  */
 
+export const TEAM_SKILL = /^\/skill:[a-z0-9][a-z0-9_-]{0,63}(?:\s|$)/;
+export const MEMBER_COMMAND = /^(?:\/|!model(?:\s|$))/;
+
 export const BACKEND_SYNC = [
   "owner_requests", "request_count", "request_conversation", "answer_owner_request",
-  "member_sessions", "member_model", "member_edit", "member_model_options", "member_set_model",
+  "member_team_workspace", "member_sessions", "member_model", "member_edit", "member_model_options", "member_set_model",
   "member_set_provider_key", "member_remove_provider_key", "member_set_custom_provider",
   "member_providers", "member_start_signin", "member_finish_signin", "member_signin", "member_cancel_signin", "member_remove_account",
   "agent_errors", "turn_timings", "turn_timeline", "search_sessions", "sessions", "archived_sessions", "snoozed_sessions",
@@ -29,7 +32,7 @@ export const BACKEND_SYNC = [
 ] as const;
 
 export const BACKEND_ASYNC = [
-  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_inbound", "member_create_with_model", "send_now", "resolve", "set_session_model",
+  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_upload", "member_inbound", "member_create_with_model", "send_now", "resolve", "set_session_model",
 ] as const;
 
 export const BACKEND_METHODS = [...BACKEND_SYNC, ...BACKEND_ASYNC] as const;

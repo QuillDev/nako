@@ -23,7 +23,7 @@ type SlackEvent = { user?: string; bot_id?: string; subtype?: string; channel: s
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
-  writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\n");
+  writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\nOPENROUTER_API_KEY=test\n");
   writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "test" } } } }));
   const initialConfig: AppConfig = {
     model: { provider: "openai", default: "gpt-5.4" },
@@ -50,7 +50,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   const judgeModels: string[] = [];
   const fetch: FetchLike = async (url, init) => {
     const body = JSON.parse(String(init?.body));
-    const last = JSON.stringify(body.input.at(-1));
+    const last = JSON.stringify((body.input ?? body.messages).at(-1));
     const said = JSON.parse(last).content?.[0]?.text ?? last;
     let reply: string;
     if (String(body.instructions).startsWith("You are the judge")) {
@@ -76,6 +76,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   await runtime.config.set(initialConfig);
   await linkSlack(runtime, "UALEX");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
+    { id: "router", name: "Free router", pick: { provider: "openrouter", model: "openrouter/free", effort: "", speed: "" } },
     { id: "shared", name: "Team", instructions: "PRIVATE-PRESET", pick: { provider: "openai-codex", model: "gpt-5.5", effort: "high", speed: "" } },
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
     { id: "quick", name: "Quick judge", pick: { provider: "openai", model: "gpt-5.4-mini", effort: "low", speed: "" } },
@@ -285,8 +286,8 @@ test("the shared Slack preset only covers the owner until linked senders are inc
   } finally { await world.stop(); }
 });
 
-test("a shared preset name instead of its ID fails without sending the chat to the default model", async () => {
-  const world = await slackWorld({}, { shared_preset: "Team", shared_preset_include_linked: true });
+test.each(["Team", "router"])("a name or router instead of a fixed shared preset sends no reply request: %s", async id => {
+  const world = await slackWorld({}, { shared_preset: id, shared_preset_include_linked: true });
   try {
     world.send({ user: "UALEX", channel: "CFREE", text: "<@UBOT> hello" });
     await until(() => world.posts.length > 0);

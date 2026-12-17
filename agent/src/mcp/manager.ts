@@ -45,7 +45,7 @@ function errorText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
+export function toolAllowed(cfg: McpServerConfig, tool: string): boolean {
   if (cfg.tools && cfg.tools.length > 0 && !cfg.tools.includes(tool)) return false;
   return !cfg.disabled_tools?.includes(tool);
 }

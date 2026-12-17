@@ -1,6 +1,7 @@
 /** Runs enabled modules, and carries out what they ask of the core. */
 import type { Delegation } from "../delegation/types.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
+import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
@@ -590,7 +591,7 @@ export class ModuleHost {
       sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
-      config: () => runtime.config.get(),
+      config: () => module.name === "slack" ? new ConfigStore(runtime.store).get() : runtime.config.get(),
       notify: (text) => this.#deps.notify(text),
       post: async (target, text) => {
         const [platform, ...rest] = target.split(":");

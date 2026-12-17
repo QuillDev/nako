@@ -65,7 +65,7 @@ export function approvalTools(ctx: Delegation, slackMessage?: number): Registere
   })];
   if (slackMessage && identifier.safeParse(ctx.sessionId).success) tools.push(defineTool({
     name: "request_owner_help",
-    description: "If the sender asks to involve the owner for work you cannot do here, send a reference to this Slack request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
+    description: "When instructed to involve the owner for work you cannot do here, send a reference to this Slack request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
     parameters: z.strictObject({}),
     execute: async (_, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };

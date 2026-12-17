@@ -47,7 +47,16 @@ const TerminalSchema = z.object({
 });
 
 const authority = z.string().regex(/^[UW][A-Z0-9]+$/);
+const workName = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
 const SlackSchema = z.object({
+  profile_instructions: z.string().trim().min(1).max(8000).optional(),
+  profiles: z.record(authority, z.strictObject({
+    team: z.string().regex(/^T[A-Z0-9]+$/),
+    permissions: z.string().trim().min(1).max(8000),
+    context: z.string().trim().max(8000).optional(),
+  })).optional(),
+  work_tools: z.record(workName, z.array(workName)).optional(),
+  work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   capabilities: z.strictObject({
     enabled: z.boolean(),
     invoice_read: z.boolean().optional(),

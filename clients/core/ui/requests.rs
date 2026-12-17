@@ -163,10 +163,11 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         let label = match decision {
             RequestDecision::Accept => "Accepted",
             RequestDecision::Decline => "Declined",
+            RequestDecision::Reply if item.delivery.as_deref() == Some("private") => "Private chat",
             RequestDecision::Reply => "Replied",
         };
         let delivery = match item.delivery.as_deref() {
-            Some("sent") => "",
+            Some("sent" | "private") => "",
             Some("blocked") => " · Not delivered. Check the original thread.",
             Some("uncertain") => " · Delivery unconfirmed. Check the original thread.",
             _ => " · Sending…",
@@ -199,8 +200,8 @@ fn actions(s: &AppState, item: &OwnerRequest, k: &Kit, size: ControlSize) -> El 
         let submit = id.clone();
         controls = controls.child(
             TextInput::new("request-reply", &s.requests.draft)
-                .label("Instructions")
-                .placeholder("Reply in the original thread")
+                .label("New private chat")
+                .placeholder("Message Nako privately")
                 .width(None)
                 .on_edit(|s: &mut AppState| &mut s.requests.draft)
                 .on_submit(move |s: &mut AppState, _| {
@@ -211,7 +212,7 @@ fn actions(s: &AppState, item: &OwnerRequest, k: &Kit, size: ControlSize) -> El 
     }
     let mut buttons = row().center_y().gap(8.0);
     for (decision, label, variant) in if editing {
-        vec![(RequestDecision::Reply, "Send", ButtonVariant::Submit)]
+        vec![(RequestDecision::Reply, "Start chat", ButtonVariant::Submit)]
     } else {
         vec![
             (RequestDecision::Accept, "Accept", ButtonVariant::Submit),
@@ -232,7 +233,7 @@ fn actions(s: &AppState, item: &OwnerRequest, k: &Kit, size: ControlSize) -> El 
     }
     controls.child(
         buttons.child(
-            Button::new(if editing { "Cancel" } else { "Reply" })
+            Button::new(if editing { "Cancel" } else { "Reply privately" })
                 .variant(ButtonVariant::Ghost)
                 .control_size(size)
                 .disabled(s.requests.sending)

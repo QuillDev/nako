@@ -796,8 +796,8 @@ test("the invoice delegate, not the owner, unlocks only an exact application-bac
   expect(requests).toHaveLength(1);
 }, 10000);
 
-test("a Slack request keeps the actual question and sends just one owner reply in that thread", async () => {
-  const { runtime, slack, inbox, live } = await team({ work: true });
+test("a Slack request opens a private Portal turn with the question instead of posting the reply to Slack", async () => {
+  const { runtime, slack, inbox, live, responses } = await team({ work: true });
   slack.say("C1", "10.0", "<@UBOT> Can we add color filters to the catalog?", "7.0", "U456");
   await until(() => slack.posts.length > 0);
   slack.say("C1", "11.0", "<@UBOT> Yes, involve owner", "7.0", "U456");
@@ -807,12 +807,19 @@ test("a Slack request keeps the actual question and sends just one owner reply i
   expect(item.ask).toBe("Can we add color filters to the catalog?\n\nYes, involve owner");
   expect(item.link).toBe("https://slack.com/archives/C1/p11000000");
   expect(inbox).toEqual([]);
-  await answerRequest(runtime, live, item.id, { decision: "reply", text: "Send a sample to design." });
+  await until(() => slack.posts.length === 2);
+  const session = await answerRequest(runtime, live, item.id, { decision: "reply", text: "Already done, no follow-up." });
   await Promise.all([live.flush(), live.flush()]);
-  await until(async () => (await requests()).items[0].delivery === "sent");
-  expect(slack.posts.filter(p => p.text.includes("Send a sample"))).toEqual([
-    { channel: "C1", thread_ts: "7.0", text: expect.stringContaining("Send a sample to design.") },
-  ]);
+  await until(() => runtime.turns().length === 0);
+  expect(slack.posts).toHaveLength(2);
+  expect(inbox).toEqual([]);
+  expect(await runtime.store.getSession(session!)).toMatchObject({ source: "portal", account_id: "default", archived: 0 });
+  const turn = JSON.parse(responses.at(-1)!);
+  const prompt = JSON.stringify(turn.messages);
+  for (const value of [item.requester, item.place, item.link!, "Can we add color filters to the catalog?", "Already done, no follow-up."]) {
+    expect(prompt).toContain(value);
+  }
+  expect(turn.tools ?? []).toEqual([]);
 });
 
 test("a saved Slack help request follows the verified reply thread, not an older chat root", async () => {

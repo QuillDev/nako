@@ -187,6 +187,7 @@ export class PortalLink {
   start(): void {
     if (this.#running) return;
     this.#running = true;
+    this.runtime.portalSink = chat => this.sinkFor(chat);
     this.runtime.memberReply = (account, chat, text) => this.tell("outgoing", streamKey(chat, account), randomUUID(), text);
     this.#unsubscribe = this.runtime.on((event: RuntimeEvent) => this.tell(event));
     this.#dial();
@@ -194,6 +195,7 @@ export class PortalLink {
 
   async stop(): Promise<void> {
     this.#running = false;
+    this.runtime.portalSink = undefined;
     this.runtime.memberReply = undefined;
     this.#unsubscribe?.();
     this.#unsubscribe = null;

@@ -5,6 +5,7 @@ import { audience } from "./delegation/policy.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { assertTrustedOrigin, privateSlackReply } from "./task-origin.ts";
 import { CoreRuntime, freshSender, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
+import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
 import { AccessStore } from "../../../agent/src/db/access.ts";
@@ -42,6 +43,7 @@ function verifySlackEvent(message: InboundMessage, team: string) {
 
 export class NakoRuntime extends CoreRuntime {
   declare facade: AgentRuntimeFacade;
+  portalSink?: (chat: string) => TurnSink;
   memberReply?: (account: string, chat: string, text: string) => void;
   readonly gatewayView: GatewayView;
   readonly votes: VoteStore;
@@ -104,6 +106,12 @@ export class NakoRuntime extends CoreRuntime {
   protected override sourcePolicy(platform: string) {
     if (platform === "cron") return { trigger: "cron" as const, resumable: false };
     return { nameChats: platform === "portal" };
+  }
+
+  startRequestChat(session: SessionRow) {
+    void this.startSavedTurn(session, this.portalSink?.(session.chat_id!) ?? {})
+      .catch(error => console.error("Could not start private request chat", session.id, error));
+    this.emit("sessions_changed");
   }
 
   activePortalTurns(): ActiveTurnSnapshot[] {

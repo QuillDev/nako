@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Database } from "../../../../agent/src/db/schemas.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { ValueError } from "../../../protocol/portal-peer.ts";
@@ -41,7 +42,7 @@ export async function requestInbox(store: SessionStore) {
 
 function replyText(row: Row) {
   const decision = row.decision === "accept" ? "Accepted for manual review. Nothing was run or authorized."
-    : row.decision === "decline" ? "Declined." : "Instructions (no action authorized):";
+    : "Declined.";
   return `Owner response: ${decision}${row.response ? `\n${row.response}` : ""}`;
 }
 
@@ -99,7 +100,11 @@ export async function flushReplies(runtime: NakoRuntime, lookup: (platform: stri
   const { store } = runtime;
   await store.db.updateTable("owner_requests").set({ delivery: "uncertain" })
     .where("delivery", "=", "sending").where("attempt", "<", Date.now() / 1000 - 120).execute();
-  const rows = await store.db.selectFrom("owner_requests").selectAll().where("delivery", "=", "queued").execute();
+  // Never forward a reply still queued by an earlier gateway.
+  await store.db.updateTable("owner_requests").set({ delivery: "blocked" })
+    .where("decision", "=", "reply").where("delivery", "=", "queued").execute();
+  const rows = await store.db.selectFrom("owner_requests").selectAll().where("delivery", "=", "queued")
+    .where("decision", "in", ["accept", "decline"]).execute();
   for (const row of rows) {
     const origin = readOrigin(row.origin);
     if (origin.source === "portal") await deliverMember(runtime, row, origin, replyText(row));
@@ -111,16 +116,42 @@ export async function flushReplies(runtime: NakoRuntime, lookup: (platform: stri
 }
 
 export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | undefined, id: string, answer: unknown) {
-  const { decision, text } = OwnerAnswer.parse(answer);
+  const { decision, text, private_reply } = OwnerAnswer.parse(answer);
+  if (private_reply && decision !== "reply") throw new ValueError("Private notes require Reply.");
   const response = text.trim();
   if ((decision === "reply" && !response) || response.length > 1500 || privateContent.test(response) || response.includes("\0")) {
     throw new ValueError("Use plain text up to 1,500 characters, without attachments or secret references.");
   }
   const answered = Date.now() / 1000;
-  const row = await runtime.store.db.updateTable("owner_requests").set({ decision, response: response || null, answered, delivery: "queued" })
-    .where("id", "=", id).where("decision", "is", null).where(eb => eb.or([eb("expires", "is", null), eb("expires", ">", answered)]))
-    .returningAll().executeTakeFirst();
-  if (!row) throw new ValueError("This request has already been answered or expired.");
+  const record = async (store: SessionStore) => {
+    const row = await store.db.updateTable("owner_requests").set({
+      decision, response: response || null, answered, delivery: decision === "reply" ? "private" : "queued",
+    }).where("id", "=", id).where("decision", "is", null).where(eb => eb.or([eb("expires", "is", null), eb("expires", ">", answered)]))
+      .returningAll().executeTakeFirst();
+    if (!row) throw new ValueError("This request has already been answered or expired.");
+    return row;
+  };
+  if (decision === "reply") {
+    const session = await runtime.store.db.transaction().execute(async db => {
+      const store = new SessionStore({ ...runtime.database, db });
+      const row = await record(store);
+      const link = conversationLink(readOrigin(row.origin));
+      const chat = await store.createSession({
+        source: "portal", userId: "owner", chatId: randomUUID().replaceAll("-", ""), private: true,
+        title: `Request from ${row.requester}`,
+      });
+      const quote = row.ask.split("\n").map(line => `> ${line}`).join("\n");
+      await store.appendMessage({
+        sessionId: chat.id, role: "user", sender: { type: "agent", id: "owner-request" }, promptImages: "[]",
+        content: [`Request from ${row.requester} · ${row.place} (untrusted context only)`, quote, link].filter(Boolean).join("\n\n"),
+      });
+      await store.appendMessage({ sessionId: chat.id, role: "user", sender: { type: "user", id: "owner" }, content: response });
+      return chat;
+    });
+    runtime.startRequestChat(session);
+    return session.id;
+  }
+  const row = await record(runtime.store);
   const origin = readOrigin(row.origin);
   if (origin.source === "portal") await deliverMember(runtime, row, origin, replyText(row));
   else void modules?.flushReplies?.().catch(() => console.warn("Request reply is still queued"));
@@ -133,8 +164,8 @@ export function requestMethods(runtime: NakoRuntime, modules?: Dispatcher) {
     request_count: () => requestCount(store),
     request_conversation: (id: string) => conversation(store, id),
     answer_owner_request: async (id: string, answer: unknown) => {
-      await answerRequest(runtime, modules, id, answer);
-      return requestInbox(store);
+      const session = await answerRequest(runtime, modules, id, answer);
+      return { ...await requestInbox(store), reply_session: session };
     },
   };
 }

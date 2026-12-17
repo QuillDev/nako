@@ -56,7 +56,23 @@ const repoTarget = {
   roots: z.array(z.string().max(200).regex(/^(?:[\w-]+\/)+$/)).min(1).max(10),
   app_id: z.int().positive(), installation: z.int().positive(), key: workName,
 };
+const PersonSchema = z.strictObject({
+  slack_id: authority.optional(),
+  discord_id: z.string().regex(/^[1-9]\d{0,19}$/).optional(),
+  portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default" && !Object.hasOwn(Object.prototype, id)).optional(),
+  name: z.string().trim().min(1).max(100).optional(),
+  permissions: permissions.optional(), context: z.string().trim().max(8000).optional(),
+  google_email: z.email().toLowerCase().optional(),
+}).refine(p => !!(p.slack_id || p.discord_id || p.portal_account), "Provide a chat identity");
+
 const SlackSchema = z.object({
+  people: z.array(PersonSchema).refine(people => {
+    for (const key of ["slack_id", "discord_id", "portal_account", "google_email"] as const) {
+      const ids = people.flatMap(p => p[key] ?? []);
+      if (new Set(ids).size !== ids.length) return false;
+    }
+    return true;
+  }, "An identity can only belong to one person").optional(),
   thread_links: z.array(z.strictObject({
     team, user: authority, channel: z.string().regex(/^C[A-Z0-9]+$/), source: z.string().regex(/^C[A-Z0-9]+$/),
   })).optional(),
@@ -84,6 +100,7 @@ const SlackSchema = z.object({
     return new Set(accounts).size === accounts.length;
   }, "Assign each Portal account to only one profile").optional(),
   team_workspace: z.boolean().optional(),
+  team_invoice_submissions: z.boolean().optional(),
   team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
@@ -103,7 +120,10 @@ const SlackSchema = z.object({
     speed: z.string().optional(),
   })).optional(),
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
-});
+}).refine(slack => !slack.people?.some(({ slack_id, portal_account }) =>
+  (slack_id && (slack.profiles?.[slack_id] || slack.team_profiles?.[slack_id])) ||
+  (portal_account && (slack.portal_profiles?.[portal_account] || Object.values(slack.profiles ?? {}).some(p => p.portal_account === portal_account)))
+), "Move the previous profile into the person before linking");
 
 const DesktopsSchema = z.object({
   root: z.string().optional(),
@@ -156,7 +176,10 @@ export const AppConfigSchema = z
     modules: ModulesSchema.optional(),
     plugins: z.record(z.string(), z.unknown()).optional(),
   })
-  .passthrough();
+  .passthrough().refine(config => !config.slack?.people?.some(person =>
+    (person.slack_id && person.slack_id === config.modules?.slack?.settings?.my_account) ||
+    (person.discord_id && person.discord_id === config.modules?.discord?.settings?.my_account)
+  ), "The owner cannot be linked to a teammate");
 
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 

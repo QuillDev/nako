@@ -45,9 +45,9 @@ export function teamSourceInstructions(config: AppConfig): string {
   ].join("\n");
 }
 
-function slackContext(request: TurnRequest, database: AppDatabase) {
+function publishedContext(request: TurnRequest, database: AppDatabase) {
   const snapshots = new SnapshotStore(database);
-  const history = request.slackEvent?.teamHistory;
+  const history = request.session.source === "slack" ? request.slackEvent?.teamHistory : undefined;
   return defineTool({
     name: "search_context",
     description: "Search published document and Slack copies by literal phrase. Also searches recent human messages in this channel or thread when available.",
@@ -73,11 +73,11 @@ function slackContext(request: TurnRequest, database: AppDatabase) {
 
 /** Only installed by the verified team workspace policy; never inherit owner tools or prompt. */
 export function teamSourceTools(request: TurnRequest, config: AppConfig, database: AppDatabase, skills = teamSkills(config, request.rootHome)): RegisteredTool[] {
-  const slack = request.session.source === "slack";
-  if (config.slack?.team_workspace !== true || (!slack && request.session.source !== "portal")) return [];
-  const text = slack ? request.platformMessage?.text ?? "" : request.text;
+  const { source } = request.session;
+  if (config.slack?.team_workspace !== true || !["slack", "discord", "portal"].includes(source)) return [];
+  const text = source === "portal" ? request.text : request.platformMessage?.text ?? "";
   return [
-    ...(slack ? [slackContext(request, database)] : []),
+    ...(source === "portal" ? [] : [publishedContext(request, database)]),
     ...teamWebTools(text, request.signal),
     defineTool({
       name: "skills_list",

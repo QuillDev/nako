@@ -72,6 +72,8 @@ export type TurnRequest = {
   requesterId?: string | null;
   /** Explicit sender of the fresh message only. Never inferred on resume or handoff. */
   sender?: MessageSender;
+  /** Direct teammate input, never a resumed, scheduled or delegated turn. */
+  freshHuman?: boolean;
   rootHome: string;
   systemPrompt?: string;
   text: string;
@@ -103,7 +105,7 @@ export type TurnCallbacks = {
 };
 
 export type TurnOutput = {
-  /** Virtual paths to turn-local bytes for delivery by the verified Slack sink only. */
+  /** Virtual paths to turn-local bytes for delivery by a verified Slack or Discord sink only. */
   exports?: ReadonlyMap<string, Buffer<ArrayBuffer>>;
   text: string;
   outcome: TurnOutcome;
@@ -224,7 +226,7 @@ export type InboundMessage = {
       noProposal?: boolean;
     };
   };
-  platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string };
+  platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string; rawText?: string };
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */
@@ -313,6 +315,7 @@ function usesTeamUploads(message: InboundMessage) {
 }
 
 type ActiveTurn = {
+  freshHuman?: boolean;
   uploads?: TeamUploads;
   accountId: string;
   requesterId: string | null;
@@ -490,6 +493,8 @@ export class CoreRuntime {
       accountId: session.account_id,
       requesterId: message.userId ?? null,
       sender: freshSender(message),
+      freshHuman: (message.trigger ?? "message") === "message" && !message.sender && !!message.userId &&
+        (platformChat(message.platform) || (message.platform === "portal" && message.userId === "member")),
       controller: new AbortController(),
       steering: new SteeringQueue(),
       platform: message.platform,
@@ -699,6 +704,7 @@ export class CoreRuntime {
           slackEvent: settings.slackEvent,
           platformMessage: settings.platformMessage,
           sender: entry.sender,
+          freshHuman: entry.freshHuman,
           rootHome: this.rootHome,
           text: input.text,
           attachments: input.attachments,

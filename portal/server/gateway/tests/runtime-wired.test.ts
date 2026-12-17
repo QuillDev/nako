@@ -286,7 +286,7 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   writeFileSync(join(skill, "SKILL.md"), "---\nname: shipping\ndescription: Check a shipment.\n---\n\nAsk for the tracking number.\n");
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
   cleanups.push(() => runtime.close());
-  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
+  await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } }, model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
     team_workspace: true, guest_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
   } });
   await runtime.store.setKv("portal:role:work", "admin");
@@ -300,8 +300,16 @@ test("a teammate can use shared skills and search in Portal without inheriting t
     { name: "read_file", args: { path: join(root, ".env") } },
   ];
   const preset = { id: "staff", name: "Staff", instructions: "Private preset", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  const relays: string[] = [];
+  await runtime.access.add("slack-users", ["URELAY"]);
   let wire = "";
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async (_, path) =>
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, modules: {
+    prompt: async () => "", restricted: async () => false,
+    async sendTeamDM(platform, user, text, _id, verify) {
+      if (!await verify()) throw Error();
+      relays.push(`${platform}:${user} ${text}`);
+    },
+  }, portalApiCall: async (_, path) =>
     path === "/team-members" ? [{ account_id: "work", name: "River", role: "admin" }] : [preset], fetch: async (_url, init) => {
     wire = String(init?.body);
     const call = calls.shift();
@@ -323,6 +331,19 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   expect(wire).not.toContain("private destination");
   expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("sk-ant-test-key");
+  const offered = () => JSON.parse(wire).tools.map((tool: { name: string }) => tool.name);
+  expect(offered()).not.toContain("team_edit_document");
+  await say("review https://docs.google.com/spreadsheets/d/exampleWorkSheet/edit");
+  expect(offered()).toContain("team_read_document");
+  expect(offered()).toContain("team_edit_document");
+  const relay = "send slack:URELAY: Please check the shipment";
+  calls.push({ name: "team_send_message", args: {} });
+  await say(relay);
+  expect(offered()).not.toContain("team_read_document");
+  expect(relays).toEqual([expect.stringMatching(/^slack:URELAY .*portal:work.*Please check the shipment/s)]);
+  calls.push({ name: "team_send_message", args: {} });
+  await say("repeat that");
+  expect(relays).toHaveLength(1);
   expect((await requestInbox(runtime.store)).pending).toBe(0);
   calls.push({ name: "request_owner_help", args: {} }, { name: "request_owner_help", args: {} });
   await say("Can I check returns?");

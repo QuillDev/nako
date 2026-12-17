@@ -1,4 +1,7 @@
 import { z } from "zod";
+import { ConfigStore } from "../../../../agent/src/db/config.ts";
+import { AccessStore } from "../../../../agent/src/db/access.ts";
+import { teamDiscordToken } from "./people.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
@@ -86,6 +89,16 @@ async function portalSource(store: SessionStore, account: string, chat: string, 
   return { generation, requester, place: "Portal" };
 }
 
+async function currentIdentity(store: SessionStore, source: string, user: string, token: string, binding?: string) {
+  if (source === "discord") {
+    const config = await new ConfigStore(store).get();
+    if (config.slack?.team_workspace && config.slack.default_profile && user !== config.modules?.discord?.settings?.my_account) {
+      return token === teamDiscordToken(config, user, binding) && (await new AccessStore(store).get("discord-users")).includes(user);
+    }
+  }
+  return binding ? token === binding : ["guest", "self"].includes(token);
+}
+
 async function platformSource(store: SessionStore, session: SessionRow, actor: string, source: "slack" | "discord") {
   const user = session.user_id!;
   const match = (source === "slack" ? scope : discord).exec(session.chat_id!);
@@ -95,7 +108,8 @@ async function platformSource(store: SessionStore, session: SessionRow, actor: s
   if (source === "slack" && dm !== channel.startsWith("D")) return;
   const binding = await new ChatBindings(store).resolve(source, user);
   const expected = binding ? `portal:${binding.accountId} via ${source}:${user}` : `${source}:${user}`;
-  if (actor !== expected || (binding ? match.at(-3) !== binding.token : !["guest", "self"].includes(match.at(-3)!))) return;
+  if (actor !== expected) return;
+  if (!await currentIdentity(store, source, user, match.at(-3)!, binding?.token)) return;
   const name = binding && await store.getKv(`portal:name:${binding.accountId}`);
   const platform = source === "slack" ? "Slack" : "Discord";
   const requester = label(name || session.display_name) || `${platform} member`;

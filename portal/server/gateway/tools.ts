@@ -2,7 +2,6 @@ import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { ToolContext } from "../../../agent/src/providers/types.ts";
 import { assertDesktopAccess } from "./desktops/manager.ts";
 import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
-import { createAccessTools } from "./tools/access.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
 import { createComputerUseTools } from "./tools/computer_use.ts";
 import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinTools } from "../../../agent/src/tools/core.ts";
@@ -21,7 +20,6 @@ const DEFERRED = new Set([
   "browser_vault",
   "computer_use",
   "image_generate",
-  "access_manage",
   "message_log",
   "send_message",
   "slack_message",
@@ -82,7 +80,6 @@ function portalTools(portal: PortalToolDeps, core: CoreToolDeps): RegisteredTool
   const out: RegisteredTool[] = [...createCronTools({ rootHome: core.rootHome, runJob: portal.runCronJob, listPresets: core.listPresets })];
   const { sessions } = core;
   if (sessions) out.push(...createMessageLogTools(sessions, portal.slackHistory));
-  if (portal.access && sessions) out.push(...createAccessTools({ access: portal.access, sessions }));
   if (portal.onSendMessage) out.push(...createMessagingTools(portal.onSendMessage));
   if (portal.portalDir || portal.portalApiCall) {
     const portalDeps = { portalDir: portal.portalDir ?? "", call: portal.portalApiCall, sessions };

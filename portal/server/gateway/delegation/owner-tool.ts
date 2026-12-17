@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { defineTool } from "../../../../agent/src/tools/registry.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { teamPermissionTool } from "../tools/access.ts";
+import { accessTools } from "../tools/access.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { NakoRuntime, TurnRequest } from "../runtime.ts";
@@ -103,6 +103,8 @@ export function ownerTools(runtime: NakoRuntime, turn: TurnRequest, modules: Mod
       return { scope: shared ? "this thread only; use a private chat for other requests" : "pending", results };
     },
   })];
-  if (permissions && fresh.active === 1) tools.push(teamPermissionTool(runtime, turn, permissions, store => trusted(store, turn, fresh.id)));
+  if (fresh.active === 1 && session.source === "portal" && session.chat_id && !session.chat_id.startsWith("legacy-inbox-")) {
+    tools.push(...accessTools(runtime, turn, store => trusted(store, turn, fresh.id), permissions));
+  }
   return tools;
 }

@@ -24,7 +24,7 @@ const unconfirmed = () => ({ error: "Owner notification unconfirmed. Do not repe
 
 const day = 86_400_000;
 const helpSchema = z.strictObject({
-  kind: z.enum(["review_slack_request", "review_portal_request"]), session: identifier, message: z.int().positive(),
+  kind: z.enum(["review_slack_request", "review_portal_request", "review_discord_request"]), session: identifier, message: z.int().positive(),
 });
 const legacy = receiptSchema.extend({ requester: z.string(), action: helpSchema });
 type Action = z.infer<typeof actionSchema> | z.infer<typeof helpSchema>;
@@ -128,7 +128,7 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
     parameters: z.strictObject({}),
     execute: async (_, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
-      const kind = source === "portal" ? "review_portal_request" : "review_slack_request";
+      const kind = source === "portal" ? "review_portal_request" : source === "discord" ? "review_discord_request" : "review_slack_request";
       return requestApproval(ctx, request, { kind, session: ctx.sessionId, message }).catch(unconfirmed);
     },
   }));

@@ -17,7 +17,7 @@ use rune_kit::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-const DOCK_WIDTH: f32 = 314.0;
+pub(super) const DOCK_WIDTH: f32 = 314.0;
 const DOCK_PADDING: f32 = 16.0;
 
 #[derive(Default)]

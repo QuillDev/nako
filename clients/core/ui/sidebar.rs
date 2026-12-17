@@ -1,4 +1,5 @@
 use crate::backend::BackendCmd;
+use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::contracts::{ChatStatus, EnvironmentStatus, GroupStatus, UpdateGroup};
 use crate::icons;
 use crate::model::{
@@ -8,14 +9,79 @@ use crate::model::{
 };
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::theme::group_color;
-use crate::ui::{sidebar_toggle, skeleton};
-use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
+use crate::ui::skeleton;
+use rune::{Color, Cursor, Cx, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
     WindowTitlebar, context_menu,
 };
 
-pub const SIDEBAR_WIDTH: f32 = 256.0;
+const MIN_WIDTH: f32 = 200.0;
+const MAX_WIDTH: f32 = 480.0;
+const MIN_CHAT_WIDTH: f32 = 480.0;
+
+pub fn fits(s: &AppState, viewport: f32) -> bool {
+    !s.files_open() || viewport >= super::BOTH_SIDEBARS_WIDTH
+}
+
+fn max_width(s: &AppState, viewport: f32) -> f32 {
+    let dock = if s.files_open() { super::chat_files::DOCK_WIDTH } else { 0.0 };
+    (viewport - dock - MIN_CHAT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH)
+}
+
+pub fn width(s: &AppState, viewport: f32) -> f32 {
+    s.sidebar_drag_width.unwrap_or(s.config.sidebar_width).clamp(MIN_WIDTH, max_width(s, viewport))
+}
+
+pub fn progress(s: &AppState, cx: &Cx<AppState>) -> f32 {
+    if !fits(s, cx.window_size().0) {
+        0.0
+    } else if cx.is_reduced_motion() || cx.system_reduced_motion() {
+        f32::from(s.sidebar_open)
+    } else {
+        s.sidebar_progress()
+    }
+}
+
+pub fn divider(s: &AppState, k: &Kit, viewport: f32) -> El {
+    let width = width(s, viewport);
+    let max = max_width(s, viewport);
+    let line = if s.sidebar_drag_width.is_some() {
+        el().w(3.0).fill(k.c.bg_accent)
+    } else {
+        el().w(1.0).group_fill(k.c.text_faint)
+    };
+    el().key("sidebar-divider")
+        .role("separator")
+        .label("Resize chats")
+        .orientation(rune::Orientation::Vertical)
+        .range_value(width.into(), MIN_WIDTH.into(), max.into())
+        .absolute(width - 6.0, 0.0)
+        .w(11.0)
+        .h_full()
+        .cursor(Cursor::ResizeEw)
+        .hover_group()
+        .center()
+        .child(line.h_full())
+        .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            match d.phase {
+                Phase::Down => d.data = width,
+                Phase::Move => {
+                    s.sidebar_drag_width = Some((d.data + d.dx).round().clamp(MIN_WIDTH, max));
+                    s.sidebar_layout_changed(tx);
+                }
+                Phase::Up => {
+                    if let Some(width) = s.sidebar_drag_width.take() && !d.cancelled() {
+                        s.set_sidebar_width(width, tx);
+                    }
+                }
+            }
+        })
+        .on_double_press(|s: &mut AppState, tx: &mut Tx| s.set_sidebar_width(DEFAULT_SIDEBAR_WIDTH, tx))
+        .on_step(move |s: &mut AppState, steps, tx| {
+            s.set_sidebar_width((width + steps as f32 * 8.0).clamp(MIN_WIDTH, max), tx);
+        })
+}
 
 pub fn view(
     s: &AppState,
@@ -88,7 +154,6 @@ pub fn view(
                 .height(insets.height.max(46.0))
                 .leading_padding(4.0)
                 .fill(k.c.bg_base)
-                .leading(sidebar_toggle(k, "Hide chats"))
                 .build(k),
         );
     }

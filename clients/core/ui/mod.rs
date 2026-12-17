@@ -16,6 +16,7 @@ mod skeleton;
 mod video;
 use nako_rune_ui::slide_confirm;
 
+use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::icons;
 use crate::model::{AppUpdateState, short_build_label};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
@@ -217,15 +218,13 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
 }
 
 // Keep at least a small desktop's worth of space for the conversation and files together.
-const BOTH_SIDEBARS_WIDTH: f32 = PHONE_BREAKPOINT + sidebar::SIDEBAR_WIDTH;
-
-fn show_sidebar(s: &AppState, width: f32) -> bool {
-    s.sidebar_open && (!s.files_open() || width >= BOTH_SIDEBARS_WIDTH)
-}
+const BOTH_SIDEBARS_WIDTH: f32 = PHONE_BREAKPOINT + DEFAULT_SIDEBAR_WIDTH;
+const TOGGLE_SIZE: f32 = 24.0;
 
 fn sidebar_toggle(k: &Kit, label: &'static str) -> El {
     IconButton::new(&icons::PANEL_LEFT)
         .variant(IconButtonVariant::Ghost)
+        .side(TOGGLE_SIZE)
         .label(label)
         .on_press(toggle_chats)
         .build(k)
@@ -344,11 +343,28 @@ fn main_shell(
 
     if !phone {
         drawer::reset_drawer();
+        let width = sidebar::width(s, vw);
+        let progress = sidebar::progress(s, cx);
+        let visible = (width * progress).round();
         let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
-        if show_sidebar(s, vw) {
-            split = split.child(sidebar::view(s, k, cx, layer, false, sidebar::SIDEBAR_WIDTH));
+        if visible > 0.0 {
+            let panel = sidebar::view(s, k, cx, layer, false, width);
+            split = split.child(panel.ml(visible - width));
         }
-        return split.child(right_pane);
+        split = split.child(right_pane);
+        if progress == 1.0 {
+            split = split.child(sidebar::divider(s, k, vw));
+        }
+        let insets = cx.chrome_insets();
+        let label = if s.sidebar_open && sidebar::fits(s, vw) {
+            "Hide chats"
+        } else {
+            "Show chats"
+        };
+        return split.child(sidebar_toggle(k, label).absolute(
+            insets.leading + 12.0,
+            (insets.height.max(46.0) - TOGGLE_SIZE) / 2.0,
+        ));
     }
 
     let drawer_w = drawer::mobile_drawer_width(vw);
@@ -434,11 +450,8 @@ pub fn page_header_with_back(
     }
 
     let mut insets = cx.chrome_insets();
-    let sidebar_visible = show_sidebar(s, cx.window_size().0);
-    if sidebar_visible {
-        // The sidebar already reserves the leading macOS traffic-light inset.
-        insets.leading = 0.0;
-    }
+    // The traffic lights and toggle stay fixed while the title moves with the chat.
+    insets.leading = (insets.leading + TOGGLE_SIZE + 4.0) * (1.0 - sidebar::progress(s, cx));
 
     if s.files_open() {
         // The files panel owns the right edge of the window.
@@ -452,10 +465,6 @@ pub fn page_header_with_back(
         .trailing_padding(10.0)
         .gap(4.0)
         .fill(k.c.bg_base);
-
-    if !sidebar_visible {
-        bar = bar.leading(sidebar_toggle(k, "Show chats"));
-    }
 
     bar = bar.tabs(
         text(title.into())

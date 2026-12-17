@@ -317,6 +317,8 @@ function draftCall(wire: string, last: string) {
   } };
 }
 
+const helpOffer = "that change is blocked. would you like me to ask the owner for help?";
+
 function teamReply(last: string) {
   const link = last.match(/https:\/\/slack\.com\/archives\/[^"\\]+/)?.[0];
   return link ?? (last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting");
@@ -325,7 +327,7 @@ function teamReply(last: string) {
 function teamCall(last: string) {
   if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
-  if (last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
+  if (last.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner")) return { name: "request_owner_help", args: {} };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
   if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
@@ -369,15 +371,16 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
     const last = JSON.stringify(body.messages.at(-1));
     responses.push(wire);
     const authoring = body.tools?.some((t: { name: string }) => t.name === "read_source");
-    const clarify = wire.includes("choose a quantity") && !wire.includes("available units");
+    const clarify = (wire.includes("choose a quantity") || wire.includes("please")) && !wire.includes("available units");
+    const stalled = !authoring && !last.includes("tool_result") && last.includes("available units,");
     if (authoring && wire.includes("available units") && !["choose a quantity", "which quantity?", "show quantity on items"].every(text => wire.includes(text))) {
       throw Error("Missing draft context");
     }
-    const run = authoring ? !clarify && !last.includes("proposed") : body.tools?.length && !last.includes("tool_result");
+    const run = authoring ? !clarify && !last.includes("proposed") : !stalled && body.tools?.length && !last.includes("tool_result");
     const { name, args } = authoring ? draftCall(wire, last) : teamCall(last);
     const block = run ? { type: "tool_use", id: `t${responses.length}`, name } : { type: "text" };
     const delta = run ? { type: "input_json_delta", partial_json: JSON.stringify(args) }
-      : { type: "text_delta", text: teamReply(last) };
+      : { type: "text_delta", text: stalled ? (last.includes("blocked") ? helpOffer : "try again?") : teamReply(last) };
     const events = [{ type: "content_block_start", index: 0, content_block: block },
       { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
     return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -420,7 +423,7 @@ async function draftTeam() {
       default: throw Error("Unexpected GitHub request");
     }
   };
-  const { runtime, slack, responses, inbox } = await team({ guest: true, work: true, github });
+  const { runtime, slack, responses, inbox, live, host } = await team({ guest: true, work: true, github });
   runtime.vault().put("SHOP_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString().replaceAll("\n", " "));
   await runtime.config.update(config => {
     config.slack = { guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Read team orders." }, draft_channels: { C1: {
@@ -437,20 +440,79 @@ async function draftTeam() {
     await until(() => finished === next && slack.posts.length === next);
     return slack.posts.at(-1)!;
   };
-  return { runtime, slack, responses, inbox, path, pulls, refs, trees, commits, faults, reply };
+  const restart = async () => {
+    live.stop();
+    await until(() => !slack.sockets.length);
+    host().start();
+    await until(() => slack.sockets.length === 1);
+  };
+  return { runtime, slack, responses, inbox, path, pulls, refs, trees, commits, faults, reply, restart };
 }
 
 const ambiguous = "<@UBOT> get on it, choose a quantity";
 
 for (const sender of ["U456", "ULOCAL"]) {
-  test(`a draft clarification accepts the requester's answer without another tag (${sender})`, async () => {
-    const { reply, pulls } = await draftTeam();
+  test(`a draft clarification accepts the requester's answer across a restart without another tag (${sender})`, async () => {
+    const { reply, pulls, restart } = await draftTeam();
     expect(await reply("41.0", ambiguous, sender)).toMatchObject({ thread_ts: "40.0", text: "which quantity?" });
     expect(pulls).toHaveLength(0);
+    await restart();
     expect(await reply("43.0", "available units", sender)).toMatchObject({ channel: "C1", thread_ts: "40.0", text: expect.stringContaining("/pull/42") });
     expect(pulls).toMatchObject([{ draft: true }]);
   });
 }
+
+test("a tagged draft retry uses the same requester's clarification after a restart", async () => {
+  const { reply, pulls, restart, runtime } = await draftTeam();
+  expect((await reply("41.0", ambiguous, "U456")).text).toBe("which quantity?");
+  expect((await reply("42.0", "available units, thanks", "U456")).text).toBe("try again?");
+  await restart();
+  await reply("43.0", "<@UBOT> please", "ULOCAL");
+  expect(pulls).toHaveLength(0);
+  expect((await reply("44.0", "<@UBOT> please", "U456")).text).toContain("/pull/42");
+  expect(pulls).toMatchObject([{ draft: true }]);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+});
+
+test("a tagged yes to an owner offer from before the update sends the draft clarification to Requests, not GitHub or DMs", async () => {
+  const { reply, pulls, restart, runtime, inbox, responses } = await draftTeam();
+  expect((await reply("41.0", "<@UBOT> please", "U456")).text).toBe("which quantity?");
+  expect((await reply("42.0", "available units, blocked", "U456")).text).toBe(helpOffer);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+  // Old releases logged deliveries but had no draft metadata or persistent questions.
+  await runtime.store.db.updateTable("platform_events").set({ raw: null }).where("kind", "=", "decision").execute();
+  await runtime.store.db.deleteFrom("kv").where("key", "like", "module:slack:default:%").execute();
+  await restart();
+  await reply("43.0", "<@UBOT> other request", "USTAFF");
+  responses.length = 0;
+  const receipt = await reply("44.0", "<@UBOT> please", "U456");
+  const { items } = await requestInbox(runtime.store);
+  expect(items).toMatchObject([{ link: "https://slack.com/archives/C1/p44000000" }]);
+  expect(items[0].ask).toMatch(/show quantity on items.*please.*which quantity\?.*available units, blocked.*ask the owner for help\?.*please/s);
+  expect(items[0].ask).not.toMatch(/other request|following|privateMarker/);
+  expect(responses).toEqual([]);
+  expect(receipt).toMatchObject({ thread_ts: "40.0", text: expect.stringContaining("inbox") });
+  expect(pulls).toHaveLength(0);
+  expect(inbox).toEqual([]);
+});
+
+test("only a listed teammate can send a draft clarification to the owner, even without a tag after restart", async () => {
+  const { reply, pulls, restart, runtime, inbox, responses } = await draftTeam();
+  for (const [sender, ts] of [["ULOCAL", 41], ["U456", 44]] as const) {
+    await reply(`${ts}.0`, ambiguous, sender);
+    expect((await reply(`${ts + 1}.0`, "available units, blocked", sender)).text).toBe(helpOffer);
+  }
+  await restart();
+  responses.length = 0;
+  await reply("46.0", "<@UBOT> please", "ULOCAL");
+  expect(responses).toEqual([]);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+  await reply("47.0", "yes, please", "U456");
+  const { items } = await requestInbox(runtime.store);
+  expect(items.map(item => item.ask)).toEqual([expect.stringMatching(/show quantity on items.*available units, blocked.*yes, please/s)]);
+  expect(pulls).toEqual([]);
+  expect(inbox).toEqual([]);
+});
 
 test("a draft clarification cannot be used by another requester, in another thread or after removal", async () => {
   const { runtime, reply, pulls, responses } = await draftTeam();

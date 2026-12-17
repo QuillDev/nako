@@ -62,7 +62,7 @@ export async function importHelp(store: SessionStore) {
   }
 }
 
-async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action) {
+async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action, context?: string) {
   await ctx.check();
   const { requester, runtime: { store } } = ctx;
   const last = request.history.at(-1);
@@ -77,7 +77,7 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
     if (!ask || Date.parse(expires) > Date.now()) return !posted ? unconfirmed() :
       ask ? { status: "requested", expires } : { status: "requested" };
   }
-  const row = await snapshot(store, request.session, requester, last.id, ask, request);
+  const row = await snapshot(store, request.session, requester, last.id, ask, request, context);
   if (!row) return unconfirmed();
   await ctx.check();
   const id = randomUUID();
@@ -95,10 +95,18 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
   });
 }
 
+const requesterPattern = /^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|discord):[A-Za-z0-9_-]{1,128}$/;
+
+export async function draftHelp(ctx: Delegation, request: TurnRequest, message: number, context: string) {
+  if (!requesterPattern.test(ctx.requester) || !identifier.safeParse(ctx.sessionId).success) return "i couldn’t verify the request.";
+  const result = await requestApproval(ctx, request, { kind: "review_slack_request", session: ctx.sessionId, message }, context).catch(unconfirmed);
+  return "status" in result ? "sent the request to the owner’s inbox with a link to this thread." : "i couldn’t confirm the owner got the request.";
+}
+
 export function approvalTools(ctx: Delegation, request: TurnRequest, message?: number): RegisteredTool[] {
   const { requester } = ctx;
   const { source } = request.session;
-  if (!/^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|discord):[A-Za-z0-9_-]{1,128}$/.test(requester)) return [];
+  if (!requesterPattern.test(requester)) return [];
   const tools = [defineTool({
     name: "request_owner_approval",
     description: "Ask the owner to review one exact action and complete it manually. Never approves or executes. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",

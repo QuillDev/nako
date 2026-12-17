@@ -39,15 +39,21 @@ async function userInfo(req: Request) {
 /** A stand-in Slack: Socket Mode connections it can push events down, and a Web API that keeps what the bot posts. */
 function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
-  const channelInfo = { id: "C1", is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
+  const channelInfo = { is_channel: true, is_private: true, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
   const history = { broken: false };
+  const source = { members: ["U123", "U456", "USTAFF", "ULOCAL"],
+    reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
+  const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
   const buttons: Array<{ action_id: string; value: string }[]> = [];
   const updates = new Map<string, string>();
   const failures: number[] = [];
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   async function page(req: Request, url: URL) {
     const params = await req.formData();
+    if (params.get("channel") === "C2" && params.get("ts") === source.reply.thread_ts) {
+      return Response.json({ ok: true, messages: [{ ts: source.reply.thread_ts, user: "USTAFF", text: "private parent" }, source.reply] });
+    }
     const replies = url.pathname === "/conversations.replies" && params.get("ts") === "40.0";
     if (replies && params.has("cursor")) return Response.json({ ok: false });
     return Response.json({ ok: true, response_metadata: replies && history.broken ? { next_cursor: "next" } : {}, messages: [
@@ -64,8 +70,14 @@ function fakeSlack() {
     async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/users.info") return userInfo(req);
-      if (url.pathname === "/conversations.info") return Response.json({ ok: true, channel: channelInfo });
-      if (url.pathname === "/conversations.members") return Response.json({ ok: true, members: ["U456", "USTAFF", "ULOCAL"] });
+      if (url.pathname === "/conversations.info") {
+        const id = (await req.formData()).get("channel");
+        return Response.json({ ok: true, channel: { ...channelInfo, id } });
+      }
+      if (url.pathname === "/conversations.members") {
+        const id = (await req.formData()).get("channel");
+        return Response.json({ ok: true, members: audiences.get(String(id)) });
+      }
       if (url.pathname === "/conversations.open") {
         const { users } = await req.json();
         return Response.json({ ok: true, channel: { id: users === "U123" ? "D9" : `D${users}` } });
@@ -115,7 +127,7 @@ function fakeSlack() {
       container: { type: "message", channel_id: channel, message_ts: ts }, actions: [{ ...action, type: "button" }],
     } }));
   }
-  return { history, channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
+  return { history, source, channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, connection: { apiUrl: `http://127.0.0.1:${server.port}` } };
 }
 
 async function setup() {
@@ -305,7 +317,13 @@ function draftCall(wire: string, last: string) {
   } };
 }
 
+function teamReply(last: string) {
+  const link = last.match(/https:\/\/slack\.com\/archives\/[^"\\]+/)?.[0];
+  return link ?? (last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting");
+}
+
 function teamCall(last: string) {
+  if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
   if (last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner")) return { name: "request_owner_help", args: {} };
@@ -359,7 +377,7 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
     const { name, args } = authoring ? draftCall(wire, last) : teamCall(last);
     const block = run ? { type: "tool_use", id: `t${responses.length}`, name } : { type: "text" };
     const delta = run ? { type: "input_json_delta", partial_json: JSON.stringify(args) }
-      : { type: "text_delta", text: last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting" };
+      : { type: "text_delta", text: teamReply(last) };
     const events = [{ type: "content_block_start", index: 0, content_block: block },
       { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
     return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
@@ -669,6 +687,55 @@ test("Slack uses the verified sender’s profile, keeps work reads private and d
   await until(() => turns === 8);
   expect(slack.posts[6]?.text).toBe("waiting");
   expect(responses.at(-1)).not.toContain("order-789");
+  slack.event({ type: "app_mention", channel: "C1", user: "USTAFF", ts: "9.0", text: "<@UBOT> warehouse/orders" });
+  await until(() => turns === 9);
+  expect(responses.at(-1)).toContain("Explain returns only.");
+  expect(responses.at(-1)).not.toContain("order-789");
+});
+
+test("a linked teammate can find only their own live thread link for an approved private audience", async () => {
+  const { runtime, slack, responses } = await team({ work: true });
+  const { reply, members } = slack.source;
+  await runtime.platformLog.record({ platform: "slack", channel: "C2", kind: "message", messageId: reply.ts,
+    threadId: reply.thread_ts, userId: reply.user, text: reply.text });
+  await runtime.config.update(config => { config.slack = { thread_links: [
+    { team: "TTEST", user: "U456", channel: "C1", source: "C2" },
+  ] }; });
+  let turns = 0;
+  cleanups.push(runtime.onThread(event => { if (event.event === "turn_finished") turns++; }));
+  const ask = async (user = "U456", text = "find thread about blue posters", type = "message") => {
+    const next = turns + 1;
+    const message = { type, channel: "C1", user, ts: `${70 + next}.0`, text: `<@UBOT> ${text}` };
+    if (type === "message") slack.say(message.channel, message.ts, message.text, undefined, user);
+    else slack.event(message);
+    await until(() => turns === next);
+    expect(slack.posts).toHaveLength(next);
+    return slack.posts.at(-1)!.text;
+  };
+  const link = "https://slack.com/archives/C2/p12123456?thread_ts=10.000000&cid=C2";
+  expect(await ask()).toBe(link);
+  expect(await ask("U456", "find thread about blue posters", "app_mention")).toContain(link);
+  expect(responses.join("")).not.toMatch(/private parent|surprise|web_search|owner_requests|search_context|terminal/);
+  expect(await ask("USTAFF")).not.toContain(link);
+  await runtime.config.update(config => { config.delegation = { "portal:member-U456": { platforms: { slack: [] } } }; });
+  expect(await ask()).not.toContain(link);
+  await runtime.config.update(config => { delete config.delegation; });
+  expect(await ask("U456", "find thread about travel")).not.toContain(link);
+  reply.user = "USTAFF";
+  expect(await ask()).not.toContain(link);
+  reply.user = "U456";
+  reply.text = "edited";
+  expect(await ask()).not.toContain(link);
+  reply.text = "blue posters";
+  members.pop();
+  expect(await ask()).not.toContain(link);
+  members.push("ULOCAL");
+  slack.channel.is_shared = true;
+  expect(await ask()).not.toContain(link);
+  slack.channel.is_shared = false;
+  expect(await ask()).toContain(link);
+  await runtime.config.update(config => { delete config.slack!.thread_links; });
+  expect(await ask()).not.toContain(link);
 });
 
 test("listed linked Slack DMs can analyze and search only published copies, not sources or owner history", async () => {
@@ -901,6 +968,17 @@ test("the owner sees only that thread's requests in a shared channel; a rejected
   await send("C1", "16.0", "<@UBOT> check requests", "7.0", "U123");
   expect(last()).toContain("blue posters");
   expect(last()).not.toContain("private catalog");
+  const mention = { type: "app_mention", channel: "C1", user: "U123", thread_ts: "7.0", text: "<@UBOT> check requests" };
+  slack.event({ ...mention, ts: "16.1" });
+  slack.say("C1", "16.1", mention.text, "7.0");
+  await until(() => slack.posts.length === 4);
+  expect(last()).toContain("blue posters");
+  expect(last()).not.toContain("private catalog");
+  slack.channel.is_mpim = true;
+  slack.event({ ...mention, ts: "16.2" });
+  await until(() => slack.posts.length === 5);
+  expect(last()).not.toContain("blue posters");
+  slack.channel.is_mpim = false;
   await send("D9", "17.0", "check requests", undefined, "U123");
   expect(last()).toContain("private catalog");
 

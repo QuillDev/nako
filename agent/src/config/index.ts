@@ -51,6 +51,9 @@ const workName = z.string().regex(/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/);
 const team = z.string().regex(/^T[A-Z0-9]+$/);
 const permissions = z.string().trim().min(1).max(8000);
 const SlackSchema = z.object({
+  thread_links: z.array(z.strictObject({
+    team, user: authority, channel: z.string().regex(/^C[A-Z0-9]+$/), source: z.string().regex(/^C[A-Z0-9]+$/),
+  })).optional(),
   draft_channels: z.record(z.string().regex(/^[CG][A-Z0-9]+$/), z.strictObject({
     team, feedback_bot: z.string().regex(/^B[A-Z0-9]+$/).optional(),
     requesters: z.array(authority).min(1).optional(), draft_only: z.array(authority).min(1).optional(),

@@ -7,7 +7,7 @@ import type { AppDatabase } from "../db/database.ts";
 import type { MessageRow, SessionRow } from "../db/schemas.ts";
 import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 import { type MessageSender, SessionStore } from "../db/sessions.ts";
-import { PlatformLog } from "../db/platform-log.ts";
+import { PlatformLog, type LogRow } from "../db/platform-log.ts";
 import { ConfigStore } from "../db/config.ts";
 import { readBuildInfo } from "../build-info.ts";
 import { runTraced, span, TurnTrace } from "../trace.ts";
@@ -207,6 +207,10 @@ export type InboundMessage = {
   channelType?: string;
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean;
+    threadLinks?: {
+      channel: string; user: string; source: string; canReply: () => Promise<boolean>;
+      find: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<string[]>;
+    };
     /** Only a live, addressed channel event can verify the audience again before publishing. */
     draft?: {
       channel: string; target: string; root?: string; verify: () => Promise<boolean>;

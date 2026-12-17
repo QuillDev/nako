@@ -15,7 +15,7 @@ import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { draftRequester, portalProfile, profileInstructions, profileScope, slackProfile, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { draftTool } from "./slack-draft.ts";
-import { slackReadTools } from "./slack-reads.ts";
+import { slackReadTools, threadLinkTools } from "./slack-reads.ts";
 import { approvalTools } from "./approval.ts";
 import { codeTools } from "./code.ts";
 import { gitGrant, gitTools } from "./git.ts";
@@ -161,7 +161,7 @@ function slackInstructions(home: string, trusted: boolean) {
 }
 
 function webAllowed(grant: Delegation["grant"], request: TurnRequest, trusted: boolean) {
-  return !trusted && !grant.github && !grant.erp?.length && !request.history.some(row => row.tool_name === "search_published");
+  return !trusted && !grant.github && !grant.erp?.length && !request.history.some(row => row.tool_name === "search_published" || row.tool_name === "find_my_slack_thread");
 }
 
 export function permitsTeamReads(config: AppConfig, accountId: string | null) {
@@ -211,6 +211,12 @@ async function workAccess(store: SessionStore, config: AppConfig, request: TurnR
   return { profile, work, help: message };
 }
 
+async function threadLinks(runtime: NakoRuntime, config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
+  if (scope === "member" || scope.scope !== "team" || !scope.accountId || scope.profile || !message || !request.slackEvent?.threadLinks || request.slackEvent.draft ||
+      !permitsTeamReads(config, scope.accountId) || !(await runtime.access.get("slack-users")).includes(request.session.user_id!)) return [];
+  return threadLinkTools(runtime, request, config);
+}
+
 export async function restrictedPolicy(runtime: NakoRuntime, request: TurnRequest, scope: ChatAudience | "member",
   modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers): Promise<TurnPolicy> {
   const { store } = runtime;
@@ -225,7 +231,8 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const { profile, work, help } = await workAccess(store, config, request, scope, messageId);
   const trusted = await teamAccess(config, request, scope, runtime, messageId);
   const draft = draftAccess(config, request, scope, messageId);
-  const listed = trusted ?? draft;
+  const links = await threadLinks(runtime, config, request, scope, messageId);
+  const listed = [trusted, draft, links.length].some(Boolean);
   const grant = trusted || work ? { code: true } : memberGrant(config, request, scope);
 
   const check = async () => {
@@ -247,7 +254,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   await check();
   const ctx: Delegation = { runtime, sessionId, requester, grant, check };
   const approvals = send && !draft ? approvalTools(ctx, request, help) : [];
-  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvals];
+  const tools = [...codeTools(ctx), ...gitTools(ctx), ...approvals, ...links];
   if (draft) tools.push(draftTool(ctx, request, config, draft));
   if (work) tools.push(...workTools(ctx, config, workServers));
   if (trusted) tools.push(...slackReadTools(ctx, config, request, modules, trusted === "linkedDm", messageId, preset));

@@ -145,7 +145,7 @@ const PORTAL_STATE_SCHEMA = [
     requester TEXT NOT NULL, place TEXT NOT NULL, ask TEXT NOT NULL,
     created DOUBLE PRECISION NOT NULL, expires DOUBLE PRECISION,
     decision TEXT, response TEXT, answered DOUBLE PRECISION,
-    delivery TEXT, attempt DOUBLE PRECISION
+    delivery TEXT, attempt DOUBLE PRECISION, handback TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS owner_requests_pending ON owner_requests(decision, expires)`,
   `CREATE INDEX IF NOT EXISTS owner_requests_outbox ON owner_requests(delivery, attempt)`,
@@ -529,6 +529,7 @@ export function isPostgresUrl(target: string): boolean {
 }
 
 const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: "owner_requests", column: "handback", ddl: "ALTER TABLE owner_requests ADD COLUMN handback TEXT" },
   { table: "sessions", column: "account_id", ddl: "ALTER TABLE sessions ADD COLUMN account_id TEXT NOT NULL DEFAULT ''" },
   { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "snoozed_until", ddl: "ALTER TABLE sessions ADD COLUMN snoozed_until REAL" },
@@ -546,6 +547,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
 ];
 
 const POSTGRES_MIGRATIONS = [
+  "ALTER TABLE owner_requests ADD COLUMN IF NOT EXISTS handback TEXT",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS snoozed_until DOUBLE PRECISION",

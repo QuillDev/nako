@@ -49,14 +49,20 @@ export type LogEvent = PlatformEvent & { channelName?: string };
 /** Where a message for a chat platform goes; no chat means the platform's home channel. */
 export type ChatTarget = { chatId: string | null; threadId?: string | null };
 
-export type RequestReply = {
-  id: string; chat: string; user: string; text: string; thread: string | null;
+export type RequestAudience = Pick<NonNullable<InboundMessage["slackEvent"]>, "team" | "internal" | "workspace">;
+export type RequestDestination = {
+  chat: string; user: string; thread: string | null;
   external: Omit<NonNullable<InboundMessage["platformMessage"]>, "text"> | null;
+};
+export type RequestReply = RequestDestination & {
+  id: string; text: string;
+  files?: { filename: string; bytes: Buffer<ArrayBuffer> }[];
   claim(): Promise<boolean>;
 };
 
 /** How the core reaches a chat platform a module connects: cron and send_message deliver through it, and a resumed turn replies through its sink. */
 export type ChatConnector = {
+  verifyRequest?(destination: RequestDestination): Promise<"blocked" | "queued" | { audience?: RequestAudience }>;
   replyToRequest?(reply: RequestReply): Promise<"sent" | "blocked" | "queued">;
   deliver(to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown>;
   sink(chatId: string, replyThread?: string | null): TurnSink;

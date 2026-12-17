@@ -17,6 +17,7 @@ import { memberChat } from "./policy.ts";
 export * from "../../../agent/src/agent/runtime.ts";
 
 export interface AgentRuntimeFacade extends CoreFacade {
+  restrictedReply?: import("../../../agent/src/agent/facade.ts").CoreAgent["restrictedReply"];
   draftSlackChange?: (config: AppConfig, input: import("./delegation/slack-draft.ts").DraftRequest) => Promise<number | undefined>;
   slackReadModel?: (config: AppConfig, preset: string) => Promise<string>;
   finishSlackRead?: (config: AppConfig, preset: string | undefined, input: string, check: () => Promise<void>) => Promise<string>;

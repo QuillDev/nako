@@ -35,9 +35,12 @@ export async function prepareTeamUploads(files: InboundFile[]) {
   }
 }
 
-/** One turn, including steers. Only the sandbox sees the original bytes. */
+/** One turn, including steers. Only explicitly requested owner help can keep the initiating uploads beyond the turn. */
 export class TeamUploads {
   readonly paths: string[] = [];
+  // Keep originals for non-image uploads on the initiating message only, never later steers.
+  readonly inputs: InboundFile[] = [];
+  #initial = true;
   readonly #dirs = new Set<string>();
   #bytes = 0;
 
@@ -56,6 +59,7 @@ export class TeamUploads {
         if (base64 === undefined) throw new Error("Unverified upload");
         if (base64) images.push({ type: "image", mimeType: "image/jpeg", base64 });
         const name = file.filename.trim().replace(/[^a-zA-Z0-9_. -]/g, "_").replace(/^[.-]/, "_").slice(0, 120).trimEnd();
+        if (this.#initial && !base64) this.inputs.push({ filename: name, data: file.data });
         const id = crypto.randomUUID();
         const dir = resolve(root, id);
         mkdirSync(root, { recursive: true, mode: 0o700 });
@@ -69,6 +73,7 @@ export class TeamUploads {
       for (const path of paths) rmSync(dirname(path), { recursive: true, force: true });
       throw new Error("Upload failed");
     }
+    this.#initial = false;
     for (const path of paths) this.#dirs.add(dirname(path));
     this.paths.push(...paths);
     this.#bytes = bytes;

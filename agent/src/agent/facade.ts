@@ -399,7 +399,7 @@ export class CoreAgent implements CoreFacade {
     } catch { /* A missing or inaccessible file still needs a decision. */ }
   }
 
-  #agyHost(request: TurnRequest, ctx: AgentContext, registry: ToolRegistry, cwd: string, callbacks: TurnCallbacks): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: AgentContext, registry: ToolRegistry, cwd: string, callbacks: TurnCallbacks, disabledTools?: ReadonlySet<string>): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
     const nativeTools = request.enabledToolsets == null;
@@ -415,7 +415,7 @@ export class CoreAgent implements CoreFacade {
       cwd, nativeTools, tools: providerTools.specs(),
       execute: (name, args, signal) => providerTools.call(name, args, {
         sessionId: request.session.id, accountId: request.accountId, rootHome: request.rootHome,
-        cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal,
+        cwd, platform: request.session.source, chatId: request.session.chat_id ?? request.session.id, signal, disabledTools,
       }),
       approve: async (title, args, signal, reads) => {
         if (await this.#options.autoApprove?.(request)) return true;
@@ -470,6 +470,23 @@ export class CoreAgent implements CoreFacade {
       for (const route of routes) route.checkAccess = policy.checkAccess;
     }
     return { ctx, routes, reasoningEffort: shared?.effort ?? (member ? undefined : config.model?.reasoning_effort), presetInstructions: undefined };
+  }
+
+  // Complete a restricted chat without accepting commands, invoking tools or committing a draft to history.
+  async restrictedReply(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    if (policy.guest === false || !policy.checkAccess || !policy.instructions) throw new Error("Missing reply policy");
+    await policy.checkAccess();
+    const { routes, reasoningEffort } = await this.#completionModel(request, config, policy);
+    let text = "";
+    for await (const { event } of streamWithFallback(routes, {
+      sessionId: request.session.id, source: request.session.source, systemPrompt: policy.instructions,
+      messages: [{ role: "user", content: request.text }], reasoningEffort, signal: request.signal, maxTokens: 2048,
+    })) {
+      if (event.type === "text-delta") text += event.text;
+      if (event.type === "tool-call" || event.type === "provider-tool-start") throw new Error("Unexpected tool call");
+    }
+    await policy.checkAccess();
+    return text.trim();
   }
 
   // Same prompt, tool discovery and model loop as a local workspace. Only the resource
@@ -591,17 +608,18 @@ export class CoreAgent implements CoreFacade {
     const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
     let tools = ctx.tools.registry;
-    if (policy.turnTools?.length) {
+    if (policy.turnTools?.length || policy.disabledTools) {
       tools = new ToolRegistry();
       tools.registerAll(ctx.tools.registry.list());
-      tools.registerAll(policy.turnTools);
+      tools.registerAll(policy.turnTools ?? []);
+      for (const name of policy.disabledTools ?? []) tools.unregister(name);
     }
     const specs = this.#toolSpecs(request, ctx, tools.specs());
     return {
       ctx, request, policy, routes, tools, specs, files: undefined, checkReply: undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
       handoff: await this.#handoffFor(request, ctx),
-      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks) : undefined,
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools) : undefined,
     };
   }
 
@@ -632,6 +650,7 @@ export class CoreAgent implements CoreFacade {
         },
         toolContext: {
           restricted: isolated,
+          disabledTools: policy.disabledTools,
           accountId: request.accountId,
           rootHome: isolated ? "" : request.rootHome,
           cwd,

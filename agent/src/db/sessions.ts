@@ -260,7 +260,7 @@ export class SessionStore {
         parentSessionId: fromId, archived: from.archived !== 0,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
-      for (const key of ["session_effort", "session_speed", "session_preset", "task_origin"]) {
+      for (const key of ["session_effort", "session_speed", "session_preset", "task_origin", "portal:work-scope"]) {
         const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
         if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
       }
@@ -756,7 +756,7 @@ export class SessionStore {
     return row ? Number(row.timestamp) : null;
   }
 
-  async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserveUser?: number, foldedSummaries: number[] = []): Promise<void> {
+  async markMessagesCompacted(sessionId: string, upToMessageId: number, summaryContent: string, preserve: number[] = [], foldedSummaries: number[] = []): Promise<void> {
     const ts = Date.now() / 1000;
     await this.#appDb.db.transaction().execute(async (trx) => {
       let update = trx.updateTable("messages").set({ active: 0, compacted: 1 })
@@ -764,7 +764,7 @@ export class SessionStore {
         .where(eb => foldedSummaries.length
           ? eb.or([eb("id", "<=", upToMessageId), eb("id", "in", foldedSummaries)])
           : eb("id", "<=", upToMessageId));
-      if (preserveUser !== undefined) update = update.where("id", "!=", preserveUser);
+      if (preserve.length) update = update.where("id", "not in", preserve);
       await update.execute();
 
       await trx

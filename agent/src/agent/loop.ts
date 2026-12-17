@@ -428,8 +428,10 @@ class TurnRunner {
     }
     this.#handoffTried = true;
     const lastReply = conversation.findLastIndex(row => row.role === "assistant");
-    const pending = conversation.slice(lastReply + 1)
-      .filter(row => row.role === "user" && row.content?.trim() && !HANDOFF_COMMAND.test(row.content.trim()));
+    // A tool round counts as a reply, but the private worker still needs the approved input, including images.
+    const pending = conversation.filter((row, index) => row.role === "user" && row.content?.trim() &&
+      ((row.sender_type === "agent" && row.sender_id === "accepted-help") ||
+        (index > lastReply && !HANDOFF_COMMAND.test(row.content.trim()))));
     const instruction = HANDOFF_PROMPT(reason);
     let output: RoundOutput;
     this.#writingNote = true;

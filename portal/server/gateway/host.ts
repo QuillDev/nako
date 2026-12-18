@@ -1,7 +1,9 @@
 /** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
+import { processResult } from "./delegation/continuations.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
 import type { GatewayState } from "./handover.ts";
+import type { RequestAudience } from "./modules/api.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
 import { MODULES } from "./modules/index.ts";
 import type { PortalOptions } from "./facade.ts";
@@ -52,7 +54,8 @@ type SendMessage = ReturnType<typeof messageSender>;
 
 /** Tells a chat its background job ended: the notice joins a running turn, or starts one. A chat with nowhere to reply (a cron run) is skipped. */
 async function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, chatId: string) => TurnSink | undefined, exit: ProcessExit): Promise<void> {
-  // Retiring gateways may not send an account id. Only an owner's session can run a process.
+  if (exit.coworkerOrigin) return processResult(runtime, exit);
+  // Retiring gateways may not send an account id. Only resume owner sessions without a verified origin.
   if (exit.accountId !== undefined && exit.accountId !== "default") return;
   const session = await runtime.store.liveSession(exit.sessionId);
   if (!session || session.account_id !== "default" || session.user_id === "member" || session.ended_at !== null) return;
@@ -169,10 +172,13 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     gatewayState: gateway.state, activeTurns: gateway.activePortalTurns, handoff: gateway.handoffAgain,
   });
 
-  const resumeSink = (platform: string, chatId: string, replyThread?: string | null, accountId = "default") => {
+  const resumeSink = (platform: string, chatId: string, replyThread?: string | null, accountId = "default", workspace?: RequestAudience["workspace"]) => {
     if (platform === "portal") return portal?.sinkFor(chatId, accountId);
-    return accountId === "default" ? modules.sink(platform, chatId, replyThread) : undefined;
+    return accountId === "default" ? modules.sink(platform, chatId, replyThread, workspace) : undefined;
   };
+
+  runtime.workSink = resumeSink;
+  runtime.verifyRequest = modules.verifyRequest.bind(modules);
 
   const startBackground = (handedOver?: HandedOver) => {
     if (!values["no-cron"]) {

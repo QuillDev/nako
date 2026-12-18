@@ -6,7 +6,7 @@ import type { AuthLoader } from "../providers/auth.ts";
 import type { ClaudeResets } from "../providers/claude-resets.ts";
 import type { FetchLike } from "../providers/http.ts";
 import type { ProviderRegistry } from "../providers/registry.ts";
-import type { ToolSchemaSpec } from "../providers/types.ts";
+import type { ToolContext, ToolSchemaSpec } from "../providers/types.ts";
 import type { RunTurnOptions } from "./loop.ts";
 import type { CommandInfo, TurnRequest } from "./runtime.ts";
 import type { SkillsStore } from "../skills/store.ts";
@@ -59,7 +59,7 @@ export type AgentContext = ModelContext & {
 };
 
 /** Only the application resolves external identities. The core enforces the resulting scope. */
-export type TurnPolicy = { disabledTools?: ReadonlySet<string>; instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
+export type TurnPolicy = { coworker?: ToolContext["coworker"]; disabledTools?: ReadonlySet<string>; instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
   | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
   | { guest: true; reply?: string; teamWorkspace?: never; delegatedTools?: RegisteredTool[] }

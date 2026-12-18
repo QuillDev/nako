@@ -12,7 +12,7 @@ const timestamp = /^\d{1,12}(?:\.\d{1,6})?$/;
 const snowflake = /^\d{1,20}$/;
 const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(dm|team):([UW][A-Z0-9]+)$/;
 const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
-const origin = z.object({
+export const originSchema = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
   channelType: z.string().optional(), profile: z.string().nullable().optional(),
   contextIds: z.array(z.int()).max(6).optional(),
@@ -21,8 +21,8 @@ const origin = z.object({
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
   external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable(), linkedTurn: z.uuid().optional() }).nullable(),
 });
-export type Origin = z.infer<typeof origin>;
-export const readOrigin = (raw: string) => origin.parse(JSON.parse(raw));
+export type Origin = z.infer<typeof originSchema>;
+export const readOrigin = (raw: string) => originSchema.parse(JSON.parse(raw));
 export const privateContent = /SECRET:|MEDIA:|\[attached:|\[Image attached at:/i;
 const clean = (text: string) => text.replace(/[\p{Cc}\p{Cf}]/gu, c => c === "\n" ? c : " ").trim();
 const label = (value?: string | null) => clean(value ?? "").replace(/\s+/g, " ").slice(0, 80);
@@ -145,7 +145,7 @@ async function sourceInfo(store: SessionStore, session: SessionRow, actor: strin
     : platformSource(store, session, actor, route.source);
 }
 
-function messageOrigin(session: SessionRow, message: number, request?: TurnRequest): Origin | undefined {
+export function messageOrigin(session: SessionRow, message: number, request?: TurnRequest): Origin | undefined {
   const { source, chat_id: chat, user_id: user, account_id: account } = session;
   if (!chat || !user || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff")) return;
   if (source !== "portal" && source !== "slack" && source !== "discord") return;

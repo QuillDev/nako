@@ -3,6 +3,7 @@ import { ownerTools } from "./delegation/owner-tool.ts";
 import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
+import { continuationRequest } from "./delegation/continuations.ts";
 import { chatScope, restrictedPolicy } from "./delegation/policy.ts";
 import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
@@ -74,6 +75,7 @@ function permissionHint(turnTools: RegisteredTool[]) {
 }
 
 export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
+  request = await continuationRequest(runtime, request);
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   if (request.session.account_id !== request.accountId) throw new Error("Chat account mismatch");
   if (await memberChat(runtime, request.accountId, source, userId, chatId)) {

@@ -12,6 +12,8 @@ import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
 import { AccessStore } from "../../../agent/src/db/access.ts";
 
+import type { RequestAudience } from "./modules/api.ts";
+import type { ModuleHost } from "./modules/host.ts";
 import { memberChat } from "./policy.ts";
 
 export * from "../../../agent/src/agent/runtime.ts";
@@ -45,6 +47,8 @@ function verifyPlatformEvent(message: InboundMessage, team: string) {
 
 export class NakoRuntime extends CoreRuntime {
   declare facade: AgentRuntimeFacade;
+  verifyRequest?: ModuleHost["verifyRequest"];
+  workSink?: (platform: string, chat: string, replyThread: string | null, account: string, workspace?: RequestAudience["workspace"]) => TurnSink | undefined;
   portalSink?: (chat: string) => TurnSink;
   memberReply?: (account: string, chat: string, text: string) => void;
   readonly gatewayView: GatewayView;

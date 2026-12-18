@@ -101,6 +101,10 @@ export type ToolContext = {
   restricted?: boolean;
   /** Verified coworker turn using the owner's resources, never an account change. */
   coworkerAccess?: boolean;
+  coworker?: {
+    origin: string;
+    spawn: (task: { brief: string; title?: string; cwd?: string; to?: string }) => Promise<{ session_id: string }>;
+  };
   disabledTools?: ReadonlySet<string>;
   rootHome: string;
   cwd: string;

@@ -74,6 +74,8 @@ export type TurnRequest = {
   sender?: MessageSender;
   /** Direct teammate input, never a resumed, scheduled or delegated turn. */
   freshHuman?: boolean;
+  /** Verified application origin for internal work. Never taken from InboundMessage. */
+  continuation?: string;
   rootHome: string;
   systemPrompt?: string;
   text: string;
@@ -115,6 +117,7 @@ export type TurnOutput = {
   paused?: boolean;
   /** Set when the chat moved to a fresh thread; the runtime opens it and carries on there. */
   handoff?: Handoff;
+  continuation?: string;
   usage?: {
     model: string;
     provider: string;
@@ -269,6 +272,8 @@ function senderOf(message: InboundMessage): MessageSender {
 
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
+
+type TurnInput = Pick<TurnRequest, "text" | "attachments" | "inputs" | "continuation">;
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
@@ -656,7 +661,7 @@ export class CoreRuntime {
     accountId: string,
     settings: TurnSettings,
     sink: TurnSink,
-    input: Pick<TurnRequest, "text" | "attachments" | "inputs">,
+    input: TurnInput,
     existing?: ActiveTurn,
   ): Promise<TurnOutput> {
     try {
@@ -674,7 +679,7 @@ export class CoreRuntime {
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], accountId: string, settings: TurnSettings,
-    sink: TurnSink, input: Pick<TurnRequest, "text" | "attachments" | "inputs">, existing?: ActiveTurn): Promise<TurnOutput> {
+    sink: TurnSink, input: TurnInput, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const entry: ActiveTurn = existing ?? {
       accountId,
@@ -704,6 +709,7 @@ export class CoreRuntime {
           platformMessage: settings.platformMessage,
           sender: entry.sender,
           freshHuman: entry.freshHuman,
+          continuation: input.continuation,
           rootHome: this.rootHome,
           text: input.text,
           attachments: input.attachments,
@@ -744,7 +750,7 @@ export class CoreRuntime {
     } finally {
       if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
-    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain());
+    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation);
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
     if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings);
@@ -771,7 +777,7 @@ export class CoreRuntime {
    * messages she hadn't answered, then runs the next turn there with the same sink.
    */
   async #continueHandoff(from: SessionRow, accountId: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
-    queued: QueuedSteer[]): Promise<TurnOutput> {
+    queued: QueuedSteer[], continuation?: string): Promise<TurnOutput> {
     const next = await span("hand off thread", () => this.store.handOff(from.id));
     if (!next) {
       // Another turn already continued this chat. Messages only this turn held go to that thread.
@@ -787,7 +793,7 @@ export class CoreRuntime {
     checkSession(next, accountId, settings);
     const name = (await this.store.displayTitle(from)).replace(/\s+/g, " ").replaceAll('"', "'").slice(0, 80);
     await this.store.appendMessage({
-      sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: HANDOFF_KIND,
+      sessionId: next.id, role: "user", sender: { type: "agent", id: from.id }, displayKind: continuation ? HANDOFF_HIDDEN : HANDOFF_KIND,
       content: `[Handed off from the previous thread "${name}" (session ${from.id}). Your note is below. For anything it leaves out, query the old thread with search_context, e.g. sql: SELECT who, text FROM context_chat WHERE place_id = '${from.id}' ORDER BY at DESC LIMIT 20, or search it by adding AND text LIKE '%word%'.]\n\n${handoff.note}`,
     });
     // Unanswered messages already show above the divider; queued ones were never saved, so they show here.
@@ -799,7 +805,7 @@ export class CoreRuntime {
     }
     this.emit("sessions_changed");
     this.emitThread({ event: "session_moved", accountId, session: from.id, to: next.id });
-    return this.#enqueue(next.id, () => this.#runTurn(next.id, accountId, settings, sink, { text: "", attachments: [] }));
+    return this.#enqueue(next.id, () => this.#runTurn(next.id, accountId, settings, sink, { text: "", attachments: [], continuation }));
   }
 
   /**
@@ -836,6 +842,25 @@ export class CoreRuntime {
 
   async pausedTurns(): Promise<string[]> {
     return (await this.store.kvWithPrefix(RESUME_PREFIX)).map((row) => row.key.slice(RESUME_PREFIX.length));
+  }
+
+  /** Machine input stays out of live steering, pending messages and the public transcript. */
+  async continueWork(session: SessionRow, continuation: string, content: string, sender: { type: "thread" | "process"; id: string },
+    prepare: (live: SessionRow) => Promise<{ sink: TurnSink; replyThread?: string | null; channelType?: string; slackEvent?: InboundMessage["slackEvent"] } | undefined>): Promise<void> {
+    await this.#enqueue(session.id, async () => {
+      const live = await this.store.liveSession(session.id);
+      if (!live || !live.chat_id || live.ended_at !== null) return;
+      if (live.id !== session.id) return this.continueWork(live, continuation, content, sender, prepare);
+      const ready = await prepare(live);
+      if (!ready) return;
+      const { sink, ...settings } = ready;
+      const { id: sessionId, account_id: accountId, source } = live;
+      await this.store.appendMessage({ sessionId, role: "user", content, sender, displayKind: HANDOFF_HIDDEN });
+      const trace = new TurnTrace();
+      await runTraced(trace, () => this.#tracedTurn(trace, { sessionId, accountId, source, trigger: "process" }, () =>
+        this.#runTurn(sessionId, accountId, { ...settings, platform: source, chatId: live.chat_id!, userId: live.user_id },
+          sink, { text: "", attachments: [], continuation })));
+    });
   }
 
   /** Run a first turn whose messages were committed atomically with the new chat. */

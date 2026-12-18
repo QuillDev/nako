@@ -272,6 +272,19 @@ pub struct ChatConnections {
     pub connections: Vec<ChatConnection>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ChatDesktopQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub preview: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ChatDesktops {
+    pub rows: Vec<DesktopInfo>,
+    #[serde(deserialize_with = "required")]
+    pub active: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default, Eq)]
 pub struct ChatGroup {
     #[serde(deserialize_with = "nonempty")]

@@ -339,7 +339,7 @@ fn description(
 }
 
 #[derive(Clone)]
-enum Primary {
+pub(super) enum Primary {
     Open(String),
     Start(String),
 }
@@ -350,7 +350,7 @@ impl Primary {
             Self::Start(_) => "Start",
         }
     }
-    fn run(&self, s: &mut AppState, tx: &mut Tx) {
+    pub(super) fn run(&self, s: &mut AppState, tx: &mut Tx) {
         s.close_popovers();
         match self {
             Self::Start(name) => s.start_desktop(name.clone()),
@@ -362,7 +362,7 @@ impl Primary {
         }
     }
 }
-fn primary_action(s: &AppState, d: &DesktopInfo) -> Option<Primary> {
+pub(super) fn primary_action(s: &AppState, d: &DesktopInfo) -> Option<Primary> {
     if d.state == DesktopState::Stopped {
         return Some(Primary::Start(d.name.clone()));
     }

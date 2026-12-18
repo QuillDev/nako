@@ -43,7 +43,7 @@ export function createDesktopTools(deps: {
         const existing = m.read(name);
         if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats);
         if (action === "open") {
-          const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing });
+          const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing, use: ctx });
           return { ...shown(opened), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
         }
         if (!existing) return { error: `no desktop ${name}` };
@@ -57,7 +57,7 @@ export function createDesktopTools(deps: {
           await m.purge(name, existing.owner);
           return { released: name };
         }
-        m.touch(name);
+        m.touch(name, ctx);
         const out = join(scratchDir(deps.rootHome), `desktop-${name}-${Date.now()}.png`);
         await m.screenshot(name, out);
         const png = readFileSync(out);

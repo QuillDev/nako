@@ -29,8 +29,8 @@ const cdpUp = (port: number) => fetch(`http://127.0.0.1:${port}/json/version`).t
 
 const tools = new ToolRegistry();
 tools.registerAll(createDesktopTools({ rootHome: root, config: () => ({ desktops: manager.config }) }));
-const desktop = (sessionId: string, name: string, action: string, labels = {}) =>
-  tools.call("desktop", { action, name, ...labels }, { sessionId, rootHome: root, accountId: "default", cwd: root });
+const desktop = (sessionId: string, name: string, action: string, labels = {}, signal?: AbortSignal) =>
+  tools.call("desktop", { action, name, ...labels }, { sessionId, signal, rootHome: root, accountId: "default", cwd: root });
 
 afterAll(async () => {
   for (const d of manager.list()) {
@@ -84,15 +84,24 @@ describe.if(ready)("desktops", () => {
 
   test("a recurring task keeps its desktop and stack across runs, even after the first chat is gone", async () => {
     const labels = { task: "Weekly reports", stack: "shop-pr-42" };
-    expect(await desktop("first", "reports", "open", labels)).toMatchObject({ state: "running", owner: null, ...labels });
+    const turn = new AbortController();
+    const first = () => manager.forChat("portal", "first", "after-handoff", turn.signal);
+    expect(await desktop("first", "reports", "open", labels, turn.signal)).toMatchObject({ state: "running", owner: null, ...labels });
+    expect((await first()).active).toBe("reports");
+    expect((await manager.forChat("portal", "first", "first", new AbortController().signal)).active).toBeNull();
     expect(await desktop("first", "reports", "release")).toHaveProperty("error");
     expect(await desktop("first", "reports", "stop")).toEqual({ stopped: "reports" });
+    expect(await first()).toMatchObject({ active: null, rows: [{ name: "reports", state: "stopped" }] });
     await reapDesktops(manager, { live: async () => null, lastActivity: async () => null });
 
     expect(await desktop("next", "reports", "open", { task: "Other" })).toHaveProperty("error");
     expect(await desktop("next", "reports", "open", { stack: "other" })).toHaveProperty("error");
     expect(await desktop("next", "reports", "info")).toMatchObject({ state: "stopped", ...labels });
     expect(await desktop("next", "reports", "open")).toMatchObject({ state: "running", owner: null, ...labels });
+    expect(await first()).toMatchObject({ active: null, rows: [{ name: "reports", state: "running" }] });
+    await manager.purge("reports");
+    await manager.open("reports", "unrelated");
+    expect((await first()).rows).toEqual([]);
     await manager.purge("reports");
   }, 90_000);
 

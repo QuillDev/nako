@@ -8,7 +8,7 @@ use crate::contracts::{
 use crate::dictation::ActiveRecorder;
 use crate::model::{
     AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
-    DesktopInfo, DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
+    DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
     DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
     CacheRate, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
     ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, ModuleValue, OpenSession, Passkey,
@@ -401,7 +401,7 @@ pub enum BackendCmd {
         args: Vec<String>,
         token: Option<String>,
     },
-    LoadDesktops(u64),
+    LoadDesktops { generation: u64, session: Option<String>, preview: bool },
     DesktopAction {
         name: String,
         action: DesktopAction,
@@ -711,7 +711,7 @@ pub enum BackendEvent {
         name: String,
         result: McpTestResult,
     },
-    DesktopsLoaded(u64, Result<Vec<DesktopInfo>, String>),
+    DesktopsLoaded(u64, Result<contracts::ChatDesktops, String>),
     DesktopActionDone {
         name: String,
         action: DesktopAction,
@@ -3050,11 +3050,21 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadDesktops(generation) => {
+            BackendCmd::LoadDesktops { generation, session, preview } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let list = c.call(api::list_desktops()).await;
+                        let list = if let Some(id) = session {
+                            let query = contracts::ChatDesktopQuery { preview: preview.then(|| "1".into()) };
+                            match c.call_status(api::chat_desktops(&id, query)).await {
+                                Ok(data) => Ok(data),
+                                // Older servers don't have chat-scoped desktops.
+                                Err((404, _)) => Ok(contracts::ChatDesktops { rows: Vec::new(), active: None }),
+                                Err((_, message)) => Err(message),
+                            }
+                        } else {
+                            c.call(api::list_desktops()).await.map(|rows| contracts::ChatDesktops { rows, active: None })
+                        };
                         emit(BackendEvent::DesktopsLoaded(generation, list));
                     });
                 }

@@ -97,7 +97,8 @@ pub fn start() {
             let feedback_changed = s.poll_feedback(now);
             let video_changed = s.poll_video(tx);
             let sidebar_changed = s.poll_sidebar(now, tx);
-            s.finish_preview_decode(tx)
+            s.finish_desktop_frame()
+                || s.finish_preview_decode(tx)
                 || (s.lightbox.animating() && s.lightbox.poll(now, tx))
                 || sidebar_changed
                 || video_changed

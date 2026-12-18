@@ -84,10 +84,13 @@ pub fn header(
                 trailing.push(group_back_chip(group, lead_id, k));
             }
         }
-        if s.owner() && (!s.chat_files.is_empty()
-            || s.current
-                .as_ref()
-                .is_some_and(|c| c.older_cursor().is_some()))
+        if s.owner()
+            && !s.files_pinned(cx.window_size().0)
+            && (!s.chat_files.is_empty()
+                || !s.chat_desktops().is_empty()
+                || s.current
+                    .as_ref()
+                    .is_some_and(|c| c.older_cursor().is_some()))
         {
             trailing.push(chat_files::trigger(s, k, super::is_phone(cx)));
         }
@@ -441,13 +444,15 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
         ActiveRoute::NewChat => outer.child(empty_new_chat(s, k, true, phone)),
         ActiveRoute::Chat(id) => {
             if let Some(cur) = s.current.as_ref().filter(|cur| &cur.session == id) {
-                outer.child(transcript_view(
-                    s,
-                    cur,
-                    k,
-                    phone,
-                    cx.is_reduced_motion() || cx.system_reduced_motion(),
-                ))
+                outer
+                    .child(transcript_view(
+                        s,
+                        cur,
+                        k,
+                        phone,
+                        cx.is_reduced_motion() || cx.system_reduced_motion(),
+                    ))
+                    .children(chat_files::floating_preview(s, k, cx))
             } else if s.loading_session {
                 let pad_x = if phone { 12.0 } else { 24.0 };
                 outer.child(

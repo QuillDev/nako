@@ -52,14 +52,14 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
   const env = core.env ?? process.env;
   const browserCfg = core.config?.browser ?? {};
   const chats = core.sessions && chatLiveness(core.sessions);
-  const desktopEndpoint = async (name: string, sessionId: string) => {
+  const desktopEndpoint = async (name: string, ctx: ToolContext) => {
     const config = core.liveConfig ? await core.liveConfig() : core.config;
     if (!config?.modules?.desktops?.enabled) throw new Error("Desktops is off");
     const manager = desktopManager(config, core.rootHome);
     const desk = manager.read(name);
     if (!desk) return null;
-    await assertDesktopAccess(desk, sessionId, chats);
-    manager.touch(name);
+    await assertDesktopAccess(desk, ctx.sessionId, chats);
+    manager.touch(name, ctx);
     return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance: desk.instance ?? "legacy" };
   };
   return [

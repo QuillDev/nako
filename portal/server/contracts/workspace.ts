@@ -17,6 +17,9 @@ export const DesktopInfo = OpenedDesktop.extend({
   owner_chat: text.nullable(), task: text.optional(), stack: text.optional(), preview: text.optional(),
 });
 
+export const ChatDesktopQuery = z.object({ preview: text.optional() });
+export const ChatDesktops = z.object({ rows: DesktopInfo.array(), active: text.nullable() });
+
 export const EnvironmentStatus = z.enum(["running", "starting", "partial", "stopped"]);
 export const EnvLink = z.object({ label: text, url: text });
 export const EnvironmentItem = z.object({
@@ -65,6 +68,7 @@ export const DocAssetQuery = z.object({ id: text.optional(), name: text.optional
 
 export const endpoints = {
   "GET /api/search": { name: "search_chats", query: SearchQuery, response: SearchHit.array() },
+  "GET /api/sessions/{session}/desktops": { name: "chat_desktops", query: ChatDesktopQuery, response: ChatDesktops },
   "GET /api/desktops": { name: "list_desktops", response: DesktopInfo.array() },
   "POST /api/desktops": { name: "create_desktop", body: CreateDesktop, response: OpenedDesktop },
   "POST /api/desktops/{name}/start": { name: "start_desktop", response: OpenedDesktop },

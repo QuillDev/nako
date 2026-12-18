@@ -6,6 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 
 pub const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
+pub const DEFAULT_FILES_WIDTH: f32 = 314.0;
 pub const DEFAULT_ORIGIN: &str = "https://portal.nako.bot";
 #[cfg(target_arch = "wasm32")]
 const WEB_CONFIG_STORAGE_KEY: &str = "nako-desktop-rune.config";
@@ -79,6 +80,8 @@ pub struct AppConfig {
     pub theme: ThemePref,
     pub sidebar_open: bool,
     pub sidebar_width: f32,
+    pub files_open: bool,
+    pub files_width: f32,
     pub notifications: bool,
     pub last_session: Option<String>,
     /// Chat to the desktop run whose preview was dismissed there.
@@ -94,6 +97,8 @@ impl Default for AppConfig {
             theme: ThemePref::System,
             sidebar_open: true,
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            files_open: true,
+            files_width: DEFAULT_FILES_WIDTH,
             notifications: true,
             last_session: None,
             dismissed_desktops: HashMap::new(),

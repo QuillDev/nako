@@ -364,7 +364,10 @@ fn main_shell(
         }
         split = split.child(right_pane);
         if progress == 1.0 {
-            split = split.child(sidebar::divider(s, k, vw));
+            split = split.child(sidebar::Panel::Chats.divider(s, k, vw));
+        }
+        if s.files_open(vw) {
+            split = split.child(sidebar::Panel::Files.divider(s, k, vw));
         }
         let insets = cx.chrome_insets();
         let label = if s.sidebar_open && sidebar::fits(s, vw) {

@@ -221,7 +221,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let phone = super::is_phone(cx);
     let safe = cx.safe_area();
     let pad_x = if phone { 10.0 } else { 16.0 };
-    let pad_b = 12.0 + safe[2].max(cx.keyboard_inset());
+    let keyboard = cx.keyboard_inset();
+    #[cfg(target_arch = "wasm32")]
+    let keyboard = s.visible_bottom.map_or(keyboard, |bottom| cx.window_size().1 - bottom);
+    let pad_b = 12.0 + safe[2].max(keyboard);
 
     let matching_current = match &s.route {
         ActiveRoute::Chat(id) => s.current.as_ref().filter(|cur| &cur.session == id),

@@ -10,7 +10,6 @@ import {
   cronCommand,
   desktopCommand,
   docsCommand,
-  migrateCommand,
   secretCommand,
   sessionsCommand,
   slackCommand,
@@ -24,7 +23,6 @@ const HELP = `nako-bun: the Nako Bun runtime
 
   serve [--port <n>] [--no-portal] [--no-cron] [--no-doc-sync] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
   handoff  Hand the running Nako over to this release; its running turns finish where they are
-  migrate [--from <dir>] [--to <dir>] [--db <sqlite-path-or-pg-url>] [--days <n>] [--all]
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>
   docs sync [--bootstrap] [--account <name>] [--drive-only] [--erp-only] | status
   sessions list [--archived] [--source <s>] [--limit <n>]
@@ -46,7 +44,7 @@ const HELP = `nako-bun: the Nako Bun runtime
 
 The home is $NAKO_BUN_HOME or ~/.nako-bun. secret set reads the value from stdin.`;
 
-const SUBCOMMANDS = { migrate: migrateCommand, cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, desktop: desktopCommand, slack: slackCommand, access: accessCommand, config: configCommand };
+const SUBCOMMANDS = { cron: cronCommand, docs: docsCommand, sessions: sessionsCommand, secret: secretCommand, desktop: desktopCommand, slack: slackCommand, access: accessCommand, config: configCommand };
 
 /** Old service units and scripts pass --profile default. Leave child command arguments alone. */
 function commandArgs(argv: string[]): string[] {

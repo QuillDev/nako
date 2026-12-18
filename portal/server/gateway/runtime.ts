@@ -19,8 +19,6 @@ export * from "../../../agent/src/agent/runtime.ts";
 export interface AgentRuntimeFacade extends CoreFacade {
   restrictedReply?: import("../../../agent/src/agent/facade.ts").CoreAgent["restrictedReply"];
   draftSlackChange?: (config: AppConfig, input: import("./delegation/slack-draft.ts").DraftRequest) => Promise<number | undefined>;
-  slackReadModel?: (config: AppConfig, preset: string) => Promise<string>;
-  finishSlackRead?: (config: AppConfig, preset: string | undefined, input: string, check: () => Promise<void>) => Promise<string>;
   /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */
   judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;
   /** The preset the Slack judge runs on (none means each chat's own model) and the names Nako goes by in Slack. */

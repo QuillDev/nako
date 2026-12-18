@@ -50,7 +50,6 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       });
       transport = slack;
       active = slack;
-      ctx.every(1000, () => slack.flushReads());
       slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
       console.log("slack: connecting");
       return {

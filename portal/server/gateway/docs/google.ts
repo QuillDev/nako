@@ -383,7 +383,7 @@ export class RealGoogleBackend implements GoogleBackend {
     if (this.#account !== "work") throw Error();
     const base = service === "drive" ? "www.googleapis.com/drive/v3/files" :
       service === "docs" ? "docs.googleapis.com/v1/documents" : "sheets.googleapis.com/v4/spreadsheets";
-    const response = await this.#request(`https://${base}/${path}`, { method: body ? "POST" : "GET", body, signal });
+    const response = await this.#request(`https://${base}${path.startsWith("?") ? "" : "/"}${path}`, { method: body ? "POST" : "GET", body, signal });
     if (!response.body) throw Error();
     const chunks: Uint8Array[] = [];
     let size = 0;

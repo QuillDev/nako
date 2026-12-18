@@ -34,6 +34,7 @@ const MessageCreateSchema = z.object({
   channel_id: snowflake,
   guild_id: z.string().nullish(),
   type: z.number().optional(),
+  message_reference: z.object({ message_id: snowflake.optional() }).optional(),
   content: z.string().default(""),
   author: discordUser,
   webhook_id: z.unknown().optional(),
@@ -41,6 +42,10 @@ const MessageCreateSchema = z.object({
   mentions: z.array(z.object({ id: z.string() })).default([]),
   attachments: z.array(z.object({ url: z.string(), filename: z.string(), content_type: z.string().optional() })).default([]),
 });
+
+function repliedTo(message: z.infer<typeof MessageCreateSchema>) {
+  if (message.type === 19) return message.message_reference?.message_id;
+}
 
 const MessageDeleteSchema = z.object({ id: z.string(), channel_id: snowflake });
 
@@ -233,10 +238,12 @@ export class DiscordTransport {
   async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>) {
     await resolveDiscordAccount(this.#options, this.#options.token, user);
     const channel = await this.directMessage(user);
-    await this.#rest("POST", `/channels/${channel}/messages`, {
+    const sent = await this.#rest("POST", `/channels/${channel}/messages`, {
       content: text, nonce: id.replaceAll("-", "").slice(0, 25), enforce_nonce: true,
       allowed_mentions: { parse: [] }, flags: 4,
     }, undefined, verify);
+    const receipt = z.object({ id: snowflake }).safeParse(sent);
+    if (receipt.success) return { channel, id: receipt.data.id };
   }
 
   /** Delivers text (cron, notifications) to a channel, or the home channel. */
@@ -521,7 +528,8 @@ export class DiscordTransport {
         chatType: direct ? "dm" : "channel",
         replyThread: message.id,
         sender: owner ? { type: "user", id: userId } : undefined,
-        platformMessage: { id: message.id, workspace: message.guild_id ?? null, bot: this.#botId, text, rawText: content },
+        platformMessage: { id: message.id, workspace: message.guild_id ?? null, bot: this.#botId, text, rawText: content,
+          replyTo: repliedTo(message) },
       },
       this.resumeSink(chatId, message.id),
     );

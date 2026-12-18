@@ -577,7 +577,7 @@ export class SlackTransport {
     }
   }
 
-  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>): Promise<void> {
+  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>) {
     if (!this.#running || !this.#team || user === this.#options.myAccount || !(await this.#human(user))?.internal) {
       throw new Error("Slack recipient unavailable");
     }
@@ -586,6 +586,8 @@ export class SlackTransport {
     if (!await verify()) throw new Error("Slack recipient unavailable");
     const sent = await this.#call("chat.postMessage", { channel, client_msg_id: id, ...plain(text) }, { read: true });
     if (sent.rateLimited) throw new Error("Slack admission notice rate limited");
+    const ts = timestamp.safeParse(sent.ts);
+    if (ts.success) return { channel, id: ts.data };
   }
 
   /** Delivers text (cron, notifications) to `channel` or `channel:thread`, or the home channel. */

@@ -668,7 +668,7 @@ export class ModuleHost {
     const config = await new ConfigStore(this.#deps.runtime.store).get();
     if (!connector?.sendDirectText || !config.modules?.[platform]?.enabled || !config.slack?.team_workspace ||
         !config.slack.default_profile || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
-    await connector.sendDirectText(user, text, id, verify);
+    return connector.sendDirectText(user, text, id, verify);
   }
 
   async #flushAdmissions(key?: string) {
@@ -677,7 +677,7 @@ export class ModuleHost {
     if (!config.slack?.team_workspace || !config.slack.default_profile) return;
     await flushAdmissions(store, {
       notify: text => this.#deps.notify(text),
-      send: this.sendTeamDM.bind(this),
+      send: async (...args) => { await this.sendTeamDM(...args); },
     }, this.#now(), key);
   }
 

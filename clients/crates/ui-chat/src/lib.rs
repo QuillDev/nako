@@ -714,6 +714,7 @@ fn transcript_view(
                             .py(10.0)
                             .radius(18.0)
                             .fill(user_bubble(k).alpha(0.75))
+                            .selection_group(true)
                             .child(render_pending_body(s, &cur.session, &q.id, &q.text, &refs, k))
                             .child(status),
                     ),
@@ -736,6 +737,7 @@ fn transcript_view(
                         .py(10.0)
                         .radius(18.0)
                         .fill(user_bubble(k).alpha(0.75))
+                        .selection_group(true)
                         .child(render_pending_body(s, &cur.session, &item.id, &item.text, &refs, k))
                         .child(text("Sending").font(k.ty.small).color(k.c.text_muted)),
                 ),
@@ -852,6 +854,7 @@ fn render_block(
                 .py(10.0)
                 .radius(18.0)
                 .fill(user_bubble(k))
+                .selection_group(true)
                 .border(
                     if matched { 1.5 } else { 0.0 },
                     if matched {
@@ -872,12 +875,20 @@ fn render_block(
                 bubble = bubble.child(media_strip(s, session_id, row_id, &images, true, k));
             }
 
-            let mut meta = row().gap(8.0).justify_end();
+            let mut meta = row().center_y().gap(6.0).justify_end();
             if steered {
                 meta = meta.child(text("steered").font(k.ty.small).color(k.c.text_faint));
             }
             if let Some(ts) = at {
                 meta = meta.child(text(format_time(ts)).font(k.ty.small).color(k.c.text_faint));
+            }
+            if !body.is_empty() {
+                meta = meta.child(
+                    CopyButton::new(body.clone())
+                        .label("Copy message")
+                        .control_size(ControlSize::Mini)
+                        .build(k),
+                );
             }
 
             col()
@@ -1032,7 +1043,8 @@ fn render_block(
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(k.selection()),
                 );
             }
             box_el
@@ -1099,7 +1111,8 @@ fn render_block(
                     .font(k.ty.mono)
                     .color(k.c.text_muted)
                     .wrap()
-                    .selectable(true),
+                    .selectable(true)
+                    .selection_color(k.selection()),
             ),
     }
 }
@@ -1184,7 +1197,8 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
             .font(k.ty.body)
             .color(k.c.text_base)
             .wrap_anywhere()
-            .selectable(true);
+            .selectable(true)
+            .selection_color(k.selection());
     }
 
     let body_font = TextStyle {
@@ -1196,14 +1210,13 @@ fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
         .color(k.c.text_base)
         .exact_lines()
         .wrap_anywhere()
-        .selectable(true)
         .link_menu(false)
         .on_link(|s: &mut AppState, url, tx| s.open_link(url, tx));
     el = apply_placed_pills(el, pills);
     for link in link_entries {
         el = el.link(link);
     }
-    el
+    el.selectable(true).selection_color(k.selection())
 }
 
 fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
@@ -1288,7 +1301,8 @@ fn secret_share_card(s: &AppState, name: &str, k: &Kit) -> El {
                         .font(k.ty.mono)
                         .color(k.c.text_base)
                         .wrap_anywhere()
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(k.selection()),
                 ),
         );
     }
@@ -1484,7 +1498,8 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                         .color(k.c.text_base)
                         .w_full()
                         .wrap_anywhere()
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(k.selection()),
                 );
             }
             if let Some(ref cmd) = params.command {
@@ -1499,7 +1514,8 @@ fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
                                 .color(k.c.text_base)
                                 .w_full()
                                 .wrap_anywhere()
-                                .selectable(true),
+                                .selectable(true)
+                                .selection_color(k.selection()),
                         ),
                 );
             }

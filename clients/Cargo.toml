@@ -14,7 +14,7 @@ name = "nako-desktop-rune"
 path = "desktop/main.rs"
 
 [dependencies]
-nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "c25e0167107d4d8bcd6b3778ecd9beb3200e7af6" }
+nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "041a344707a30ed7f2508d0cf141e43b004fd488" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "38930dac18a800d439a2930659fc28f73a8eeced", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "windows-media", "png", "jpeg", "gif", "webp", "svg", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "38930dac18a800d439a2930659fc28f73a8eeced", features = ["markdown", "syntax", "mermaid"] }
 

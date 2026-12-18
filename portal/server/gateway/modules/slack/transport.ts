@@ -1275,7 +1275,7 @@ export class SlackTransport {
   }
 
   /** With no eligible judge model, don't send ambient conversation through the work model. */
-  async #fallback(event: SlackMessage, inThread: boolean, continuing: boolean): Promise<SlackVerdict> {
+  async #fallback(event: SlackMessage, messages: HistoryMessage[], continuing: boolean): Promise<SlackVerdict> {
     const text = event.text.trim();
     const names = await slackNames({ getKv: key => this.#host.kv.get(key) });
     const addressed = text.replace(/^(?:hey|hi)[ ,]+/i, "").toLowerCase();
@@ -1283,8 +1283,11 @@ export class SlackTransport {
     const question = /[?？]/.test(text);
     const request = /\b(?:please|can you|could you|would you|check|find|show|summari[sz]e|explain|help|update|fix|review|look up|try|include|use|instead)\b/i.test(text);
     const acknowledgment = /^(?:ok(?:ay)?|thanks|thank you|got it|great|nice|cool|sounds good|:\w+:)[.! ]*$/i.test(text);
+    const parent = event.parent_user_id ?? messages.find(m => m.ts === event.thread_ts)?.user;
+    const botPost = !!event.thread_ts && !!this.#botUserId && parent === this.#botUserId;
+    const inThread = !!event.thread_ts && messages.some(m => m.user === this.#botUserId || this.#mentioned(m));
     const clarification = continuing && text.length <= 120 && !/[.!]$/.test(text);
-    const respond = !acknowledgment && (clarification || ((named || inThread || continuing) && (question || request)));
+    const respond = !acknowledgment && (botPost || clarification || ((named || inThread || continuing) && (question || request)));
     return { respond, reason: respond ? "named or thread request" : "no clear request" };
   }
 
@@ -1301,8 +1304,7 @@ export class SlackTransport {
     }
     const method = verdict ? "judge" : "local fallback";
     if (!verdict) {
-      const thread = !!event.thread_ts && (event.parent_user_id === this.#botUserId || messages.some(m => m.user === this.#botUserId || this.#mentioned(m)));
-      verdict = await this.#fallback(event, thread, !!session && !!event.thread_ts && !await this.#freeResponse(event));
+      verdict = await this.#fallback(event, messages, !!session && !!event.thread_ts && !await this.#freeResponse(event));
     }
     const detail = `${method} ${verdict.respond ? "respond" : "skip"}`;
     console.log(`slack ${detail} ${event.channel}/${event.ts}: ${verdict.reason}`);

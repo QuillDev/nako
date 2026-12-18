@@ -50,6 +50,8 @@ to also chat in Slack or Discord, DM `!link` to the agent there. enter the singl
 
 by default, unlinked members can't use the agent in Slack or Discord. `slack-users` and `discord-users` can further limit who can talk to it. an empty list adds no restriction. revoking Portal access disconnects both accounts. each new link starts fresh conversations. the owner's “my account” is separate and also requires explicit membership in `slack-admins` or `discord-owners`. the verified owner gets owner tools in DMs and Slack channels and threads, not group DMs. commands are DM only.
 
+Slack and Discord replies and the Slack and Google Drive reply filters use the owner's configured models, including Codex and Claude subscriptions. teammate requests count toward the owner's usage without granting owner access. this doesn't change private Portal chats. if the Slack filter is offline, replies to the bot's own posts can still reach the answering model with thread context.
+
 Slack shares recent visible messages across speakers, not tool history or permissions. replies in a channel are visible to everyone there. keep private requests in DMs. teammates get the voice above `<!-- owner only below -->` in SOUL.md, or the default voice if the marker is absent. they can ask to send the owner an inbox reference to a request they need help with. this does not run the request or grant access.
 
 to allow basic Slack chat without Portal accounts, set `slack.guest_preset` to an exact preset ID and add verified Slack user IDs to `slack-users`. this enables restricted replies in DMs, channels and threads using that preset's model, not its instructions. an empty list admits no guests. linking switches to separate member chats and permissions. disconnecting or revoking a Portal account doesn't remove Slack guest access. remove the ID from `slack-users` to stop guest access, or unset `slack.guest_preset` to disable it for everyone.
@@ -81,7 +83,7 @@ profiled users share sandbox analysis and the same work tools in Portal and veri
 
 ### shared team workspace (opt in)
 
-this mode replaces automatic Slack workspace admission with an explicit directory. existing Slack and Discord user lists and active Portal memberships stay in place. review those grants, prompts, data sources and providers before switching on. set the default and exact shared model preset first:
+this mode replaces automatic Slack workspace admission with an explicit directory. existing Slack and Discord user lists and active Portal memberships stay in place. review those grants, prompts, data sources and providers before switching on. set a default profile. set a shared preset for Portal members without their own provider, or to override the gateway default:
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Help with ordinary work across our shared resources."}' --profile default
@@ -97,7 +99,7 @@ Slack and Discord check `slack-users` and `discord-users` respectively, even whe
 
 verified internal Slack DMs and non-shared channels or threads, Discord DMs and addressed guild messages, and active Portal members (including admins) use the shared workspace. no group DMs. `slack.work_channels` limits Slack channels if set (`[]` means DMs only). explicit account delegations retain their narrower scope. matching draft and thread-link rules still apply. draft-only access remains separate.
 
-use an exact built-in HTTP model (OpenAI, OpenAI Codex, Anthropic or Gemini), not a proxy or auto router. linked channel chats can use `slack.shared_preset` with `slack.shared_preset_include_linked`. Portal members can use their own built-in model. preset instructions don't apply. review everything above `<!-- owner only below -->` in SOUL.md and shared channel prompts. without a marker the agent uses the default voice and the entire channel prompt.
+use an exact built-in HTTP model (OpenAI, OpenAI Codex, Anthropic or Gemini), not a proxy or auto router. Slack and Discord also support Claude subscriptions and use the configured primary and fallback models when no preset applies. linked channel chats can use `slack.shared_preset` with `slack.shared_preset_include_linked`. Portal members can use their own built-in model. preset instructions don't apply. review everything above `<!-- owner only below -->` in SOUL.md and shared channel prompts. without a marker the agent uses the default voice and the entire channel prompt.
 
 in Slack, Discord and Portal, the agent checks the overall instructions and the sender’s permissions. it helps by default and does allowed work directly, including normal submissions for human review. missing details or tool failures aren’t permission denials.
 

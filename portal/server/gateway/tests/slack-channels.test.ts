@@ -50,16 +50,19 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   if (!holdHistory) history.resolve();
   let holdingHistory = false;
   const calls: ModelCall[] = [];
+  const judge = { offline: false };
   const judged: string[] = [];
   const judgePrompts: string[] = [];
   const judgeModels: string[] = [];
   const fetch: FetchLike = async (url, init) => {
+    if (String(url).startsWith("https://chatgpt.com/") && new Headers(init?.headers).get("authorization") !== "Bearer test") return new Response(null, { status: 403 });
     const body = JSON.parse(String(init?.body));
     const last = JSON.stringify((body.input ?? body.messages).at(-1));
     const said = JSON.parse(last).content?.[0]?.text ?? last;
     let reply: string;
-    if (String(body.instructions).startsWith("You are the judge")) {
-      if (said.includes("JUDGE-DOWN")) return new Response(JSON.stringify({ error: { message: "bad request" } }), { status: 400 });
+    const instructions = body.instructions || body.input.find((m: { role: string }) => m.role === "developer")?.content[0].text;
+    if (String(instructions).startsWith("You are the judge")) {
+      if (judge.offline) return new Response(JSON.stringify({ error: { message: "bad request" } }), { status: 400 });
       // The judge skips lunch talk and lets everything else through.
       judged.push(said.split("\n").at(-1)!);
       judgePrompts.push(said);
@@ -67,7 +70,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       reply = said.includes("lunch") ? "SKIP\nnot for nako" : "RESPOND\na question";
     } else {
       calls.push({
-        url: String(url), effort: body.reasoning?.effort, instructions: body.instructions || body.input.find((m: { role: string }) => m.role === "developer")?.content[0].text, said, history: JSON.stringify(body.input),
+        url: String(url), effort: body.reasoning?.effort, instructions, said, history: JSON.stringify(body.input),
         model: body.model, tools: (body.tools ?? []).map((t: { name: string }) => t.name),
       });
       if (said.includes("HOLD")) await answer.promise;
@@ -144,7 +147,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
-    calls, posts, judged, eyes, judgePrompts, judgeModels, runtime, root, slack,
+    calls, posts, judge, judged, eyes, judgePrompts, judgeModels, runtime, root, slack,
     history, answer, get holdingHistory() { return holdingHistory; },
     async decided(ts: string) {
       await until(async () => (await runtime.platformLog.query({ kinds: ["decision"] })).some(row => row.target_id === ts));
@@ -383,7 +386,8 @@ test("when the judge fails, a question under a bot reply stays separate from ano
     const sender = { user: "UALEX", channel: "CFREE" };
     world.send({ ...sender, text: "<@UBOT> check staging" });
     await until(() => world.posts.length === 1 && !world.runtime.busy);
-    world.send({ ...sender, ts: "902.1", thread_ts: "900.1", parent_user_id: "UBOT", text: "JUDGE-DOWN HOLD what about prod?" });
+    world.judge.offline = true;
+    world.send({ ...sender, ts: "902.1", thread_ts: "900.1", parent_user_id: "UBOT", text: "HOLD what about prod?" });
     await until(() => world.calls.length === 2);
     world.send({ ...sender, ts: "903.1", text: "<@UBOT> check the queue" });
     await until(() => world.posts.length === 2);
@@ -395,18 +399,60 @@ test("when the judge fails, a question under a bot reply stays separate from ano
   } finally { await world.stop(); }
 });
 
-test("a subscription-only judge never receives chat, skips ambient talk and still handles a named question", async () => {
-  const world = await slackWorld({}, { shared_preset: "shared", shared_preset_include_linked: true });
+test("the owner subscription can judge and answer a linked sender without granting owner access", async () => {
+  const world = await slackWorld();
   try {
-    await world.runtime.config.update(config => { config.model = { provider: "openai-codex", default: "gpt-5.5" }; });
+    await world.runtime.config.update(config => { config.model = { provider: "openai-codex", default: "gpt-5.4" }; });
     await world.runtime.facade.setSlackJudge!({ presetId: "shared" });
-    world.send({ user: "UALEX", channel: "CFREE", text: "anyone want lunch?" });
+    const sender = { user: "UALEX", channel: "CFREE" };
+    world.send({ ...sender, text: "anyone want lunch?" });
     await world.decided("100.1");
-    world.send({ user: "UALEX", channel: "CFREE", text: "Nako, is the deploy green?" });
-    await until(() => world.calls.some(call => call.said.includes("deploy green")) && !world.runtime.busy);
-    expect(world.judged).toEqual([]);
+    world.send({ ...sender, text: "do we need a new build" });
+    await world.decided("100.2");
+    expect(world.judged).toEqual(["anyone want lunch?", "do we need a new build"]);
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
     expect(world.eyes).toEqual(["100.2"]);
     expect(world.posts).toEqual([{ channel: "CFREE", text: "heard 1" }]);
+    expect(world.judgeModels).toEqual(["gpt-5.5", "gpt-5.5"]);
+    expect(world.calls[0]!.model).toBe("gpt-5.4");
+    expect(world.calls[0]!.url).toStartWith("https://chatgpt.com/");
+    expect(world.calls[0]!.tools).not.toContain("terminal");
+    expect(world.calls[0]!.instructions).not.toMatch(/OWNER-ONLY|PRIVATE-PRESET/);
+
+    await world.runtime.config.update(config => { config.model!.base_url = "https://proxy.example.test"; });
+    world.send({ ...sender, text: "another build" });
+    await world.decided("100.3");
+    expect(world.judged).not.toContain("another build");
+    expect(world.posts).toHaveLength(1);
+  } finally { await world.stop(); }
+});
+
+test("an offline judge passes natural replies to a bot post with context, without forcing a public answer", async () => {
+  const world = await slackWorld();
+  try {
+    await world.runtime.access.add("slack-users", ["UOWNER"]);
+    await world.runtime.access.add("slack-admins", ["UOWNER"]);
+    world.send({ user: "UOWNER", channel: "CFREE", text: "<@UBOT> count widgets" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    const reply = { user: "UALEX", channel: "CFREE", thread_ts: "900.1" };
+    world.judge.offline = true;
+    world.send({ ...reply, ts: "901.4", text: "thanks!" });
+    await world.decided("901.4");
+    world.send({ ...reply, ts: "901.5", text: "<@UOTHER> see this" });
+    await world.decided("901.5");
+    world.send({ ...reply, ts: "901.6", thread_ts: "101.1", parent_user_id: "UOWNER", text: "off to lunch." });
+    await world.decided("901.6");
+    world.send({ ...reply, ts: "902.1", parent_user_id: "UBOT", text: "do we need a new count" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls[1]!.said).toContain("do we need a new count");
+    expect(world.calls[1]!.said).toContain("heard 1");
+    expect(world.calls[1]!.said).toContain("include blue widgets");
+    world.send({ ...reply, ts: "903.1", text: "I want an explanation for the difference between the number of blue widgets on the shelf and the number reported in yesterday's inventory." });
+    await until(() => world.posts.length === 3 && !world.runtime.busy);
+    expect(world.posts.slice(1).map(post => post.thread_ts)).toEqual(["900.1", "900.1"]);
+    world.send({ ...reply, ts: "904.1", text: "NO_REPLY-BAIT" });
+    await until(() => world.calls.length === 4 && !world.runtime.busy);
+    expect(world.posts).toHaveLength(3);
   } finally { await world.stop(); }
 });
 

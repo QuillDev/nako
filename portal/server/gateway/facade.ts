@@ -81,15 +81,15 @@ class PortalAgent extends CoreAgent {
   override async memberModel(accountId?: string) {
     const config = await new ConfigStore(this.runtime.store).get();
     if (!accountId || !config.slack?.guest_preset || !portalTeamWorkspace(config, accountId)) return super.memberModel();
-    const { provider, model } = await this.sharedPick(config.slack.guest_preset, config);
+    const { provider, model } = await this.sharedPick(config.slack.guest_preset, config, "portal");
     return { provider, model };
   }
 
   async draftSlackChange(config: AppConfig, input: DraftRequest) {
-    const pick = await this.sharedPick(input.target.preset, config);
+    const pick = await this.sharedPick(input.target.preset, config, "slack");
     const { registry } = this.getModelContext(config);
     if (registry.custom(pick.provider)) throw Error();
-    return draftSlackChange(input, registry.ownerCompletionRoutes(pick), this.githubFetch);
+    return draftSlackChange(input, registry.gatewayCompletionRoutes({ preset: pick }), this.githubFetch);
   }
 
   override async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
@@ -102,15 +102,15 @@ class PortalAgent extends CoreAgent {
   }
 
   async slackReadModel(config: AppConfig, preset: string) {
-    const { provider, model } = await this.sharedPick(preset, config);
+    const { provider, model } = await this.sharedPick(preset, config, "slack");
     return JSON.stringify([provider, model]);
   }
 
   // A fresh, tool-free completion, never a synthetic message in a possibly active chat.
   async finishSlackRead(config: AppConfig, preset: string | undefined, input: string, check: () => Promise<void>) {
-    const pick = preset ? await this.sharedPick(preset, config) : undefined;
+    const pick = preset ? await this.sharedPick(preset, config, "slack") : undefined;
     const { registry } = this.getModelContext(config);
-    const routes = pick ? registry.ownerCompletionRoutes(pick) : registry.completionRoutes();
+    const routes = registry.gatewayCompletionRoutes({ preset: pick });
     for (const route of routes) route.checkAccess = check;
     let text = "";
     for await (const { event } of streamWithFallback(routes, {
@@ -131,9 +131,9 @@ class PortalAgent extends CoreAgent {
     const slack = slackSettings(ctx.config);
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);
-    const routes = ctx.registry.completionRoutes(pick);
+    const routes = ctx.registry.gatewayCompletionRoutes({ judge: pick });
     if (routes.length === 0) {
-      console.warn("slack judge: no eligible model. Pick an API model for the Slack judge in Settings. Using local rules.");
+      console.warn("slack judge: no eligible model. Pick a model for the Slack judge in Settings. Using local rules.");
       return null;
     }
     const channel = slack.channelPrompts[input.channel];
@@ -157,7 +157,7 @@ class PortalAgent extends CoreAgent {
   async judgeComment(input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {
     const ctx = this.getModelContext(await this.runtime.config.get());
     const pick = await this.#judgePick(ctx, input.sessionId, "comment_judge_preset");
-    const routes = ctx.registry.completionRoutes(pick);
+    const routes = ctx.registry.gatewayCompletionRoutes({ judge: pick });
     if (routes.length === 0) return null;
     return this.#verdict(routes, pick.effort, input.sessionId, "drive", input.instructions, input.text);
   }
@@ -189,13 +189,15 @@ class PortalAgent extends CoreAgent {
 
   /** The judge's model: the preset picked in Settings, else whatever the chat itself runs on. */
   async #judgePick(ctx: ModelContext, sessionId: string | null, key: JudgeKey, chatId?: string): Promise<{ provider?: string; model?: string; effort?: string }> {
+    const session = sessionId ? await this.runtime.store.getSession(sessionId) : null;
+    if (sessionId && (!session || session.account_id !== "default" || session.user_id === "member" ||
+        (chatId ? session.source !== "slack" || session.chat_id !== chatId : session.source !== "portal"))) throw new Error("Chat unavailable");
     const { presetId } = await this.#judge(key);
     if (presetId) {
       const preset = (await this.modelsService.presets()).find(p => p.id === presetId);
       if (preset) return preset.pick;
       console.error(`judge: preset ${presetId} is gone; using the chat's model`);
     }
-    const session = sessionId ? await this.runtime.store.getSession(sessionId) : null;
     if (!session) return chatId ? this.modelsService.turnModel({ session: { source: "slack", chat_id: chatId, provider: null, model: null } }, ctx) : {};
     const pick = this.modelsService.turnModel({ session }, ctx);
     return { provider: pick.provider, model: pick.model, effort: await this.modelsService.resolveEffort({ session }, ctx, pick.effort) };

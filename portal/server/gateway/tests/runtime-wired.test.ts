@@ -339,6 +339,7 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   await say("review https://docs.google.com/spreadsheets/d/exampleWorkSheet/edit");
   expect(offered()).toContain("team_read_document");
   expect(offered()).toContain("team_edit_document");
+  expect(offered()).toContain("team_create_drive");
   const relay = "message Jules: Please check the shipment";
   calls.push({ name: "team_send_message", args: { recipient: "Jules", body: "Please check the shipment" } });
   await say(relay);

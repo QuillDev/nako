@@ -151,3 +151,21 @@ test("same-name requests stay separate and each sender receives the owner's deci
   expect(messages.get(`slack:${slack.slack_id}`)).toContain("approved");
   expect(messages.get(`discord:${discord.discord_id}`)).toContain("declined");
 });
+
+test("the owner can change the team fallback and shared instructions without admitting anyone or replacing individual limits", async () => {
+  const { ask, runtime } = await ownerChat();
+  await ask({ action: "create", ...slack, permissions: "inventory only" });
+  const members = await ask({ action: "list" });
+  const before = await ask({ action: "show_defaults" });
+  expect(before).toMatchObject({ permissions: "read docs" });
+  const changes = { permissions: "work files", instructions: "check the audience" };
+  await ask({ action: "set_defaults", ...changes, ...slack });
+  await ask({ action: "set_defaults", ...changes }, { trigger: "resume" });
+  expect(await ask({ action: "show_defaults" })).toEqual(before);
+  await ask({ action: "set_defaults", ...changes });
+  expect(await ask({ action: "show_defaults" })).toMatchObject(changes);
+  expect(await ask({ action: "show", ...portal })).toMatchObject({ effective: changes.permissions, inherits_default: true });
+  expect(await ask({ action: "show", ...slack })).toMatchObject({ effective: "inventory only", inherits_default: false });
+  expect(await ask({ action: "list" })).toEqual(members);
+  expect((await runtime.config.get()).slack?.default_profile?.team).toBe("T1");
+});

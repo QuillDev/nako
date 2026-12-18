@@ -442,7 +442,11 @@ mod platform {
 
 // ── Native Android recorder (NakoActivity AudioRecord bridge) ────────────────
 
-#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+#[cfg(any(
+    target_os = "android",
+    target_os = "ios",
+    all(test, not(target_arch = "wasm32"))
+))]
 pub(crate) mod android_bridge {
     use super::{MAX_RECORDING_SECONDS, TARGET_SAMPLE_RATE, encode_wav_i16, rms_level_i16};
     use std::io::{Read, Write};
@@ -675,7 +679,7 @@ pub(crate) mod android_bridge {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", target_os = "ios"))]
 mod platform {
     use super::android_bridge::AndroidBridgeRecorder;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -687,15 +691,28 @@ mod platform {
         pub async fn start(
             on_tick: Arc<dyn Fn(u32, f32) + Send + Sync>,
         ) -> Result<Self, String> {
-            let port: u16 = std::env::var("NAKO_ANDROID_AUDIO_PORT")
+            let (port_var, token_var, unavailable) = if cfg!(target_os = "ios") {
+                (
+                    "NAKO_IOS_AUDIO_PORT",
+                    "NAKO_IOS_AUDIO_TOKEN",
+                    "iOS microphone bridge is not available",
+                )
+            } else {
+                (
+                    "NAKO_ANDROID_AUDIO_PORT",
+                    "NAKO_ANDROID_AUDIO_TOKEN",
+                    "Android microphone bridge is not available",
+                )
+            };
+            let port: u16 = std::env::var(port_var)
                 .ok()
                 .and_then(|raw| raw.trim().parse().ok())
                 .filter(|&p| p > 0)
-                .ok_or_else(|| "Android microphone bridge is not available".to_owned())?;
-            let token = std::env::var("NAKO_ANDROID_AUDIO_TOKEN")
+                .ok_or_else(|| unavailable.to_owned())?;
+            let token = std::env::var(token_var)
                 .ok()
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "Android microphone bridge is not available".to_owned())?;
+                .ok_or_else(|| unavailable.to_owned())?;
             let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port));
             AndroidBridgeRecorder::start(addr, token, on_tick)
                 .await
@@ -716,7 +733,12 @@ mod platform {
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(target_os = "macos", target_os = "windows", target_os = "android"))
+    not(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "android",
+        target_os = "ios"
+    ))
 ))]
 mod platform {
     use super::{

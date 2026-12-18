@@ -428,7 +428,7 @@ pub enum BackendCmd {
     },
 
     // Native app self-updater
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     StartAutoUpdater,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     CheckAppUpdate {
@@ -745,7 +745,7 @@ pub enum BackendEvent {
     // Native app self-updater
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AppUpdate(AppUpdateState),
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     QuitForUpdate,
 
     // Server / portal release updater (`/api/release`)
@@ -1044,9 +1044,9 @@ const LOAD_POLL_MS: u64 = 15_000;
 const LOAD_POLL_CACHE_EVERY: u32 = 4;
 const RELEASE_POLL_UPDATING_MS: u64 = 3_000;
 const RELEASE_CHECK_SHOW_MS: u64 = 3_000;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 const SERVER_UPDATE_WAIT_POLL_MS: u64 = 1_500;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 const SERVER_UPDATE_WAIT_MAX_SECS: u64 = 90;
 
 enum ReleasePollWake {
@@ -3277,7 +3277,7 @@ async fn run_worker(
                 version,
                 update_server_first,
             } => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
                 {
                     if install_in_flight.swap(true, std::sync::atomic::Ordering::AcqRel) {
                         continue;
@@ -3345,7 +3345,7 @@ async fn run_worker(
                         }
                     });
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
                 let _ = (staged_path, version, update_server_first);
             }
             BackendCmd::CheckServerRelease => {
@@ -3599,7 +3599,7 @@ async fn run_server_release_poll(
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub(crate) async fn wait_for_server_release_update(
     c: &SessionCreds,
     poll_interval: Duration,

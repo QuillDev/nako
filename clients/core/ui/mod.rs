@@ -543,7 +543,10 @@ pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
 }
 
 pub fn needs_custom_window_controls() -> bool {
-    !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32") && !cfg!(target_os = "android")
+    !cfg!(target_os = "macos")
+        && !cfg!(target_arch = "wasm32")
+        && !cfg!(target_os = "android")
+        && !cfg!(target_os = "ios")
 }
 
 fn updating_screen(note: &str, k: &Kit, cx: &Cx<AppState>) -> El {

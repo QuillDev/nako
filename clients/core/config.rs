@@ -30,14 +30,14 @@ pub struct SavedWindowPlacement {
 }
 
 impl SavedWindowPlacement {
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
     pub fn has_valid_size(&self) -> bool {
         let (w, h) = self.restore.map(|(_, s)| s).unwrap_or(self.content_size);
         w > 0 && h > 0
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 impl From<rune::WindowPlacement> for SavedWindowPlacement {
     fn from(p: rune::WindowPlacement) -> Self {
         Self {
@@ -54,7 +54,7 @@ impl From<rune::WindowPlacement> for SavedWindowPlacement {
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 impl From<SavedWindowPlacement> for rune::WindowPlacement {
     fn from(p: SavedWindowPlacement) -> Self {
         Self {

@@ -110,7 +110,8 @@ export function socketRoutes(store: Store, origin: Origin, hub: SocketHub, socke
             async sendText(raw) {
               const write = (data: string) => {
                 if (this.revoked) return;
-                if (peer.readyState !== OPEN || peer.send(data) <= 0) throw new Error("the socket closed");
+                // A negative count means the frame is queued behind a slow reader, not lost; only 0 is a drop.
+                if (peer.readyState !== OPEN || peer.send(data) === 0) throw new Error("the socket closed");
               };
               // Preserve event order across asynchronous authorization checks.
               delivery = delivery.then(async () => {

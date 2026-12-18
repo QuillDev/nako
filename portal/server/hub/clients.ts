@@ -103,6 +103,8 @@ export class ClientRegistry {
         await within(client.sendText(raw), this.#sendTimeout);
       } catch {
         this.leave(client);
+        // It missed a frame: closing makes it reconnect and read the current state.
+        void client.close?.(1013, "Fell behind");
       }
     })));
   }

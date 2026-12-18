@@ -12,6 +12,7 @@ export type AgentCall = (method: BackendMethod, ...args: unknown[]) => Promise<u
 
 export interface HubClient {
   sendText(raw: string): Promise<void>;
+  close?(code: number, reason: string): Promise<void> | void;
 }
 
 export type Alert = (session: string, title: string, text: string) => void;

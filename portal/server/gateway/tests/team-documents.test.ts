@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppConfigSchema } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { teamDocumentTools } from "../delegation/team-documents.ts";
 import { teamDiscordToken } from "../delegation/people.ts";
@@ -27,7 +26,7 @@ async function setup() {
   mkdirSync(join(rootHome, "google_tokens"));
   writeFileSync(join(rootHome, "google_token.json"), JSON.stringify({ token: "personal" }));
   const work = () => writeFileSync(join(rootHome, "google_tokens/work.json"), JSON.stringify({ token: "work" }));
-  const config = AppConfigSchema.parse({ slack: { default_profile: { team: "TTEST", permissions: "Edit documents" },
+  const config = AppConfigSchema.parse({ slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Edit documents" },
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
     missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
@@ -278,7 +277,7 @@ async function setupWorkspace() {
   globalThis.fetch = Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => google(String(url), init), { preconnect: original.preconnect });
   cleanup.push(async () => { globalThis.fetch = original; });
   const config = await runtime.config.set({
-    slack: { default_profile: { team: "TTEST", permissions: "Help with shipping" } },
+    slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with shipping" } },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["USTAFF"]);
@@ -322,7 +321,6 @@ async function setupWorkspace() {
       read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
       edit: (url: string, change: object = append) => registry.call("team_edit_document", { url, change }, call),
       create: (input: object) => registry.call("team_create_drive", input, call),
-      publish: () => runtime.store.setKv(publicationKey(session), "1"),
     };
   }
   return { ask, inbox, state, work, runtime };
@@ -363,16 +361,11 @@ test("work lookup needs no Google assignment, but only live results can be read 
   }
   expect(state.writes).toBe(0);
   expect([...state.credentials]).toEqual(["Bearer work"]);
-  await portal.publish();
-  expect(await portal.read(found)).toMatchObject(denied);
-  expect(await portal.search()).toMatchObject(denied);
-  expect(await portal.create({ kind: "doc", name: "Notes" })).toMatchObject(denied);
-  expect(state.created).toEqual([]);
-  const published = await ask("portal", false, "find the shipping folder");
+  const folder = await ask("portal", false, "find the shipping folder");
   state.catalog = [{ name: "Shipping", id: "shared_folder" }];
-  expect(await published.search("shipping")).toEqual({ files: [{ name: "Shipping", url: "https://drive.google.com/drive/folders/shared_folder" }] });
-  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "No shipping" } } });
-  expect(await published.search("shipping")).toMatchObject(denied);
+  expect(await folder.search("shipping")).toEqual({ files: [{ name: "Shipping", url: "https://drive.google.com/drive/folders/shared_folder" }] });
+  await runtime.config.set({ slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "No shipping" } } });
+  expect(await folder.search("shipping")).toMatchObject(denied);
 });
 
 test("a teammate can work on unlisted files in a channel without automatic DMs or a public share", async () => {

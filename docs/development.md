@@ -70,6 +70,6 @@ The first update from a release that still runs gateway workers restarts the age
 
 ## Portal accounts
 
-One installation uses one home, model configuration, vault and set of integrations. Invite a person from Settings → Users. Their passkey identifies their account. Chat ownership and publishing preferences belong to that account, not to a model or an integration. Members use the configured HTTP model with restricted tools. They do not inherit the owner's commands, integration tools or private instructions.
+One installation uses one home, model configuration, vault and set of integrations. Invite a person from Settings → Users. Their passkey identifies their account. Chats belong to that account. Portal roles alone never grant host tools. In a shared workspace with explicit coworker access, the agent can use the owner’s tools and history. See [teammate access](../README.md#teammate-access) before inviting anyone.
 
 Upgrades keep the root settings active. Existing member accounts retain their access and history. Other former profiles' sessions belong to the owner. Their vault entries are copied into the root vault without overwriting an existing value. A conflicting name gets a suffix. Keep the old directories for recovery and existing attachments. Their separate settings and jobs are not activated.

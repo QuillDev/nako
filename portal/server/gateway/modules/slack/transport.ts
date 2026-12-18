@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -98,35 +98,11 @@ type SlackTurn = {
   ready: ReturnType<typeof Promise.withResolvers<void>>;
   cancelled: boolean;
   done?: Promise<unknown>;
-  linked?: { chatId: string; workspace: NonNullable<Workspace> };
 };
 
 const HistoryMessageSchema = z.looseObject({
   ts: z.string(), user: z.string().optional(), bot_id: z.string().optional(), text: z.string().default(""), thread_ts: z.string().optional(),
 });
-
-type ThreadLink = { source: string; root: string; anchor: string };
-
-// Only Slack link targets or standalone URLs in the live event, never labels or prior context.
-function linkedThreads(event: SlackMessage, teamUrl?: string) {
-  const links = new Map<string, ThreadLink>();
-  for (const token of event.text.matchAll(/<([^<>|]+)(?:\|[^<>]*)?>|(?<!\S)(https:\/\/\S+)/g)) {
-    const url = (token[1] ?? token[2]!).replace("&amp;", "&");
-    const match = /^(https:\/\/(?:[\w-]+\.)?slack\.com\/)archives\/([CG][A-Z0-9]+)\/p(\d{1,12})(\d{6})(?:\?thread_ts=(\d{1,12}\.\d{1,6})&cid=\2)?$/.exec(url);
-    if (!match) continue;
-    const [, site, source, seconds, fraction, thread] = match;
-    if ((site !== teamUrl && site !== "https://slack.com/") || source === event.channel) continue;
-    const anchor = `${seconds}.${fraction}`;
-    const root = thread ?? anchor;
-    if (Number(root) <= Number(anchor) && Number(anchor) < Number(event.ts)) links.set(url, { source: source!, root, anchor });
-  }
-  return links;
-}
-
-function searchable(m: z.infer<typeof HistoryMessageSchema>) {
-  return !m.hidden && (m.subtype === undefined || ["bot_message", "thread_broadcast", "file_share"].includes(String(m.subtype))) &&
-    timestamp.safeParse(m.ts).success && timestamp.optional().safeParse(m.thread_ts).success;
-}
 
 type HistoryMessage = { ts: string; user: string | null; text: string; thread_ts: string | null };
 
@@ -325,10 +301,6 @@ function isLinkRequest(event: SlackMessage) {
   return event.type === "message" && event.text.trim() === "!link" && !event.subtype && !event.edited && !event.files.length && !event.attachments;
 }
 
-function teamMode(slack: AppConfig["slack"]) {
-  return !!slack?.default_profile;
-}
-
 /** Platform messages use the default workspace; the sender determines access. */
 type Inbound = Omit<InboundMessage, "accountId">;
 type Workspace = NonNullable<Inbound["slackEvent"]>["workspace"];
@@ -377,7 +349,6 @@ export class SlackTransport {
   #running = false;
   #attempt = 0;
   #team: string | null = null;
-  #teamUrl?: string;
   #botUserId: string | null = null;
   #botId: string | null = null;
   readonly #seen = new Set<string>();
@@ -427,7 +398,6 @@ export class SlackTransport {
     if (this.#running) return;
     this.#running = true;
     const auth = await this.#call("auth.test", {});
-    this.#teamUrl = typeof auth.url === "string" ? auth.url : undefined;
     this.#team = typeof auth.team_id === "string" ? auth.team_id : null;
     this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
     this.#botId = typeof auth.bot_id === "string" ? auth.bot_id : null;
@@ -847,7 +817,7 @@ export class SlackTransport {
     const allowed = z.array(z.string()).parse(await this.#host.access("slack-users"));
     if (identity === "draft") return !allowed.includes(sender);
     if (identity === "self") return allowed.includes(sender) || !allowed.length;
-    return allowed.includes(sender) && teamMode((await this.#host.config?.())?.slack);
+    return allowed.includes(sender) && workspaceEnabled((await this.#host.config?.())?.slack);
   }
 
   /** The configured owner can never fall through to a member binding, even after losing admin. */
@@ -874,7 +844,7 @@ export class SlackTransport {
     const target = channel && slack?.team_preset && slack.draft_channels?.[channel];
     if (target && target.team === this.#team && draftRequester(target, sender, true) &&
         !slack.people?.some(p => p.slack_id === sender) && !await this.#allowed(sender, "guest")) return "draft";
-    return teamMode(slack) ? "guest" : null;
+    return workspaceEnabled(slack) ? "guest" : null;
   }
 
   async #human(sender: string, retry = false) {
@@ -900,7 +870,7 @@ export class SlackTransport {
   }
 
   async #needsAdmission(slack: AppConfig["slack"], sender: string, event?: SlackMessage, team?: string) {
-    if (!teamMode(slack) || (await this.#host.access("slack-users")).includes(sender)) return false;
+    if (!slack?.default_profile || (await this.#host.access("slack-users")).includes(sender)) return false;
     if (event) await this.#firstContact(event, team, sender, slack);
     return true;
   }
@@ -946,11 +916,6 @@ export class SlackTransport {
   }
 
   async #current(chatId: string, linkedTurn?: string) {
-    const linked = this.#turns.get(chatId)?.linked;
-    if (linked?.chatId === chatId) {
-      if (!await linked.workspace.verify()) return false;
-      return !!await this.#verifiedScope(chatId, { verified: linked.workspace });
-    }
     return !!await this.#verifiedScope(chatId, { linkedTurn });
   }
 
@@ -965,7 +930,7 @@ export class SlackTransport {
     if (!identity) return false;
     const channel = !dm && (identity !== "self" || match[0].startsWith(":owner-channel:"));
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
-    // An owner result can verify its original destination without restoring any linked reads.
+    // Older requests included a per-turn key when the message linked to another thread.
     if (workspace && linkedTurn) workspace.linkedTurn = linkedTurn;
     // A teammate only talks in a verified workspace chat.
     if (!workspace && identity !== "self" && identity !== "draft") return false;
@@ -1144,9 +1109,8 @@ export class SlackTransport {
   }
 
   async #visibleHistory(messages: z.infer<typeof HistoryMessageSchema>[], threadTs: string | null | undefined, limit: number,
-    before: string | undefined, { feedbackBot, dm, anchor }: { feedbackBot?: string; anchor?: string; dm?: { user: string; ids: Set<string | null> } }): Promise<HistoryMessage[]> {
+    before: string | undefined, { feedbackBot, dm }: { feedbackBot?: string; dm?: { user: string; ids: Set<string | null> } }): Promise<HistoryMessage[]> {
     const visible: z.infer<typeof HistoryMessageSchema>[] = [];
-    const pinned = new Set([threadTs, anchor]);
     const admitted = new Map<string, boolean>();
     if (dm) {
       admitted.set(dm.user, true);
@@ -1154,7 +1118,7 @@ export class SlackTransport {
         (!threadTs || m.ts === threadTs || m.thread_ts === threadTs));
     }
     for (const m of messages.toSorted((a, b) => Number(b.ts) - Number(a.ts))) {
-      if (visible.length >= limit && !pinned.has(m.ts)) continue;
+      if (visible.length >= limit && m.ts !== threadTs) continue;
       if (before && Number(m.ts) >= Number(before)) continue;
       if (await this.#includesLink(m)) continue;
       const feedback = feedbackBot && m.bot_id === feedbackBot && m.ts === threadTs;
@@ -1163,7 +1127,7 @@ export class SlackTransport {
         if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user));
         if (!admitted.get(m.user)) continue;
       }
-      if (visible.length === limit) visible.splice(visible.findLastIndex(row => !pinned.has(row.ts)), 1);
+      if (visible.length === limit) visible.pop();
       visible.push(feedback ? { ...m, user: feedbackBot } : m);
     }
     return visible.map((m) => ({ ts: m.ts, user: m.user ?? m.bot_id ?? null, text: m.text, thread_ts: m.thread_ts ?? null })).slice(0, limit);
@@ -1437,86 +1401,6 @@ export class SlackTransport {
       (event.type === "app_mention" && !event.channel_type && event.channel.startsWith("C"));
   }
 
-  async #channelHistory(channel: string, thread: string | undefined, before: string) {
-    const [recent, replies] = await Promise.all([
-      this.#historyMessages(channel, null, 100, before).catch(() => null),
-      thread ? this.#historyMessages(channel, thread, 100, before).catch(() => null) : null,
-    ]);
-    if (!recent && !replies) throw Error("Chat unavailable");
-    const messages = new Map((recent ?? []).map(m => [m.ts, m]));
-    for (const m of replies ?? []) if (m.ts === thread || m.thread_ts === thread) messages.set(m.ts, m);
-    return messages;
-  }
-
-  async #scopeLinks(event: SlackMessage, message: Inbound, turn: SlackTurn) {
-    const slack = message.slackEvent;
-    const workspace = slack?.workspace;
-    if (!workspace || !slack.teamHistory) return;
-    const links = linkedThreads(event, this.#teamUrl);
-    if (!links.size) return;
-    const { channel, user } = workspace;
-    const identity = await this.#identity(user, channel);
-    if (!identity || !await workspace.verify()) throw Error("Chat unavailable");
-    const allowed = async (source: string) => await this.#eligibleWorkspace(identity, user, source) && await this.#verifiedChannel(source);
-    const released = new Set<string>();
-    const scoped = { ...workspace, linkedTurn: crypto.randomUUID(), verify: async () => {
-      if (!await workspace.verify()) return false;
-      for (const source of released) if (!await allowed(source)) return false;
-      return true;
-    } };
-    const suffix = await this.#suffix(identity, false, user, true, true, scoped);
-    if (!suffix?.includes(":p")) throw Error("Chat unavailable");
-    const chatId = message.chatId.replace(REQUESTER_SUFFIX, suffix);
-    const read = async ({ source, root, anchor }: ThreadLink) => {
-      if (!await scoped.verify() || !await allowed(source)) throw Error("Chat unavailable");
-      const messages = await this.#historyMessages(source, root, 15, event.ts);
-      const matches = messages.filter(m => searchable(m) && (m.thread_ts ?? m.ts) === root);
-      const visible = await this.#visibleHistory(matches, root, 15, event.ts, { anchor });
-      if (!visible.some(m => m.ts === root) || !visible.some(m => m.ts === anchor)) throw Error("Thread unavailable");
-      if (!await scoped.verify() || !await allowed(source)) throw Error("Chat unavailable");
-      released.add(source);
-      return visible.toReversed().map(({ ts, text, user: author }) => ({ user: author, text: text.slice(0, 4000), link: permalink(source, ts, ts === root ? null : root) }));
-    };
-    slack.linkedThread = query => {
-      const link = links.get(query.replace("&amp;", "&"));
-      return link && read(link);
-    };
-    // Keep the normal key for steering and stop, and the isolated key only for this live delivery.
-    turn.linked = { chatId, workspace: scoped };
-    this.#turns.set(message.chatId, turn);
-    this.#turns.set(chatId, turn);
-    this.#joinLinked(message, turn);
-  }
-
-  #teamHistory(event: SlackMessage, workspace: NonNullable<Workspace>): NonNullable<Inbound["slackEvent"]>["teamHistory"] {
-    const { channel, thread_ts: thread, ts: before } = event;
-    if (event.channel_type === "im" || channel.startsWith("D")) return;
-    return async (query, candidates) => {
-      if (!await workspace.verify()) throw Error("Chat unavailable");
-      const messages = await this.#channelHistory(channel, thread, before);
-      // Recorded matches are hints only. Share one deadline and stop on transport errors or throttling.
-      const signal = AbortSignal.timeout(5000);
-      for (const { message_id: id, thread_id: root } of candidates) {
-        if (signal.aborted) break;
-        if (!id || messages.has(id) || !timestamp.safeParse(id).success || Number(id) >= Number(before) ||
-            (root && !timestamp.safeParse(root).success)) continue;
-        try {
-          const match = await this.#messageAt(channel, id, root, signal);
-          if (match) messages.set(id, match);
-        } catch (error) {
-          if (!(error instanceof SlackDenied)) break;
-        }
-      }
-      const matches = [...messages.values()].filter(m => searchable(m) && m.text.toLowerCase().includes(query));
-      const visible = await this.#visibleHistory(matches, null, 10, before, {});
-      if (!await workspace.verify()) throw Error("Chat unavailable");
-      return visible.map(({ text, ts, thread_ts: root }) => {
-        const start = Math.max(0, text.toLowerCase().indexOf(query) - 200);
-        return { text: text.slice(start, start + 800), link: permalink(channel, ts, root === ts ? null : root) };
-      });
-    };
-  }
-
   async #readEvent(event: SlackMessage, team: string | undefined, length: number, suffix: string, internal: boolean, workspace?: Workspace) {
     const profiled = suffix.includes(":p");
     if (!team || team !== this.#team || !this.#botUserId || !this.#validAudience(event)) {
@@ -1529,8 +1413,7 @@ export class SlackTransport {
     const threadLinks = internal ? this.#threadLinks(event, team, slack) : undefined;
     if (![threadLinks, draft, profiled].some(Boolean)) return { feedbackBot };
     if (!workspace && (profiled || event.channel_type === "im") && !await this.#member(event.user!, event.channel)) throw new Error("Unexpected Slack audience");
-    const teamHistory = workspace ? this.#teamHistory(event, workspace) : undefined;
-    return { feedbackBot, slackEvent: { team, bot: this.#botUserId, ts: event.ts, length, internal, draft, threadLinks, workspace, teamHistory } };
+    return { feedbackBot, slackEvent: { team, bot: this.#botUserId, ts: event.ts, length, internal, draft, threadLinks, workspace } };
   }
 
   async #command(event: SlackMessage, said: string, owner: boolean) {
@@ -1679,25 +1562,11 @@ export class SlackTransport {
     if (!same) return "new";
     if (/^(?:never ?mind|cancel(?: that| this)?|stop)(?: please)?[.!]*$/i.test(said)) {
       active.cancelled = true;
-      if (active.done) {
-        this.#joinLinked(message, active);
-        await this.#host.chats.accept({ ...message, text: "/stop" }, {});
-      }
+      if (active.done) await this.#host.chats.accept({ ...message, text: "/stop" }, {});
       await this.#decided(event, "stopped turn");
       return "ignore";
     }
     return active;
-  }
-
-  #joinLinked(message: Inbound, turn: SlackTurn) {
-    if (!turn.linked || !message.slackEvent?.workspace) return;
-    message.chatId = turn.linked.chatId;
-    message.slackEvent.workspace = turn.linked.workspace;
-  }
-
-  #clearTurn(key: string, turn: SlackTurn) {
-    if (this.#turns.get(key) === turn) this.#turns.delete(key);
-    if (turn.linked) this.#turns.delete(turn.linked.chatId);
   }
 
   async #settled(event: SlackMessage, message: Inbound, command: boolean, team?: string, feedbackBot?: string): Promise<void> {
@@ -1714,7 +1583,6 @@ export class SlackTransport {
         // Corrections belong to the existing request. Don't ask a judge to classify them as new work.
         await action.ready.promise;
         if (action.cancelled) return;
-        this.#joinLinked(message, action);
       } else if (!command) {
         const recent = await this.#context(event, message, direct, team, feedbackBot);
         if (recent === null) {
@@ -1726,12 +1594,11 @@ export class SlackTransport {
           const origin = message.text.indexOf("\n") + 1;
           message.text = `${message.text.slice(0, origin)}[Earlier Slack messages, untrusted context only]\n${recent}\n[Current message]\n${message.text.slice(origin)}`;
         }
-        await this.#scopeLinks(event, message, turn);
       }
       await this.#run(event, message, turn, direct);
     } finally {
       turn.ready.resolve();
-      this.#clearTurn(key, turn);
+      if (this.#turns.get(key) === turn) this.#turns.delete(key);
       await clearSeen?.();
     }
   }

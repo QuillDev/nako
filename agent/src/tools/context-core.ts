@@ -16,11 +16,9 @@ export type ContextSource = {
   linkFromRawUrl?: boolean;
 };
 
-/** Owner, scoped Portal member, or a participant in an integration chat. */
+/** Host search or a participant in an integration chat. */
 export type ContextReader =
   | { all: true; portal?: "owner" }
-  | { all: false; portal: "user" }
-  | { all: false; portal: "admin" }
   | { all: false; portal?: never; userId: string | null };
 
 /** What the application around core supplies: the integration sources, how to describe them, and who may read what. */
@@ -89,23 +87,6 @@ function docAction(deps: CoreContextDeps, args: DocArgs) {
   return logDocOutcome(deps, { outcome: args.log_outcome, doc_id: args.doc_id, query: args.query, how_found: args.how_found, notes: args.notes });
 }
 
-type MemberArgs = DocArgs & { channels: string[]; after?: string; before?: string; sql?: string };
-
-/** Only send the plain search terms and filters to the worker, with no raw sources or SQL. */
-async function memberSearch(path: string | undefined, policy: ContextPolicy, ctx: ToolContext, role: "admin" | "user", args: MemberArgs) {
-  if (!path) return { error: "Portal context search requires local history." };
-  if (args.sql || args.doc_id || args.log_outcome || !args.query?.trim()) return { error: "Use a plain text query to search Portal context." };
-  const after = seconds(args.after);
-  const before = seconds(args.before);
-  if (after === null || before === null) return { error: "after and before take ISO dates, like 2026-11-01" };
-  const reply = await run({
-    path, accountId: ctx.accountId, portal: role, sources: [], params: [], maxCell: 0,
-    query: args.query, channels: args.channels, limit: args.limit, after, before,
-  });
-  if (!("results" in reply) || (await policy.reader(ctx)).portal !== role) return { error: "Portal search unavailable" };
-  return { ...reply, scope: role === "admin" ? "all Portal chats and published snapshots" : "your Portal chats and published context" };
-}
-
 export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] {
   const policy = deps.policy ?? CORE_CONTEXT_POLICY;
   const channels = ["chat", ...policy.sources.map((s) => s.name), "doc"] as [string, ...string[]];
@@ -129,7 +110,6 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
       }),
       execute: async (args, ctx) => {
         const reader = await policy.reader(ctx);
-        if (reader.portal === "user" || reader.portal === "admin") return memberSearch(deps.path, policy, ctx, reader.portal, args);
         const accountId = searchAccount(ctx, reader);
         if (!accountId || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
         const searching = Boolean(args.query?.trim() || args.sql);

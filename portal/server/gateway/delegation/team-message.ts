@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ModulePolicy } from "../policy.ts";
@@ -96,7 +95,7 @@ async function currentHuman(ctx: Delegation, request: TurnRequest, config: AppCo
   if (source === "slack" && !ctx.checkWrite) return false;
   await (ctx.checkWrite ?? ctx.check)();
   if (source === "portal") {
-    if (ctx.requester !== `portal:${accountId}` || await store.getKv(publicationKey(session)) === "1") return false;
+    if (ctx.requester !== `portal:${accountId}`) return false;
   } else {
     if (!user || (source !== "slack" && source !== "discord") || !await listed(ctx, config, source, user)) return false;
     const binding = await new ChatBindings(store).resolve(source, user);

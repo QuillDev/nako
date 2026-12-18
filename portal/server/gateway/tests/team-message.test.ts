@@ -4,7 +4,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { teamDiscordToken } from "../delegation/people.ts";
@@ -16,7 +15,7 @@ import { NakoRuntime, type InboundMessage, type TurnRequest } from "../runtime.t
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { while (cleanups.length) await cleanups.pop()!(); });
 
-async function setup() {
+async function setup(access: { coworker_access?: boolean } = { coworker_access: true }) {
   const rootHome = mkdtempSync(join(tmpdir(), "team-message-"));
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
   cleanups.push(async () => {
@@ -24,7 +23,7 @@ async function setup() {
     rmSync(rootHome, { recursive: true, force: true });
   });
   const config = await runtime.config.set({
-    slack: { default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }, { slack_id: "UFIRST", portal_account: "writer" }] },
+    slack: { ...access, default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }, { slack_id: "UFIRST", portal_account: "writer" }] },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["UFIRST", "USECOND", "UOWNER", "UBLOCKED", "CROOM", "USLACKBOT"]);
@@ -81,6 +80,14 @@ async function setup() {
 }
 
 const command = "send slack:USECOND: Lunch at noon?";
+
+test("a work profile and allowlist alone do not authorize coworker requests", async () => {
+  const { portal, dm, inbox } = await setup({});
+  await expect(portal(command)).rejects.toThrow("Coworker access disabled");
+  await expect(dm("slack", command)).rejects.toThrow("Chat unavailable");
+  await expect(dm("discord", command)).rejects.toThrow("Chat unavailable");
+  expect(inbox).toEqual([]);
+});
 
 test("a private member can relay only their exact current words once, never history or model arguments", async () => {
   const { runtime, portal, inbox } = await setup();
@@ -151,7 +158,7 @@ test("private contacts, stale grants, secrets and unsafe text are indistinguisha
   expect(inbox).toEqual([]);
 });
 
-test("superseded, resumed, shared and revoked turns lose the right to send", async () => {
+test("superseded, resumed and revoked turns lose the right to send", async () => {
   const { runtime, inbox, portal, dm, delivery } = await setup();
   const old = await portal(command);
   await portal("stop");
@@ -159,10 +166,6 @@ test("superseded, resumed, shared and revoked turns lose the right to send", asy
   const resumed = await portal(command);
   resumed.turn.freshHuman = undefined;
   expect(await resumed.call()).toHaveProperty("error");
-  const shared = await portal(command);
-  await runtime.store.setKv(publicationKey(shared.turn.session), "1");
-  expect(await shared.call()).toHaveProperty("error");
-  await runtime.store.deleteKv(publicationKey(shared.turn.session));
   const pending = await portal(command);
   await runtime.access.remove("slack-users", ["USECOND"]);
   expect(await pending.call()).toHaveProperty("error");

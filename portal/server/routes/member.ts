@@ -4,7 +4,6 @@ import { open, readlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
 import { TEAM_EXPORT } from "../../../agent/src/transcript/media.ts";
-import { publicationKey } from "../../../agent/src/state.ts";
 import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
 import { FileQuery } from "../contracts/chat.ts";
@@ -124,7 +123,6 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
         ...page, session: id, start: 0, requests: [], gateway: hub.connected, running,
         status: hub.status.get(id) ?? null, queued: hub.queued.get(id) ?? [],
         live: running && progress ? progressView(progress) : undefined,
-        published: await db.getKv(publicationKey(row)) === "1",
       }));
     },
     "POST /api/sessions": request => send(request, null),

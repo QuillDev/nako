@@ -66,7 +66,6 @@ export type CreateSessionInput = {
   cwd?: string | null;
   accountId?: string;
   archived?: boolean;
-  private?: boolean;
   parentSessionId?: string | null;
 };
 
@@ -157,11 +156,6 @@ export function sessionAccount(accountId = "default", table = "sessions") {
     : sql<boolean>`${account} = ${accountId} AND ${source} = 'portal' AND ${user} = 'member'`;
 }
 
-/** A Portal chat keeps one sharing decision across all its handoffs. */
-export function publicationKey(row: Pick<SessionRow, "id" | "chat_id" | "account_id">): string {
-  return `portal:published:${JSON.stringify([row.account_id, row.chat_id || row.id])}`;
-}
-
 export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
 const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "finish_reason", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
 
@@ -222,22 +216,7 @@ export class SessionStore {
       snoozed_until: null,
       woke_at: null,
     };
-    const stored = { ...row, profile_name: row.account_id };
-    if (!input.private && row.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-") && !row.parent_session_id) {
-      await this.db.transaction().execute(async (db) => {
-        await db.insertInto("sessions").values(stored).execute();
-        const store = new SessionStore({ ...this.#appDb, db });
-        const accountId = row.account_id;
-        const role = await store.getKv(`portal:role:${accountId}`);
-        const owner = accountId === "default" && row.user_id !== "member" && role === null;
-        const member = accountId !== "default" && row.user_id === "member" && (role === "admin" || role === "user");
-        if (!owner && !member) return;
-        const sharing = await store.getKv(`portal:publish-default:${accountId}`);
-        if (sharing === "1") await store.setKv(publicationKey(row), "1");
-      });
-    } else {
-      await this.db.insertInto("sessions").values(stored).execute();
-    }
+    await this.db.insertInto("sessions").values({ ...row, profile_name: row.account_id }).execute();
     return row;
   }
 

@@ -83,13 +83,10 @@ const SlackSchema = z.object({
     ...repoTarget,
     preset: z.string().trim().min(1), allow_same_repo: z.literal(true),
   })).optional(),
-  team_repos: z.array(z.strictObject({ team, ...repoTarget, allow_same_repo: z.literal(true).optional() })).max(50)
-    .refine(items => new Set(items.map(item => item.repo.toLowerCase())).size === items.length, "Duplicate shared repository").optional(),
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   default_profile: z.strictObject({ team, permissions }).optional(),
   coworker_access: z.boolean().optional(),
   team_invoice_submissions: z.boolean().optional(),
-  team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   team_preset: z.string().trim().min(1).optional(),
@@ -139,7 +136,11 @@ export const AppConfigSchema = z
     terminal: TerminalSchema.passthrough().optional(),
     mcp_servers: z.record(z.string(), McpServerConfigSchema).optional(),
     platforms: z.record(z.string(), z.unknown()).optional(),
-    slack: SlackSchema.passthrough().optional(),
+    slack: SlackSchema.passthrough().transform(slack => {
+      delete slack.team_repos;
+      delete slack.team_skills;
+      return slack;
+    }).optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
     cron: z.record(z.string(), z.unknown()).optional(),
     docs: z.record(z.string(), z.unknown()).optional(),

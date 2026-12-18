@@ -416,24 +416,6 @@ impl Completion {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct ContextItem {
-    #[serde(deserialize_with = "nonempty")]
-    pub session: String,
-    pub title: String,
-    pub name: String,
-    pub published: bool,
-    pub started_at: f64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct ContextQuery {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub q: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub before: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CpuLoad {
     #[serde(deserialize_with = "required")]
     pub percent: Option<f64>,
@@ -1942,11 +1924,7 @@ pub struct Me {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub role: Option<PortalRole>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub publish_default: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub attachments: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub team_workspace: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
@@ -2171,8 +2149,6 @@ impl Mood {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct OpenSession {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub published: Option<bool>,
     #[serde(deserialize_with = "nonempty")]
     pub session: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -2573,11 +2549,6 @@ pub struct ProviderSigninStatus {
     pub status: ProviderSigninState,
     #[serde(deserialize_with = "required")]
     pub error: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct Publication {
-    pub published: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -3083,16 +3054,6 @@ pub struct SetSessionGroup {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct ShareSnapshot {
-    pub source: SnapshotSource,
-    pub channel: String,
-    #[serde(deserialize_with = "nonempty")]
-    pub id: String,
-    pub published: bool,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SlackJudge {
     #[serde(rename = "presetId", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub preset_id: Option<String>,
@@ -3112,40 +3073,6 @@ pub enum SlackJudgeUpdate {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SlackNames {
     pub names: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SnapshotItem {
-    pub source: SnapshotSource,
-    pub channel: String,
-    #[serde(deserialize_with = "nonempty")]
-    pub id: String,
-    pub published: bool,
-    pub title: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub struct SnapshotQuery {
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
-    pub q: Option<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
-pub enum SnapshotSource {
-    #[serde(rename = "doc")]
-    Doc,
-    #[serde(rename = "slack")]
-    Slack,
-}
-
-impl SnapshotSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Doc => "doc",
-            Self::Slack => "slack",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

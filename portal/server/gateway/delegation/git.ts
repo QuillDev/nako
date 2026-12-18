@@ -80,37 +80,31 @@ export async function sourceTree(base: Api, sha: string) {
 
 export const sourceLimit = 256 * 1024;
 const SourceText = sourceText(sourceLimit);
-const edit = z.strictObject({ path: Path, before: z.string().max(8192), after: z.string().max(16384) });
+const edit = z.strictObject({ path: Path, before: z.string().min(1).max(8192), after: z.string().max(16384) });
 export const Proposal = z.strictObject({
   title: z.string().trim().min(1).max(100).regex(/^[\w .,():+/-]+$/),
-  edits: z.array(edit.extend({ before: edit.shape.before.min(1) })).min(1).max(20),
+  edits: z.array(edit).min(1).max(20),
 });
 
-export const TeamProposal = Proposal.extend({
-  edits: z.array(edit).min(1), draft: z.boolean().optional(),
-});
-
-export function applyEdits(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>, canCreate?: (path: string) => boolean) {
+export function applyEdits(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>) {
   const files = new Map<string, string>();
   const vault = ctx.runtime.vault();
   if (vault.redact(proposal.title) !== SourceText.parse(proposal.title)) throw Error();
   for (const { path, before, after } of proposal.edits) {
     const text = files.get(path) ?? originals.get(path);
-    if (!before) {
-      if (text !== undefined || !canCreate?.(path)) throw Error();
-    } else if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
-    const content = SourceText.parse(text === undefined ? after : text.replace(before, () => after));
+    if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
+    const content = SourceText.parse(text.replace(before, () => after));
     if (!content.trim() || vault.redact(content) !== content) throw Error();
     files.set(path, content);
   }
-  if (!canCreate && files.size > 8) throw Error();
+  if (files.size > 8) throw Error();
   return Array.from(files, ([path, content]) => {
     if (content === originals.get(path)) throw Error();
     return { path, content };
   });
 }
 
-export function sharedSource(path: string, roots: string[]) {
+function sharedSource(path: string, roots: string[]) {
   return roots.some(root => path.startsWith(root)) && Path.safeParse(path).success && !/\.(?:config\.[^.]+|md)$/i.test(path);
 }
 

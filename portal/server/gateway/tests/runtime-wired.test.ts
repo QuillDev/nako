@@ -243,7 +243,7 @@ describe("Wired AgentRuntimeFacade + NakoRuntime + PortalLink", () => {
   });
 });
 
-test.each(["user", "admin"])("Portal %s gets context search but cannot use owner instructions, files or commands", async role => {
+test.each(["user", "admin"])("Portal %s without a workspace cannot use host search, instructions, files or commands", async role => {
   const root = makeTempDir("nako-member-");
   ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
@@ -271,7 +271,7 @@ test.each(["user", "admin"])("Portal %s gets context search but cannot use owner
   expect(wire).toContain("write_file");
   expect(existsSync(path)).toBe(false);
   expect(wire).not.toContain("Private owner notes");
-  expect(JSON.parse(wire).tools.map((t: { name: string }) => t.name)).toEqual(["search_context"]);
+  expect(JSON.parse(wire).tools ?? []).toEqual([]);
   await expect(say("!model reset")).rejects.toThrow();
   await runtime.store.deleteKv("portal:role:work");
   await expect(say("unrestricted now?")).rejects.toThrow();
@@ -284,13 +284,13 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   writeFileSync(join(root, "SOUL.md"), "Private owner notes");
-  const skill = join(root, "team-skills", "shipping");
+  const skill = join(root, "skills", "shipping");
   mkdirSync(skill, { recursive: true });
   writeFileSync(join(skill, "SKILL.md"), "---\nname: shipping\ndescription: Check a shipment.\n---\n\nAsk for the tracking number.\n");
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
   cleanups.push(() => runtime.close());
   await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } }, model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
-    team_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
+    team_preset: "staff", coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with shipping." },
   } });
   await runtime.store.setKv("portal:role:work", "admin");
   const privateChat = await runtime.store.createSession({ source: "portal", chatId: "private", accountId: "default" });
@@ -300,7 +300,6 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   const calls: { name: string; args: object }[] = [
     { name: "skill_view", args: { name: "shipping" } },
     { name: "search_context", args: { query: "courier" } },
-    { name: "read_file", args: { path: join(root, ".env") } },
   ];
   const preset = { id: "staff", name: "Staff", instructions: "Private preset", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
   const relays: string[] = [];
@@ -338,7 +337,7 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   expect(wire).toContain("Help with shipping.");
   expect(wire).toContain("Ask for the tracking number.");
   expect(wire).toContain("depot address");
-  expect(wire).not.toContain("private destination");
+  expect(wire).toContain("private destination");
   expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("sk-ant-test-key");
   const offered = () => JSON.parse(wire).tools.map((tool: { name: string }) => tool.name);
@@ -379,35 +378,30 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   expect(wire).not.toContain("depot address");
   expect(wire).not.toContain("Help with shipping.");
 
-  // Opting into the host changes the model's resources, not the person or the chat transcript.
-  const liveSkill = join(root, "skills", "routing");
-  mkdirSync(liveSkill, { recursive: true });
-  writeFileSync(join(liveSkill, "SKILL.md"), "---\nname: routing\ndescription: Find a route.\n---\n\nRoute via the north depot.\n");
   writeFileSync(join(root, "manifest"), "parcel 581");
-  await runtime.config.update(config => { config.slack!.coworker_access = true; });
-  calls.push({ name: "skill_view", args: { name: "routing" } },
-    { name: "terminal", args: { command: `cat '${root}/manifest'` } },
-    { name: "search_context", args: { query: "courier" } });
+  calls.push({ name: "terminal", args: { command: `cat '${root}/manifest'` } });
   const progress: string[] = [];
   const answer = await runtime.handleInbound({ platform: "portal", chatId: "shipping", accountId: "work", userId: "member", text: "route the return" },
     { tool: (_, event) => { progress.push(event.context); } });
   expect(answer.text).toBe("ok");
   expect(wire).toContain("Only discuss returns.");
-  expect(wire).toContain("Route via the north depot.");
   expect(wire).toContain("checking the manifest");
   expect(wire).toContain("parcel 581");
-  expect(wire).toContain("private destination");
   expect(wire).not.toContain("Private owner notes");
   expect(progress.join("")).not.toContain("manifest");
   const member = await runtime.findChat("portal", "shipping", "work");
   expect(wire).toContain("<coworker_request>");
   const page = await readThreadPage(runtime.store, member!, null, null);
-  expect(JSON.stringify(page.messages)).not.toMatch(/manifest|parcel 581|private destination|north depot/);
+  expect(JSON.stringify(page.messages)).not.toMatch(/manifest|parcel 581|private destination|tracking number/);
   expect(page.messages.at(-1)?.text).toBe("ok");
   expect(page.messages.some(message => message.text === "route the return")).toBe(true);
   await runtime.config.update(config => { delete config.slack!.coworker_access; });
-  await say("another return");
-  expect(wire).not.toMatch(/parcel 581|route the return|private destination|north depot/);
+  wire = "";
+  expect((await say("another return")).outcome).toBe("failure");
+  expect(wire).toBe("");
+  await runtime.config.update(config => { config.slack!.coworker_access = true; });
+  expect((await say("fresh request")).text).toBe("ok");
+  expect(wire).not.toMatch(/another return|parcel 581/);
 });
 
 describe("Skills named in a message", () => {
@@ -1036,7 +1030,6 @@ test("only verified owner chats get owner tools", async () => {
   await expect(say("U2", "C1:owner-channel:U1", "channel")).rejects.toThrow();
   expect((await say("U1", "C1:self:team:U1", "channel")).text).toBe("ok");
   expect(wire).not.toContain("Private owner notes");
-  expect(wire).not.toContain("run_python_tests");
   await expect(say("U2", "D1:owner:U1")).rejects.toThrow();
   await expect(say("U2", "D2:owner:U2")).rejects.toThrow();
   await expect(say("U1", "C1:owner:U1", "channel")).rejects.toThrow();
@@ -1115,7 +1108,7 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   expect((await inbox()).pending).toBe(1);
 
   await runtime.store.setKv("portal:role:reader", "user");
-  const team = { default_profile: { team: "TTEST", permissions: "Propose merges." } };
+  const team = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Propose merges." } };
   await runtime.config.set({ ...await runtime.config.get(), modules: { discord: { enabled: true } }, slack: team });
   await runtime.access.add("discord-users", ["22"]);
   await links.assign("reader", "discord", "22");

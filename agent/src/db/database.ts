@@ -571,13 +571,11 @@ const LEGACY_INSERT = `NEW.account_id = '' AND (
   OR (NEW.profile_name <> 'default' AND NEW.source = 'portal' AND NEW.user_id = 'member')
 )`;
 
-const publication = (account: string, chat: string) => `portal:published:${JSON.stringify([account, chat])}`;
-
 /** Sweep inserts from the old release on open and again once it stops taking new work. */
 export async function migrateSessionAccounts(db: Kysely<Database>, kind: DbDialectKind) {
   if (!await db.selectFrom("sessions").select("id").where("account_id", "=", "").limit(1).executeTakeFirst()) return;
   await db.transaction().execute(async trx => {
-    // Serialize concurrent opens before reading the old chat and publication keys.
+    // Serialize concurrent opens before reading the old chat keys.
     if (kind === "postgres") await sql`LOCK TABLE sessions IN SHARE ROW EXCLUSIVE MODE`.execute(trx);
     else await sql`UPDATE sessions SET account_id = '' WHERE false`.execute(trx);
 
@@ -598,26 +596,19 @@ export async function migrateSessionAccounts(db: Kysely<Database>, kind: DbDiale
     // and Discord addresses must never resume on a different workspace.
     const chats = await trx.selectFrom("sessions").select(["source", "chat_id", "profile_name"]).distinct()
       .where("account_id", "=", "").where("chat_id", "is not", null).orderBy("profile_name").execute();
-    const publications = await trx.selectFrom("kv").select(["key", "value"]).where("key", "like", "portal:published:%").execute();
-    const published = new Map(publications.map(row => [row.key, row.value]));
     for (const { source, chat_id: chat, profile_name: name } of chats) {
       if (!chat || !name) continue;
       const existing = await trx.selectFrom("sessions").select("profile_name").where("account_id", "=", "default")
         .where("source", "=", source).where("chat_id", "=", chat).executeTakeFirst();
       // An old writer can hand off a chat we already moved. Its continuation
-      // inherits the new address and sharing decision, not another copy.
+      // inherits the new address.
       if (existing?.profile_name === name) continue;
       const inbox = source === "portal" && chat === "inbox";
-      const collision = existing || (source === "portal" && published.has(publication("default", chat)));
       let next = chat;
       if (inbox) next = `legacy-inbox-${crypto.randomUUID()}`;
-      else if (source === "slack" || source === "discord" || collision) next = `legacy-${crypto.randomUUID()}`;
+      else if (source === "slack" || source === "discord" || existing) next = `legacy-${crypto.randomUUID()}`;
       await trx.updateTable("sessions").set({ account_id: "default", chat_id: next }).where("account_id", "=", "")
         .where("source", "=", source).where("profile_name", "=", name).where("chat_id", "=", chat).execute();
-      const value = published.get(publication(name, chat));
-      if (source === "portal" && !inbox && value !== undefined) {
-        await trx.insertInto("kv").values({ key: publication("default", next), value }).execute();
-      }
     }
     await trx.updateTable("sessions").set({ account_id: "default" }).where("account_id", "=", "").execute();
   });

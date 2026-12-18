@@ -12,8 +12,8 @@ export const PortalRole = z.enum(["owner", "admin", "user"]);
 export const Me = z.object({
   signed_in: flag, has_passkeys: flag, connected: flag, origin: text.optional(),
   name: text.optional(), environments: flag.optional(), machine_load: flag.optional(),
-  account_id: text.optional(), role: PortalRole.optional(), publish_default: flag.optional(),
-  attachments: flag.optional(), team_workspace: flag.optional(),
+  account_id: text.optional(), role: PortalRole.optional(),
+  attachments: flag.optional(),
 });
 export const RetiringThread = z.object({ id, title: text, platform: text, tools: text.array() });
 export const RetiringSlot = z.object({ instance: id, version: text, threads: RetiringThread.array() });
@@ -59,7 +59,6 @@ export const ToolState = z.enum(["running", "done", "failed"]);
 export const LiveTool = z.object({ id: text, name: text, context: text, state: ToolState });
 export const Live = z.object({ messages: LiveMessage.array(), tools: LiveTool.array() });
 export const OpenSession = z.object({
-  published: flag.optional(),
   session: id, source: text.optional(), title: text, messages: HistoryMessage.array(), running: flag, status: ChatStatus.nullable(),
   start: integer, cursor: integer.optional(), next: integer.optional(), refreshFrom: integer.optional(), moved_to: id.optional(),
   requests: PortalRequest.array(), live: Live.optional(), queued: QueuedMessage.array().optional(), gateway: flag,

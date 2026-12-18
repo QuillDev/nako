@@ -164,7 +164,7 @@ test("thumbs on the bot's Discord replies count as votes, and taking one off tak
   cleanups.push(() => void server.stop(true));
   process.env.DISCORD_BOT_TOKEN = "t";
   cleanups.push(() => { delete process.env.DISCORD_BOT_TOKEN; });
-  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
   await runtime.access.add("discord-users", ["201", "202", "203", "204"]);
   const host = new ModuleHost({ runtime, modules: [createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` })],
     portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });

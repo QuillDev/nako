@@ -4,7 +4,6 @@ import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { chatScope, restrictedPolicy } from "./delegation/policy.ts";
-import { publicationKey } from "../../../agent/src/db/sessions.ts";
 import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
 import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, privateSlackReply, readTaskOrigin } from "./task-origin.ts";
@@ -63,10 +62,9 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest): 
   }
 }
 
-async function permissionCaller(runtime: NakoRuntime, { session }: TurnRequest, config: AppConfig, portal?: PortalApiCall) {
-  if (!portal || session.source !== "portal" || !session.chat_id || session.chat_id.startsWith("legacy-inbox-") ||
-      !config.slack?.default_profile) return;
-  if (await runtime.store.getKv(publicationKey(session)) !== "1") return portal;
+function permissionCaller({ session }: TurnRequest, config: AppConfig, portal?: PortalApiCall) {
+  if (session.source === "portal" && session.chat_id && !session.chat_id.startsWith("legacy-inbox-") &&
+      config.slack?.default_profile) return portal;
 }
 
 function permissionHint(turnTools: RegisteredTool[]) {
@@ -99,7 +97,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
   if (work) return { instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"), ...work };
   const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
-  const turnTools = ownerTools(runtime, request, modules, !!origin, await permissionCaller(runtime, request, config, portal));
+  const turnTools = ownerTools(runtime, request, modules, !!origin, permissionCaller(request, config, portal));
   return {
     guest: false,
     turnTools,

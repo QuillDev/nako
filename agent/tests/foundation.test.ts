@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { sql } from "kysely";
 import { parseEnvFile } from "../src/config/index.ts";
 import { openDatabase } from "../src/db/database.ts";
-import { PortalStateStore } from "../src/db/portal-state.ts";
 import { SessionStore } from "../src/db/sessions.ts";
 import { SkillsStore } from "../src/skills/store.ts";
 import { Fernet, generateFernetKey } from "../src/vault/fernet.ts";
@@ -27,7 +26,7 @@ afterEach(() => {
 });
 
 describe("SessionStore on Kysely (SQLite)", () => {
-  test("an upgrade keeps colliding owner chats, handoffs and publications separate from member history", async () => {
+  test("an upgrade keeps colliding owner chats and handoffs separate from member history", async () => {
     const path = join(makeTempDir("nako-state-"), "state.db");
     const legacy = await openDatabase(path);
     try {
@@ -45,7 +44,6 @@ describe("SessionStore on Kysely (SQLite)", () => {
       const store = new SessionStore(legacy);
       await store.setKv("portal:role:reader", "user");
       await store.setKv("portal:role:former", "revoked");
-      await store.setKv('portal:published:["work","topic"]', "1");
       for (const sessionId of ["old", "guest", "orphan", "reserved"]) {
         await store.appendMessage({ sessionId, role: "user", content: "marmalade" });
       }
@@ -64,10 +62,6 @@ describe("SessionStore on Kysely (SQLite)", () => {
         expect((await store.searchPortalSessions("marmalade")).map(hit => hit.id)).toEqual(["next"]);
         expect((await store.searchPortalSessions("marmalade", "reader")).map(hit => hit.id)).toEqual(["guest"]);
         expect((await store.getSession("orphan"))?.account_id).toBe("unknown");
-        const items = await new PortalStateStore(db).contextChats(null, "");
-        expect(items.map(item => [item.session, item.published])).toEqual([
-          ["guest", false], ["next", true], ["main", false],
-        ]);
       } finally {
         await db.close();
       }

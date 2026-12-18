@@ -158,6 +158,11 @@ async function memberPortal() {
   return { app, request, api, owner, invite, cookie, store, runtime, defaultThread, loc };
 }
 
+function openaiReply() {
+  const events = [{ type: "response.output_text.delta", delta: "hello" }, { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }];
+  return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+}
+
 test("a personal subscription and preset serve only the signed-in member's chats", async () => {
   const { request, api, owner, invite, runtime, defaultThread } = await memberPortal();
   const alice = await invite("Alice");
@@ -168,14 +173,14 @@ test("a personal subscription and preset serve only the signed-in member's chats
   const sent: Array<{ auth: string | null; body: string }> = [];
   let revoke = false;
   const home = runtime.rootHome;
+  writeFileSync(join(home, ".env"), "OPENAI_API_KEY=team-key\n");
   writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "owner-only" } } } }));
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
     if (!String(url).endsWith("/responses")) return Response.json({ models: ["gpt-5.4", pick.model].map(slug => ({ slug, display_name: slug, visibility: "list" })) });
     sent.push({ auth: new Headers(init?.headers).get("authorization"), body: String(init?.body) });
     if (revoke) await runtime.config.update(config => { delete config.slack!.default_profile; });
-    const events = [{ type: "response.output_text.delta", delta: "hello" }, { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }];
-    return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    return openaiReply();
   } });
   const codex = join(home, "mock-codex");
   writeFileSync(codex, `#!/bin/sh
@@ -222,8 +227,8 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   expect(sent[0]!.body).toContain("Respond in rhyme");
   const completion = JSON.parse(sent[0]!.body);
   expect(completion.model).toBe(pick.model);
-  const tools = completion.tools.map((tool: { name: string }) => tool.name);
-  expect(tools).toContain("search_context");
+  const tools = completion.tools?.map((tool: { name: string }) => tool.name) ?? [];
+  expect(tools).not.toContain("search_context");
   expect(tools).not.toContain("terminal");
   expect(await api(alice)(`sessions/${session}/model`)).toMatchObject({ ...pick, presetId: "preset" });
   for (const [token, target] of [[bob, session], [alice, defaultThread.id]] as const) {
@@ -231,10 +236,11 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   }
   expect(await api(alice)(`sessions/${session}/model`, { reset: true })).toMatchObject({ model: "gpt-5.4" });
   await runtime.config.update(config => {
-    config.slack = { default_profile: { team: "TTEST", permissions: "Read orders only." } };
+    config.slack = { coworker_access: true, team_preset: "preset", default_profile: { team: "TTEST", permissions: "Read orders only." } };
   });
   await api(alice)("sessions", form);
   await until(() => runtime.turns().length === 0);
+  expect(sent.at(-1)!.auth).toBe("Bearer team-key");
   expect(sent.at(-1)!.body).toContain("Read orders only.");
   expect(sent.at(-1)!.body).not.toContain("Respond in rhyme");
   revoke = true;
@@ -304,7 +310,7 @@ test("a member's keys and custom endpoints serve their own chats and cannot be r
   ]);
   const account = String((await mine("me")).account_id);
   await runtime.config.update(config => {
-    config.slack = { default_profile: { team: "TTEST", permissions: "Read orders only." } };
+    config.slack = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Read orders only." } };
   });
   await mine("model", { provider: slug, model: "team/chat" });
   const blocked = await runtime.handleInbound({ platform: "portal", accountId: account, userId: "member", chatId: "private", text: "orders" });
@@ -338,9 +344,9 @@ test("only the signed-in owner can reply in a legacy Slack task in Portal", asyn
   expect(await messagesOf(runtime, sessionId)).toHaveLength(3);
 });
 
-test("members share new chats by choice; promoting a member allows publishing, not account or machine access", async () => {
+test("promoting a member keeps chats separate and re-inviting restores history without restoring old sign-ins", async () => {
   const { app, request, api, owner, invite, cookie, runtime, defaultThread } = await memberPortal();
-  expect(await owner("me")).toMatchObject({ role: "owner", publish_default: false });
+  expect(await owner("me")).toMatchObject({ role: "owner" });
   const alice = await invite("Alice");
   const bob = await invite("Bob");
   await api(bob)("me/name", { name: "Alice" });
@@ -355,35 +361,17 @@ test("members share new chats by choice; promoting a member allows publishing, n
     await until(() => runtime.turns().length === 0);
     return String(session);
   };
-  const old = await create(alice, "First conversation");
-  await api(alice)("me/publishing", { published: true });
-  expect(await api(alice)("me")).toMatchObject({ publish_default: true });
-  const shared = await create(alice, "Project plan");
+  const aliceChat = await create(alice, "First conversation");
   const privateChat = await create(bob, "Private notes");
-  expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: false });
-  expect(await api(alice)(`sessions/${shared}`)).toMatchObject({ published: true });
-  expect(await api(bob)("context")).toMatchObject([{ session: privateChat, name: "Bob", published: false }]);
-  expect((await request(bob, `/api/context/${old}`, { published: true })).status).toBe(404);
-  expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: false });
-  expect((await request(bob, `/api/sessions/${shared}`)).status).toBe(404);
+  expect((await request(bob, `/api/sessions/${aliceChat}`)).status).toBe(404);
   await owner(`users/${bobId}/role`, { role: "admin" });
-  expect(await api(bob)("context")).toContainEqual(expect.objectContaining({ session: old }));
-  await api(bob)(`context/${old}`, { published: true });
-  expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: true });
-  await api(alice)(`context/${old}`, { published: false });
-  expect(await api(bob)("context")).toContainEqual(expect.objectContaining({ session: old, published: false }));
-  await runtime.config.update(config => { config.slack = { default_profile: { team: "TTEST", permissions: "Help." } }; });
-  expect(await api(bob)("context")).toMatchObject([{ session: privateChat, published: false }]);
-  expect((await request(bob, `/api/context/${old}`, { published: true })).status).toBe(404);
-  expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: false });
-  expect(await owner("context")).toContainEqual(expect.objectContaining({ session: old }));
-  expect((await request(bob, "/api/snapshots")).status).toBe(403);
-  expect((await request(bob, "/api/snapshots", { source: "doc", channel: "", id: "d1", published: true })).status).toBe(403);
+  expect(await api(bob)("me")).toMatchObject({ role: "admin" });
+  expect(await api(bob)("sessions")).toMatchObject([{ id: privateChat }]);
   for (const path of ["gateway/log", "usage", "users", "secrets", "file"]) {
     expect((await request(bob, `/api/${path}`)).status, path).toBe(403);
   }
-  expect((await request(bob, `/api/sessions/${old}/title`, { title: "changed" })).status).toBe(404);
-  expect((await api(alice)(`sessions/${old}`)).title).not.toBe("changed");
+  expect((await request(bob, `/api/sessions/${aliceChat}/title`, { title: "changed" })).status).toBe(404);
+  expect((await api(alice)(`sessions/${aliceChat}`)).title).not.toBe("changed");
 
   await app.hub.setStatus(defaultThread.id, "done", false);
   const { socket: ownerSocket } = await request(cookie, "/ws") as SocketUpgrade;
@@ -404,11 +392,11 @@ test("members share new chats by choice; promoting a member allows publishing, n
   expect(frames.join("")).not.toContain("owner-only");
   await owner(`users/${bobId}/revoke`, {});
   expect(closed).toBe(true);
-  expect((await request(bob, "/api/context")).status).toBe(401);
+  expect((await request(bob, "/api/sessions")).status).toBe(401);
   expect((await request(bob, "/ws")).status).toBe(401);
   const restored = await invite("Bob", bobId);
-  expect(await api(restored)("context")).toMatchObject([{ session: privateChat, published: false }]);
-  expect((await request(bob, "/api/context")).status).toBe(401);
+  expect(await api(restored)("sessions")).toMatchObject([{ id: privateChat }]);
+  expect((await request(bob, "/api/sessions")).status).toBe(401);
 });
 
 test("members manage only their own connections; only the owner can assign active members and revoking drops their links", async () => {
@@ -498,7 +486,6 @@ test("only the owner can see or decide saved help requests, and racing replies c
   }
   expect(await owner(`${detail}/conversation`)).toEqual({ lines: ["Requester: Can we list poster sizes?", "Requester: Yes, ask."] });
   expect(await count()).toEqual({ pending: 1 });
-  await owner("me/publishing", { published: true });
   const decisions = await Promise.all([answer, answer].map(body => request(cookie, `/api/${detail}`, body)));
   expect(decisions.filter(r => r.status === 200)).toHaveLength(1);
   expect(await count()).toEqual({ pending: 0 });
@@ -508,7 +495,6 @@ test("only the owner can see or decide saved help requests, and racing replies c
   const chats = await owner("sessions");
   expect(chats).toHaveLength(2);
   const opened = await owner(`sessions/${privateChat}`);
-  expect(opened.published).toBe(false);
   expect(JSON.stringify(opened.messages)).toContain("Can we list poster sizes?");
   expect(JSON.stringify(opened.messages)).toContain(answer.text);
   expect((await request(member, `/api/sessions/${privateChat}`)).status).toBe(404);
@@ -544,7 +530,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   const member = await invite("Mira Lee");
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
-    team_preset: "shared", default_profile: { team: "TTEST", permissions: "Ask for help." },
+    team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Ask for help." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   let beforeWork: string | undefined;
@@ -661,7 +647,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   const mine = api(member);
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
-    team_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
+    team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false,
@@ -716,6 +702,8 @@ test("only opted-in members can attach files, and only real uploads reach the mo
   const member = await invite("Alex");
   const other = await invite("Robin");
   const mine = api(member);
+  const slack = { team_preset: "preset", default_profile: { team: "TTEST", permissions: "Analyze files." } };
+  await runtime.config.set({ slack });
   const upload = new FormData();
   upload.set("file", new Blob([png]), "photo.png");
   expect((await request(member, "/api/sessions", upload)).status).toBe(403);
@@ -724,22 +712,17 @@ test("only opted-in members can attach files, and only real uploads reach the mo
   expect((await request(member, "/api/sessions", skill)).status).toBe(403);
   expect(await mine("sessions") as unknown).toEqual([]);
   const bodies: string[] = [];
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
-    if (String(url).endsWith("/models")) return Response.json({ data: [{ id: "team/chat" }] });
+  writeFileSync(join(runtime.rootHome, ".env"), "OPENAI_API_KEY=team-key\n");
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (_, init) => {
     bodies.push(String(init?.body));
-    return new Response('data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\n',
-      { headers: { "content-type": "text/event-stream" } });
+    return openaiReply();
   } });
-  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "Analyze files." } } });
+  await runtime.config.set({ slack: { ...slack, coworker_access: true } });
   expect(await mine("me")).toMatchObject({ attachments: true });
-  await mine("providers/openrouter/key", { value: "personal-key" });
-  upload.set("model", JSON.stringify({ provider: "openrouter", model: "team/chat" }));
   const { session } = await mine("sessions", upload);
   await until(() => runtime.turns().length === 0);
   expect(bodies[0]).toContain("data:image/");
-  expect(bodies[0]).not.toContain(runtime.rootHome);
   const chat = `sessions/${session}/messages`;
-  upload.delete("model");
   expect((await request(other, `/api/${chat}`, upload)).status).toBe(404);
   expect((await request(member, `/api/file?session=${session}&path=/etc/passwd`)).status).toBe(403);
   upload.set("file", new Blob(["not a photo"]), "fake.png");
@@ -776,7 +759,7 @@ test("members can only download exports delivered by the assistant in their own 
   mkdirSync(join(runtime.rootHome, dir), { recursive: true });
   writeFileSync(file, "<script>1</script>");
   const url = `/api/file?session=${session}&path=${path}&download=1`;
-  const team = (enabled: boolean) => runtime.config.set({ slack: enabled ? { default_profile: { team: "TTEST", permissions: "Analyze files." } } : {} });
+  const team = (enabled: boolean) => runtime.config.set({ slack: enabled ? { coworker_access: true, default_profile: { team: "TTEST", permissions: "Analyze files." } } : {} });
   await team(true);
   const content = `MEDIA:${path}`;
   const forged = await runtime.store.appendMessage({ sessionId: session, role: "user", content });

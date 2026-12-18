@@ -2,7 +2,7 @@ import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, rea
 import { basename, extname, isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
-import { publicationKey, type SessionStore } from "../../../../agent/src/db/sessions.ts";
+import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { publishTeamFiles } from "../../../../agent/src/tools/team-workspace.ts";
 import { EXTS, mediaPaths } from "../../../../agent/src/transcript/media.ts";
 import { storedToolCalls } from "../../../../agent/src/db/tool-calls.ts";
@@ -14,7 +14,7 @@ import type { Origin } from "./request-source.ts";
 
 const inputs = z.array(z.object({ name: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_. -]{0,119}$/), data: z.base64() })).max(10);
 
-// Never resolve an attachment hint from chat text. Inputs came from the verified upload, before sandbox cleanup.
+// Never resolve an attachment hint from chat text. Inputs came from the verified upload.
 export async function workerInputs(store: SessionStore, home: string, session: string, origin: Origin, raw?: string) {
   const row = await store.db.selectFrom("messages").select("prompt_images").where("session_id", "=", session)
     .where("id", "=", origin.message).where("role", "=", "user").where("sender_type", "=", "user").where("sender_id", "=", origin.user).executeTakeFirstOrThrow();
@@ -64,7 +64,6 @@ const direct = z.object({ message: z.string(), files: z.array(z.object({ path: z
 async function privateOwnerChat(store: SessionStore, id: string) {
   const session = await store.getSession(id);
   if (!session || session.hidden || (session.source !== "portal" && !(session.source === "slack" && session.chat_type === "dm"))) return false;
-  if (await store.getKv(publicationKey(session)) === "1") return false;
   try { await assertTrustedOrigin(store, id); return true; } catch { return false; }
 }
 

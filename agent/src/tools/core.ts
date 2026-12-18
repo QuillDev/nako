@@ -63,30 +63,25 @@ function optionalTools(deps: CoreToolDeps): RegisteredTool[] {
   return out;
 }
 
-/** Build a registry for one workspace. Only its own resource providers can supply tools. */
-export function coreRegistry(resources: (registry: ToolRegistry) => RegisteredTool[], guard?: (tool: RegisteredTool) => RegisteredTool) {
-  const registry = new ToolRegistry();
-  const tools = [...resources(registry), ...createTodoTools()];
-  if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("Duplicate workspace tool");
-  registerBuiltinTools(registry, guard ? tools.map(guard) : tools);
-  return registry;
-}
-
 /** The tools a standalone agent has with no Portal: files, shell, web, vision, code, skills, chats and secrets. */
 export function createCoreTools(deps: CoreToolDeps): BuiltinTools {
   const env = deps.env ?? process.env;
   const terminal = new TerminalManager({ rootHome: deps.rootHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd, onExit: deps.onProcessExit });
   const pool = new CodeWorkerPool();
 
-  const registry = coreRegistry(tools => [
+  const registry = new ToolRegistry();
+  const tools = [
     ...createFileTools(),
     ...createTerminalTools(terminal, deps.skills),
     ...createWebTools({ rootHome: deps.rootHome, env }),
     ...createVisionTools(),
-    ...createExecuteCodeTools({ registry: tools, rootHome: deps.rootHome, pool }),
+    ...createExecuteCodeTools({ registry, rootHome: deps.rootHome, pool }),
     ...createCoreContextTools({ rootHome: deps.rootHome, env, path: deps.historyPath, policy: deps.contextPolicy }),
     ...optionalTools(deps),
-  ]);
+    ...createTodoTools(),
+  ];
+  if (new Set(tools.map(tool => tool.name)).size !== tools.length) throw new Error("Duplicate workspace tool");
+  registerBuiltinTools(registry, tools);
 
   return {
     registry,

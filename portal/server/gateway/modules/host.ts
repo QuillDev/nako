@@ -13,7 +13,7 @@ import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
-import { teamDiscordToken } from "../delegation/people.ts";
+import { teamDiscordToken, workspaceEnabled } from "../delegation/people.ts";
 import { flushReplies } from "../delegation/requests.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
@@ -458,7 +458,7 @@ export class ModuleHost {
         if (chatPlatform === "discord") {
           const config = await new ConfigStore(runtime.store).get();
           if (user !== config.modules?.discord?.settings?.my_account) {
-            if (!config.slack?.default_profile || !(await runtime.access.get("discord-users")).includes(user)) return null;
+            if (!workspaceEnabled(config.slack) || !(await runtime.access.get("discord-users")).includes(user)) return null;
             return teamDiscordToken(config, user, binding?.token);
           }
         }
@@ -467,7 +467,7 @@ export class ModuleHost {
       requestAdmission: chatPlatform === "slack" || chatPlatform === "discord" ? async (user, name) => {
         const config = await new ConfigStore(runtime.store).get();
         const saved = config.modules?.[chatPlatform];
-        if (!config.slack?.default_profile || !saved?.enabled || saved.settings?.my_account === user ||
+        if (!workspaceEnabled(config.slack) || !saved?.enabled || saved.settings?.my_account === user ||
             (await runtime.access.get(`${chatPlatform}-users`)).includes(user) ||
             (chatPlatform === "slack" && (await runtime.access.get("slack-blocked")).includes(user))) return false;
         if (!await requestAdmission(runtime.store, chatPlatform, user, name)) return false;
@@ -697,14 +697,14 @@ export class ModuleHost {
     const connector = this.#running.get(platform)?.connectors.get(platform);
     const config = await new ConfigStore(this.#deps.runtime.store).get();
     if (!connector?.sendDirectText || !config.modules?.[platform]?.enabled ||
-        !config.slack?.default_profile || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
+        !workspaceEnabled(config.slack) || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
     return connector.sendDirectText(user, text, id, verify);
   }
 
   async #flushAdmissions(key?: string) {
     const { store } = this.#deps.runtime;
     const config = await new ConfigStore(store).get();
-    if (!config.slack?.default_profile) return;
+    if (!workspaceEnabled(config.slack)) return;
     await flushAdmissions(store, {
       notify: text => this.#deps.notify(text),
       send: async (...args) => { await this.sendTeamDM(...args); },

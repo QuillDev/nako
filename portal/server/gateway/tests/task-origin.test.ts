@@ -6,7 +6,6 @@ import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { PortalStateStore } from "../../../../agent/src/db/portal-state.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import { createPortal } from "../../app.ts";
 import { Store } from "../../store/store.ts";
 import { type InboundMessage, NakoRuntime } from "../runtime.ts";
@@ -214,7 +213,7 @@ async function permissionChat() {
   await runtime.config.update(config => {
     config.modules = { slack: { enabled: true, settings: { my_account: "UOWNER" } } };
     config.slack = {
-      team_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
+      team_preset: "staff", coworker_access: true, default_profile: { team: "T1", permissions: "read docs" },
       people: [{ slack_id: "UKAI", portal_account: linked, permissions: "check stock", context: "warehouse" }],
     };
   });
@@ -266,15 +265,13 @@ test("private owner permission changes preserve linked context and parallel edit
   expect(outbox).toEqual([]);
 });
 
-test("team permissions reject resumed, synthetic, shared, member and Slack turns, and ineligible or ambiguous identities", async () => {
+test("team permissions reject resumed, synthetic, member and Slack turns, and ineligible or ambiguous identities", async () => {
   const { runtime, ask, linked, pending, solo, store, outbox } = await permissionChat();
   const before = await runtime.config.get();
   const set = { action: "set", slack_id: "UKAI", permissions: "share reports" };
-  const chat = await runtime.ensureChat("portal", "published");
-  await runtime.store.setKv(publicationKey(chat), "1");
   for (const turn of [
     { userId: "member", accountId: solo, sender: undefined },
-    { sender: undefined }, { trigger: "resume" }, { chatId: "published" }, { chatId: "inbox" },
+    { sender: undefined }, { trigger: "resume" }, { chatId: "inbox" },
     { platform: "slack", chatType: "channel", chatId: "C1:owner-channel:UOWNER", userId: "UOWNER", sender: { type: "user", id: "UOWNER" },
       platformMessage: { id: "1", workspace: "T1", bot: null, text: "change team permissions" } },
   ] satisfies Partial<InboundMessage>[]) {

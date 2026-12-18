@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import { colToA1 } from "../../../../agent/src/docs/chunking.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
@@ -244,10 +243,6 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
   }
   const { search, discovered, verify } = driveSearch(safeResult);
   const remember = await conversationTarget(ctx, request, files, discovered);
-  async function privateChat() {
-    if (source !== "portal") return session.chat_type === "dm";
-    return await ctx.runtime.store.getKv(publicationKey(session)) !== "1";
-  }
   const snapshots = new Map<string, Snapshot & { target: Target }>();
   async function connect(call: ToolContext): Promise<DriveCall> {
     if (!call.restricted || call.platform !== source || call.sessionId !== session.id || call.chatId !== session.chat_id || call.accountId !== accountId) throw Error();
@@ -301,7 +296,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       if (writable) snapshots.set(input.url, { ...snapshot, target: pinned });
       return snapshot.result;
     } catch (error) {
-      if (!("change" in input) && inaccessibleDriveItem(error) && await privateChat()) {
+      if (!("change" in input) && inaccessibleDriveItem(error) && (source === "portal" || session.chat_type === "dm")) {
         return { error: "The workspace owner's connected work Google account can't find or access this file. Check the link. If it's correct and sharing is allowed, share just this file with that account as a viewer to allow reading. No API key or Portal permission change is needed." };
       }
       return { error: "Document unavailable. Check the target, range or edits. Narrow an ambiguous name. Verify any uncertain edit before retrying." };

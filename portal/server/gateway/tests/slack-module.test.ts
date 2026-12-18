@@ -372,7 +372,7 @@ function teamCall(last: string) {
   if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
   if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
-  if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: {} };
+  if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false } };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
   if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
   return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
@@ -392,6 +392,10 @@ function proofResponse(id: string, last: string, wire: string, home: string) {
 }
 
 function helpResponse(id: string, tools: { name: string }[] = [], last: string, wire: string, home: string) {
+  const current = last.split("[Current message]").at(-1)!;
+  if (last.includes("tool_result") && last.includes("prepared")) return modelResponse(id, helpOffer);
+  if (current.includes("change stock")) return modelResponse(id, "", { name: "prepare_owner_help", args: {} });
+  if (current.includes("\\nyes")) return modelResponse(id, "", { name: "request_owner_help", args: { offered: true } });
   if (tools.some(t => t.name === "return_result")) return proofResponse(id, last, wire, home);
   if (!tools.length && last.includes("The proof is ready.") && last.includes("poster proof") && !wire.includes("blue ink")) {
     return modelResponse(id, "Your poster is ready.");
@@ -539,15 +543,35 @@ for (const sender of ["U456", "ULOCAL"]) {
   });
 }
 
-test("a blocked workspace request in a draft channel reaches the owner without a second message or a PR", async () => {
-  const { runtime, reply, pulls, responses } = await draftTeam();
+test("a workspace reply sends only the original request from that person and thread, not a PR", async () => {
+  const { runtime, reply, pulls } = await draftTeam();
   await runtime.config.update(config => { config.slack!.team_workspace = true; });
-  await reply("41.0", "<@UBOT> request access to stock", "U456");
+  expect((await reply("41.0", "<@UBOT> change stock", "U456")).text).toBe(helpOffer);
+  await reply("42.0", "<@UBOT> yes", "USTAFF");
+  await reply("43.0", "<@UBOT> yes", "U456", "42.0");
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+  await reply("44.0", "<@UBOT> yes", "U456");
+  await reply("45.0", "<@UBOT> yes", "U456");
   const inbox = await requestInbox(runtime.store);
-  expect(inbox.pending).toBe(1);
-  expect(inbox.items[0]).toMatchObject({ ask: "request access to stock", link: "https://slack.com/archives/C1/p41000000" });
+  expect(inbox.items).toMatchObject([{ ask: "change stock", link: "https://slack.com/archives/C1/p41000000" }]);
   expect(pulls).toEqual([]);
-  expect(JSON.stringify(JSON.parse(responses[0]).system)).toContain("request_owner_help");
+});
+
+test("a Slack DM help offer can be answered in its own reply thread but not a different one", async () => {
+  const { runtime, slack } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Read stock only." } };
+  });
+  const say = async (ts: string, text: string, thread?: string) => {
+    const before = slack.posts.length;
+    slack.say("DU456", ts, text, thread, "U456");
+    await until(() => slack.posts.length > before && !runtime.busy);
+  };
+  await say("41.0", "change stock A");
+  await say("42.0", "yes", "90.0");
+  await say("43.0", "change stock B");
+  await say("44.0", "yes", "3.0");
+  expect((await requestInbox(runtime.store)).items.map(item => item.ask)).toEqual(["change stock B"]);
 });
 
 test("a tagged draft retry uses the same requester's clarification after a restart", async () => {

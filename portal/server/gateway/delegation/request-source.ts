@@ -191,14 +191,15 @@ export async function memberContext(store: SessionStore, original: string, { mes
 }
 
 export async function conversation(store: SessionStore, id: string) {
-  const row = await store.db.selectFrom("owner_requests").select(["origin", "session_id"]).where("id", "=", id).executeTakeFirstOrThrow();
+  const row = await store.db.selectFrom("owner_requests").select(["origin", "session_id", "expires"]).where("id", "=", id).executeTakeFirstOrThrow();
+  if (row.expires !== null) return { lines: [] };
   const route = readOrigin(row.origin);
   const session = await store.getSession(row.session_id);
   if (!session || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff") || session.source !== route.source ||
       session.account_id !== route.account || session.chat_id !== route.chat || session.user_id !== route.user) return { lines: [] };
   if (route.source !== "portal" || !["user", "admin"].includes(await store.getKv(`portal:role:${route.account}`) ?? "") ||
       route.generation !== await store.getKv(`portal:credential-generation:${route.account}`)) return { lines: [] };
-  // A workspace escalation can be automatic. It never opens the rest of a private chat.
+  // A workspace help request never opens the rest of a private chat.
   const query = spoken(store, session, route.message);
   const rows = await (route.currentOnly ? query.where("id", "=", route.message) : query.limit(40)).execute();
   return { lines: rows.toReversed().flatMap(m => {

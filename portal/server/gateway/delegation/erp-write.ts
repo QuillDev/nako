@@ -6,6 +6,11 @@ const pending = z.object({
   status: z.literal(202),
   body: z.object({ success: z.literal(true), data: z.object({ approvalId: z.uuid(), status: z.literal("PENDING") }) }),
 });
+const saved = z.object({
+  status: z.literal([200, 201]),
+  body: z.object({ success: z.literal(true), data: z.unknown().nonoptional() }),
+});
+const writeReceipt = z.discriminatedUnion("status", [pending, saved]);
 const uncertain = { error: "ERP outcome uncertain. Reconcile records and approvals; do not retry." };
 
 // Match the listener's wire request, not the tool alias, caller or chat. Object order
@@ -38,8 +43,9 @@ export async function deliverErpWrite(ctx: Delegation, origin: string, args: Rec
   try {
     const result = await send();
     if (typeof result !== "string") return uncertain;
-    const { approvalId } = pending.parse(JSON.parse(result)).body.data;
-    await store.setKv(key, JSON.stringify({ ...intent, approvalId }));
+    const receipt = writeReceipt.parse(JSON.parse(result));
+    const approvalId = receipt.status === 202 ? receipt.body.data.approvalId : undefined;
+    await store.setKv(key, JSON.stringify({ ...intent, status: receipt.status, approvalId }));
     return result;
   } catch { return uncertain; }
 }

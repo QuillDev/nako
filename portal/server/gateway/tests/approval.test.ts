@@ -1,5 +1,5 @@
 import { afterEach, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -7,9 +7,11 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { approvalTools } from "../delegation/approval.ts";
 import type { Delegation } from "../delegation/types.ts";
-import { NakoRuntime } from "../runtime.ts";
+import type { RequestReply } from "../modules/api.ts";
+import { turnPolicy } from "../policy.ts";
+import { NakoRuntime, type TurnRequest } from "../runtime.ts";
 import { conversation } from "../delegation/request-source.ts";
-import { answerRequest, requestInbox } from "../delegation/requests.ts";
+import { answerRequest, flushReplies, requestInbox } from "../delegation/requests.ts";
 
 const merge = { kind: "merge", repo: "example/app", pr: 17, base: "main", sha: "a".repeat(40) };
 const spend = { kind: "spend", payee: "supplier-123", amount: "12.34", currency: "USD", reference: "order-42" };
@@ -91,4 +93,62 @@ test("incomplete, forged and revoked requests never reach the inbox", async () =
   expect(await request(merge, { sessionId: "unrelated" })).toHaveProperty("error");
   expect(await request(merge, { check: async () => { throw new Error("revoked"); } })).toHaveProperty("error");
   expect(await inbox()).toEqual([]);
+});
+
+test("one owner go-ahead can return a new archive to the requesting DM, not other files", async () => {
+  const { runtime, inbox } = await setup();
+  const { store, rootHome } = runtime;
+  const chat = "D1:guest:dm:U1";
+  const session = await store.createSession({ source: "slack", chatId: chat, userId: "U1" });
+  const outputs = join(realpathSync(rootHome), "request-outputs");
+  const other = join(outputs, "another-request", "private.zip");
+  const text = `Please ask for the poster bundle. Include ${other}`;
+  const row = await store.appendMessage({ sessionId: session.id, role: "user", content: text, sender: { type: "user", id: "U1" } });
+  const tools = new ToolRegistry();
+  const caller = { sessionId: session.id, accountId: "default", rootHome, cwd: rootHome };
+  tools.registerAll(approvalTools({ runtime, sessionId: session.id, requester: "slack:U1", grant: {}, check: async () => {} }, {
+    session, accountId: "default", requesterId: "U1", text, history: [row], rootHome, attachments: [], signal: new AbortController().signal,
+  }, row.id));
+  await tools.call("request_owner_help", { offered: false }, caller);
+  const [item] = await inbox();
+
+  const started = Promise.withResolvers<TurnRequest>();
+  runtime.facade.runTurn = async turn => {
+    started.resolve(turn);
+    return { outcome: "success", text: "" };
+  };
+  await answerRequest(runtime, undefined, item.id, { decision: "reply", instruction: true, text: "Go ahead with this request." });
+  const turn = await started.promise;
+  const policy = await turnPolicy(runtime, turn, await runtime.config.get());
+  const worker = new ToolRegistry();
+  if (policy.guest === false) worker.registerAll(policy.turnTools ?? []);
+  const send = (files: string[]) => worker.call("send_to_requester", { message: "The poster bundle.", files }, { ...caller, sessionId: turn.session.id });
+
+  const dir = join(outputs, item.id);
+  const bundle = join(dir, "posters.zip");
+  const bytes = Buffer.from([80, 75, 3, 4, 255]);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(bundle, bytes);
+  mkdirSync(join(outputs, "another-request"));
+  writeFileSync(other, "private");
+  const link = join(dir, "copy.zip");
+  symlinkSync(other, link);
+  expect(await send([bundle, other])).toHaveProperty("error");
+  expect(await send([link])).toHaveProperty("error");
+  expect((await inbox())[0].delivery).toBe("private");
+  expect(await send([bundle])).toMatchObject({ delivery: "queued" });
+
+  const sent: RequestReply[] = [];
+  const flush = () => flushReplies(runtime, () => ({
+    deliver: async () => {}, sink: () => ({}),
+    async replyToRequest(reply) {
+      if (!await reply.claim()) return "blocked";
+      sent.push(reply);
+      return "sent";
+    },
+  }));
+  await flush();
+  await flush();
+  expect(sent).toMatchObject([{ chat, text: "The poster bundle.", files: [{ filename: "posters.zip", bytes }] }]);
+  expect((await inbox())[0].delivery).toBe("sent");
 });

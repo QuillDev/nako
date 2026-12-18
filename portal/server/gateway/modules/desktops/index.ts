@@ -27,9 +27,8 @@ export const desktops = defineModule({
     };
     return {
       list: () => manager.statuses(),
-      chat: (platform, chat, session, signal, capture) => manager.forChat(
-        Name.parse(platform), Name.parse(chat), Name.parse(session),
-        signal instanceof AbortSignal ? signal : undefined, capture === true, ctx.chatLiveness,
+      chat: (platform, chat, session, capture) => manager.forChat(
+        Name.parse(platform), Name.parse(chat), Name.parse(session), capture === true, ctx.chatLiveness,
       ),
       open: (value, createOnly) => manager.open(Name.parse(value), null, { createOnly: createOnly === true }),
       stop: (value) => action("stop", value),

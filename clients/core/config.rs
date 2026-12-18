@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::fs;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,6 +79,8 @@ pub struct AppConfig {
     pub sidebar_width: f32,
     pub notifications: bool,
     pub last_session: Option<String>,
+    /// Chat to the desktop run whose preview was dismissed there.
+    pub dismissed_desktops: HashMap<String, String>,
     pub window_placement: Option<SavedWindowPlacement>,
 }
 
@@ -91,6 +94,7 @@ impl Default for AppConfig {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             notifications: true,
             last_session: None,
+            dismissed_desktops: HashMap::new(),
             window_placement: None,
         }
     }

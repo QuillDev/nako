@@ -35,11 +35,9 @@ export const desktopLabels = z.object({
   stack: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/).optional(),
 });
 type DesktopLabels = z.infer<typeof desktopLabels>;
-type DesktopUse = Pick<ToolContext, "sessionId" | "chatId" | "accountId" | "platform" | "signal">;
+type DesktopUse = Pick<ToolContext, "sessionId" | "chatId" | "accountId" | "platform">;
 type OpenOptions = DesktopLabels & { createOnly?: boolean; use?: DesktopUse };
 
-// A turn can outlive a single browser call. Only its most recently used desktop goes live.
-const activeDesktops = new WeakMap<AbortSignal, { name: string; token: string }>();
 function chatKey(platform: string, chat: string) {
   return createHash("sha256").update(JSON.stringify([platform, chat])).digest("hex");
 }
@@ -365,16 +363,15 @@ export class DesktopManager {
   /** Marks the desktop as used now, which pushes back its idle stop. */
   touch(name: string, use?: DesktopUse) {
     if (!this.read(name)) return;
-    const token = use?.signal ? crypto.randomUUID() : null;
-    this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)), DESK_USE: token });
+    this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
     if (!use || use.accountId !== "default") return;
     // Lives with the allocation, so deletion and reuse of a name never inherit chat links.
     const key = chatKey(use.platform ?? "portal", use.chatId ?? use.sessionId);
-    writeFileSync(join(this.#dir(name), `chat-${key}`), "", { mode: 0o600 });
-    if (use.signal && token) activeDesktops.set(use.signal, { name, token });
+    writeFileSync(join(this.#dir(name), `chat-${key}`), "used", { mode: 0o600 });
   }
 
-  async forChat(platform: string, chat: string, session: string, signal?: AbortSignal, capture = false, chats?: ChatLiveness) {
+  /** The chat's desktops, and the one it used last since that desktop started. */
+  async forChat(platform: string, chat: string, session: string, capture = false, chats?: ChatLiveness) {
     const marker = `chat-${chatKey(platform, chat)}`;
     const matches: Desktop[] = [];
     for (const d of this.list()) {
@@ -383,16 +380,19 @@ export class DesktopManager {
       else if (d.owner && (await chats?.live(d.owner))?.id === session) matches.push(d);
     }
     const rows = await Promise.all(matches.map(d => this.status(d)));
-    const use = signal && activeDesktops.get(signal);
-    const desk = rows.find(d => d.name === use?.name && d.state !== "stopped");
-    if (!desk || !use || !signal) return { rows, active: null, preview: null };
+    // The marker links the chat for good; it only counts as a use until the desktop stops.
+    const used = (d: DesktopStatus) => {
+      const use = statSync(join(this.#dir(d.name), marker), { throwIfNoEntry: false });
+      return use?.size && d.state !== "stopped" && use.mtimeMs / 1000 >= Math.floor(d.since ?? 0) ? use.mtimeMs : null;
+    };
+    const desk = rows.filter(d => used(d) !== null).toSorted((a, b) => used(b)! - used(a)!)[0];
+    if (!desk) return { rows, active: null, preview: null };
 
-    // A stop, replacement or another turn taking this desktop invalidates even an in-flight frame.
-    const current = () => !signal.aborted && activeDesktops.get(signal) === use
-      && existsSync(this.#envPath(desk.name)) && parseEnv(readFileSync(this.#envPath(desk.name), "utf8")).DESK_USE === use.token;
-    const preview = capture && desk.state === "running" && current() ? await this.preview(desk.name) : null;
-    const active = current() ? desk.name : null;
-    return { rows, active, preview: active ? preview : null };
+    const preview = capture && desk.state === "running" ? await this.preview(desk.name) : null;
+    // A deletion or a new desktop under this name invalidates even an in-flight frame.
+    const now = this.read(desk.name);
+    const current = now && this.viewerInstance(now) === desk.instance && used(desk) !== null;
+    return { rows, active: current ? desk.name : null, preview: current ? preview : null };
   }
 
   setOwner(name: string, owner: string | null) {
@@ -406,7 +406,7 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
     await this.#systemctl("stop", d.target);
-    if (this.read(name)) this.#update(name, { DESK_USE: null });
+    for (const file of readdirSync(this.#dir(name))) if (file.startsWith("chat-")) writeFileSync(join(this.#dir(name), file), "");
   }
 
   /** Stops the desktop and deletes its folder, Chrome profile included. */

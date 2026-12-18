@@ -420,7 +420,13 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         if !s.desktops.busy.contains(&desk.name)
             && let Some(action) = primary_action(desk)
         {
-            item = item.on_select(move |s: &mut AppState, tx| action.run(s, tx));
+            let active = s.desktops.active.as_ref() == Some(&desk.name);
+            item = item.on_select(move |s: &mut AppState, tx| {
+                if active {
+                    s.set_desktop_dismissed(false, tx);
+                }
+                action.run(s, tx)
+            });
         }
         results = results.child(item.build(k).key(format!("chat-desktop-{}", desk.name)));
     }
@@ -523,7 +529,7 @@ fn rail_heading(label: &str, index: usize, files: &ChatFiles, k: &Kit) -> El {
 
 fn live_desktop(s: &AppState) -> Option<&DesktopInfo> {
     let active = s.desktops.active.as_ref()?;
-    if !s.current.as_ref()?.running {
+    if s.desktop_dismissed() {
         return None;
     }
     s.chat_desktops()
@@ -660,6 +666,15 @@ pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Opti
                 .on_press(move |s: &mut AppState, tx: &mut Tx| open.run(s, tx))
                 .build(k)
                 .key("desktop-open"),
+        )
+        .child(
+            IconButton::new(&icons::CLOSE)
+                .variant(IconButtonVariant::Ghost)
+                .side(28.0)
+                .label("Dismiss preview")
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.set_desktop_dismissed(true, tx))
+                .build(k)
+                .key("desktop-dismiss"),
         );
     let image_width = width - 2. * inset;
     let mut panel = col()

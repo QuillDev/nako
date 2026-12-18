@@ -3006,9 +3006,33 @@ impl AppState {
             .is_some_and(|c| c.running && self.desktops.session.as_ref() == Some(&c.session))
     }
 
+    /// A stop and restart is a new run, so a dismissal ends with the run it was made on.
+    fn desktop_run(&self) -> Option<String> {
+        let name = self.desktops.active.as_ref()?;
+        let desk = self.desktops.rows.iter().find(|d| &d.name == name)?;
+        Some(format!("{name} {} {}", desk.instance.as_deref()?, desk.since?))
+    }
+
+    pub fn desktop_dismissed(&self) -> bool {
+        let dismissed = self.desktops.session.as_ref().and_then(|id| self.config.dismissed_desktops.get(id));
+        dismissed.is_some() && dismissed == self.desktop_run().as_ref()
+    }
+
+    pub fn set_desktop_dismissed(&mut self, dismissed: bool, tx: &mut Tx) {
+        let Some(session) = self.desktops.session.clone() else { return };
+        match self.desktop_run().filter(|_| dismissed) {
+            Some(run) => self.config.dismissed_desktops.insert(session, run),
+            None => self.config.dismissed_desktops.remove(&session),
+        };
+        if !self.demo_mode {
+            self.config.save();
+        }
+        self.update_desktop_preview(tx);
+    }
+
     fn desktop_preview_visible(&self) -> bool {
-        self.chat_running()
-            && !self.desktops.minimized
+        !self.desktops.minimized
+            && !self.desktop_dismissed()
             && !self.mobile_drawer_open
             && matches!(self.modal, ActiveModal::None)
     }
@@ -3022,16 +3046,10 @@ impl AppState {
         tx.request_poll();
     }
 
-    fn reset_turn_preview(&mut self, tx: &mut Tx) {
-        if self.desktops.session.is_none() {
-            return;
+    fn refresh_chat_desktops(&mut self, tx: &mut Tx) {
+        if self.desktops.session.is_some() {
+            self.update_desktop_preview(tx);
         }
-        self.desktops.position = None;
-        self.desktops.active = None;
-        self.desktops.decoding = None;
-        self.desktops.previews.clear();
-        self.desktops.minimized = false;
-        self.update_desktop_preview(tx);
     }
 
     pub fn finish_desktop_frame(&mut self) -> bool {
@@ -4201,7 +4219,7 @@ impl AppState {
                 }
                 self.loading_session = false;
                 if self.chat_running() != session.running {
-                    self.reset_turn_preview(tx);
+                    self.refresh_chat_desktops(tx);
                 }
                 if let Some(live) = session.live.clone() {
                     if session.running {
@@ -4432,7 +4450,7 @@ impl AppState {
                     && cur.session == session
                 {
                     cur.running = true;
-                    self.reset_turn_preview(tx);
+                    self.refresh_chat_desktops(tx);
                     self.live = Live::default();
                     self.clear_live_tool_expansions(&session);
                     self.send_cmd(BackendCmd::LoadProcesses {
@@ -4596,7 +4614,7 @@ impl AppState {
                     cur.running = true;
                     cur.queued = Some(queued);
                     if resumed {
-                        self.reset_turn_preview(tx);
+                        self.refresh_chat_desktops(tx);
                     }
                     if let Some(l) = live {
                         self.live = l;
@@ -4609,7 +4627,7 @@ impl AppState {
                 {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
-                    self.reset_turn_preview(tx);
+                    self.refresh_chat_desktops(tx);
                     // Keep `self.live` visible until `SessionLoaded` returns the persisted
                     // assistant reply so the reply never flashes away.
                     self.refresh_session(session.clone());
@@ -5071,17 +5089,17 @@ impl AppState {
                 }
                 let poll = match result {
                     Ok(data) => {
-                        let active = data.active.filter(|_| self.chat_running());
-                        if active != self.desktops.active {
+                        if data.active != self.desktops.active {
                             self.desktops.position = None;
                             self.desktops.previews.clear();
                             self.desktops.minimized = false;
                         }
-                        self.desktops.active = active;
+                        self.desktops.active = data.active;
                         self.set_desktops(data.rows);
-                        if self.desktops.active.is_some() && self.desktop_preview_visible() {
+                        let shown = self.desktops.active.is_some() && self.desktop_preview_visible();
+                        if shown && self.chat_running() {
                             0.5
-                        } else if self.chat_running() {
+                        } else if shown || self.chat_running() {
                             2.0
                         } else if self.desktops.session.is_some() && self.desktops.rows.is_empty() {
                             self.desktops.refresh_at = f64::INFINITY;

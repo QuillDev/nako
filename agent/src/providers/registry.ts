@@ -5,7 +5,7 @@ import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { ClaudePool } from "./claude-pool.ts";
 import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
 import type { AppConfig } from "../config/index.ts";
-import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
+import { ANTHROPIC_BASE_URL, AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import { type DiscoveredModel, httpModels } from "./catalog.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
@@ -140,9 +140,12 @@ function isHttpCompletion({ client }: ModelRoute): boolean {
   return client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
 }
 
-function isCompletionRoute(route: ModelRoute): boolean {
-  // An HTTP completion backed by a personal subscription is still an owner login.
-  return route.provider !== "openai-codex" && route.provider !== "claude-subscription" && isHttpCompletion(route);
+function subscription(provider: string) {
+  return provider === "openai-codex" || provider === "claude-subscription";
+}
+
+export function hasProviderProxy(config: AppConfig, provider: string) {
+  return [config.model, config.fallback_model].some(route => route?.base_url && canonicalProviderId(route.provider ?? "") === provider);
 }
 
 export type RegistryOptions = {
@@ -338,18 +341,38 @@ export class ProviderRegistry {
     } catch { return []; }
   }
 
-  /** Only explicitly selected HTTP API models may see a teammate request. */
-  completionRoutes(pick?: { provider?: string; model?: string }): ModelRoute[] {
-    const routes = this.routes(false).filter(isCompletionRoute);
-    if (!pick?.provider || !pick.model || pick.provider === "auto") return routes;
-    const provider = canonicalProviderId(pick.provider);
-    const model = pick.model;
-    const existing = routes.find(route => route.provider === provider && route.model === model);
-    try {
-      const preferred = existing ?? { provider, model, client: this.client(provider) };
-      if (isCompletionRoute(preferred)) return [preferred, ...routes.filter(route => route !== existing)];
-    } catch { /* Only fall back to configured completion routes. */ }
-    return routes;
+  /** Private Portal members never inherit owner subscriptions from the defaults. */
+  completionRoutes(): ModelRoute[] {
+    return this.routes(false).filter(route => !subscription(route.provider) && isHttpCompletion(route));
+  }
+
+  /** Shared presets are exact. Judges may fall back to the explicitly configured owner models. */
+  gatewayCompletionRoutes(selection: {
+    preset?: { provider: string; model: string };
+    judge?: { provider?: string; model?: string };
+  }): ModelRoute[] {
+    if (this.#auth.member) return [];
+    let routes = selection.preset ? [] : this.routes(false);
+    const pick = selection.preset ?? selection.judge;
+    const provider = canonicalProviderId(pick?.provider ?? "");
+    if (provider && provider !== "auto" && pick?.model) {
+      const model = pick.model;
+      const existing = routes.find(route => route.provider === provider && route.model === model);
+      try {
+        const preferred = existing ?? { provider, model, client: this.client(provider) };
+        routes = [preferred, ...routes.filter(route => route !== existing)];
+      } catch { /* Only fall back to configured routes. */ }
+    }
+
+    const result: ModelRoute[] = [];
+    for (const route of routes) {
+      const id = route.provider;
+      if (subscription(id) && (this.#baseUrls[id] || hasProviderProxy(this.#config, id) || !this.#auth.peek(id))) continue;
+      // The usual Claude subscription client runs an agent on the host. Gateway text is completion-only.
+      if (id === "claude-subscription") route.client = this.client(id, { baseUrl: ANTHROPIC_BASE_URL });
+      if (isHttpCompletion(route)) result.push(route);
+    }
+    return result;
   }
 
   routes(allowAuto = true): ModelRoute[] {

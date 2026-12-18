@@ -9,7 +9,7 @@ import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { canonicalProviderId, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { canonicalProviderId, hasProviderProxy, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
@@ -433,14 +433,17 @@ export class CoreAgent implements CoreFacade {
     };
   }
 
-  protected async sharedPick(id: string, config: AppConfig) {
+  #sharedModel(pick: { provider: string; model: string }, config: AppConfig, source: string) {
+    // A router or proxy can choose another model even when the preset names a single route.
+    const provider = canonicalProviderId(pick.provider);
+    const direct = ["openai", "openai-codex", "anthropic", "gemini"].includes(provider) || (platformChat(source) && provider === "claude-subscription");
+    return direct && !hasProviderProxy(config, provider) && !!pick.model.trim() && !/deepseek|(^|\/)auto($|:|-)/i.test(pick.model.trim());
+  }
+
+  protected async sharedPick(id: string, config: AppConfig, source: string) {
     const matches = (await this.#models.presets()).filter(p => p.id === id);
     const pick = matches.length === 1 ? matches[0]!.pick : undefined;
-    // A router or proxy can choose another model even when the preset names a single route.
-    const provider = canonicalProviderId(pick?.provider ?? "");
-    const proxy = [config.model, config.fallback_model].some(route => route?.base_url && canonicalProviderId(route.provider ?? "") === provider);
-    if (!pick?.model.trim() || proxy || !["openai", "openai-codex", "anthropic", "gemini"].includes(provider)
-        || /deepseek|(^|\/)auto($|:|-)/i.test(pick.model.trim())) throw new Error("Shared preset unavailable");
+    if (!pick || !this.#sharedModel(pick, config, source)) throw new Error("Shared preset unavailable");
     return pick;
   }
 
@@ -453,13 +456,28 @@ export class CoreAgent implements CoreFacade {
     return { ...personal, presetInstructions: undefined };
   }
 
+  async #gatewayModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    const { source, account_id } = request.session;
+    if (request.accountId !== "default" || account_id !== "default" || (policy.sharedPresetId && !policy.checkAccess)) throw new Error("Chat unavailable");
+    const preset = policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config, source) : undefined;
+    const ctx = this.getModelContext(config);
+    // Standalone guest policies without a live access check remain API-only.
+    const eligible = policy.checkAccess ? ctx.registry.gatewayCompletionRoutes({ preset }) : ctx.registry.completionRoutes();
+    const routes = eligible.filter(route => !policy.teamWorkspace ||
+      (!ctx.registry.custom(route.provider) && this.#sharedModel(route, config, source)));
+    for (const route of routes) route.checkAccess = policy.checkAccess;
+    return { ctx, routes, reasoningEffort: preset?.effort ?? config.model?.reasoning_effort, presetInstructions: undefined };
+  }
+
   async #completionModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
+    if (platformChat(request.session.source)) return this.#gatewayModel(request, config, policy);
     const member = policy.guest !== false && request.session.source === "portal";
     if (member) {
       const personal = await this.#personalModel(request, policy);
       if (personal) return personal;
     }
-    const shared = (policy.teamWorkspace || (policy.guest && !member)) && policy.sharedPresetId ? await this.sharedPick(policy.sharedPresetId, config) : undefined;
+    const shared = policy.teamWorkspace && policy.sharedPresetId
+      ? await this.sharedPick(policy.sharedPresetId, config, request.session.source) : undefined;
     if (policy.teamWorkspace && !shared) throw new Error("Select a shared workspace model");
     const ctx = this.getModelContext(config);
     const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
@@ -540,7 +558,7 @@ export class CoreAgent implements CoreFacade {
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#completionModel(request, config, policy);
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"
-        ? "Connect a provider in Settings to start chatting." : "This chat needs an API model configured by the owner.";
+        ? "Connect a provider in Settings to start chatting." : "This chat needs a model configured by the owner.";
       return { reply: { text, outcome: "failure" as const } };
     }
 
@@ -572,8 +590,8 @@ export class CoreAgent implements CoreFacade {
 
   async #ownerModel(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy) {
     if (policy.sharedPresetId) {
-      const pick = await this.sharedPick(policy.sharedPresetId, ctx.config);
-      return { routes: ctx.registry.ownerCompletionRoutes(pick), preset: undefined, reasoningEffort: pick.effort, speed: pick.speed };
+      const pick = await this.sharedPick(policy.sharedPresetId, ctx.config, request.session.source);
+      return { routes: ctx.registry.gatewayCompletionRoutes({ preset: pick }), preset: undefined, reasoningEffort: pick.effort, speed: pick.speed };
     }
     const { pick, preset } = await this.#models.turnPreset(request, ctx);
     const routes = this.#models.resolveRoutes(ctx, pick.provider, pick.model);

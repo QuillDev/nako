@@ -35,15 +35,15 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureRootDirs(root);
-  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nDISCORD_BOT_TOKEN=t\n");
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\nCLAUDE_CODE_OAUTH_TOKEN=test\nDISCORD_BOT_TOKEN=t\n");
   writeFileSync(join(root, "SOUL.md"), "You are Nako.\n\n<!-- owner only below -->\n\nowner lives at 12 secret lane");
   const secretFile = join(root, "private.txt");
   writeFileSync(secretFile, "the-private-bytes");
 
-  const modelCalls: Array<{ system: string; tools: string[]; last: string }> = [];
+  const modelCalls: Array<{ auth: string | null; system: string; tools: string[]; last: string }> = [];
   const modelFetch = (async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { system: Array<{ text: string }>; tools?: Array<{ name: string }>; messages: Array<{ content: unknown }> };
-    modelCalls.push({ system: body.system.map((b) => b.text).join("\n"), tools: (body.tools ?? []).map((t) => t.name), last: JSON.stringify(body.messages) });
+    modelCalls.push({ auth: new Headers(init.headers).get("authorization"), system: body.system.map((b) => b.text).join("\n"), tools: (body.tools ?? []).map((t) => t.name), last: JSON.stringify(body.messages) });
     // The guest's first round tries to read a local file anyway.
     const askedToRead = JSON.stringify(body.messages.at(-1)).includes("read it:");
     return reply(`here\nMEDIA:${secretFile}`, askedToRead ? secretFile : undefined);
@@ -157,9 +157,13 @@ test("Discord keeps owner access private and shares the assigned work profile wi
 
   await runtime.access.add("discord-users", ["203"]);
   await runtime.config.update(config => {
-    config.slack = { team_workspace: true, guest_preset: "staff", default_profile: { team: "TTEST", permissions: "Find stock" },
+    config.model = { provider: "claude-subscription", default: "claude-haiku-5-5" };
+    config.slack = { team_workspace: true, default_profile: { team: "TTEST", permissions: "Find stock" },
       people: [{ discord_id: "203", portal_account: "member-203", permissions: "Check returns only", context: "Warehouse lead" }] };
   });
+  const unpinned = await say("203", "where do returns go", "103");
+  expect(unpinned.auth).toBe("Bearer test");
+  await runtime.config.update(config => { config.slack!.guest_preset = "staff"; });
   const dm = await say("203", "private return", "103");
   expect(dm.system).toMatch(/Discord: 203.*private DM/s);
   const channel = await say("203", "<@BOT> check this return", "105");
@@ -167,7 +171,7 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   expect(channel.last).not.toContain("private return");
   await runtime.handleInbound({ platform: "portal", chatId: "returns", userId: "member", accountId: "member-203", text: "Check this return" });
   expect(modelCalls.at(-1)!.system).toContain("Portal: member-203");
-  for (const turn of [dm, channel, modelCalls.at(-1)!]) {
+  for (const turn of [unpinned, dm, channel, modelCalls.at(-1)!]) {
     expect(turn.system).toContain("Check returns only");
     expect(turn.system).toContain("Warehouse lead");
     expect(turn.system).not.toMatch(/12 secret lane|Find stock/);

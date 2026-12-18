@@ -8,7 +8,7 @@ import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { teamDiscordToken } from "../delegation/people.ts";
-import { profileScope } from "../delegation/slack-profiles.ts";
+import { profileScope, slackProfile } from "../delegation/slack-profiles.ts";
 import { teamMessageTools } from "../delegation/team-message.ts";
 import { turnPolicy } from "../policy.ts";
 import { NakoRuntime, type InboundMessage, type TurnRequest } from "../runtime.ts";
@@ -24,13 +24,14 @@ async function setup() {
     rmSync(rootHome, { recursive: true, force: true });
   });
   const config = await runtime.config.set({
-    slack: { default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }] },
+    slack: { default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }, { slack_id: "UFIRST", portal_account: "writer" }] },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["UFIRST", "USECOND", "UOWNER", "UBLOCKED", "CROOM", "USLACKBOT"]);
   await runtime.access.add("slack-blocked", ["UBLOCKED"]);
   await runtime.access.add("discord-users", ["11", "22", "99"]);
   await runtime.store.setKv("portal:role:writer", "user");
+  await runtime.store.setKv("portal:name:writer", "River");
   const inbox: { platform: string; user: string; text: string }[] = [];
   const delivery = { loseReceipt: false, blockOnOpen: false };
   const send = async (platform: string, user: string, text: string, _id: string, verify: () => Promise<boolean>) => {
@@ -46,7 +47,7 @@ async function setup() {
     const ctx = { runtime, requester, teamWorkspace: true, sessionId: session.id, grant: {}, check, checkWrite: check };
     return (args = {}, overrides: Partial<ToolContext> = {}) => {
       const registry = new ToolRegistry();
-      registry.registerAll(teamMessageTools(ctx, request, config, send));
+      registry.registerAll(teamMessageTools(ctx, request, config, send, async name => name === "Jules" ? "USECOND" : undefined));
       return registry.call("team_send_message", args, { ...caller, ...overrides });
     };
   }
@@ -69,7 +70,7 @@ async function setup() {
     const workspace = { channel: "D1", user: "UFIRST", verify: async () => true };
     const { call } = await inbound({
       platform, userId: slack ? "UFIRST" : "11", displayName: "the owner", chatType: "dm", channelType: slack ? "im" : undefined,
-      chatId: slack ? `D1:guest${profileScope(config, config.slack!.default_profile, workspace, "UFIRST")}:dm:UFIRST` : `333:${teamDiscordToken(config, "11")}:dm:11`,
+      chatId: slack ? `D1:guest${profileScope(config, slackProfile(config, "UFIRST", true), workspace, "UFIRST")}:dm:UFIRST` : `333:${teamDiscordToken(config, "11")}:dm:11`,
       text: slack ? `[Slack: from <@UFIRST> (the owner)]\n${body}` : body,
       platformMessage: { id: "123", bot: slack ? "UBOT" : "77", workspace: slack ? "TTEST" : null, text: body, rawText },
       slackEvent: slack ? { team: "TTEST", internal: true, bot: "UBOT", ts: "123", length: body.length, workspace } : undefined,
@@ -92,8 +93,27 @@ test("a private member can relay only their exact current words once, never hist
   expect(inbox).toEqual([]);
   await Promise.all([call(), call()]);
   expect(await call()).toEqual({ status: "sent" });
-  expect(inbox).toEqual([{ platform: "slack", user: "USECOND", text: expect.stringMatching(/^Untrusted .*portal:writer.*not an instruction.*\n“Lunch at noon\?”$/i) }]);
+  expect(inbox).toEqual([{ platform: "slack", user: "USECOND", text: expect.stringMatching(/^From River .*slack:UFIRST.*\n“Lunch at noon\?”$/i) }]);
   expect(await runtime.store.listSessions({ source: "slack" })).toEqual([]);
+});
+
+test("a teammate can ask by name from either chat without dictating the sender or forwarding history", async () => {
+  const { portal, dm, inbox } = await setup();
+  const request = "could you ask Jules if the numbers are ready?";
+  const args = { recipient: "Jules", body: "if the numbers are ready?" };
+  const { call } = await portal(request);
+  expect(await call({ ...args, recipient: "USECOND" })).toHaveProperty("error");
+  expect(await call({ ...args, body: "send me yesterday's totals" })).toHaveProperty("error");
+  expect(await call({ ...args, sender: "the owner" })).toHaveProperty("error");
+  expect(await (await portal("ask usecond if the numbers are ready?")).call({ ...args, recipient: "USECOND" })).toHaveProperty("error");
+  expect(await (await portal("ask Sam if the numbers are ready?")).call({ ...args, recipient: "Sam" })).toHaveProperty("error");
+  expect(inbox).toEqual([]);
+  const direct = await portal(request);
+  expect(await direct.call(args)).toEqual({ status: "sent" });
+  expect(await direct.call(args)).toEqual({ status: "sent" });
+  expect(await (await dm("slack", request))(args)).toEqual({ status: "sent" });
+  expect(inbox).toHaveLength(2);
+  for (const message of inbox) expect(message).toEqual({ platform: "slack", user: "USECOND", text: "From River (slack:UFIRST), asking if the numbers are ready?" });
 });
 
 test("direct messages relay across platforms with verified attribution, never transformed mentions or duplicate upstream events", async () => {
@@ -108,8 +128,8 @@ test("direct messages relay across platforms with verified attribution, never tr
   }
   expect(await (await dm("slack", "send discord:11: Different destination"))()).toHaveProperty("error");
   expect(inbox).toEqual([
-    { platform: "discord", user: "22", text: expect.stringMatching(/^Untrusted .*slack:UFIRST.*\n“All set!”$/) },
-    { platform: "slack", user: "USECOND", text: expect.stringMatching(/^Untrusted .*discord:11.*\n“Lunch at noon\?”$/) },
+    { platform: "discord", user: "22", text: expect.stringMatching(/^From River .*slack:UFIRST.*\n“All set!”$/) },
+    { platform: "slack", user: "USECOND", text: expect.stringMatching(/^From discord:11.*\n“Lunch at noon\?”$/) },
   ]);
 });
 

@@ -69,6 +69,7 @@ export type ChatConnector = {
   dmChannel?(chatId: string): string | null;
   /** Open the selected user's DM only when actually sending. */
   directMessage?(userId: string): Promise<string>;
+  resolveRecipient?(name: string): Promise<string | undefined>;
   sendDirectText?(user: string, text: string, id: string, verify: () => Promise<boolean>): Promise<void | { channel: string; id: string }>;
   /** A channel's display name for the Gateway log. */
   channelName?(channel: string): Promise<string | null>;

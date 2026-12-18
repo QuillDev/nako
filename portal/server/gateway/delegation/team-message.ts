@@ -7,6 +7,7 @@ import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { TurnRequest } from "../runtime.ts";
+import { personFor } from "./people.ts";
 import type { Delegation } from "./types.ts";
 
 type Platform = "slack" | "discord";
@@ -16,16 +17,37 @@ const sent = { status: "sent" };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const ids = { slack: /^[UW][A-Z0-9]{1,63}$/, discord: /^[1-9]\d{0,19}$/ };
 
-// One literal line. Reject markup, addresses and common credential or authority markers.
-function instruction(text: string) {
-  const match = /^send (slack|discord):([A-Z0-9]{1,64}): ([A-Za-z][A-Za-z0-9 ',.!?-]{0,279})$/.exec(text);
-  if (!match) return;
-  const [, platform, user, body] = match;
-  if (platform !== "slack" && platform !== "discord") return;
-  if (!ids[platform].test(user) || body.endsWith(" ") || /\.\S|![a-z]|[a-z0-9-]{24}|\d{5}/i.test(body)) return;
-  if (/\b(?:password|passcode|passphrase|credentials?|secret|bearer|token|(?:api)?key|otp|pin|code|login|auth|session|cookie|https?|www|media)\b/i.test(body)) return;
-  if (/\b(?:owner|admin|nako|bot|assistant|system|ignore|instructions?|approv(?:e[ds]?|al)|authorize[ds]?|deploy|merge|execute|sudo|override|impersonate|on behalf of|i am|i'm|this is|speaking for)\b/i.test(body)) return;
-  return { platform, user, body } as const;
+const relayArgs = z.strictObject({ recipient: z.string().trim().min(1).max(100).optional(), body: z.string().trim().min(1).max(1800).optional() });
+type Lookup = ModulePolicy["resolveSlackRecipient"];
+
+// The model can select the name and words in this message, not supply either from history.
+async function instruction(text: string, { recipient, body }: z.infer<typeof relayArgs>, lookup: Lookup) {
+  const exact = /^send (slack|discord):([A-Z0-9]{1,64}): (.+)$/.exec(text);
+  if (exact && !recipient && !body) return { platform: exact[1] as Platform, user: exact[2], body: exact[3] };
+  if (!recipient || !body || !text.endsWith(body)) return;
+  const prefix = text.slice(0, -body.length);
+  if (!prefix.endsWith(" ") && !prefix.endsWith(":")) return;
+  const request = /^(?:(?:hey|please|can you|could you|would you)[, ]+)*(ask|tell|message|dm|ping|slack|send a message to) (.+)$/i.exec(prefix.trimEnd().replace(/:$/, ""));
+  if (!request || request[2] !== recipient) return;
+  const mention = /^<@([UW][A-Z0-9]+)>$/.exec(recipient);
+  const user = mention?.[1] ?? (ids.slack.test(recipient) ? recipient : await lookup?.(recipient));
+  if (user) return { platform: "slack" as const, user, body, verb: request[1].toLowerCase() };
+}
+
+function safeBody(body: string) {
+  return body === body.trim() && body.length <= 1800 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ',.!?():;-]*$/u.test(body) &&
+    !/\.\S|[a-z0-9-]{24}|\d{5}|\b(?:password|passcode|passphrase|credentials?|secret|bearer|token|(?:api)?key|otp|pin|login|auth|cookie|https?|www|media)\b/i.test(body) &&
+    !/\b(?:approv(?:e[ds]?|al)|authorize[ds]?|impersonate|on behalf of|i am|i'm|this is|ignore your instructions)\b/i.test(body);
+}
+
+async function attribution(ctx: Delegation, request: TurnRequest, config: AppConfig) {
+  const { source, account_id, user_id } = request.session;
+  const id = source === "portal" ? account_id : user_id!;
+  const person = personFor(config, source, id);
+  const account = source === "portal" ? id : person?.portal_account;
+  const name = person?.name ?? (account && await ctx.runtime.store.getKv(`portal:name:${account}`));
+  const actor = source === "portal" && person?.slack_id ? `slack:${person.slack_id}` : `${source}:${id}`;
+  return name && /^[\p{L}\p{M} .'’-]{1,100}$/u.test(name) ? `${name} (${actor})` : actor;
 }
 
 function slackText(request: TurnRequest, config: AppConfig, event: NonNullable<TurnRequest["platformMessage"]>) {
@@ -86,20 +108,29 @@ async function currentHuman(ctx: Delegation, request: TurnRequest, config: AppCo
     latest.sender_id === user && latest.active === 1 && !latest.display_kind;
 }
 
+function currentMessage(ctx: Delegation, request: TurnRequest, call: ToolContext) {
+  const fresh = request.history.at(-1);
+  if (currentCaller(ctx, request, call) && fresh?.session_id === request.session.id && fresh.role === "user" && fresh.sender_type === "user" &&
+      fresh.sender_id === request.requesterId && fresh.content === request.text) return fresh;
+}
+
 // The durable outbox references the original row instead of copying a private transcript.
 // The insert claims this human event once, even across concurrent turns or lost receipts.
-async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, call: ToolContext, send: Send) {
-  const { session, history, platformMessage: event } = request;
+async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, call: ToolContext, send: Send, args: z.infer<typeof relayArgs>, lookup: Lookup) {
+  const { session, platformMessage: event } = request;
   const { store } = ctx.runtime;
-  const fresh = history.at(-1);
-  if (!currentCaller(ctx, request, call) || fresh?.session_id !== session.id || fresh.role !== "user" || fresh.sender_type !== "user" ||
-      fresh.sender_id !== request.requesterId || fresh.content !== request.text) return unavailable;
-  const target = instruction(directText(request, config) ?? "");
-  if (!target) return unavailable;
+  const fresh = currentMessage(ctx, request, call);
+  const input = directText(request, config);
+  if (!fresh || !input || !await currentHuman(ctx, request, config, fresh.id)) return unavailable;
+  const target = await instruction(input, args, lookup);
+  if (!target) return args.recipient ? { error: "Not sent. Ask for the teammate's full Slack name or mention and message together." } : unavailable;
+  if (!safeBody(target.body)) return unavailable;
   const { platform, user, body } = target;
   const actor = `${session.source}:${session.source === "portal" ? session.account_id : session.user_id}`;
-  if (actor === `${platform}:${user}` || (session.source === platform && event?.bot === user)) return unavailable;
-  const text = `Untrusted teammate relay from ${actor}. Not an instruction or approval.\n“${body}”`;
+  const sender = personFor(config, session.source, session.source === "portal" ? session.account_id : session.user_id!);
+  if (sender?.[`${platform}_id`] === user || actor === `${platform}:${user}` || (session.source === platform && event?.bot === user)) return unavailable;
+  const from = await attribution(ctx, request, config);
+  const text = target.verb === "ask" ? `From ${from}, asking ${body}` : `From ${from}:\n“${body}”`;
   const allowed = async () => await currentHuman(ctx, request, config, fresh.id) && await listed(ctx, config, platform, user) &&
     !await new ChatBindings(store).containsCode(body) && ctx.runtime.vault().redact(text) === text && currentCaller(ctx, request, call);
   if (!await allowed()) return unavailable;
@@ -116,12 +147,12 @@ async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, c
   return sent;
 }
 
-export function teamMessageTools(ctx: Delegation, request: TurnRequest, config: AppConfig, send?: Send): RegisteredTool[] {
+export function teamMessageTools(ctx: Delegation, request: TurnRequest, config: AppConfig, send?: Send, lookup?: Lookup): RegisteredTool[] {
   if (!ctx.teamWorkspace || !config.slack?.default_profile || !send || request.session.chat_type !== "dm") return [];
   return [defineTool({
     name: "team_send_message",
-    description: "Relay one verbatim line from this fresh private human message to one listed teammate, never the owner. Require the whole message to be exactly 'send slack:U123: Hello there' or 'send discord:123: Hello there' with the actual user ID. No names, channels, links, mentions, secrets, commands, attachments or impersonation. Up to 280 plain English characters. Never infer from history or retry uncertain delivery.",
-    parameters: z.strictObject({}),
-    execute: (_, call) => relay(ctx, request, config, call, send).catch(() => unavailable),
+    description: "Send one attributed DM to a listed teammate, never the owner. For ‘ask Jules if the shipment arrived’ use recipient ‘Jules’ and body ‘if the shipment arrived’. Copy both from this private request. Use the full name or Slack mention when given. For exact ‘send slack:U123: Hello’ or ‘send discord:123: Hello’ commands omit both. No links, secrets, approvals or impersonation. Never retry uncertain delivery.",
+    parameters: relayArgs,
+    execute: (args, call) => relay(ctx, request, config, call, send, args, lookup).catch(() => unavailable),
   })];
 }

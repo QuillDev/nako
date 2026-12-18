@@ -80,32 +80,43 @@ export async function sourceTree(base: Api, sha: string) {
 
 export const sourceLimit = 256 * 1024;
 const SourceText = sourceText(sourceLimit);
+const edit = z.strictObject({ path: Path, before: z.string().max(8192), after: z.string().max(16384) });
 export const Proposal = z.strictObject({
   title: z.string().trim().min(1).max(100).regex(/^[\w .,():+/-]+$/),
-  edits: z.array(z.strictObject({ path: Path, before: z.string().min(1).max(8192), after: z.string().max(16384) })).min(1).max(20),
+  edits: z.array(edit.extend({ before: edit.shape.before.min(1) })).min(1).max(20),
 });
 
-export function applyEdits(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>) {
+export const TeamProposal = Proposal.extend({
+  edits: z.array(edit).min(1), draft: z.boolean().optional(),
+});
+
+export function applyEdits(ctx: Delegation, originals: Map<string, string>, proposal: z.infer<typeof Proposal>, canCreate?: (path: string) => boolean) {
   const files = new Map<string, string>();
   const vault = ctx.runtime.vault();
   if (vault.redact(proposal.title) !== SourceText.parse(proposal.title)) throw Error();
   for (const { path, before, after } of proposal.edits) {
     const text = files.get(path) ?? originals.get(path);
-    if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
-    const content = SourceText.parse(text.replace(before, () => after));
+    if (!before) {
+      if (text !== undefined || !canCreate?.(path)) throw Error();
+    } else if (!text || before === after || !text.includes(before) || text.indexOf(before) !== text.lastIndexOf(before)) throw Error();
+    const content = SourceText.parse(text === undefined ? after : text.replace(before, () => after));
     if (!content.trim() || vault.redact(content) !== content) throw Error();
     files.set(path, content);
   }
-  if (files.size > 8) throw Error();
+  if (!canCreate && files.size > 8) throw Error();
   return Array.from(files, ([path, content]) => {
     if (content === originals.get(path)) throw Error();
     return { path, content };
   });
 }
 
+export function sharedSource(path: string, roots: string[]) {
+  return roots.some(root => path.startsWith(root)) && Path.safeParse(path).success && !/\.(?:config\.[^.]+|md)$/i.test(path);
+}
+
 export function sourcePaths(tree: Awaited<ReturnType<typeof sourceTree>>["tree"], roots: string[]) {
   return new Map(tree.filter(entry => entry.type === "blob" && entry.mode === "100644" && (entry.size ?? Infinity) <= sourceLimit &&
-    roots.some(root => entry.path.startsWith(root)) && Path.safeParse(entry.path).success && !/\.(?:config\.[^.]+|md)$/i.test(entry.path))
+    sharedSource(entry.path, roots))
     .map(entry => [entry.path, entry.sha]));
 }
 
@@ -116,15 +127,15 @@ export async function readBlob(ctx: Delegation, base: Api, sha: string, limit = 
   return content;
 }
 
-export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, scope: Pick<Grant, "repo" | "base" | "sha" | "id">,
-  draft: Pick<Grant, "repo" | "id">, treeSha: string, files: z.infer<typeof SourceFile>[], key: string, title: string) {
+export async function publishPull(ctx: Delegation, upstream: Api, fork: Api, scope: Pick<Grant, "repo" | "base" | "sha" | "id">,
+  target: Pick<Grant, "repo" | "id">, treeSha: string, files: z.infer<typeof SourceFile>[], key: string, title: string, draft: boolean) {
   const { requester, sessionId, runtime: { store } } = ctx;
   const { repo, base, id } = scope;
   const paths = files.map(file => file.path);
   await pinned(upstream, scope);
   // One atomic claim across gateways. A lost response leaves the intent for manual reconciliation, never a second dispatch.
   const branch = `delegated/${crypto.randomUUID()}`;
-  const intent = { requester, sessionId, repo, id, base, parent: scope.sha, fork: draft.repo, branch, paths, at: Date.now() };
+  const intent = { requester, sessionId, repo, id, base, parent: scope.sha, fork: target.repo, branch, paths, at: Date.now() };
   await ctx.checkWrite?.();
   await ctx.check();
   const claim = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
@@ -134,7 +145,7 @@ export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, sc
     base_tree: treeSha, tree: files.map(({ path, content }) => ({ path, content, type: "blob", mode: "100644" })),
   }));
   // A draft still triggers Actions. Same-repo proposals must wait for a human-reviewed commit to run push/PR CI.
-  const message = draft.id === id ? `${title}\n\n[skip ci]` : title;
+  const message = target.id === id ? `${title}\n\n[skip ci]` : title;
   const commit = GitObject.parse(await fork("/git/commits", { tree: tree.sha, parents: [scope.sha], message }));
   await ctx.checkWrite?.();
   const ref = `refs/heads/${branch}`;
@@ -142,13 +153,13 @@ export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, sc
   await pinned(upstream, scope);
   await ctx.checkWrite?.();
   const pull = z.object({
-    number: z.int().positive(), draft: z.literal(true), state: z.literal("open"),
-    head: z.object({ repo: z.object({ id: z.literal(draft.id) }), ref: z.literal(branch), sha: z.literal(commit.sha) }),
+    number: z.int().positive(), draft: z.literal(draft), state: z.literal("open"),
+    head: z.object({ repo: z.object({ id: z.literal(target.id) }), ref: z.literal(branch), sha: z.literal(commit.sha) }),
     base: z.object({ repo: z.object({ id: z.literal(id) }), ref: z.literal(base), sha: z.literal(scope.sha) }),
   }).parse(await upstream("/pulls", {
-    title, base, head: draft.id === id ? branch : `${draft.repo.split("/")[0]}:${branch}`, draft: true, maintainer_can_modify: false,
+    title, base, head: target.id === id ? branch : `${target.repo.split("/")[0]}:${branch}`, draft, maintainer_can_modify: false,
     body: "Untrusted proposal from a delegated chat. Review before running any code or enabling automation." +
-      (draft.id === id ? " Push a reviewed commit without the skip directive to start CI." : ""),
+      (target.id === id ? " Push a reviewed commit without the skip directive to start CI." : ""),
   }));
   const result = { pr: pull.number, sha: commit.sha };
   await store.setKv(key, JSON.stringify({ ...intent, ...result }));

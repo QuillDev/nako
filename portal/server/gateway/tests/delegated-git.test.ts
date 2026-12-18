@@ -142,9 +142,9 @@ test("team browsing follows the configured branch and exposes only shared regula
   expect(github.writes).toEqual([]);
 });
 
-test("team proposals require writable scope, live access and exact edits to the revision read; retries cannot duplicate a draft", async () => {
+test("team proposals require writable scope, live access and exact edits to the revision read; retries cannot duplicate a PR", async () => {
   const { github, team } = await setup();
-  const read = "team_read_source", open = "team_open_draft";
+  const read = "team_read_source", open = "team_open_pr";
   const viewer = team("slack", { team_repos: [{ ...shared, allow_same_repo: undefined }] });
   expect(await viewer(read, { path })).toMatchObject({ content: "return a - b" });
   expect(await viewer(open, proposal)).toMatchObject(denied);
@@ -166,7 +166,7 @@ test("team proposals require writable scope, live access and exact edits to the 
   expect(await retry(open, { ...proposal, title: "Correct addition" })).toMatchObject(receipt);
   expect(github.tree).toEqual([{ ...file, mode: "100644", type: "blob" }]);
   expect(github.messages).toEqual([expect.stringContaining("[skip ci]")]);
-  expect(github.pulls).toMatchObject([{ draft: true, base: "main", head: expect.stringMatching(/^delegated\//), maintainer_can_modify: false }]);
+  expect(github.pulls).toMatchObject([{ draft: false, base: "main", head: expect.stringMatching(/^delegated\//), maintainer_can_modify: false }]);
   github.loseResponse = true;
   const slack = team("slack");
   await slack(read, { path });
@@ -188,4 +188,22 @@ test("a teammate reviews changed source only in shared paths on the configured r
   expect(await team()("team_review_source", { pr: 4, path: "src/policy.ts" })).toMatchObject(denied);
   expect(await review()).toMatchObject({ before: "return a - b", after: "return a + b", head });
   expect(github.writes).toEqual([]);
+});
+
+const add = (name: string) => ({ path: name, before: "", after: "return 1" });
+
+test("a team PR can add source files but cannot overwrite unseen files or escape the shared source tree", async () => {
+  const { github, team } = await setup();
+  const author = team();
+  github.entries.push({ ...github.entries[0], path: "src/link", mode: "120000" });
+  for (const name of [path, "src/link/a.ts", "other/add.py", "src/config.ts", "src/add.config.ts", "src/ci/build.ts", "src/a.md"]) {
+    expect(await author("team_open_pr", { ...proposal, edits: [add(name)] })).toMatchObject(denied);
+  }
+  expect(github.writes).toEqual([]);
+  expect(await author("team_open_pr", { ...proposal, edits: [add("src/add.ts"), add("src/Add.ts")] })).toMatchObject(denied);
+  expect(github.writes).toEqual([]);
+  const edits = Array.from({ length: 21 }, (_, i) => add(`src/new/file${String(i).padStart(2, "0")}.py`));
+  expect(await author("team_open_pr", { ...proposal, edits, draft: true })).toHaveProperty("url");
+  expect(github.tree).toEqual(edits.map(edit => expect.objectContaining({ path: edit.path, content: edit.after })));
+  expect(github.pulls).toMatchObject([{ draft: true }]);
 });

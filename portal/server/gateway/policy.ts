@@ -38,6 +38,7 @@ export async function memberChat(runtime: NakoRuntime, accountId: string, source
 /** What enabled modules say about one chat: their prompt hints, and whether one limits it to guest tools. */
 export type ModulePolicy = {
   flushReplies?(id?: string): Promise<void>;
+  resolveSlackRecipient?(name: string): Promise<string | undefined>;
   sendTeamDM?(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>): Promise<void | { channel: string; id: string }>;
   delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;

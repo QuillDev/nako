@@ -41,6 +41,18 @@ use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
 static WAKE_SLOT: OnceLock<AppHandle<AppState>> = OnceLock::new();
 
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(js_name = setVisibleBottom)]
+pub fn set_visible_bottom(bottom: Option<f32>) {
+    if let Some(app) = WAKE_SLOT.get() {
+        app.update_if(move |s, _| {
+            let changed = s.visible_bottom != bottom;
+            s.visible_bottom = bottom;
+            changed
+        });
+    }
+}
+
 fn init_state() -> AppState {
     let img_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
         if let Some(handle) = WAKE_SLOT.get() {

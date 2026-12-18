@@ -677,6 +677,8 @@ pub struct AppState {
     pub chat_find_idx: usize,
 
     // Composer state
+    #[cfg(target_arch = "wasm32")]
+    pub visible_bottom: Option<f32>,
     pub composer: TextEdit,
     pub composer_menu_idx: usize,
     pub drafts: HashMap<String, String>,
@@ -837,6 +839,8 @@ impl AppState {
             chat_find_open: false,
             chat_find_input: TextEdit::default(),
             chat_find_idx: 0,
+            #[cfg(target_arch = "wasm32")]
+            visible_bottom: None,
             composer: TextEdit::new(drafts.get("new").cloned().unwrap_or_default()),
             composer_menu_idx: 0,
             drafts,

@@ -89,7 +89,7 @@ export const erp = defineModule({
     if (!fetch) return { name, config: { ...server, enabled: true } };
     const { tools, disabled_tools, deferred, timeout, connect_timeout } = server ?? {};
     return {
-      name, fetch, key: JSON.stringify([ctx.settings.client_id, ctx.settings.client_secret]),
+      name, fetch, writeFetch: check => application(ctx, check)!, key: JSON.stringify([ctx.settings.client_id, ctx.settings.client_secret]),
       config: {
         url: `${new URL(ctx.settings.api_url).origin}/erp-gpt/mcp`, auth: "header",
         tools, disabled_tools, deferred, timeout, connect_timeout,

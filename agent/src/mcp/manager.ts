@@ -21,7 +21,11 @@ export type McpServerStatus = {
 };
 
 /** A module owns this server name even when switched off (no config). Never persist its transport. */
-export type ModuleMcpServer = { name: string; config?: McpServerConfig; fetch?: FetchLike; key?: string };
+export type ModuleMcpServer = {
+  name: string; config?: McpServerConfig; fetch?: FetchLike; key?: string;
+  /** Bind a final access check and disable auth retries on non-idempotent work calls. */
+  writeFetch?: (check: () => Promise<void>) => FetchLike;
+};
 
 type ServerEntry = {
   fetch?: FetchLike;

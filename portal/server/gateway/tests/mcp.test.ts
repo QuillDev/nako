@@ -1,3 +1,5 @@
+import { workTools } from "../delegation/slack-profiles.ts";
+import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { z } from "zod";
 import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { CoreAgent } from "../../../../agent/src/agent/facade.ts";
@@ -429,4 +431,118 @@ test("ERP tools and search share a renewable application login without disclosin
   await host.set("erp", { enabled: false });
   expect((await agent.registry()).has(lookup)).toBe(false);
   await expect(agent.mcpSetEnabled(DEFAULT_ERP_SERVER_NAME, true)).rejects.toThrow();
+});
+
+async function sharedErp() {
+  const home = tempDir();
+  ensureRootDirs(home);
+  const writes: unknown[] = [];
+  const approvalId = crypto.randomUUID();
+  const receipt = JSON.stringify({ status: 202, body: { success: true, data: { status: "PENDING", approvalId } } });
+  const state = { active: true, revokeOnConnect: false, status: 200, receipt };
+  const token = `app.${Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 600 })).toString("base64url")}.token`;
+  const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+    const { pathname } = new URL(req.url);
+    if (pathname === "/auth/token/application") return Response.json({ data: { token } });
+    const auth = req.headers.get("authorization");
+    const app = req.headers.get("x-agent-client-id") === "work" && req.headers.get("x-agent-client-secret") === "test-secret";
+    if (auth ? auth !== `Bearer ${token}` : !app) return new Response(null, { status: 403 });
+    if (pathname === "/payable-invoices" || pathname === "/erp-approvals") {
+      if (req.method === "POST") writes.push(await req.json());
+      return Response.json({ success: true, data: [], pageInfo: { total: 0, hasNextPage: false } });
+    }
+    if (state.revokeOnConnect) state.active = false;
+    let sent = false;
+    const mcp = new McpServer({ name: "erp", version: "1" });
+    mcp.registerTool("write", { inputSchema: { method: z.string(), path: z.string(), body: z.unknown(), query: z.unknown().optional() } }, async args => {
+      sent = true;
+      writes.push(args);
+      return { content: [{ type: "text", text: state.receipt }] };
+    });
+    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
+    await mcp.connect(transport);
+    const response = await transport.handleRequest(req);
+    return sent && state.status !== 200 ? new Response(null, { status: state.status }) : response;
+  } });
+  cleanups.push(() => api.stop(true));
+  writeFileSync(join(home, ".env"), "WORK_KEY=test-secret\n");
+  new McpTokenStore(join(home, "mcp-tokens"), "office").saveTokens({ access_token: "personal", token_type: "Bearer" });
+  async function open() {
+    const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(join(home, "state.db")) });
+    const host = new ModuleHost({ runtime, modules: MODULES, portal: async () => null, notify: async () => {}, post: async () => {}, judge: async () => null });
+    runtime.vault().put("APP", "app");
+    runtime.vault().put("KEY", "key");
+    const config = {
+      modules: { erp: { enabled: true, settings: { api_url: api.url.origin, client_id: "APP", client_secret: "KEY" } } },
+      mcp_servers: { office: { url: `${api.url.origin}/erp-gpt/mcp/`, headers: { "x-agent-client-id": "work", "x-agent-client-secret": "${WORK_KEY}" } } },
+      slack: { work_tools: { office: ["write"], [DEFAULT_ERP_SERVER_NAME]: ["write"] } },
+    };
+    const caller = { ...ctx(home), sessionId: crypto.randomUUID() };
+    const scope = { runtime, teamWorkspace: true, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},
+      checkWrite: async () => { if (!state.active) throw new Error("Workspace changed"); } };
+    const registry = new ToolRegistry();
+    registry.registerAll(workTools(scope, config, host.mcp.bind(host), true));
+    registry.registerAll(host.delegatedTools(config, scope));
+    return {
+      close: () => runtime.close(),
+      expense: (args: unknown) => registry.call("erp_submit_invoice", args, caller),
+      write: (args: unknown) => registry.call("mcp__office__write", args, caller),
+      exact: (args: unknown) => registry.call("work_read", { operation: `${DEFAULT_ERP_SERVER_NAME}/write`, arguments: args }, caller),
+    };
+  }
+  let session = await open();
+  cleanups.push(() => session.close());
+  async function restart() {
+    await session.close();
+    session = await open();
+    return session;
+  }
+  return { ...session, writes, state, receipt, restart };
+}
+
+const change = { method: "POST", path: "/vendor-receivables", body: { reference: "AR-1", amount: 42 } };
+
+test("shared ERP sends a change once across discovery, exact calls and new chats after restart", async () => {
+  const { write, exact, writes, receipt, restart } = await sharedErp();
+  const repeat = { ...change, body: { amount: 42, reference: "AR-1" }, query: {} };
+  const results = await Promise.all([write(change), exact(repeat)]);
+  expect(results).toContain(receipt);
+  expect(results).toContainEqual({ error: expect.stringMatching(/reconcile/i) });
+  const next = await restart();
+  expect(await next.write({ ...repeat, body: { ...repeat.body, operationId: crypto.randomUUID() } })).toHaveProperty("error");
+  const another = { ...change, body: { ...change.body, reference: "AR-2" } };
+  expect(await next.write(another)).toBe(receipt);
+  expect(writes).toEqual([expect.objectContaining(change), another]);
+});
+
+test("shared ERP never repeats an interrupted write or treats a missing receipt as success", async () => {
+  const { exact, state, writes, restart } = await sharedErp();
+  const uncertain = { error: expect.stringMatching(/uncertain.*do not retry/i) };
+  state.status = 401;
+  expect(await exact(change)).toEqual(uncertain);
+  state.status = 200;
+  const next = await restart();
+  expect(await next.write(change)).toEqual(uncertain);
+  state.receipt = JSON.stringify({ status: 202, body: { success: true } });
+  const another = { ...change, path: "/other" };
+  expect(await next.write(another)).toEqual(uncertain);
+  expect(writes).toEqual([change, another]);
+});
+
+test("shared ERP rechecks the workspace before sending a write", async () => {
+  const { exact, state, writes } = await sharedErp();
+  state.revokeOnConnect = true;
+  expect(await exact(change)).toHaveProperty("error");
+  expect(writes).toEqual([]);
+});
+
+test("shared ERP and simple expenses cannot send the same invoice twice", async () => {
+  const { write, expense, receipt, writes } = await sharedErp();
+  const invoice = { reference: "EXP-1", description: "Staples", postedAt: "2026-01-01T00:00:00.000Z",
+    legalEntityId: crypto.randomUUID(), departmentId: crypto.randomUUID(),
+    items: [{ name: "Box", type: "OVERHEAD", quantity: 1, amount: 125 }] };
+  const request = { method: "POST", path: "/payable-invoices", body: { ...invoice, requestDepartmentApproval: true } };
+  expect(await write(request)).toBe(receipt);
+  expect(await expense({ ...invoice, totalCents: 125 })).toHaveProperty("error");
+  expect(writes).toEqual([request]);
 });

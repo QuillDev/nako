@@ -30,7 +30,7 @@ async function setup() {
   const config = AppConfigSchema.parse({ slack: { default_profile: { team: "TTEST", permissions: "Edit documents" },
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
-    text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
+    missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
     catalog: [{ id: "shared_notes", name: "Shipping notes west" }], readerLimit: false, writerLimit: false, trashed: false, incomplete: false,
     permissions: [direct] as object[], files: new Set<string>(), writes: 0, credentials: new Set<string>(),
   };
@@ -60,6 +60,7 @@ async function setup() {
     const match = /^www.googleapis.com\/drive\/v3\/files\/([\w-]+)$/.exec(route);
     if (match) {
       const id = match[1];
+      if (state.missing) return new Response("missing", { status: 404 });
       state.files.add(id);
       return Response.json(metadata(id));
     }
@@ -286,6 +287,19 @@ async function setupWorkspace() {
 
 const found = "https://docs.google.com/document/d/shared_notes/edit";
 const match = { name: "Shipping notes west", url: found };
+
+test("a private retry after sharing can read the same sheet without link parameters, not a different file", async () => {
+  const { ask, work, state } = await setupWorkspace();
+  work();
+  const url = sheet.split("#")[0];
+  state.missing = true;
+  const first = await ask("portal", false, `${url}?usp=sharing`);
+  expect(await first.read(sheet)).toMatchObject({ error: expect.stringContaining("work Google account") });
+  state.missing = false;
+  const retry = await ask("portal", false, "try again");
+  expect(await retry.read(url)).toMatchObject({ sheets: [{ sheetId: 4 }] });
+  expect(await retry.read(found)).toMatchObject(denied);
+});
 
 test("work lookup needs no Google assignment, but only live results can be read and a normal read is not an edit request", async () => {
   const { ask, state, work, runtime } = await setupWorkspace();

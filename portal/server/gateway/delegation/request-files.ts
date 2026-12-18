@@ -1,5 +1,5 @@
 import { closeSync, constants, fstatSync, mkdirSync, openSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename, extname, isAbsolute, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { publicationKey, type SessionStore } from "../../../../agent/src/db/sessions.ts";
@@ -128,19 +128,27 @@ async function ownerFile(store: SessionStore, text: string, path: string, before
   return grant;
 }
 
-function readFiles(paths: string[], grants?: number[]) {
+// Only direct children of this request's private output folder are new deliverables.
+// The configured home itself can be hidden. Never allow hidden files or nested paths.
+export function requestOutput(home: string, id: string) {
+  return join(realpathSync(home), "request-outputs", id);
+}
+
+function readFiles(paths: string[], output: string | undefined, grants?: (number | undefined)[]) {
   let remaining = 100_000_000;
   if (new Set(paths).size !== paths.length) throw Error("Duplicate attachment");
   return paths.map((path, index) => {
     const filename = basename(path);
-    if (!isAbsolute(path) || path.split("/").some(part => part.startsWith(".")) || realpathSync(path) !== path ||
+    if (dirname(path) !== output && path.split("/").some(part => part.startsWith("."))) throw Error("Invalid attachment");
+    if (!isAbsolute(path) || realpathSync(path) !== path ||
         !/^[a-zA-Z0-9][a-zA-Z0-9_. -]{0,119}$/.test(filename) || !EXTS.includes(extname(path).slice(1).toLowerCase())) throw Error("Invalid attachment");
     const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
       if (process.platform === "linux" && realpathSync(`/proc/self/fd/${fd}`) !== path) throw Error("Invalid attachment");
       if (!stat.isFile() || stat.nlink !== 1 || !stat.size || stat.size > remaining) throw Error("Invalid attachment");
-      if (grants && Math.floor(Math.max(stat.ctimeMs, stat.mtimeMs)) > Math.round(grants[index]! * 1000)) throw Error("Attachment changed");
+      const grant = grants?.[index];
+      if (grant !== undefined && Math.floor(Math.max(stat.ctimeMs, stat.mtimeMs)) > Math.round(grant * 1000)) throw Error("Attachment changed");
       const bytes = readFileSync(fd);
       if (bytes.length !== stat.size || fstatSync(fd).ctimeMs !== stat.ctimeMs) throw Error("Attachment changed");
       remaining -= bytes.length;
@@ -149,14 +157,14 @@ function readFiles(paths: string[], grants?: number[]) {
   });
 }
 
-export async function directReply(store: SessionStore, instruction: string, answered: number, { message, files = [] }: z.infer<typeof requesterMessage>) {
-  const grants = await Promise.all(files.map(path => ownerFile(store, instruction, path, answered)));
-  return JSON.stringify({ message, files: readFiles(files, grants).map(({ sha256 }, i) => ({ path: files[i], sha256 })) });
+export async function directReply(store: SessionStore, instruction: string, answered: number, output: string | undefined, { message, files = [] }: z.infer<typeof requesterMessage>) {
+  const grants = await Promise.all(files.map(path => dirname(path) === output ? undefined : ownerFile(store, instruction, path, answered)));
+  return JSON.stringify({ message, files: readFiles(files, output, grants).map(({ sha256 }, i) => ({ path: files[i], sha256 })) });
 }
 
-export function directPayload(raw: string) {
+export function directPayload(raw: string, output: string) {
   const { message, files } = direct.parse(JSON.parse(raw));
-  const verified = readFiles(files.map(file => file.path));
+  const verified = readFiles(files.map(file => file.path), output);
   if (verified.some((file, i) => file.sha256 !== files[i]!.sha256)) throw Error("Attachment changed");
   return { message, files: verified };
 }

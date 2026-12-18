@@ -191,7 +191,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
     defineTool({
       name: "spawn_thread",
       description:
-        "Start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id.",
+        "For coworkers, pass a brief (or to + brief for a follow-up): the model and return chat are automatic. For the owner: start a working portal thread that runs the brief as its first turn using a required named preset, or with `to` send a follow-up to an existing thread (queues or steers it if busy). Use this to spin up, delegate to or nudge another thread; send_message only posts. Returns session_id.",
       deferred: true,
       parameters: z.object({
         brief: z.string().min(1),
@@ -206,6 +206,10 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
           .describe("Standing rules from the requester, word for word (approvals, review holds, where to ask). Replaces earlier rules for the same request; never put secrets here."),
       }),
       execute: async ({ brief, preset, title, cwd, to, archived, reply_to, rules }, ctx) => {
+        if (ctx.coworkerAccess) {
+          if (!ctx.coworker || brief.trimStart().startsWith("/") || reply_to) throw new Error("Use a text brief. Results return to this chat automatically.");
+          return ctx.coworker.spawn({ brief, title, cwd, to });
+        }
         const from = ctx.sessionId;
         if (!deps.sessions || !from || ctx.accountId !== "default" || brief.trimStart().startsWith("/")) throw new Error("Owner thread and text brief required");
         await assertTrustedOrigin(deps.sessions, from);

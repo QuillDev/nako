@@ -170,13 +170,13 @@ type WorkerMessage =
   | { type: "tool"; id: number; name: string; arguments: Record<string, unknown> }
   | { type: "done"; id: number; stdout: string; error: string | null };
 
-type ExecOptions = { timeoutMs: number; maxToolCalls: number; signal?: AbortSignal };
+type ExecOptions = { handler?: ToolHandler; timeoutMs: number; maxToolCalls: number; signal?: AbortSignal };
 export type ExecOutcome = { stdout: string; stderr: string; error: string | null; tool_calls: number; timed_out?: boolean };
 
 /** A long-lived Python or Bun process that runs code and calls back into host tools over JSON lines. */
 export class CodeWorker {
   readonly language: WorkerLanguage;
-  readonly #handler: ToolHandler;
+  readonly #handler?: ToolHandler;
   readonly #proc: Subprocess<"pipe", "pipe", "pipe">;
   #stderr = "";
   #listener: ((msg: WorkerMessage) => void) | null = null;
@@ -188,7 +188,7 @@ export class CodeWorker {
     language: WorkerLanguage;
     rootHome: string;
     cwd: string;
-    handler: ToolHandler;
+    handler?: ToolHandler;
     params?: Record<string, string[]>;
     globals?: string[];
     env?: Record<string, string>;
@@ -289,7 +289,9 @@ export class CodeWorker {
         void (async () => {
           let reply: Record<string, unknown>;
           try {
-            reply = { result: (await this.#handler(msg.name, msg.arguments ?? {})) ?? null };
+            const handler = options.handler ?? this.#handler;
+            if (!handler) throw new Error("Tool calls unavailable");
+            reply = { result: (await handler(msg.name, msg.arguments ?? {})) ?? null };
           } catch (err) {
             reply = { raise: err instanceof Error ? err.message : String(err) };
           }
@@ -367,14 +369,16 @@ export function createExecuteCodeTools(deps: {
             rootHome: deps.rootHome,
             cwd: ctx.cwd,
             params: paramOrder(deps.registry),
-            handler: (name, args) =>
-              name === "execute_code"
-                ? Promise.resolve({ error: "execute_code cannot call itself" })
-                : deps.registry.call(name, args, ctx),
           });
           pool.set(key, worker);
         }
-        const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls, signal: ctx.signal });
+        // A persistent interpreter can serve several messages. Reply to the one that started this work.
+        const outcome = await worker.exec(code, {
+          timeoutMs: timeout_s * 1000, maxToolCalls, signal: ctx.signal,
+          handler: (name, args) => name === "execute_code"
+            ? Promise.resolve({ error: "execute_code cannot call itself" })
+            : deps.registry.call(name, args, ctx),
+        });
         return { ...outcome, stdout: headTail(outcome.stdout, 50_000).text };
       },
     }),

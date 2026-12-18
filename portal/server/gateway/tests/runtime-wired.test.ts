@@ -1,3 +1,5 @@
+import type { ProcessExit } from "../../../../agent/src/tools/terminal.ts";
+import { processResult } from "../delegation/continuations.ts";
 import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
 import { requestInbox } from "../delegation/requests.ts";
 import { conversation } from "../delegation/request-source.ts";
@@ -402,6 +404,78 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   await runtime.config.update(config => { config.slack!.coworker_access = true; });
   expect((await say("fresh request")).text).toBe("ok");
   expect(wire).not.toMatch(/another return|parcel 581/);
+});
+
+test("a member's private worker and background job report back across a handoff, not after access changes", async () => {
+  const root = makeTempDir("nako-follow-up-");
+  ensureRootDirs(root);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  cleanups.push(() => runtime.close());
+  await runtime.store.setKv("portal:role:work", "admin");
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
+    coworker_access: true, team_preset: "staff", default_profile: { team: "TTEST", permissions: "Only check shipments." },
+  } });
+  const preset = { id: "staff", name: "Staff", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  const exit = Promise.withResolvers<ProcessExit>();
+  const reported = Promise.withResolvers<void>();
+  const deliveries: unknown[] = [];
+  runtime.workSink = (source, chat, thread, account) => ({ finished: (session, result) => {
+    deliveries.push([source, chat, thread, account, session.id, result.text]);
+    reported.resolve();
+  } });
+  let call: { name: string; input: object } | undefined;
+  const prompts: string[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async () => [preset],
+    onProcessExit: exit.resolve, fetch: async (_, init) => {
+      const wire = String(init?.body);
+      prompts.push(wire);
+      const messages = JSON.parse(wire).messages;
+      const latest = JSON.stringify(messages.at(-1));
+      const text = latest.includes("This thread is being handed off") ? "internal packing notes"
+        : latest.includes("internal packing notes") ? "resumed"
+        : latest.includes("private route 7") ? "shipment routed"
+        : latest.includes("check the depot") && messages.length === 1 ? "private route 7"
+        : latest.includes("exited with code 3") ? "shipment delayed" : "started";
+      const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
+      const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.input) } : { type: "text_delta", text };
+      call = undefined;
+      return sse([
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      ]);
+    } });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "shipping", accountId: "work", userId: "member", text });
+  call = { name: "terminal", input: { command: "echo private-stock; exit 3", background: true } };
+  await say("track my shipment");
+  const first = await runtime.findChat("portal", "shipping", "work");
+  await expect(say("/handoff")).rejects.toThrow();
+  await expect(say("/model reset")).rejects.toThrow();
+  expect((await runtime.findChat("portal", "shipping", "work"))?.id).toBe(first!.id);
+  call = { name: "thread_handoff", input: {} };
+  expect((await say("continue in a fresh chat")).text).toBe("resumed");
+  const live = (await runtime.findChat("portal", "shipping", "work"))!;
+  expect(live.parent_session_id).toBe(first!.id);
+  call = { name: "spawn_thread", input: { brief: "check the depot" } };
+  await say("ask a worker to find the route");
+  await reported.promise;
+  const job = await exit.promise;
+  await processResult(runtime, job);
+  expect(deliveries).toEqual([
+    ["portal", "shipping", null, "work", live.id, "shipment routed"],
+    ["portal", "shipping", null, "work", live.id, "shipment delayed"],
+  ]);
+  for (const prompt of prompts) {
+    expect(prompt).toContain("Only check shipments.");
+    expect(prompt).toContain("Portal: work (not the owner)");
+  }
+  const page = await readThreadPage(runtime.store, live, null, null);
+  expect(JSON.stringify(page.messages)).not.toMatch(/private-stock|private route 7|internal packing notes|check the depot|\/model reset/);
+  expect(page.messages.at(-1)?.text).toBe("shipment delayed");
+  await runtime.store.deleteKv("portal:role:work");
+  await processResult(runtime, job);
+  expect(deliveries).toHaveLength(2);
 });
 
 describe("Skills named in a message", () => {

@@ -65,7 +65,7 @@ export type ChatConnector = {
   verifyRequest?(destination: RequestDestination): Promise<"blocked" | "queued" | { audience?: RequestAudience }>;
   replyToRequest?(reply: RequestReply): Promise<"sent" | "blocked" | "queued">;
   deliver(to: ChatTarget, text: string, blocks?: Array<Record<string, unknown>>): Promise<unknown>;
-  sink(chatId: string, replyThread?: string | null): TurnSink;
+  sink(chatId: string, replyThread?: string | null, workspace?: RequestAudience["workspace"]): TurnSink;
   /** A known DM's delivery channel, for connectors that offer alert destinations. */
   dmChannel?(chatId: string): string | null;
   /** Open the selected user's DM only when actually sending. */

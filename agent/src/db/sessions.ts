@@ -66,6 +66,7 @@ export type CreateSessionInput = {
   cwd?: string | null;
   accountId?: string;
   archived?: boolean;
+  hidden?: boolean;
   parentSessionId?: string | null;
 };
 
@@ -212,7 +213,7 @@ export class SessionStore {
       archived: input.archived ? 1 : 0,
       auto_archived: 0,
       pinned: 0,
-      hidden: 0,
+      hidden: input.hidden ? 1 : 0,
       snoozed_until: null,
       woke_at: null,
     };
@@ -236,7 +237,7 @@ export class SessionStore {
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
         title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, accountId: from.account_id,
-        parentSessionId: fromId, archived: from.archived !== 0,
+        parentSessionId: fromId, archived: from.archived !== 0, hidden: !!from.hidden,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
       for (const key of ["session_effort", "session_speed", "session_preset", "task_origin", "portal:work-scope"]) {

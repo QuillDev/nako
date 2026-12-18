@@ -16,7 +16,7 @@ import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/a
 import { teamDiscordToken, workspaceEnabled } from "../delegation/people.ts";
 import { flushReplies } from "../delegation/requests.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
-import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
+import type { ChatConnector, ChatTarget, RequestAudience, RequestDestination, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
 const FLUSH_MS = 60_000;
@@ -580,10 +580,14 @@ export class ModuleHost {
     return this.#connector(platform)?.history?.(channel, thread, limit) ?? null;
   }
 
+  verifyRequest(platform: string, destination: RequestDestination) {
+    return this.#connector(platform)?.verifyRequest?.(destination);
+  }
+
   /** Where a turn in a module's chat replies when no message started it (a resume, a finished process). */
-  sink(platform: string, chatId: string, replyThread?: string | null): TurnSink | undefined {
+  sink(platform: string, chatId: string, replyThread?: string | null, workspace?: RequestAudience["workspace"]): TurnSink | undefined {
     if (chatId.startsWith("legacy-")) return undefined;
-    return this.#connector(platform)?.sink(chatId, replyThread);
+    return this.#connector(platform)?.sink(chatId, replyThread, workspace);
   }
 
   /** Whether any module limits this chat to guest tools. Asked even with the module off, so turning it off never widens a guest chat. */

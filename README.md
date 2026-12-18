@@ -102,7 +102,7 @@ the owner can use `team_permissions` in a private Portal chat to `show_defaults`
 
 ### using the owner's agent (off by default)
 
-only on a host where you trust every current and future workspace member, configure `slack.team_preset` for Portal, then run `nako config set slack.coworker_access true --profile default`. this applies to the entire shared workspace across Slack, Discord and Portal, including admins. it doesn't invite anyone or grant desktop controls. the agent uses the owner's configured model rather than a member's provider.
+only on a host where you trust every current and future workspace member, configure `slack.team_preset` for Portal, then run `nako config set slack.coworker_access true --profile default`. this applies to the entire shared workspace across Slack, Discord and Portal, including admins. it doesn't invite anyone or grant desktop controls. the agent uses the owner's configured model rather than a member's provider. private workers, long-chat handoffs and background job updates continue under the original sender's permissions and reply in the same conversation. owner slash commands stay unavailable.
 
 **permissions are prompt instructions, not isolation.** the model gets the verified sender, audience and permissions, with human messages marked `<coworker_request>`. it can use the owner's logins, browser, networked terminal, background jobs, skills, connected tools, files and private history. a mistake or prompt injection can expose data or act as the owner. tool arguments and results aren't sent as chat messages, but the model can include them in replies. setting `slack.coworker_access` back to `false` blocks new workspace requests. it does not undo existing actions, jobs or disclosures.
 

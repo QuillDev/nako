@@ -63,7 +63,7 @@ function replyText(row: Row) {
   return `Owner response: Declined.${row.response ? `\n${row.response}` : ""}`;
 }
 
-async function destination(store: SessionStore, sessionId: string, origin: Origin) {
+export async function destination(store: SessionStore, sessionId: string, origin: Origin) {
   const { account, user, chat, source } = origin;
   const session = await store.liveSession(sessionId);
   if (!session || session.hidden || session.ended_at !== null || session.source !== source || session.account_id !== account ||
@@ -92,7 +92,7 @@ async function rememberResult(store: SessionStore, sessionId: string, row: Row, 
   await store.appendMessage({ sessionId, role: "assistant", content: text, finishReason: "stop" });
 }
 
-async function currentProfile(store: SessionStore, session: SessionRow, origin: Origin) {
+export async function currentProfile(store: SessionStore, session: SessionRow, origin: Origin) {
   if (origin.profile !== undefined && await store.getKv(`portal:work-scope:${session.id}`) !== origin.profile) return false;
   const config = await new ConfigStore(store).get();
   const team = portalTeamWorkspace(config, origin.account);

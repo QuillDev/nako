@@ -444,7 +444,7 @@ export class SlackTransport {
    * Posts text (and uploads any `MEDIA:/path` files), split to Slack's size; `threadTs` replies in that thread.
    * `blocks` (Block Kit, e.g. a chart) post as one message with the text as its fallback; `noPreviews` turns off link previews.
    */
-  async post(channel: string, rawText: string, threadTs?: string | null, { blocks, noPreviews, uploads = true, chatId, exports }: { exports?: ReadonlyMap<string, Buffer<ArrayBuffer>>; chatId?: string; blocks?: Array<Record<string, unknown>>; noPreviews?: boolean; uploads?: boolean } = {}): Promise<string[]> {
+  async post(channel: string, rawText: string, threadTs?: string | null, { blocks, noPreviews, uploads = true, chatId, linkedTurn, exports }: { linkedTurn?: string; exports?: ReadonlyMap<string, Buffer<ArrayBuffer>>; chatId?: string; blocks?: Array<Record<string, unknown>>; noPreviews?: boolean; uploads?: boolean } = {}): Promise<string[]> {
     const { text, media } = exports ? teamMedia(rawText, exports) : uploads ? extractMediaLines(rawText) : { text: rawText, media: [] };
     const ids: string[] = [];
     const messages = blocks?.length
@@ -453,19 +453,19 @@ export class SlackTransport {
     // Text that fits one plain message rides on the files as their comment, so they post as one message.
     const comment = media.length && messages.length === 1 && !("blocks" in messages[0]!) ? messages[0]!.text : undefined;
     if (comment !== undefined) {
-      const shared = await this.#uploadFiles(channel, media, threadTs, comment, chatId);
+      const shared = await this.#uploadFiles(channel, media, threadTs, comment, chatId, linkedTurn);
       for (const ts of shared) await this.#logSent(channel, ts, threadTs, rawText);
       return shared;
     }
     for (const message of messages) {
       const sent = await this.#call("chat.postMessage", {
         channel, ...message, ...(threadTs ? { thread_ts: threadTs } : {}), ...(noPreviews ? { unfurl_links: false, unfurl_media: false } : {}),
-      }, { chatId });
+      }, { chatId, linkedTurn });
       ids.push(String(sent.ts));
       await this.#logSent(channel, String(sent.ts), threadTs, message.text);
     }
     if (media.length) {
-      const shared = await this.#uploadFiles(channel, media, threadTs, undefined, chatId);
+      const shared = await this.#uploadFiles(channel, media, threadTs, undefined, chatId, linkedTurn);
       for (const ts of shared) await this.#logSent(channel, ts, threadTs, media.map(m => `MEDIA:${typeof m === "string" ? m : m.filename}`).join("\n"));
       if (exports) ids.push(...shared);
     }
@@ -1417,7 +1417,8 @@ export class SlackTransport {
   }
 
   async #command(event: SlackMessage, said: string, owner: boolean) {
-    const command = SLACK_COMMANDS.has(said.split(/\s+/)[0]!);
+    const name = said.split(/\s+/)[0]!;
+    const command = SLACK_COMMANDS.has(name) || (!owner && name === "/handoff");
     if (command && (!owner || event.channel_type !== "im")) {
       await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
         .catch((error: unknown) => console.error("slack: sending failed", error));
@@ -1632,18 +1633,19 @@ export class SlackTransport {
   }
 
   /** Strip the requester suffix before resolving the delivery channel and optional thread. */
-  resumeSink(chatId: string, replyThread?: string | null): TurnSink {
+  resumeSink(chatId: string, replyThread?: string | null, workspace?: Workspace): TurnSink {
     const base = chatId.replace(REQUESTER_SUFFIX, "");
-    return this.#sink(chatId, replyThread === undefined ? base.split(":")[1] ?? null : replyThread);
+    return this.#sink(chatId, replyThread === undefined ? base.split(":")[1] ?? null : replyThread, undefined, false, workspace);
   }
 
   #canStaySilent(owesReply: boolean) {
     return !owesReply || this.#turnDelivery.getStore()?.sent;
   }
 
-  #sink(chatId: string, threadTs: string | null, message?: Inbound, owesReply = false): TurnSink {
+  #sink(chatId: string, threadTs: string | null, message?: Inbound, owesReply = false, resumed?: Workspace): TurnSink {
     const sourceTs = message?.platformMessage?.id ?? null;
-    const workspace = message?.slackEvent?.workspace;
+    const workspace = message?.slackEvent?.workspace ?? resumed;
+    const linkedTurn = resumed?.linkedTurn;
     const links = message?.slackEvent?.threadLinks;
     const noPreviews = chatId.includes(":p") || !!links;
     const base = chatId.replace(REQUESTER_SUFFIX, "");
@@ -1666,11 +1668,11 @@ export class SlackTransport {
           if (result.outcome !== "success" || silent) {
             await decided("turn failed", result.text, session.id);
             const note = silent ? "i couldn’t produce an answer for this request." : TURN_FAILED_NOTE;
-            await this.post(channel, note, threadTs, { chatId });
+            await this.post(channel, note, threadTs, { chatId, linkedTurn });
             return;
           }
           const ids = await this.post(channel, result.text, threadTs, {
-            uploads: owner, exports: workspace ? result.exports ?? new Map() : undefined, noPreviews, chatId,
+            uploads: owner, exports: workspace ? result.exports ?? new Map() : undefined, noPreviews, chatId, linkedTurn,
           });
           const raw = draftReceipt(message);
           for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });

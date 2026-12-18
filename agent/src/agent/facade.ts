@@ -329,8 +329,9 @@ export class CoreAgent implements CoreFacade {
    * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
    * first turn after a model switch, with the note written by the model the chat is leaving.
    */
-  async #handoffFor(request: TurnRequest, ctx: AgentContext) {
+  async #handoffFor(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy) {
     if (!this.#handoffSettings(ctx, request.session.source)) return false;
+    if (policy.teamWorkspace) return policy.coworker ? {} : false;
     const text = request.text.trim();
     if (/^\/handoff(?:\s|$)/.test(text)) {
       const goal = text.slice("/handoff".length).trim();
@@ -590,7 +591,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs, files, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: policy.teamWorkspace ? false as const : await this.#handoffFor(request, ctx),
+      handoff: await this.#handoffFor(request, ctx, policy),
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
       agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools) : undefined,
     };
@@ -614,7 +615,8 @@ export class CoreAgent implements CoreFacade {
     if (prepared.reply) return prepared.reply;
     const { ctx, request, policy, routes, tools, specs, isolated, cwd, systemPrompt, reasoningEffort, handoff } = prepared;
     const restricted = isolated || Boolean(policy.teamWorkspace);
-    const coworkerAccess = policy.teamWorkspace && !isolated;
+    const coworker = policy.coworker;
+    const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
     const summary = (call: ToolCall) => coworkerAccess ? "" : toolSummary(call.arguments);
     const callable = new Set(specs.map(spec => spec.name));
@@ -641,6 +643,7 @@ export class CoreAgent implements CoreFacade {
         toolContext: {
           restricted,
           coworkerAccess,
+          coworker,
           disabledTools: policy.disabledTools,
           accountId: request.accountId,
           rootHome: isolated ? "" : request.rootHome,
@@ -680,7 +683,7 @@ export class CoreAgent implements CoreFacade {
         },
       });
 
-      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff };
+      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff, continuation: coworker?.origin };
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") {

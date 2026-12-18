@@ -35,7 +35,7 @@ type BackgroundProcess = {
 };
 
 /** A background process started with notify=true ended on its own; `text` is what its chat should be told. */
-export type ProcessExit = { sessionId: string; processId: string; accountId: string; platform?: string; chatId?: string; text: string };
+export type ProcessExit = { sessionId: string; processId: string; accountId: string; platform?: string; chatId?: string; text: string; coworkerOrigin?: string };
 
 const NOTICE_OUTPUT_LIMIT = 4_000;
 
@@ -204,7 +204,8 @@ export class TerminalManager {
   }
 
   canResume(ctx: ToolContext): boolean {
-    return Boolean(!ctx.coworkerAccess && this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
+    if (ctx.coworkerAccess && !ctx.coworker) return false;
+    return Boolean(this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
   }
 
   private armNotice(entry: BackgroundProcess, ctx: ToolContext): void {
@@ -235,7 +236,7 @@ export class TerminalManager {
       `Command: ${this.redact(entry.command).slice(0, 300)}`,
       output ? `Last output:\n${output}` : "It printed nothing new.",
     ].join("\n") + "]";
-    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, accountId: ctx.accountId, platform: ctx.platform, chatId: ctx.chatId, text });
+    this.#onExit({ sessionId: entry.sessionId, processId: entry.id, accountId: ctx.accountId, platform: ctx.platform, chatId: ctx.chatId, text, coworkerOrigin: ctx.coworker?.origin });
   }
 
   get(id: string): BackgroundProcess | undefined {
@@ -333,8 +334,9 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       if (!background && chat && polling && timeout > 30) {
         return { error: "Polling loop not started. Run it with background=true, tell the user it started, and end the turn." };
       }
-      if (background || (chat && standaloneWatch(command)) || (ctx.coworkerAccess && timeout > FOREGROUND_LIMIT_S)) {
-        const tellChat = !ctx.coworkerAccess && (notify ?? chat);
+      const unrouted = ctx.coworkerAccess && !chat;
+      if (background || (chat && standaloneWatch(command)) || (unrouted && timeout > FOREGROUND_LIMIT_S)) {
+        const tellChat = !unrouted && (notify ?? chat);
         const entry = manager.startBackground(ctx, command, { workdir, pty, notify: tellChat });
         return { ...describe(entry), notify: tellChat, note: tellChat ? "Job started. Tell the user now; this chat will hear when it exits." : "Job started. Tell the user now; exit notifications are off." };
       }

@@ -54,6 +54,7 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
   try {
     await slack.start(); await until(() => sockets.length === 1);
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/model openai/gpt-5" });
+    await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/handoff" });
     await send({ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> /status" });
     await send({ user: "UOTHER", channel: "D3", channel_type: "im", text: "!model" });
     await send({ user: "UOWNER", channel: "G1", channel_type: "mpim", text: "<@UBOT> /compact" });
@@ -71,6 +72,7 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
     expect(ran).toEqual(["/status"]);
     const refused = "only the owner can run commands here.";
     expect(posts).toEqual([
+      { channel: "D2", text: refused },
       { channel: "D2", text: refused },
       { channel: "C1", text: refused },
       { channel: "D3", text: refused },

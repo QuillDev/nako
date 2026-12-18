@@ -1,6 +1,10 @@
-import type { z } from "zod";
+import { z } from "zod";
 import { DesktopRequest, type DesktopInput, type DesktopReply } from "./request.ts";
 import { type Desktop, type DesktopManager, waylandEnv } from "./manager.ts";
+import { DesktopVideo } from "./video.ts";
+
+// Only the loopback Portal link reads individual video packets.
+const ViewerRequest = z.union([DesktopRequest, z.object({ action: z.literal("video"), ticket: z.string() })]);
 
 // One Waymote control socket per open viewer, never one per click. Only the
 // gateway resolves ports and display sockets. Losing the client releases input.
@@ -13,6 +17,7 @@ class Viewer {
   readonly root: string;
   sequence = 0;
   capturing = false;
+  video?: DesktopVideo;
   timeout = setTimeout(() => this.close(), 3000);
 
   constructor(manager: DesktopManager, desk: Desktop) {
@@ -56,6 +61,7 @@ class Viewer {
   close() {
     clearTimeout(this.timeout);
     viewers.delete(this.ticket);
+    this.video?.close();
     if (this.socket.readyState === WebSocket.OPEN) {
       this.send({ kind: "release" });
       this.socket.send("release");
@@ -120,8 +126,8 @@ async function frame(desk: Desktop, prefix: string, previous: string) {
   return { hash, jpeg: jpeg.toString("base64") };
 }
 
-export async function viewDesktop(manager: DesktopManager, name: string, value: unknown): Promise<z.infer<typeof DesktopReply>> {
-  const request = DesktopRequest.parse(value);
+export async function viewDesktop(manager: DesktopManager, name: string, value: unknown): Promise<z.infer<typeof DesktopReply> & { video?: string }> {
+  const request = ViewerRequest.parse(value);
   const current = (instance: string) => {
     const desk = manager.read(name);
     if (!desk || manager.viewerInstance(desk) !== instance) throw new Error("Desktop changed or closed");
@@ -132,7 +138,7 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     if ((await manager.status(desk)).state !== "running") throw new Error("Desktop is not running");
     const viewer = new Viewer(manager, current(request.instance));
     await viewer.acquire();
-    return { ticket: viewer.ticket };
+    return { ticket: viewer.ticket, stream: true };
   }
   const { ticket } = request;
   const viewer = viewers.get(ticket);
@@ -143,7 +149,7 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
   }
   try {
     const desk = current(viewer.instance);
-    viewer.touch();
+    if (request.action !== "video") viewer.touch();
     if (request.action === "input") {
       if (request.events.length > 256) throw new Error("Too many desktop events");
       for (const event of request.events) viewer.send(event);
@@ -151,7 +157,13 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     }
     if (viewer.capturing) throw new Error("Desktop capture already in progress");
     viewer.capturing = true;
-    const data = await frame(desk, manager.prefix, request.previous);
+    let data;
+    if (request.action === "video") {
+      viewer.video ??= new DesktopVideo(desk.viewerPort);
+      data = { video: await viewer.video.next() };
+    } else {
+      data = await frame(desk, manager.prefix, request.previous);
+    }
     viewer.capturing = false;
     current(viewer.instance);
     if (!viewers.has(ticket)) throw new Error("Desktop viewer closed");

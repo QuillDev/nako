@@ -6,7 +6,7 @@ use crate::state::{ActiveModal, AppState};
 use base64::Engine;
 use nako_rune_ui::TextInput;
 use rune::{
-    Color, Cx, Drag, El, Icon, Image, Key, KeyEvent, Phase, SurfaceFit, TextEdit, Tx, col, el, row,
+    Color, Cx, Drag, El, Icon, Image, Key, KeyEvent, Phase, Pixels, SurfaceFit, TextEdit, Tx, col, el, row,
     text,
 };
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
@@ -18,7 +18,8 @@ pub(crate) struct Viewer {
     name: String,
     ticket: Option<String>,
     hash: String,
-    frame: Option<Image>,
+    frame: Option<Pixels>,
+    stream: Option<tokio::sync::oneshot::Sender<()>>,
     decoding: Option<Image>,
     next: f64,
     sending: bool,
@@ -142,7 +143,14 @@ impl AppState {
         let Some(ticket) = v.ticket.clone() else {
             return;
         };
-        if !v.sending && !v.pending.is_empty() {
+        // An idle stream still needs to renew the control lease. Video alone
+        // must never keep a disconnected client's keyboard or mouse held.
+        let renew = v.stream.is_some() && tx.clock() >= v.next;
+        if !v.sending && (renew || !v.pending.is_empty()) {
+            if v.stream.is_some() {
+                v.next = tx.clock() + 2.;
+                tx.wake_at(v.next);
+            }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
             let cmd = v.command(Request::Input {
@@ -152,7 +160,7 @@ impl AppState {
             self.send_cmd(cmd);
         }
         let v = self.desktops.viewer.as_mut().unwrap();
-        if tx.clock() >= v.next && v.decoding.is_none() {
+        if v.stream.is_none() && tx.clock() >= v.next && v.decoding.is_none() {
             v.next = f64::INFINITY;
             let cmd = v.command(Request::Frame {
                 ticket,
@@ -191,6 +199,7 @@ impl AppState {
         };
         match result {
             Err(error) => {
+                v.stream = None;
                 v.error = Some(error);
                 v.pending.clear();
                 if let Some(ticket) = v.ticket.take() {
@@ -210,13 +219,30 @@ impl AppState {
                     v.next = tx.clock() + if changed { 0.018 } else { 0.085 };
                     tx.wake_at(v.next);
                 } else if v.ticket.is_none() {
-                    v.ticket = Some(reply.ticket);
+                    v.ticket = Some(reply.ticket.clone());
+                    if reply.stream == Some(true) {
+                        let (handle, stop) = tokio::sync::oneshot::channel();
+                        v.stream = Some(handle);
+                        v.next = tx.clock() + 2.;
+                        tx.wake_at(v.next);
+                        self.send_cmd(BackendCmd::StreamDesktop {
+                            name, id, ticket: reply.ticket, stop,
+                        });
+                    }
                 } else {
                     v.sending = false;
                 }
                 tx.request_poll();
             }
             _ => {}
+        }
+    }
+
+    pub(crate) fn viewer_ready(&mut self, id: Arc<()>, pixels: Pixels) {
+        if let Some(v) = &mut self.desktops.viewer
+            && Arc::ptr_eq(&v.id, &id) && v.stream.is_some()
+        {
+            v.frame = Some(pixels);
         }
     }
 
@@ -230,7 +256,7 @@ impl AppState {
         if frame.error().is_some() {
             v.error = Some("Could not display the desktop".into());
         } else {
-            v.frame = Some(frame);
+            v.frame = Some(frame.pixels().clone());
         }
         true
     }
@@ -278,7 +304,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let inset = if full { 0. } else { 10. };
     let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
     let h = (available - header - if full { 0. } else { 64. }).max(1.);
-    let [iw, ih] = v.frame.as_ref().and_then(Image::size).unwrap_or([16, 9]);
+    let (iw, ih) = v.frame.as_ref().map(Pixels::size).unwrap_or((16, 9));
     let aspect = iw as f32 / ih as f32;
     let w = if full {
         w
@@ -429,7 +455,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     );
 }
 
-fn screen(v: &Viewer, frame: &Image, w: f32, h: f32, aspect: f32, phone: bool) -> El {
+fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) -> El {
     let width = w.min(h * aspect) * v.zoom;
     let height = width / aspect;
     let mx = ((width - w) / 2.).max(0.);
@@ -443,7 +469,7 @@ fn screen(v: &Viewer, frame: &Image, w: f32, h: f32, aspect: f32, phone: bool) -
     el().key("desktop-screen")
         .absolute((w - width) / 2. + x, (h - height) / 2. + y)
         .size(width, height)
-        .pixels_fit(frame.pixels(), SurfaceFit::Fit)
+        .pixels_fit(frame, SurfaceFit::Fit)
         .on_magnify(|s: &mut AppState, e, tx| {
             s.remote(tx, |v| {
                 v.zoom = (v.zoom * (1. + e.delta)).clamp(1., 5.);

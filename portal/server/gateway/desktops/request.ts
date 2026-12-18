@@ -14,4 +14,4 @@ export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array() }),
   z.object({ action: z.literal("close"), ticket: z.string() }),
 ]);
-export const DesktopReply = z.object({ ticket: z.string(), hash: z.string().optional(), jpeg: z.string().optional() });
+export const DesktopReply = z.object({ ticket: z.string(), stream: z.boolean().optional(), hash: z.string().optional(), jpeg: z.string().optional() });

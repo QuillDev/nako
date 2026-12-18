@@ -1382,6 +1382,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-notify",
+ "rust_h264",
  "serde",
  "serde_json",
  "sha2",
@@ -2809,6 +2810,12 @@ source = "git+https://github.com/anomalyco/rune?rev=6b78eef30f5d8a981656457d204f
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "rust_h264"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49a852e1544c48fba7d072620420c602f195092e3774655584ef5e4e6fd056a9"
 
 [[package]]
 name = "rustc-hash"

@@ -182,7 +182,7 @@ fn desktop(
     };
     let busy = s.desktops.busy.contains(&d.name);
     let mut preview = thumbnail(screen, s, d, compact, k);
-    let action = primary_action(s, d).filter(|_| !busy);
+    let action = primary_action(d).filter(|_| !busy);
     if let Some(action) = action.clone() {
         preview = preview
             .role("button")
@@ -201,8 +201,8 @@ fn desktop(
     } else {
         if !compact && let Some(action) = action.clone() {
             let mut button = Button::new(action.label()).control_size(ControlSize::Regular);
-            if matches!(action, Primary::Open(_)) {
-                button = button.trailing(icon(&icons::ARROW_UP_RIGHT, 13.0).color(k.c.icon_base));
+            if matches!(action, Primary::Open(..)) {
+                button = button.trailing(icon(&icons::EXPAND_DESKTOP, 13.0).color(k.c.icon_base));
             }
             details = details.child(
                 button
@@ -340,13 +340,13 @@ fn description(
 
 #[derive(Clone)]
 pub(super) enum Primary {
-    Open(String),
+    Open(String, String),
     Start(String),
 }
 impl Primary {
     fn label(&self) -> &'static str {
         match self {
-            Self::Open(_) => "Open",
+            Self::Open(..) => "Open",
             Self::Start(_) => "Start",
         }
     }
@@ -354,24 +354,16 @@ impl Primary {
         s.close_popovers();
         match self {
             Self::Start(name) => s.start_desktop(name.clone()),
-            Self::Open(url) => {
-                if let Err(error) = tx.open_url(url) {
-                    s.desktops.error = Some(error.to_string());
-                }
-            }
+            Self::Open(name, instance) => s.open_viewer(name.clone(), instance.clone(), tx),
         }
     }
 }
-pub(super) fn primary_action(s: &AppState, d: &DesktopInfo) -> Option<Primary> {
-    if d.state == DesktopState::Stopped {
-        return Some(Primary::Start(d.name.clone()));
+pub(super) fn primary_action(d: &DesktopInfo) -> Option<Primary> {
+    match d.state {
+        DesktopState::Stopped => Some(Primary::Start(d.name.clone())),
+        DesktopState::Running => Some(Primary::Open(d.name.clone(), d.instance.clone()?)),
+        DesktopState::Starting => None,
     }
-    let viewer = d.viewer.trim();
-    if viewer.is_empty() {
-        return None;
-    }
-    let url = url::Url::parse(&s.origin_str()).ok()?.join(viewer).ok()?;
-    matches!(url.scheme(), "http" | "https").then(|| Primary::Open(url.into()))
 }
 
 fn actions(
@@ -400,8 +392,8 @@ fn actions(
     if let Some(action) = action {
         menu = menu.item(
             MenuItem::new(action.label())
-                .icon(if matches!(action, Primary::Open(_)) {
-                    &icons::ARROW_UP_RIGHT
+                .icon(if matches!(action, Primary::Open(..)) {
+                    &icons::EXPAND_DESKTOP
                 } else {
                     &icons::MONITOR
                 })

@@ -1,0 +1,534 @@
+use super::{is_phone, sidebar};
+use crate::backend::BackendCmd;
+use crate::contracts::{DesktopInput as Input, DesktopReply, DesktopRequest as Request};
+use crate::icons;
+use crate::state::{ActiveModal, AppState};
+use base64::Engine;
+use nako_rune_ui::TextInput;
+use rune::{
+    Color, Cx, Drag, El, Icon, Image, Key, KeyEvent, Phase, SurfaceFit, TextEdit, Tx, col, el, row,
+    text,
+};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
+use std::sync::Arc;
+
+#[derive(Default)]
+pub(crate) struct Viewer {
+    id: Arc<()>,
+    name: String,
+    ticket: Option<String>,
+    hash: String,
+    frame: Option<Image>,
+    decoding: Option<Image>,
+    next: f64,
+    sending: bool,
+    pending: Vec<Input>,
+    error: Option<String>,
+    maximized: bool,
+    zoom: f32,
+    pan: [f32; 2],
+    keyboard: Option<TextEdit>,
+}
+
+impl Viewer {
+    fn command(&self, request: Request) -> BackendCmd {
+        BackendCmd::ViewDesktop {
+            name: self.name.clone(),
+            id: self.id.clone(),
+            request,
+        }
+    }
+
+    fn push(&mut self, event: Input) {
+        // Collapse pointer travel, never a button transition or a keystroke.
+        if matches!(event, Input::Motion { .. })
+            && matches!(self.pending.last(), Some(Input::Motion { .. }))
+        {
+            self.pending.pop();
+        }
+        self.pending.push(event);
+    }
+
+    fn tap_key(&mut self, code: u32) {
+        self.push(Input::Key { code, down: true });
+        self.push(Input::Key { code, down: false });
+    }
+
+    fn key(&mut self, ev: &KeyEvent) {
+        let shortcut = ev.mods.primary() || ev.mods.ctrl || ev.mods.alt;
+        let letter = match &ev.key {
+            Key::Text(t) if !shortcut => {
+                self.push(Input::Text { value: t.clone() });
+                return;
+            }
+            Key::Text(t) => t.chars().next(),
+            Key::Command(c) => Some(*c),
+            _ => None,
+        };
+        // Linux input codes for navigation keys and shortcuts on the remote host.
+        let code = match ev.key {
+            Key::Backspace => 14,
+            Key::Tab => 15,
+            Key::Enter => 28,
+            Key::Home => 102,
+            Key::Up => 103,
+            Key::PageUp => 104,
+            Key::Left => 105,
+            Key::Right => 106,
+            Key::End => 107,
+            Key::Down => 108,
+            Key::PageDown => 109,
+            Key::Insert => 110,
+            Key::Delete => 111,
+            Key::Function(i @ 1..=10) => 58 + u32::from(i),
+            Key::Function(i @ 11..=12) => 76 + u32::from(i),
+            _ => {
+                let Some(c) = letter else { return };
+                let Some(i) = "1234567890-=\0\0qwertyuiop[]\0\0asdfghjkl;'`\0\\zxcvbnm,./"
+                    .find(c.to_ascii_lowercase())
+                else {
+                    return;
+                };
+                i as u32 + 2
+            }
+        };
+        let modifiers = [
+            (
+                ev.mods.primary() || ev.mods.ctrl || matches!(ev.key, Key::Command(_)),
+                29,
+            ),
+            (ev.mods.shift, 42),
+            (ev.mods.alt, 56),
+        ];
+        for (held, code) in modifiers {
+            if held {
+                self.push(Input::Key { code, down: true });
+            }
+        }
+        self.tap_key(code);
+        for (held, code) in modifiers.into_iter().rev() {
+            if held {
+                self.push(Input::Key { code, down: false });
+            }
+        }
+    }
+}
+
+impl AppState {
+    pub(super) fn open_viewer(&mut self, name: String, instance: String, tx: &mut Tx) {
+        let viewer = Viewer {
+            name,
+            zoom: 1.,
+            ..Viewer::default()
+        };
+        self.send_cmd(viewer.command(Request::Open { instance }));
+        self.desktops.viewer = Some(viewer);
+        self.modal = ActiveModal::DesktopViewer;
+        self.update_desktop_preview(tx);
+    }
+
+    pub(crate) fn disconnect_viewer(&mut self) {
+        if let Some(mut v) = self.desktops.viewer.take()
+            && let Some(ticket) = v.ticket.take()
+        {
+            self.send_cmd(v.command(Request::Close { ticket }));
+        }
+    }
+
+    pub(crate) fn poll_viewer(&mut self, tx: &mut Tx) {
+        let Some(v) = self.desktops.viewer.as_mut() else {
+            return;
+        };
+        let Some(ticket) = v.ticket.clone() else {
+            return;
+        };
+        if !v.sending && !v.pending.is_empty() {
+            v.sending = true;
+            let events = std::mem::take(&mut v.pending);
+            let cmd = v.command(Request::Input {
+                ticket: ticket.clone(),
+                events,
+            });
+            self.send_cmd(cmd);
+        }
+        let v = self.desktops.viewer.as_mut().unwrap();
+        if tx.clock() >= v.next && v.decoding.is_none() {
+            v.next = f64::INFINITY;
+            let cmd = v.command(Request::Frame {
+                ticket,
+                previous: v.hash.clone(),
+            });
+            self.send_cmd(cmd);
+        }
+    }
+
+    pub(crate) fn receive_viewer(
+        &mut self,
+        id: Arc<()>,
+        name: String,
+        result: Result<DesktopReply, String>,
+        tx: &mut Tx,
+    ) {
+        let Some(v) = self
+            .desktops
+            .viewer
+            .as_mut()
+            .filter(|v| Arc::ptr_eq(&v.id, &id))
+        else {
+            // Closed before acquisition completed.
+            if let Ok(reply) = result
+                && reply.hash.is_none()
+            {
+                self.send_cmd(BackendCmd::ViewDesktop {
+                    name,
+                    id,
+                    request: Request::Close {
+                        ticket: reply.ticket,
+                    },
+                });
+            }
+            return;
+        };
+        match result {
+            Err(error) => {
+                v.error = Some(error);
+                v.pending.clear();
+                if let Some(ticket) = v.ticket.take() {
+                    let cmd = v.command(Request::Close { ticket });
+                    self.send_cmd(cmd);
+                }
+            }
+            Ok(reply) if v.error.is_none() => {
+                if let Some(hash) = reply.hash {
+                    let changed = reply.jpeg.is_some();
+                    if let Some(jpeg) = reply.jpeg
+                        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(jpeg)
+                    {
+                        v.decoding = Some(self.image_cache.load(bytes));
+                    }
+                    v.hash = hash;
+                    v.next = tx.clock() + if changed { 0.018 } else { 0.085 };
+                    tx.wake_at(v.next);
+                } else if v.ticket.is_none() {
+                    v.ticket = Some(reply.ticket);
+                } else {
+                    v.sending = false;
+                }
+                tx.request_poll();
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn finish_viewer_frame(&mut self) -> bool {
+        let Some(v) = &mut self.desktops.viewer else {
+            return false;
+        };
+        let Some(frame) = v.decoding.take_if(|i| i.is_ready()) else {
+            return false;
+        };
+        if frame.error().is_some() {
+            v.error = Some("Could not display the desktop".into());
+        } else {
+            v.frame = Some(frame);
+        }
+        true
+    }
+
+    fn remote(&mut self, tx: &mut Tx, f: impl FnOnce(&mut Viewer)) {
+        if let Some(v) = &mut self.desktops.viewer
+            && v.frame.is_some()
+            && v.error.is_none()
+        {
+            f(v);
+            if v.pending.len() > 256 {
+                v.pending.clear();
+                v.pending.push(Input::Release);
+            }
+            tx.request_poll();
+        }
+    }
+
+    pub(super) fn viewer_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape {
+            self.close_modal();
+        } else {
+            self.remote(tx, |v| v.key(ev));
+        }
+        true
+    }
+}
+
+fn button(glyph: &'static Icon, label: &str, phone: bool) -> IconButton {
+    IconButton::new(glyph)
+        .variant(IconButtonVariant::Ghost)
+        .label(label)
+        .side(if phone { 40. } else { 34. })
+}
+
+pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+    let Some(v) = &s.desktops.viewer else { return };
+    let phone = is_phone(cx);
+    let full = phone || v.maximized;
+    let (vw, vh) = cx.window_size();
+    let [top, right, bottom, left] = cx.safe_area();
+    let top = top.max(cx.chrome_insets().top);
+    let available = (vh - top - bottom.max(cx.keyboard_inset())).max(1.);
+    let header = if phone { 54. } else { 44. };
+    let inset = if full { 0. } else { 10. };
+    let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
+    let h = (available - header - if full { 0. } else { 64. }).max(1.);
+    let [iw, ih] = v.frame.as_ref().and_then(Image::size).unwrap_or([16, 9]);
+    let aspect = iw as f32 / ih as f32;
+    let w = if full {
+        w
+    } else {
+        w.min(1228.).min(h * aspect)
+    };
+    let h = if full { h } else { w / aspect };
+    let mut bar = row()
+        .w_full()
+        .h(header)
+        .center_y()
+        .px(if full { 12. } else { 4. })
+        .gap(6.)
+        .child(sidebar::dot(if v.error.is_some() {
+            k.c.danger.fg
+        } else {
+            k.c.success.icon
+        }))
+        .child(
+            text(&v.name)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .grow(1.)
+                .min_w(0.)
+                .truncate(),
+        );
+    if phone {
+        bar = bar.child(
+            button(&icons::DESKTOP_KEYBOARD, "Keyboard", true)
+                .on_press(|s: &mut AppState, tx: &mut Tx| {
+                    s.remote(tx, |v| {
+                        if v.keyboard.take().is_none() {
+                            v.keyboard = Some(TextEdit::new(" "));
+                        }
+                    });
+                    tx.focus_when_shown("desktop-keyboard", false);
+                })
+                .build(k),
+        );
+    }
+    let zoomed = v.zoom > 1.;
+    bar = bar
+        .child(
+            button(
+                if phone {
+                    &icons::SEARCH
+                } else if full {
+                    &icons::WIN_MAXIMIZE
+                } else {
+                    &icons::EXPAND_DESKTOP
+                },
+                if phone {
+                    if zoomed { "Fit" } else { "Zoom" }
+                } else if full {
+                    "Restore"
+                } else {
+                    "Maximize"
+                },
+                phone,
+            )
+            .on_press(move |s: &mut AppState| {
+                if let Some(v) = &mut s.desktops.viewer {
+                    if phone {
+                        v.zoom = if zoomed { 1. } else { 3. };
+                    } else {
+                        v.maximized = !v.maximized;
+                    }
+                    v.pan = [0., 0.];
+                }
+            })
+            .build(k),
+        )
+        .child(
+            button(&icons::CLOSE, "Close desktop", phone)
+                .on_press(AppState::close_modal)
+                .build(k),
+        );
+    let mut viewport = el().size(w, h).clip_rounded(inset).center();
+    if let Some(error) = &v.error {
+        viewport = viewport.child(text(error).font(k.ty.ui).color(k.c.text_muted).wrap());
+    } else if let Some(frame) = &v.frame {
+        viewport = viewport.child(screen(v, frame, w, h, aspect, phone));
+    } else {
+        viewport = viewport.child(Loader::new().size(24.).color(k.c.icon_muted).build(k));
+    }
+    let mut panel = col()
+        .key("desktop-panel")
+        .w(w + 2. * inset)
+        .px(inset)
+        .pb(inset)
+        .radius(inset * 2.)
+        .fill(k.c.bg_base)
+        .child(bar)
+        .child(viewport);
+    if let Some(edit) = &v.keyboard {
+        // Keep an editable sentinel for IMEs that report Backspace only as a deletion.
+        let keyboard = TextInput::new("desktop-keyboard", edit)
+            .width(Some(2.))
+            .height(2.)
+            .plain()
+            .secure()
+            .label("Desktop keyboard")
+            .on_edit(|s: &mut AppState| {
+                s.desktops
+                    .viewer
+                    .as_mut()
+                    .unwrap()
+                    .keyboard
+                    .as_mut()
+                    .unwrap()
+            })
+            .on_change(|s: &mut AppState, tx| {
+                s.remote(tx, |v| {
+                    let Some(edit) = &mut v.keyboard else { return };
+                    let old = std::mem::replace(edit, TextEdit::new(" "));
+                    if old.text.is_empty() {
+                        v.tap_key(14);
+                    } else {
+                        v.push(Input::Text {
+                            value: old.text.strip_prefix(' ').unwrap_or(&old.text).into(),
+                        });
+                    }
+                })
+            })
+            .on_submit(|s: &mut AppState, tx| s.remote(tx, |v| v.tap_key(28)))
+            .build(k)
+            .absolute(0., 0.)
+            .opacity(0.);
+        panel = panel.child(keyboard);
+    }
+    layer.push(
+        col()
+            .key("desktop-viewer")
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .pt(top)
+            .pl(left)
+            .pr(right)
+            .pb(bottom.max(cx.keyboard_inset()))
+            .fill(Color::BLACK.alpha(0.64))
+            .center()
+            .focusable(true)
+            .autofocus()
+            .no_focus_ring()
+            .modal_tx(false, |s: &mut AppState, _| s.close_modal())
+            .child(panel),
+    );
+}
+
+fn screen(v: &Viewer, frame: &Image, w: f32, h: f32, aspect: f32, phone: bool) -> El {
+    let width = w.min(h * aspect) * v.zoom;
+    let height = width / aspect;
+    let mx = ((width - w) / 2.).max(0.);
+    let my = ((height - h) / 2.).max(0.);
+    let x = v.pan[0].clamp(-mx, mx);
+    let y = v.pan[1].clamp(-my, my);
+    let motion = |x: f32, y: f32, w: f32, h: f32| Input::Motion {
+        x: (65535. * (x / w).clamp(0., 1.)).round() as u32,
+        y: (65535. * (y / h).clamp(0., 1.)).round() as u32,
+    };
+    el().key("desktop-screen")
+        .absolute((w - width) / 2. + x, (h - height) / 2. + y)
+        .size(width, height)
+        .pixels_fit(frame.pixels(), SurfaceFit::Fit)
+        .on_magnify(|s: &mut AppState, e, tx| {
+            s.remote(tx, |v| {
+                v.zoom = (v.zoom * (1. + e.delta)).clamp(1., 5.);
+                if v.zoom == 1. {
+                    v.pan = [0., 0.];
+                }
+            });
+            tx.instant();
+            true
+        })
+        .on_wheel(move |s: &mut AppState, e, tx| {
+            s.remote(tx, |v| {
+                v.push(motion(e.x, e.y, width, height));
+                v.push(Input::Scroll {
+                    dx: -f64::from(e.dx),
+                    dy: -f64::from(e.dy),
+                });
+            });
+            true
+        })
+        .on_pointer_move_local(move |s: &mut AppState, p, tx| {
+            if !phone && !p.pressing {
+                s.remote(tx, |v| v.push(motion(p.x, p.y, p.w, p.h)));
+            }
+        })
+        .on_secondary_press_local(move |s: &mut AppState, p, tx| {
+            s.remote(tx, |v| {
+                v.push(motion(p.x, p.y, p.w, p.h));
+                v.push(Input::Button {
+                    right: true,
+                    down: true,
+                });
+                v.push(Input::Button {
+                    right: true,
+                    down: false,
+                });
+            })
+        })
+        .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            s.remote(tx, |v| {
+                if d.cancelled() {
+                    v.push(Input::Release);
+                    return;
+                }
+                let point = motion(d.x, d.y, d.w, d.h);
+                if phone || d.touch() {
+                    if matches!(d.phase, Phase::Down) {
+                        d.set_data_xy([x, y]);
+                    }
+                    if d.dx.hypot(d.dy) > 5. {
+                        d.data = 1.;
+                    }
+                    if d.data != 0. {
+                        let [x, y] = d.data_xy();
+                        if mx > 0. || my > 0. {
+                            v.pan = [(x + d.dx).clamp(-mx, mx), (y + d.dy).clamp(-my, my)];
+                        } else {
+                            v.push(point);
+                            v.push(Input::Scroll {
+                                dx: 0.,
+                                dy: f64::from(y - d.dy),
+                            });
+                            d.set_data_xy([0., d.dy]);
+                        }
+                    } else if matches!(d.phase, Phase::Up) {
+                        v.push(point);
+                        v.push(Input::Button {
+                            right: false,
+                            down: true,
+                        });
+                        v.push(Input::Button {
+                            right: false,
+                            down: false,
+                        });
+                    }
+                } else {
+                    v.push(point);
+                    if !matches!(d.phase, Phase::Move) {
+                        v.push(Input::Button {
+                            right: false,
+                            down: matches!(d.phase, Phase::Down),
+                        });
+                    }
+                }
+            });
+            tx.instant();
+        })
+}

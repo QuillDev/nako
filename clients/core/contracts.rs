@@ -601,6 +601,8 @@ pub struct DesktopInfo {
     pub cdp: String,
     #[serde(deserialize_with = "required")]
     pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub instance: Option<String>,
     #[serde(deserialize_with = "required")]
     pub owner_chat: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -612,8 +614,71 @@ pub struct DesktopInfo {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind")]
+pub enum DesktopInput {
+    #[serde(rename = "motion")]
+    Motion {
+        x: u32,
+        y: u32,
+    },
+    #[serde(rename = "button")]
+    Button {
+        right: bool,
+        down: bool,
+    },
+    #[serde(rename = "scroll")]
+    Scroll {
+        dx: f64,
+        dy: f64,
+    },
+    #[serde(rename = "key")]
+    Key {
+        code: u32,
+        down: bool,
+    },
+    #[serde(rename = "text")]
+    Text {
+        value: String,
+    },
+    #[serde(rename = "release")]
+    Release,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DesktopLinkRequest {
     pub challenge: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct DesktopReply {
+    pub ticket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub jpeg: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "action")]
+pub enum DesktopRequest {
+    #[serde(rename = "open")]
+    Open {
+        instance: String,
+    },
+    #[serde(rename = "frame")]
+    Frame {
+        ticket: String,
+        previous: String,
+    },
+    #[serde(rename = "input")]
+    Input {
+        ticket: String,
+        events: Vec<DesktopInput>,
+    },
+    #[serde(rename = "close")]
+    Close {
+        ticket: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

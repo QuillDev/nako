@@ -401,6 +401,7 @@ pub enum BackendCmd {
         args: Vec<String>,
         token: Option<String>,
     },
+    ViewDesktop { name: String, id: std::sync::Arc<()>, request: contracts::DesktopRequest },
     LoadDesktops { generation: u64, session: Option<String>, preview: bool },
     DesktopAction {
         name: String,
@@ -711,6 +712,11 @@ pub enum BackendEvent {
         name: String,
         result: McpTestResult,
     },
+    DesktopReply(
+        std::sync::Arc<()>,
+        String,
+        Result<contracts::DesktopReply, String>,
+    ),
     DesktopsLoaded(u64, Result<contracts::ChatDesktops, String>),
     DesktopActionDone {
         name: String,
@@ -3045,6 +3051,19 @@ async fn run_worker(
                                 }
                             }
                             Err(e) => emit(BackendEvent::SettingChanged(Setting::AddServer, Err(e))),
+                        }
+                    });
+                }
+            }
+
+            BackendCmd::ViewDesktop { name, id, request } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let closing = matches!(request, contracts::DesktopRequest::Close { .. });
+                        let result = c.call_timeout(api::view_desktop(&name, request), Some(5)).await;
+                        if !closing {
+                            emit(BackendEvent::DesktopReply(id, name, result));
                         }
                     });
                 }

@@ -4,7 +4,7 @@ import { ModelOptionsQuery } from "../contracts/models.ts";
 import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageQuery, UsageResetRequest } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { HttpError, httpError, json, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { ChatDesktopQuery, CreateDesktop, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
+import { ChatDesktopQuery, CreateDesktop, DesktopRequest, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
 import type { Store } from "../store/store.ts";
 import { fileResponse } from "./static.ts";
 
@@ -173,6 +173,10 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       const name = (await readBody(request, CreateDesktop, "Invalid desktop name")).name.trim();
       if (!/^[a-z0-9][a-z0-9-]{0,30}$/.test(name)) throw httpError(400, "Invalid desktop name");
       return json(await call("desktop_open", name, true));
+    },
+    "POST /api/desktops/{name}/view": async (request, params) => {
+      signedIn(request);
+      return json(await call("desktop_view", params.name!, await readBody(request, DesktopRequest, "Invalid desktop request")));
     },
     "POST /api/desktops/{name}/start": async (request, params) => desktopAction(request, "desktop_open", params.name!),
     "POST /api/desktops/{name}/stop": async (request, params) => desktopAction(request, "desktop_stop", params.name!),

@@ -866,6 +866,7 @@ export class PortalLink {
         const { state, since, viewer, cdp, owner } = await this.#desktop("open", name, Boolean(createOnly)) as DesktopStatus;
         return { name, state, since, viewer, cdp, owner };
       },
+      desktop_view: (name: string, request: unknown) => this.#desktop("view", name, request),
       desktop_stop: (name: string) => this.#desktop("stop", name),
       desktop_purge: (name: string) => this.#desktop("purge", name),
       chat_votes: async (session: string) => {
@@ -903,11 +904,11 @@ export class PortalLink {
     // Limit simultaneous screen captures. A missing screenshot must not hide the desktop controls.
     for (let i = 0; i < rows.length; i += 4) {
       const batch = rows.slice(i, i + 4);
-      result.push(...await Promise.all(batch.map(async ({ name, state, since, viewer, cdp, owner, task, stack }) => {
+      result.push(...await Promise.all(batch.map(async ({ name, instance, state, since, viewer, cdp, owner, task, stack }) => {
         const live = owner ? await this.#livePortalSession(owner) : null;
         const preview = scoped ? (active === name ? frame : null)
           : state === "running" ? await this.#desktop("preview", name).catch(() => null) : null;
-        return { name, state, since, viewer, cdp, owner, owner_chat: live?.source === "portal" ? live.id : null,
+        return { name, instance, state, since, viewer, cdp, owner, owner_chat: live?.source === "portal" ? live.id : null,
           task: task ?? undefined, stack: stack ?? undefined, preview: preview ?? undefined };
       })));
     }

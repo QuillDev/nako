@@ -3,6 +3,7 @@ mod chat;
 pub(crate) mod chat_files;
 mod composer;
 mod connect;
+pub(crate) mod desktop_viewer;
 mod desktops;
 mod dialogs;
 mod docs;
@@ -120,7 +121,8 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .h_full()
             .fill(k.c.bg_base)
             .on_key_preview(handle_global_keys)
-            .child(body);
+            .child(body)
+            .children(chat_files::floating_preview(s, &k, cx));
 
         rune_kit::root(root, layer).on_paste_content(|s: &mut AppState, content, _| {
             if s.can_paste_attachment() {
@@ -131,6 +133,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
 }
 
 pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(s.modal, ActiveModal::DesktopViewer) {
+        return s.viewer_key(ev, tx);
+    }
     let cmd_char = match &ev.key {
         Key::Command(c) => Some(c.to_ascii_lowercase()),
         Key::Text(ch) if ev.mods.primary() => ch.chars().next().map(|c| c.to_ascii_lowercase()),

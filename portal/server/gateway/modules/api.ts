@@ -13,6 +13,7 @@ import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
 
+export { viewDesktop } from "../desktops/viewer.ts";
 export { reapDesktops } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { createDesktopTools } from "../tools/desktop.ts";

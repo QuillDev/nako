@@ -247,6 +247,7 @@ pub enum ActiveModal {
     },
     ChatFiles,
     Video,
+    DesktopViewer,
     Attachment(Box<crate::ui::attachment_preview::Preview>),
     Lightbox {
         items: Vec<LightboxItem>,
@@ -505,6 +506,9 @@ pub struct SettingsState {
 
 #[derive(Default)]
 pub struct DesktopsState {
+    pub viewer: Option<crate::ui::desktop_viewer::Viewer>,
+    pub position: Option<[f32; 2]>,
+    pub chat_bottom: f32,
     pub session: Option<String>,
     pub active: Option<String>,
     pub minimized: bool,
@@ -1286,6 +1290,7 @@ impl AppState {
             self.settings.custom_key = TextEdit::default();
         }
         self.lightbox.reset();
+        self.disconnect_viewer();
         if matches!(self.modal, ActiveModal::Video) {
             self.chat_files.video = None;
         }
@@ -2947,6 +2952,10 @@ impl AppState {
     }
 
     pub fn hide_desktops(&mut self) {
+        if matches!(self.modal, ActiveModal::DesktopViewer) {
+            self.close_modal();
+        }
+        self.desktops.position = None;
         if self.desktops.loading || self.desktops.loaded || self.desktops.refresh_at > 0.0 {
             self.desktops.generation += 1;
             self.desktops.loading = false;
@@ -2977,6 +2986,8 @@ impl AppState {
         }
         if !self.desktops_visible(tx) {
             self.hide_desktops();
+        } else if matches!(self.modal, ActiveModal::DesktopViewer) {
+            self.poll_viewer(tx);
         } else if !self.desktops.loading && self.desktops.busy.is_empty()
             && tx.clock() >= self.desktops.refresh_at
         {
@@ -3015,6 +3026,7 @@ impl AppState {
         if self.desktops.session.is_none() {
             return;
         }
+        self.desktops.position = None;
         self.desktops.active = None;
         self.desktops.decoding = None;
         self.desktops.previews.clear();
@@ -3106,6 +3118,7 @@ impl AppState {
             viewer: String::new(),
             cdp: String::new(),
             owner: None,
+            instance: None,
             owner_chat: None,
             task: None,
             stack: None,
@@ -5045,6 +5058,9 @@ impl AppState {
                 self.settings.mcp_testing.remove(&name);
                 self.settings.mcp_tests.insert(name, result);
             }
+            BackendEvent::DesktopReply(id, name, result) => {
+                self.receive_viewer(id, name, result, tx)
+            }
             BackendEvent::DesktopsLoaded(generation, result) => {
                 if generation != self.desktops.generation {
                     return;
@@ -5057,6 +5073,7 @@ impl AppState {
                     Ok(data) => {
                         let active = data.active.filter(|_| self.chat_running());
                         if active != self.desktops.active {
+                            self.desktops.position = None;
                             self.desktops.previews.clear();
                             self.desktops.minimized = false;
                         }
@@ -5993,6 +6010,7 @@ impl AppState {
                 viewer: "https://orders.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
+                instance: None,
                 owner_chat: None,
                 task: Some("Daily order check".into()),
                 stack: None,
@@ -6005,6 +6023,7 @@ impl AppState {
                 viewer: "https://checkout.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
+                instance: None,
                 owner_chat: None,
                 task: None,
                 stack: Some("shop-pr-42".into()),
@@ -6017,6 +6036,7 @@ impl AppState {
                 viewer: "https://build-check.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
+                instance: None,
                 owner_chat: Some("ses-3".into()),
                 task: None,
                 stack: None,
@@ -6029,6 +6049,7 @@ impl AppState {
                 viewer: "https://reports.example.test/".into(),
                 cdp: String::new(),
                 owner: None,
+                instance: None,
                 owner_chat: None,
                 task: Some("Weekly reports".into()),
                 stack: None,

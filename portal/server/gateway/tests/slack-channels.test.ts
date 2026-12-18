@@ -246,10 +246,10 @@ test("a different speaker under a top-level reply sees the original request and 
   } finally { await world.stop(); }
 });
 
-test("a direct tag gets eyes before history, bypasses the judge and answers only once", async () => {
+test("a joint tag keeps both addressees, gets eyes before history, bypasses the judge and answers only once", async () => {
   const world = await slackWorld({}, {}, true);
   try {
-    const request = { user: "UALEX", channel: "CWORK", ts: "100.1", text: "<@UBOT> summarize the above for lunch" };
+    const request = { user: "UALEX", channel: "CWORK", ts: "100.1", text: "<@UOTHER> <@UBOT> summarize the above for lunch" };
     world.send(request);
     world.send(request);
     await until(() => world.holdingHistory && world.eyes.length > 0);
@@ -259,6 +259,7 @@ test("a direct tag gets eyes before history, bypasses the judge and answers only
     expect(world.eyes).toEqual(["100.1"]);
     expect(world.judged).toEqual([]);
     expect(world.calls[0]!.said).toContain("final total 42");
+    expect(world.calls[0]!.said).toEndWith(request.text);
   } finally { await world.stop(); }
 });
 

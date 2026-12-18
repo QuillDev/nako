@@ -21,7 +21,7 @@ const SLACK_JUDGE_TIMEOUT_MS = 20_000;
 const SLACK_JUDGE_PROMPT = [
   "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
   "You see how the message reached Nako, the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, or the channel instructions say Nako should speak up. Answer SKIP for acknowledgments, people talking to each other or about Nako without wanting anything from it, and anything Nako would only echo.",
-  "When unsure, answer RESPOND: Nako can still stay silent after reading it.",
+  "When unsure whether the message is for Nako, answer SKIP.",
   "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
 ].join("\n");
 
@@ -132,7 +132,10 @@ class PortalAgent extends CoreAgent {
     const pick = await this.#judgePick(ctx, input.sessionId, "slack_judge_preset", input.chatId);
     const names = await slackNames(this.runtime.store);
     const routes = ctx.registry.completionRoutes(pick);
-    if (routes.length === 0) return null;
+    if (routes.length === 0) {
+      console.warn("slack judge: no eligible model. Pick an API model for the Slack judge in Settings. Using local rules.");
+      return null;
+    }
     const channel = slack.channelPrompts[input.channel];
     const rules = input.slackEvent?.workspace ? this.runtime.vault().redact(channel?.split(OWNER_ONLY_MARK)[0] ?? "")
       : [slack.append, channel].filter(Boolean).join("\n\n");

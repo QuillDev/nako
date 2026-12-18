@@ -347,7 +347,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
         });
         pool.set(key, worker);
       }
-      const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls: 500 });
+      const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
       const vault = deps.vault;
       const redact = (t: string) => (vault ? vault.redact(t) : t);
       const text = JSON.stringify({

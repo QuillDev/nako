@@ -287,7 +287,7 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
   cleanups.push(() => runtime.close());
   await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } }, model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
-    team_workspace: true, guest_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
+    team_workspace: true, team_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
   } });
   await runtime.store.setKv("portal:role:work", "admin");
   const privateChat = await runtime.store.createSession({ source: "portal", chatId: "private", accountId: "default" });

@@ -32,7 +32,7 @@ export function workSources(config: AppConfig) {
 export function teamDiscordToken(config: AppConfig, user: string, bindingToken?: string): string {
   const slack = config.slack;
   const policy = ["team", user, bindingToken, personFor(config, "discord", user), personProfile(config, "discord", user),
-    slack?.profile_instructions, slack?.guest_preset, slack?.team_skills, slack?.team_repos, slack?.team_invoice_submissions,
+    slack?.profile_instructions, slack?.team_preset, slack?.team_skills, slack?.team_repos, slack?.team_invoice_submissions,
     config.modules?.erp, slack?.work_tools, workSources(config)];
   return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }

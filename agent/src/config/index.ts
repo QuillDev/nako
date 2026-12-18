@@ -92,9 +92,7 @@ const SlackSchema = z.object({
   team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
-  guest_preset: z.string().trim().min(1).optional(),
-  shared_preset: z.string().trim().min(1).optional(),
-  shared_preset_include_linked: z.boolean().optional(),
+  team_preset: z.string().trim().min(1).optional(),
   channel_prompts: z.record(z.string(), z.string()).optional(),
   channel_models: z.record(z.string(), z.object({
     provider: z.string(),

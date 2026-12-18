@@ -162,7 +162,7 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   });
   const unpinned = await say("203", "where do returns go", "103");
   expect(unpinned.auth).toBe("Bearer test");
-  await runtime.config.update(config => { config.slack!.guest_preset = "staff"; });
+  await runtime.config.update(config => { config.slack!.team_preset = "staff"; });
   const dm = await say("203", "private return", "103");
   expect(dm.system).toMatch(/Discord: 203.*private DM/s);
   const channel = await say("203", "<@BOT> check this return", "105");

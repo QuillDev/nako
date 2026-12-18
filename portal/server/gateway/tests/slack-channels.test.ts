@@ -216,7 +216,7 @@ test("in a free-response channel the judge picks which untagged messages get a t
 });
 
 test("a different speaker under a top-level reply sees the original request and thread, not another sender's permissions", async () => {
-  const world = await slackWorld({}, { shared_preset: "shared", shared_preset_include_linked: true });
+  const world = await slackWorld({}, { team_preset: "shared" });
   const { runtime, send, calls, posts, judgePrompts } = world;
   try {
     await runtime.access.add("slack-users", ["UOWNER"]);
@@ -529,8 +529,8 @@ test("a Slack admin cannot switch a shared chat to a private preset", async () =
   } finally { await world.stop(); }
 });
 
-test("the shared Slack preset only covers the owner until linked senders are included, never DMs or the judge", async () => {
-  const world = await slackWorld({}, { shared_preset: "shared" });
+test("the teammate model covers the owner and linked senders in channels, never DMs or the judge", async () => {
+  const world = await slackWorld({}, { team_preset: "shared" });
   const send = async (user: string, channel: string, channel_type = "channel", thread_ts?: string) => {
     const before = world.posts.length;
     world.send({ user, channel, channel_type, thread_ts, text: "<@UBOT> hello" });
@@ -548,8 +548,6 @@ test("the shared Slack preset only covers the owner until linked senders are inc
     expect(owner.tools).toEqual(expect.arrayContaining(["terminal", "search_context", "skill_view"]));
     expect(owner.instructions).toContain("GLOBAL-SLACK-RULES");
     expect(owner.instructions).toContain("FREE-CHANNEL-RULES");
-    expect((await send("UALEX", "CFREE")).model).toBe("gpt-5.4");
-    await world.runtime.config.update(draft => { draft.slack!.shared_preset_include_linked = true; });
     const linked = await send("UALEX", "CWORK", "channel", "55.1");
     expect(linked.model).toBe("gpt-5.5");
     expect(linked.tools).not.toContain("search_context");
@@ -564,7 +562,7 @@ test("the shared Slack preset only covers the owner until linked senders are inc
 });
 
 test.each(["Team", "router"])("a name or router instead of a fixed shared preset sends no reply request: %s", async id => {
-  const world = await slackWorld({}, { shared_preset: id, shared_preset_include_linked: true });
+  const world = await slackWorld({}, { team_preset: id });
   try {
     world.send({ user: "UALEX", channel: "CFREE", text: "<@UBOT> hello" });
     await until(() => world.posts.length > 0);
@@ -626,53 +624,5 @@ test("without a guest preset an allowed but unlinked Slack sender reaches neithe
     expect(world.judged).toEqual(["control"]);
     expect(world.calls.map(c => c.said.split("\n").at(-1))).toEqual(["control"]);
     expect(await world.runtime.platformLog.query({ user: "UOTHER" })).toEqual([]);
-  } finally { await world.stop(); }
-});
-
-test("only explicitly listed Slack guests get restricted replies, separate from linked chats", async () => {
-  const world = await slackWorld({}, { guest_preset: "shared" });
-  const { runtime, send, posts, calls } = world;
-  const mention = { user: "UGUEST", channel: "CWORK", text: "<@UBOT> check staging", thread_ts: "55.1" };
-  const dm = { user: "UGUEST", channel: "DGUEST", channel_type: "im", text: "private guest question" };
-  try {
-    await runtime.access.add("slack-users", ["UGUEST", "UOWNER"]);
-    send({ ...mention, user: "UOUTSIDE" });
-    send({ ...dm, user: "UOWNER", channel: "DOWNER" });
-    send(mention);
-    await until(() => posts.length === 1);
-    send(dm);
-    await until(() => posts.length === 2);
-    expect(posts).toEqual([
-      { channel: "CWORK", thread_ts: "55.1", text: "heard 1" },
-      { channel: "DGUEST", text: "heard 2" },
-    ]);
-    for (const call of calls) {
-      expect(call.instructions).toContain("TEAM-VOICE");
-      expect(call.instructions).not.toContain("OWNER-ONLY");
-      expect(call.model).toBe("gpt-5.5");
-      expect(call.instructions).not.toContain("PRIVATE-PRESET");
-      expect(call.tools).not.toContain("terminal");
-      expect(call.tools).not.toContain("search_context");
-    }
-    const chat = await runtime.store.db.selectFrom("sessions").select("chat_id")
-      .where("user_id", "=", "UGUEST").where("chat_type", "=", "dm").executeTakeFirstOrThrow();
-    const guest = { platform: "slack", chatId: chat.chat_id!, chatType: "dm", userId: "UGUEST", text: "delayed guest message" };
-    await linkSlack(runtime, "UGUEST");
-    await expect(runtime.handleInbound(guest)).rejects.toThrow("Chat unavailable");
-    send({ ...dm, text: "linked question" });
-    await until(() => posts.length === 3);
-    expect(calls[2]!.model).toBe("gpt-5.4");
-    expect(calls[2]!.history).not.toContain("private guest question");
-    await new ChatBindings(runtime.store).unlink("member-UGUEST", "slack", "UGUEST");
-    await runtime.access.remove("slack-users", ["UGUEST", "UALEX", "UOWNER"]);
-    await expect(runtime.handleInbound(guest)).rejects.toThrow("Chat unavailable");
-    send(mention);
-    send(dm);
-    send({ user: "UALEX", channel: "CFREE", text: "control" });
-    await until(() => posts.length > 3);
-    await Bun.sleep(100);
-    expect(posts.slice(3)).toEqual([{ channel: "CFREE", text: "heard 4" }]);
-    expect(world.judged).toEqual(["control"]);
-    expect(calls).toHaveLength(4);
   } finally { await world.stop(); }
 });

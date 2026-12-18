@@ -61,7 +61,7 @@ export async function audience(store: SessionStore, config: AppConfig, source: s
 
 async function draftAudience(store: SessionStore, config: AppConfig, source: string, scope: ChatAudience["scope"],
   sender: string, chat: string, allowed: string[], event?: TurnRequest["slackEvent"]): Promise<ChatAudience | null> {
-  if (source !== "slack" || scope !== "team" || allowed.includes(sender) || !config.slack?.guest_preset ||
+  if (source !== "slack" || scope !== "team" || allowed.includes(sender) || !config.slack?.team_preset ||
       sender === config.modules?.slack?.settings?.my_account || personFor(config, "slack", sender)) return null;
   const target = draftTarget(config, chat, event);
   if (!target || !draftRequester(target, sender, true) || await new ChatBindings(store).resolve(source, sender)) return null;
@@ -80,7 +80,7 @@ async function teammateAudience(store: SessionStore, config: AppConfig, source: 
   const accountId = binding?.accountId ?? null;
   if (source === "discord") return event ? null : discordAudience(config, sender, scope, matches, binding);
   const workspace = event?.workspace;
-  if (!binding && (!admitted || !(config.slack?.guest_preset || workspace))) return null;
+  if (!binding && (!admitted || !workspace)) return null;
   const profile = eventProfile(config, sender, admitted, scope, channel, event);
   if (profile === null) return null;
   const identity = binding?.token ?? "guest";
@@ -130,21 +130,15 @@ export async function chatScope(runtime: NakoRuntime, request: TurnRequest) {
   return scope;
 }
 
-export function teamPreset(config: AppConfig, scope: ChatAudience) {
-  if (scope.guest) return config.slack?.guest_preset;
-  if (scope.scope === "team" && config.slack?.shared_preset_include_linked) return config.slack.shared_preset;
-}
-
 function sharedSlackPreset(config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", teamWorkspace?: boolean) {
-  const fallback = teamWorkspace ? config.slack?.guest_preset : undefined;
-  const { source, user_id, chat_id } = request.session;
+  const preset = config.slack?.team_preset;
+  const fallback = teamWorkspace ? preset : undefined;
+  const { source, chat_id } = request.session;
   if (source !== "slack" || scope === "member") return fallback;
-  if (scope.guest) return config.slack?.guest_preset;
+  if (scope.guest) return preset;
   if (scope.scope !== "team") return fallback;
   // Group DMs also have team scope and a G id. Only use a G channel with Slack's explicit channel type.
-  if (request.channelType === "channel" || request.channelType === "group" || (!request.channelType && chat_id?.startsWith("C"))) {
-    return user_id === config.modules?.slack?.settings?.my_account ? config.slack?.shared_preset : teamPreset(config, scope) ?? fallback;
-  }
+  if (request.channelType === "channel" || request.channelType === "group" || (!request.channelType && chat_id?.startsWith("C"))) return preset;
 }
 
 function userMessageId(request: TurnRequest, scope: ChatAudience | "member") {

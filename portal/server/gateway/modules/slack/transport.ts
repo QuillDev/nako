@@ -855,11 +855,10 @@ export class SlackTransport {
   }
 
   async #guestIdentity(slack: AppConfig["slack"], sender: string, channel?: string) {
-    if (!slack?.guest_preset) return teamMode(slack) ? "guest" : null;
-    const target = channel && slack.draft_channels?.[channel];
+    const target = channel && slack?.team_preset && slack.draft_channels?.[channel];
     if (target && target.team === this.#team && draftRequester(target, sender, true) &&
         !slack.people?.some(p => p.slack_id === sender) && !await this.#allowed(sender, "guest")) return "draft";
-    return "guest";
+    return teamMode(slack) ? "guest" : null;
   }
 
   async #human(sender: string, retry = false) {
@@ -873,29 +872,17 @@ export class SlackTransport {
     return { internal };
   }
 
-  async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event, team?: string): Promise<{ identity: string; internal: boolean; workspace?: Workspace } | null> {
+  async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event, team?: string): Promise<{ identity: string; internal: boolean } | null> {
     const channel = event && await this.#draftChannel(event, sender);
     const identity = await this.#identity(sender, allowGuest, channel);
     if (!identity) return null;
     const slack = (await this.#host.config?.())?.slack;
     if (identity !== "self" && identity !== "draft" && await this.#needsAdmission(slack, sender, event, team)) return null;
-    if (identity === "guest") {
-      if (!slack?.guest_preset) return this.#workspaceGuest(sender, event, team);
-      if (!teamMode(slack) && !await this.#allowed(sender, identity)) return null;
-    }
     const human = await this.#human(sender);
     if (!human || await this.#identity(sender, allowGuest, channel) !== identity) return null;
     if (await this.#allowed(sender, identity)) return { identity, internal: human.internal };
     if (event && !teamMode(slack)) await this.#tellNoAccess(event, sender);
     return null;
-  }
-
-  // Without a guest model, an unlinked sender needs a verified workspace, never basic chat.
-  async #workspaceGuest(user: string, event?: SlackMessage, team?: string) {
-    if (!event || team !== this.#team || !this.#validAudience(event)) return null;
-    if (!event.thread_ts && "skip" in await this.#chatFor(event, "")) return null;
-    const workspace = await this.#workspace("guest", user, event.channel);
-    return workspace ? { identity: "guest", internal: true, workspace } : null;
   }
 
   async #needsAdmission(slack: AppConfig["slack"], sender: string, event?: SlackMessage, team?: string) {
@@ -966,7 +953,8 @@ export class SlackTransport {
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
     // An owner result can verify its original destination without restoring any linked reads.
     if (workspace && linkedTurn) workspace.linkedTurn = linkedTurn;
-    if (!workspace && identity === "guest" && !(await this.#host.config?.())?.slack?.guest_preset) return false;
+    // An unlinked teammate only talks in a verified workspace chat.
+    if (!workspace && identity === "guest") return false;
     if (!await this.#allowed(sender, identity)) return false;
     return match[0] === await this.#suffix(identity, dm, sender, channel, internal, workspace) && { workspace };
   }
@@ -1324,12 +1312,12 @@ export class SlackTransport {
     if (event.channel_type === undefined && await this.#inferChannel(event, team, sender)) {
       event.channel_type = "channel";
     }
-    await this.#route(event, userId, sender.identity, sender.internal, team, sender.workspace);
+    await this.#route(event, userId, sender.identity, sender.internal, team);
   }
 
-  async #inferChannel(event: SlackMessage, team: string | undefined, sender: { internal: boolean; workspace?: Workspace }) {
+  async #inferChannel(event: SlackMessage, team: string | undefined, sender: { internal: boolean }) {
     return team && team === this.#team && sender.internal && this.#mentioned(event) && this.#validAudience(event) &&
-      (!!sender.workspace || await this.#internalChannel(event).catch(() => false));
+      await this.#internalChannel(event).catch(() => false);
   }
 
   async #pendingQuestion(event: SlackMessage, suffix: string) {

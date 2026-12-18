@@ -80,8 +80,8 @@ class PortalAgent extends CoreAgent {
 
   override async memberModel(accountId?: string) {
     const config = await new ConfigStore(this.runtime.store).get();
-    if (!accountId || !config.slack?.guest_preset || !portalTeamWorkspace(config, accountId)) return super.memberModel();
-    const { provider, model } = await this.sharedPick(config.slack.guest_preset, config, "portal");
+    if (!accountId || !config.slack?.team_preset || !portalTeamWorkspace(config, accountId)) return super.memberModel();
+    const { provider, model } = await this.sharedPick(config.slack.team_preset, config, "portal");
     return { provider, model };
   }
 

@@ -68,7 +68,7 @@ describe("MCP stdio servers", () => {
     const local = { command: process.execPath, args: [writeStdioServer(home)], disabled_tools: ["explode"] };
     const shared = { ...local, team_stdio: true };
     const config = {
-      slack: { team_workspace: true, work_tools: { calculator: ["add", "explode"], personal: ["add"], off: ["add"] } },
+      slack: { work_tools: { calculator: ["add", "explode"], personal: ["add"], off: ["add"] } },
       mcp_servers: { calculator: shared, personal: local, off: { ...shared, enabled: false } },
     };
     let active = true;
@@ -513,7 +513,7 @@ async function sharedErp() {
         office: { url: `${api.url.origin}/erp-gpt/mcp/`, disabled_tools: ["write"], headers: { "x-agent-client-id": "work", "x-agent-client-secret": "${WORK_KEY}" } },
         private: { url: `${api.url.origin}/erp-gpt/mcp`, headers: { Authorization: `Bearer ${token}` } },
       },
-      slack: { team_workspace: true, work_tools: { office: ["read"] } },
+      slack: { work_tools: { office: ["read"] } },
     };
     const caller = { ...ctx(home), sessionId: crypto.randomUUID() };
     const scope = { runtime, teamWorkspace: true, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},

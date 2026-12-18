@@ -455,8 +455,8 @@ export class ModuleHost {
         const binding = await bindings.resolve(chatPlatform, user);
         if (chatPlatform === "discord") {
           const config = await new ConfigStore(runtime.store).get();
-          if (config.slack?.team_workspace && config.slack.default_profile && user !== config.modules?.discord?.settings?.my_account) {
-            if (!(await runtime.access.get("discord-users")).includes(user)) return null;
+          if (user !== config.modules?.discord?.settings?.my_account) {
+            if (!config.slack?.default_profile || !(await runtime.access.get("discord-users")).includes(user)) return null;
             return teamDiscordToken(config, user, binding?.token);
           }
         }
@@ -465,7 +465,7 @@ export class ModuleHost {
       requestAdmission: chatPlatform === "slack" || chatPlatform === "discord" ? async (user, name) => {
         const config = await new ConfigStore(runtime.store).get();
         const saved = config.modules?.[chatPlatform];
-        if (!config.slack?.team_workspace || !config.slack.default_profile || !saved?.enabled || saved.settings?.my_account === user ||
+        if (!config.slack?.default_profile || !saved?.enabled || saved.settings?.my_account === user ||
             (await runtime.access.get(`${chatPlatform}-users`)).includes(user) ||
             (chatPlatform === "slack" && (await runtime.access.get("slack-blocked")).includes(user))) return false;
         if (!await requestAdmission(runtime.store, chatPlatform, user, name)) return false;
@@ -664,15 +664,15 @@ export class ModuleHost {
   async sendTeamDM(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>) {
     const connector = this.#running.get(platform)?.connectors.get(platform);
     const config = await new ConfigStore(this.#deps.runtime.store).get();
-    if (!connector?.sendDirectText || !config.modules?.[platform]?.enabled || !config.slack?.team_workspace ||
-        !config.slack.default_profile || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
+    if (!connector?.sendDirectText || !config.modules?.[platform]?.enabled ||
+        !config.slack?.default_profile || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
     return connector.sendDirectText(user, text, id, verify);
   }
 
   async #flushAdmissions(key?: string) {
     const { store } = this.#deps.runtime;
     const config = await new ConfigStore(store).get();
-    if (!config.slack?.team_workspace || !config.slack.default_profile) return;
+    if (!config.slack?.default_profile) return;
     await flushAdmissions(store, {
       notify: text => this.#deps.notify(text),
       send: async (...args) => { await this.sendTeamDM(...args); },

@@ -229,7 +229,7 @@ export function accessTools(runtime: NakoRuntime, turn: TurnRequest, trusted: (s
       if (action === "list") return Object.fromEntries(await Promise.all(LISTS.map(async l => [l, await access.get(l)])));
       const supplied = new Set(words());
       if (!list || !ids.length || !ids.every(id => supplied.has(id))) throw Error("Ask the owner for exact IDs and list.");
-      if (action === "add" && config.slack?.team_workspace && config.slack.default_profile && (list === "slack-users" || list === "discord-users")) {
+      if (action === "add" && config.slack?.default_profile && (list === "slack-users" || list === "discord-users")) {
         return { list, ids: await grant(store, config, list === "slack-users" ? "slack" : "discord", ids) };
       }
       return { list, ids: await access[action](list, ids) };
@@ -250,7 +250,7 @@ export function accessTools(runtime: NakoRuntime, turn: TurnRequest, trusted: (s
       }
       const users = directory.parse(await portal("GET", "/team-members"));
       return run(caller, async (store, config) => {
-        if (!config.slack?.team_workspace || !config.slack.default_profile) throw Error("Team workspace required.");
+        if (!config.slack?.default_profile) throw Error("Team workspace required.");
         return edit(store, config, input, users, turn.text);
       });
     },

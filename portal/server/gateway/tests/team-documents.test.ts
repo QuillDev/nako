@@ -27,7 +27,7 @@ async function setup() {
   mkdirSync(join(rootHome, "google_tokens"));
   writeFileSync(join(rootHome, "google_token.json"), JSON.stringify({ token: "personal" }));
   const work = () => writeFileSync(join(rootHome, "google_tokens/work.json"), JSON.stringify({ token: "work" }));
-  const config = AppConfigSchema.parse({ slack: { team_workspace: true, default_profile: { team: "TTEST", permissions: "Edit documents" },
+  const config = AppConfigSchema.parse({ slack: { default_profile: { team: "TTEST", permissions: "Edit documents" },
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
     text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
@@ -232,7 +232,7 @@ async function setupWorkspace() {
   globalThis.fetch = Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => google(String(url), init), { preconnect: original.preconnect });
   cleanup.push(async () => { globalThis.fetch = original; });
   const config = await runtime.config.set({
-    slack: { team_workspace: true, default_profile: { team: "TTEST", permissions: "Help with shipping" } },
+    slack: { default_profile: { team: "TTEST", permissions: "Help with shipping" } },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["USTAFF"]);
@@ -308,7 +308,7 @@ test("work lookup needs no Google assignment, but only live results can be read 
   await portal.publish();
   expect(await portal.read(found)).toMatchObject(denied);
   expect(await portal.search()).toMatchObject({ files: [] });
-  await runtime.config.set({ slack: { team_workspace: true, default_profile: { team: "TTEST", permissions: "No shipping" } } });
+  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "No shipping" } } });
   expect(await portal.search()).toMatchObject(denied);
 });
 

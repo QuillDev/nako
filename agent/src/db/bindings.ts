@@ -120,13 +120,10 @@ export class ChatBindings {
 
   async #consistent(accountId: string, platform: Platform, userId: string) {
     const { slack } = await new ConfigStore(this.#store).get();
-    if (slack?.team_workspace) {
-      const key = platform === "slack" ? "slack_id" : "discord_id";
-      const assigned = slack.people?.find(p => p[key] === userId)?.portal_account;
-      const linked = slack.people?.find(p => p.portal_account === accountId)?.[key];
-      if ((assigned && assigned !== accountId) || (linked && linked !== userId)) return false;
-    }
-    return true;
+    const key = platform === "slack" ? "slack_id" : "discord_id";
+    const assigned = slack?.people?.find(p => p[key] === userId)?.portal_account;
+    const linked = slack?.people?.find(p => p.portal_account === accountId)?.[key];
+    return !((assigned && assigned !== accountId) || (linked && linked !== userId));
   }
 
   async #bind(state: State, accountId: string, platform: Platform, userId: string) {

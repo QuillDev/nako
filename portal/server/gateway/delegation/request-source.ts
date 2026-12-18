@@ -92,8 +92,9 @@ async function portalSource(store: SessionStore, account: string, chat: string, 
 async function currentIdentity(store: SessionStore, source: string, user: string, token: string, binding?: string) {
   if (source === "discord") {
     const config = await new ConfigStore(store).get();
-    if (config.slack?.team_workspace && config.slack.default_profile && user !== config.modules?.discord?.settings?.my_account) {
-      return token === teamDiscordToken(config, user, binding) && (await new AccessStore(store).get("discord-users")).includes(user);
+    if (user !== config.modules?.discord?.settings?.my_account) {
+      return !!config.slack?.default_profile && token === teamDiscordToken(config, user, binding) &&
+        (await new AccessStore(store).get("discord-users")).includes(user);
     }
   }
   return binding ? token === binding : ["guest", "self"].includes(token);

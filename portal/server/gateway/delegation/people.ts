@@ -7,7 +7,7 @@ export type Person = NonNullable<NonNullable<AppConfig["slack"]>["people"]>[numb
 /** Owner assignments only. A self-service connection proves possession, not a grant. */
 export function personFor(config: AppConfig, source: string, id: string): Person | undefined {
   const slack = config.slack;
-  if (!slack?.team_workspace || !slack.default_profile || !id) return;
+  if (!slack?.default_profile || !id) return;
   const key = source === "slack" ? "slack_id" : source === "discord" ? "discord_id" : source === "portal" ? "portal_account" : null;
   if (!key || id === "default" || id === config.modules?.[source]?.settings?.my_account) return;
   return slack.people?.find(p => p[key] === id);
@@ -15,7 +15,7 @@ export function personFor(config: AppConfig, source: string, id: string): Person
 
 export function personProfile(config: AppConfig, source: string, id: string): SlackProfile | undefined {
   const slack = config.slack;
-  if (!slack?.team_workspace || !slack.default_profile) return;
+  if (!slack?.default_profile) return;
   const person = personFor(config, source, id);
   if (!person) return slack.default_profile;
   return { team: slack.default_profile.team, permissions: person.permissions ?? slack.default_profile.permissions,
@@ -25,7 +25,7 @@ export function personProfile(config: AppConfig, source: string, id: string): Sl
 export function workSources(config: AppConfig) {
   const sources = Object.keys(config.slack?.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
   const erp = config.modules?.drive_sync?.settings?.erp_server;
-  return config.slack?.team_workspace && erp ? [...sources, erp] : sources;
+  return config.slack?.default_profile && erp ? [...sources, erp] : sources;
 }
 
 /** Discord chat keys have one token slot. Rotate it on a link or policy change. */

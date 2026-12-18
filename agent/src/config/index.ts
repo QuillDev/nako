@@ -87,7 +87,6 @@ const SlackSchema = z.object({
     .refine(items => new Set(items.map(item => item.repo.toLowerCase())).size === items.length, "Duplicate shared repository").optional(),
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   default_profile: z.strictObject({ team, permissions }).optional(),
-  team_workspace: z.boolean().optional(),
   team_invoice_submissions: z.boolean().optional(),
   team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
@@ -128,8 +127,6 @@ const AgentSchema = z.object({
 const SlackExtraSchema = z.object({
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
   allow_admin_from: z.union([z.string(), z.array(z.string())]).optional(),
-  no_access_note: z.string().optional(),
-  notify_access_requests: z.union([z.string(), z.boolean()]).optional(),
 });
 
 export const AppConfigSchema = z
@@ -220,8 +217,6 @@ export function slackSettings(config: AppConfig) {
   return {
     freeResponseChannels: idList(channels),
     adminUsers: idList(extra.allow_admin_from ?? []),
-    noAccessNote: extra.no_access_note,
-    notifyAccessRequests: extra.notify_access_requests !== false && extra.notify_access_requests !== "false",
     channelPrompts: config.slack?.channel_prompts ?? {},
     channelModels: config.slack?.channel_models ?? {},
     append: config.platform_hints?.slack?.append ?? "",

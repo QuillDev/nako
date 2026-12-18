@@ -105,7 +105,7 @@ async function setup() {
 test("only a human DM or guild mention requests Discord access, with one private notice and no chat", async () => {
   const { runtime, discord, host, inbox } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } }, slack: {
-    team_workspace: true, default_profile: { team: "TTEST", permissions: "Find stock" },
+    default_profile: { team: "TTEST", permissions: "Find stock" },
   } });
   await bindDiscord(runtime, "201");
   const live = host();
@@ -139,7 +139,7 @@ test("only a human DM or guild mention requests Discord access, with one private
 test("a listed Discord sender receives only staged bytes and revocation stops resumed replies even with an empty list", async () => {
   const { runtime, discord, host } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } }, slack: {
-    team_workspace: true, default_profile: { team: "TTEST", permissions: "Find stock" },
+    default_profile: { team: "TTEST", permissions: "Find stock" },
   } });
   await runtime.access.add("discord-users", ["201"]);
   const live = host();
@@ -169,18 +169,16 @@ test("a listed Discord sender receives only staged bytes and revocation stops re
 
 test("only a private Discord !link gets a code, without forwarding unlinked messages or logging the code", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.access.add("discord-users", ["201", "202"]);
   const live = host();
   live.start();
   await until(() => discord.opened.length === 1);
-  discord.say("1", "private question", true);
   discord.say("2", "!link", true);
   const author = { id: "201", username: "alex" };
   const react = { channel_id: "101", message_id: "m1", message_author_id: "BOT", emoji: { name: "👍" }, user_id: "201", member: { user: author } };
   discord.dispatch("MESSAGE_UPDATE", { id: "1", channel_id: "102", author, content: "private edit" });
-  discord.dispatch("MESSAGE_REACTION_ADD", react);
   await until(async () => (await runtime.platformLog.message("discord", "102", "1")).length > 0);
-  await runtime.access.add("discord-users", ["202"]);
   const other = { id: "202", username: "other" };
   discord.say("group", "!link", false, { channel_id: "103", author: other });
   discord.say("wrong", "!link", false, { author: other });
@@ -195,10 +193,7 @@ test("only a private Discord !link gets a code, without forwarding unlinked mess
   const bindings = new ChatBindings(runtime.store);
   await runtime.store.setKv("portal:role:staff", "user");
   expect(await bindings.claim("staff", code)).toBe(true);
-  discord.say("4", "ACL blocked");
-  await until(async () => (await runtime.platformLog.message("discord", "101", "4")).length > 0);
   expect((await runtime.platformLog.query({ kinds: ["message", "edited", "sent", "reaction_added"] })).length).toBe(0);
-  await runtime.access.add("discord-users", ["201"]);
   discord.say("5", "!link extra", true);
   discord.say("paste", `here it is:\n${code}`);
   discord.say("echo", discord.posts[0]!.content, false, { author: { id: "205", username: "bot", bot: true } });
@@ -215,7 +210,8 @@ test("only a private Discord !link gets a code, without forwarding unlinked mess
 
 test("resumed Discord replies stop at ACL revocation or unlink, and re-linking opens a fresh chat", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.access.add("discord-users", ["201"]);
   const chatId = `101:${await bindDiscord(runtime, "201")}:dm:201`;
   const live = host();
   live.start();
@@ -226,9 +222,9 @@ test("resumed Discord replies stop at ACL revocation or unlink, and re-linking o
   const sink = live.sink("discord", chatId)!;
   const finish = (text: string) => sink.finished?.(session, { outcome: "success", text });
   await finish("resumed");
-  await runtime.access.add("discord-users", ["202"]);
+  await runtime.access.remove("discord-users", ["201"]);
   await finish("blocked");
-  await runtime.access.remove("discord-users", ["202"]);
+  await runtime.access.add("discord-users", ["201"]);
   const bindings = new ChatBindings(runtime.store);
   await bindings.clear("member-201");
   await finish("unlinked");
@@ -244,8 +240,8 @@ test("resumed Discord replies stop at ACL revocation or unlink, and re-linking o
 
 test("a handover resumes Discord's session in the new Nako, each message is answered once, and the old Nako can still send while it finishes", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } } });
-  await bindDiscord(runtime, "201");
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.access.add("discord-users", ["201"]);
   const old = host();
   old.start();
   await until(() => discord.opened.length === 1);
@@ -260,7 +256,7 @@ test("a handover resumes Discord's session in the new Nako, each message is answ
   // The old connection closed without ending the session (1000 would).
   expect(discord.closed).toEqual([4000]);
 
-  discord.say("u2", "after", true);
+  discord.say("u2", "<@BOT> after", true);
   await until(() => discord.posts.length === 2);
   await Bun.sleep(100);
   expect(discord.posts).toEqual([{ channel: "101", content: "reply 1" }, { channel: "102", content: "reply 2" }]);

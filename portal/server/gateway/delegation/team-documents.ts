@@ -199,7 +199,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
   { send = fetch, dm, reply }: { reply?: DriveReply; send?: FetchLike; dm?: ModulePolicy["sendTeamDM"] } = {}): Promise<RegisteredTool[]> {
   const { session, accountId } = request;
   const { source, user_id: user } = session;
-  if (!ctx.teamWorkspace || !config.slack?.team_workspace || !config.slack.default_profile || !user ||
+  if (!ctx.teamWorkspace || !config.slack?.default_profile || !user ||
       !["portal", "slack", "discord"].includes(source) || session.id !== ctx.sessionId || user === config.modules?.[source]?.settings?.my_account) return [];
   const current = currentMessage(request);
   if (!current) return [];

@@ -64,7 +64,7 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest): 
 
 async function permissionCaller(runtime: NakoRuntime, { session }: TurnRequest, config: AppConfig, portal?: PortalApiCall) {
   if (!portal || session.source !== "portal" || !session.chat_id || session.chat_id.startsWith("legacy-inbox-") ||
-      config.slack?.team_workspace !== true || !config.slack.default_profile) return;
+      !config.slack?.default_profile) return;
   if (await runtime.store.getKv(publicationKey(session)) !== "1") return portal;
 }
 

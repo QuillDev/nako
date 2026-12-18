@@ -35,9 +35,6 @@ function humanMessage(event: Record<string, unknown>) {
 const SLACK_COMMANDS = new Set(["/stop", "/compact", "/status", "/model"]);
 /** Slack eats a leading "/" as its own slash command, so "!model" stands in for "/model". */
 const SLACK_ALIASES = new Map([["!model", "/model"]]);
-const NO_ACCESS_NOTE = "hi, you don't have access to me yet. ask {owner} to add you.";
-/** Someone without access hears the note at most once in this long. */
-const NO_ACCESS_COOLDOWN_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** The text with a leading alias swapped for the command it stands for, arguments kept. */
 function unalias(text: string): string {
@@ -161,10 +158,6 @@ export type SlackOptions = {
   homeThread?: string | null;
   /** Channels where every message reaches the agent and top-level chatter shares one chat per sender. */
   freeResponseChannels?: string[];
-  /** What someone without access hears when they DM or tag the bot; `{owner}` becomes the first admin's tag. */
-  noAccessNote?: string;
-  /** Also tell the home channel who asked without access. */
-  notifyAccessRequests?: boolean;
   fetch?: typeof fetch;
   apiUrl?: string;
   /** Settings read again on every message, so config edits apply without a restart; they win over the ones above. */
@@ -333,7 +326,7 @@ function isLinkRequest(event: SlackMessage) {
 }
 
 function teamMode(slack: AppConfig["slack"]) {
-  return slack?.team_workspace === true && !!slack.default_profile;
+  return !!slack?.default_profile;
 }
 
 /** Platform messages use the default workspace; the sender determines access. */
@@ -579,8 +572,8 @@ export class SlackTransport {
   async #checkRecipient(user: string) {
     const config = await this.#host.config?.();
     const slack = config?.modules?.slack;
-    if (!slack?.enabled || user === slack.settings?.my_account || !config?.slack?.team_workspace ||
-        config.slack.default_profile?.team !== this.#team || (await this.#host.access("slack-blocked")).includes(user)) {
+    if (!slack?.enabled || user === slack.settings?.my_account ||
+        config?.slack?.default_profile?.team !== this.#team || (await this.#host.access("slack-blocked")).includes(user)) {
       throw new Error("Slack recipient unavailable");
     }
   }
@@ -744,7 +737,7 @@ export class SlackTransport {
   /** Logs someone's edit or delete; the bot's own were logged when it made them. */
   async #onChange(event: z.infer<typeof ChangeEventSchema>): Promise<void> {
     const author = event.subtype === "message_changed" ? event.message : event.previous_message;
-    if (!author?.user || automated(event) || !humanMessage(author) || await this.#includesLink(event) || !await this.#admitted(author.user, undefined, true)) return;
+    if (!author?.user || automated(event) || !humanMessage(author) || await this.#includesLink(event) || !await this.#admitted(author.user)) return;
     if (event.subtype === "message_changed") {
       const m = event.message!;
       await this.#log({ kind: "edited", channel: event.channel, messageId: m.ts, threadId: m.thread_ts, userId: m.user, text: m.text });
@@ -829,12 +822,12 @@ export class SlackTransport {
   async #allowed(sender: string, identity: string) {
     const allowed = z.array(z.string()).parse(await this.#host.access("slack-users"));
     if (identity === "draft") return !allowed.includes(sender);
-    return allowed.includes(sender) || (!allowed.length && identity !== "guest" &&
-      (identity === "self" || !teamMode((await this.#host.config?.())?.slack)));
+    if (identity === "self") return allowed.includes(sender) || !allowed.length;
+    return allowed.includes(sender) && teamMode((await this.#host.config?.())?.slack);
   }
 
   /** The configured owner can never fall through to a member binding, even after losing admin. */
-  async #identity(sender: string, allowGuest: boolean, channel?: string) {
+  async #identity(sender: string, channel?: string) {
     if (sender === this.#botUserId || !/^[UW][A-Z0-9]+$/.test(sender) || (await this.#host.access("slack-blocked")).includes(sender)) return null;
     const config = await this.#host.config?.();
     const slack = config?.modules?.slack;
@@ -846,8 +839,7 @@ export class SlackTransport {
     }
     if (!this.#host.binding) return null;
     const binding = await this.#host.binding(sender);
-    if (binding) return binding;
-    return allowGuest ? this.#guestIdentity(config?.slack, sender, channel) : null;
+    return binding ?? this.#guestIdentity(config?.slack, sender, channel);
   }
 
   async #draftChannel(event: SlackMessage, sender: string) {
@@ -872,17 +864,15 @@ export class SlackTransport {
     return { internal };
   }
 
-  async #admitted(sender: string, event?: SlackMessage, allowGuest = !!event, team?: string): Promise<{ identity: string; internal: boolean } | null> {
+  async #admitted(sender: string, event?: SlackMessage, team?: string): Promise<{ identity: string; internal: boolean } | null> {
     const channel = event && await this.#draftChannel(event, sender);
-    const identity = await this.#identity(sender, allowGuest, channel);
+    const identity = await this.#identity(sender, channel);
     if (!identity) return null;
     const slack = (await this.#host.config?.())?.slack;
     if (identity !== "self" && identity !== "draft" && await this.#needsAdmission(slack, sender, event, team)) return null;
     const human = await this.#human(sender);
-    if (!human || await this.#identity(sender, allowGuest, channel) !== identity) return null;
-    if (await this.#allowed(sender, identity)) return { identity, internal: human.internal };
-    if (event && !teamMode(slack)) await this.#tellNoAccess(event, sender);
-    return null;
+    if (!human || await this.#identity(sender, channel) !== identity) return null;
+    return await this.#allowed(sender, identity) ? { identity, internal: human.internal } : null;
   }
 
   async #needsAdmission(slack: AppConfig["slack"], sender: string, event?: SlackMessage, team?: string) {
@@ -903,7 +893,7 @@ export class SlackTransport {
 
   async #eligibleWorkspace(identity: string, user: string, channel: string) {
     const config = await this.#host.config?.();
-    return config?.slack?.team_workspace && config.slack.default_profile?.team === this.#team &&
+    return config?.slack?.default_profile?.team === this.#team &&
       (await this.#host.access("slack-users")).includes(user) && !(await this.#host.access("slack-blocked")).includes(user) &&
       await this.#host.slackWorkspace?.(config, user, identity, channel);
   }
@@ -947,14 +937,14 @@ export class SlackTransport {
     const base = chatId.slice(0, match.index);
     const dm = base.startsWith("D");
     if (!/^[CDG][A-Z0-9]+(?::\d+(?:\.\d+)?)?$/.test(base)) return false;
-    const identity = await this.#identity(sender, true, base.split(":")[0]);
+    const identity = await this.#identity(sender, base.split(":")[0]);
     if (!identity) return false;
     const channel = !dm && (identity !== "self" || match[0].startsWith(":owner-channel:"));
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
     // An owner result can verify its original destination without restoring any linked reads.
     if (workspace && linkedTurn) workspace.linkedTurn = linkedTurn;
-    // An unlinked teammate only talks in a verified workspace chat.
-    if (!workspace && identity === "guest") return false;
+    // A teammate only talks in a verified workspace chat.
+    if (!workspace && identity !== "self" && identity !== "draft") return false;
     if (!await this.#allowed(sender, identity)) return false;
     return match[0] === await this.#suffix(identity, dm, sender, channel, internal, workspace) && { workspace };
   }
@@ -975,27 +965,6 @@ export class SlackTransport {
       });
     } catch {
       console.error("slack: couldn't deliver a link code");
-    }
-  }
-
-  /**
-   * Tells someone without access who DMs or tags the bot, once a week at most, who can let them in,
-   * and lets the home channel know they asked. Chatter the bot only overheard gets nothing.
-   */
-  async #tellNoAccess(event: SlackMessage, sender: string): Promise<void> {
-    if (event.channel_type !== "im" && !this.#mentioned(event)) return;
-    const key = `slack-no-access:default:${sender}`;
-    const told = Number(await this.#host.kv.get(key));
-    if (told && Date.now() - told < NO_ACCESS_COOLDOWN_MS) return;
-    await this.#host.kv.set(key, String(Date.now()));
-    const owner = (await this.#host.access("slack-admins"))[0];
-    const settings = await this.#settings();
-    const note = (settings.noAccessNote ?? NO_ACCESS_NOTE).replaceAll("{owner}", owner ? `<@${owner}>` : "the bot's owner");
-    await this.post(event.channel, note, event.channel_type === "im" ? null : event.thread_ts ?? event.ts, { uploads: false });
-    const home = this.#options.homeChannel;
-    if ((settings.notifyAccessRequests ?? true) && home) {
-      const name = this.#names.get(sender);
-      await this.post(home, `<@${sender}>${name ? ` (${name})` : ""} messaged me without access. tell nako to add them to let them in.`, this.#options.homeThread ?? null, { uploads: false });
     }
   }
 
@@ -1167,7 +1136,7 @@ export class SlackTransport {
       const feedback = feedbackBot && m.bot_id === feedbackBot && m.ts === threadTs;
       if (!feedback && (m.user !== this.#botUserId || (m.bot_id && m.bot_id !== this.#botId))) {
         if (!m.user || !humanMessage(m)) continue;
-        if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user, undefined, !!before));
+        if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user));
         if (!admitted.get(m.user)) continue;
       }
       if (visible.length === limit) visible.splice(visible.findLastIndex(row => !pinned.has(row.ts)), 1);
@@ -1189,7 +1158,7 @@ export class SlackTransport {
       if (row.user_id === this.#botUserId) {
         if (row.text.includes("MEDIA:")) continue;
       } else {
-        if (!admitted.has(row.user_id)) admitted.set(row.user_id, !!await this.#admitted(row.user_id, undefined, true));
+        if (!admitted.has(row.user_id)) admitted.set(row.user_id, !!await this.#admitted(row.user_id));
         if (!admitted.get(row.user_id)) continue;
       }
       messages.push({ ts: id, user: row.user_id, text: row.text, thread_ts: row.thread_id });
@@ -1306,7 +1275,7 @@ export class SlackTransport {
       return;
     }
 
-    const sender = await this.#admitted(userId, event, true, team);
+    const sender = await this.#admitted(userId, event, team);
     if (!sender) return;
     // Either Socket Mode delivery can arrive first. Only infer a channel from Slack itself.
     if (event.channel_type === undefined && await this.#inferChannel(event, team, sender)) {
@@ -1462,7 +1431,7 @@ export class SlackTransport {
     const links = linkedThreads(event, this.#teamUrl);
     if (!links.size) return;
     const { channel, user } = workspace;
-    const identity = await this.#identity(user, true, channel);
+    const identity = await this.#identity(user, channel);
     if (!identity || !await workspace.verify()) throw Error("Chat unavailable");
     const allowed = async (source: string) => await this.#eligibleWorkspace(identity, user, source) && await this.#verifiedChannel(source);
     const released = new Set<string>();

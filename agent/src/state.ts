@@ -38,7 +38,7 @@ export type SessionReads = Pick<
 };
 
 export async function teamWorkspaceEnabled(sessions: Pick<SessionReads, "getKv" | "setKv">) {
-  return (await new ConfigStore(sessions).get()).slack?.team_workspace === true;
+  return (await new ConfigStore(sessions).get()).slack?.default_profile !== undefined;
 }
 
 export type AgentState = {

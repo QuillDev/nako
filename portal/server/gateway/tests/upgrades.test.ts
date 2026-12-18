@@ -207,7 +207,7 @@ test("upgrading moves teammate prompts from the earlier settings into the people
     };
     await runtime.config.set({
       modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } },
-      slack: { team_workspace: true, default_profile: { team: "T1", permissions: "read docs" },
+      slack: { default_profile: { team: "T1", permissions: "read docs" },
         people: [{ slack_id: "UKEPT", permissions: "count stock" }], ...earlier },
     });
     await upgrade(runtime, {});

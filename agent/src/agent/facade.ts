@@ -512,7 +512,7 @@ export class CoreAgent implements CoreFacade {
   async #teamTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy) {
     const check = policy.checkAccess;
     const { source } = request.session;
-    if (!check || !policy.instructions || !config.slack?.team_workspace ||
+    if (!check || !policy.instructions || !config.slack?.default_profile ||
         (source !== "portal" && !platformChat(source))) throw new Error("Workspace unavailable");
     await check();
     const model = await this.#completionModel(request, config, policy);
@@ -522,7 +522,7 @@ export class CoreAgent implements CoreFacade {
     const named = new Set([...text.matchAll(SKILL_REF)].map(match => match[1]!));
     const systemPrompt = buildSystemPrompt({
       rootHome: request.rootHome, soul: policy.instructions, skills,
-      extra: [teamSourceInstructions(config), ...[...named].map(name => skills.view(name)?.content)].filter(Boolean).join("\n\n"),
+      extra: [teamSourceInstructions(), ...[...named].map(name => skills.view(name)?.content)].filter(Boolean).join("\n\n"),
     });
     const files = new Map<string, Buffer<ArrayBuffer>>();
     const builtins = [

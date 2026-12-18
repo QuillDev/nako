@@ -68,43 +68,36 @@ async function draftAudience(store: SessionStore, config: AppConfig, source: str
   return { scope, accountId: null, guest: true, draftOnly: true };
 }
 
-function teamEnabled(config: AppConfig) {
-  return config.slack?.team_workspace && !!config.slack.default_profile;
-}
-
 async function teammateAudience(store: SessionStore, config: AppConfig, source: "slack" | "discord", sender: string,
   allowed: string[], scope: ChatAudience["scope"], matches: (suffix: string) => boolean, channel: string, event?: TurnRequest["slackEvent"] | RequestAudience): Promise<ChatAudience | null> {
-  const admitted = allowed.includes(sender);
-  if ((teamEnabled(config) || allowed.length) && !admitted) return null;
+  if (!allowed.includes(sender)) return null;
   const binding = await new ChatBindings(store).resolve(source, sender);
   const accountId = binding?.accountId ?? null;
   if (source === "discord") return event ? null : discordAudience(config, sender, scope, matches, binding);
   const workspace = event?.workspace;
-  if (!binding && (!admitted || !workspace)) return null;
-  const profile = eventProfile(config, sender, admitted, scope, channel, event);
-  if (profile === null) return null;
+  if (!workspace) return null;
+  const profile = eventProfile(config, sender, scope, channel, event);
+  if (!profile) return null;
   const identity = binding?.token ?? "guest";
   if (!matches(`${identity}${profileScope(config, profile, workspace, sender)}:${scope}`)) return null;
-  return { scope, profile, accountId, guest: binding ? undefined : true, teamWorkspace: workspace ? true : undefined };
+  return { scope, profile, accountId, teamWorkspace: true };
 }
 
 function discordAudience(config: AppConfig, sender: string, scope: ChatAudience["scope"], matches: (suffix: string) => boolean,
   binding: Awaited<ReturnType<ChatBindings["resolve"]>>): ChatAudience | null {
   const accountId = binding?.accountId ?? null;
   const profile = personProfile(config, "discord", sender);
-  if (!profile) return binding && matches(`${binding.token}:${scope}`) ? { scope, accountId } : null;
-  if (profile.team !== config.slack?.default_profile?.team || !matches(`${teamDiscordToken(config, sender, binding?.token)}:${scope}`)) return null;
+  if (!profile || !matches(`${teamDiscordToken(config, sender, binding?.token)}:${scope}`)) return null;
   return { scope, accountId, profile, teamWorkspace: true };
 }
 
-function eventProfile(config: AppConfig, sender: string, admitted: boolean, scope: ChatAudience["scope"],
+function eventProfile(config: AppConfig, sender: string, scope: ChatAudience["scope"],
   channel: string, event: TurnRequest["slackEvent"] | RequestAudience) {
   const workspace = event?.workspace;
-  const internal = admitted && event?.internal === true && event.team === config.slack?.default_profile?.team;
+  const internal = event?.internal === true && event.team === config.slack?.default_profile?.team;
   if (workspace && (!internal || workspace.channel !== channel || workspace.user !== sender ||
       typeof workspace.verify !== "function" || !slackWorkspace(config, sender, channel))) return null;
-  const profile = slackProfile(config, sender, internal && (scope === "dm" || !!workspace));
-  return profile && !admitted ? null : profile;
+  return slackProfile(config, sender, internal && (scope === "dm" || !!workspace));
 }
 
 async function ownerAudience(access: AccessStore, source: string, sender: string, scope: ChatAudience["scope"], matches: (suffix: string) => boolean): Promise<"owner" | ChatAudience | null> {
@@ -166,14 +159,14 @@ function webAllowed(grant: Delegation["grant"], request: TurnRequest, trusted: b
 
 export function portalTeamWorkspace(config: AppConfig, accountId: string): boolean {
   const slack = config.slack;
-  return !!accountId && accountId !== "default" && slack?.team_workspace === true && !!slack.default_profile &&
+  return !!accountId && accountId !== "default" && !!slack?.default_profile &&
     portalAssignment(config, accountId).profile?.team === slack.default_profile.team;
 }
 
 export function slackWorkspace(config: AppConfig, sender: string, channel: string) {
   const slack = config.slack;
   return config.modules?.slack?.enabled === true && config.modules.slack.settings?.my_account !== sender &&
-    slack?.team_workspace === true && !!slack.default_profile &&
+    !!slack?.default_profile &&
     slackProfile(config, sender, true)?.team === slack.default_profile.team &&
     (channel.startsWith("D") || !slack.work_channels || slack.work_channels.includes(channel));
 }
@@ -222,14 +215,11 @@ async function workAccess(store: SessionStore, config: AppConfig, request: TurnR
     return { profile, teamWorkspace, work: teamWorkspace, help: teamWorkspace ? message : undefined };
   }
   if (!message || !request.text || request.slackEvent?.team !== profile.team) throw new Error("Missing verified Slack event");
-  const channel = request.session.chat_id!.split(":")[0]!;
-  // Never fall back to the old profile's tools if internal audience verification failed.
-  const work = config.slack?.team_workspace ? teamWorkspace : scope.scope === "dm" || config.slack?.work_channels?.includes(channel);
-  return { profile, teamWorkspace, work, help: message };
+  return { profile, teamWorkspace, work: teamWorkspace, help: message };
 }
 
 async function threadLinks(runtime: NakoRuntime, config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
-  if (scope === "member" || scope.scope !== "team" || (!teamEnabled(config) && scope.profile) || !scope.accountId || !message || !request.slackEvent?.threadLinks || request.slackEvent.draft || !(await runtime.access.get("slack-users")).includes(request.session.user_id!)) return [];
+  if (scope === "member" || scope.scope !== "team" || !message || !request.slackEvent?.threadLinks || request.slackEvent.draft || !(await runtime.access.get("slack-users")).includes(request.session.user_id!)) return [];
   return threadLinkTools(runtime, request, config);
 }
 
@@ -261,7 +251,7 @@ function workSettings(config: AppConfig) {
 
 async function currentSettings(store: SessionStore, initial: AppConfig) {
   const config = await new ConfigStore(store).get();
-  if ((config.slack?.team_workspace || initial.slack?.team_workspace) && workSettings(initial) !== workSettings(config)) throw new Error("Settings changed");
+  if ((config.slack?.default_profile || initial.slack?.default_profile) && workSettings(initial) !== workSettings(config)) throw new Error("Settings changed");
   return config;
 }
 

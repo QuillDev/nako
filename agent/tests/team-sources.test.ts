@@ -28,7 +28,7 @@ async function fixture(text = "", source = "slack") {
     slackEvent: { team: "T1", bot: "B1", ts: "123.4", length: text.length, internal: true },
     platformMessage: { id: "123.4", workspace: "T1", bot: "B1", text },
   };
-  const config = { slack: { team_workspace: true, team_skills: ["packing", "linked", "alias", "hardlink", "private"] } };
+  const config = { slack: { team_skills: ["packing", "linked", "alias", "hardlink", "private"] } };
   const start = () => {
     const tools = new ToolRegistry();
     tools.registerAll(teamSourceTools(request, config, database));

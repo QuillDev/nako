@@ -38,7 +38,7 @@ export function profileScope(config: AppConfig, profile: SlackProfile | undefine
   const person = sender ? personFor(config, "slack", sender) : personFor(config, "portal", profile.portal_account ?? "");
   if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");
-  if (slack.team_workspace && !workspace) policy.push("outside-workspace");
+  if (!workspace) policy.push("outside-workspace");
   if (workspace) {
     const { channel } = workspace;
     // Never replay another channel's tool results in a later turn.

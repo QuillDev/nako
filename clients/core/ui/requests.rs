@@ -1,11 +1,11 @@
 use crate::contracts::{OwnerRequest, RequestDecision};
 use crate::icons;
-use crate::model::format_datetime;
+use crate::model::{format_datetime, format_time};
 use crate::state::AppState;
 use crate::ui::{composer, is_phone, page_header};
 use rune::{Cx, Edge, El, ScrollSpec, TextEdit, Transition, Tx, col, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar,
+    Button, ButtonVariant, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar,
 };
 
 pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, width: f32) -> El {
@@ -27,28 +27,40 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, width: f32) -> El {
         list = list.child(note(error, k).pt(16.0));
     }
     if let Some(items) = &s.requests.items {
-        if s.requests.pending == 0 {
-            list = list.child(note("No pending requests.", k).py(20.0));
+        if items.is_empty() {
+            list = list.child(note("No pending requests.", k).py(12.0));
         }
         for item in items.iter().filter(|i| i.decision.is_none() && !i.expired) {
-            list = list.child(request(s, item, k, phone, list_width));
+            list = list.child(pending_request(s, item, k, phone, list_width));
         }
-        let mut history: Vec<_> = items
+        let mut history = items
             .iter()
             .filter(|i| i.decision.is_some() || i.expired)
-            .collect();
-        let handled = |r: &OwnerRequest| r.answered.or(r.expires).unwrap_or(r.created);
-        history.sort_by(|a, b| handled(b).total_cmp(&handled(a)));
-        if !history.is_empty() {
-            list = list.child(
-                text("History")
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_muted)
-                    .pt(24.0),
-            );
-            for item in history {
-                list = list.child(request(s, item, k, phone, list_width));
+            .peekable();
+        if history.peek().is_some() {
+            let open = s.requests.history_open;
+            let mut section = Collapsible::new("History", open)
+                .key("request-history")
+                .arrow_always()
+                .arrow_glyph(&icons::CHEVRON_RIGHT)
+                .control_size(if phone {
+                    ControlSize::ExtraLarge
+                } else {
+                    ControlSize::Large
+                })
+                .on_toggle(|s: &mut AppState| s.requests.history_open = !s.requests.history_open);
+            if s.requests.pending == 0 {
+                section = section.trailing(note("No pending requests.", k));
             }
+            if open {
+                let mut rows: Vec<_> = history.collect();
+                let handled = |r: &OwnerRequest| r.answered.or(r.expires).unwrap_or(r.created);
+                rows.sort_by(|a, b| handled(b).total_cmp(&handled(a)));
+                for item in rows {
+                    section = section.child(history_row(s, item, k, phone));
+                }
+            }
+            list = list.child(section.build(k));
         }
     } else if s.requests.error.is_none() {
         list = list.child(super::skeleton::list_rows(4, true, k).pt(12.0));
@@ -81,11 +93,11 @@ fn note(value: &str, k: &Kit) -> El {
     text(value).font(k.ty.small).color(k.c.text_muted).wrap()
 }
 
-fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) -> El {
+fn thread_button(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
     let id = item.id.clone();
     let link = item.link.clone();
     let expanded = s.requests.expanded.as_ref() == Some(&id);
-    let source = Button::new(if expanded {
+    Button::new(if expanded {
         "Close thread"
     } else {
         "Open thread"
@@ -105,7 +117,155 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) 
             s.request_conversation(id.clone());
         }
     })
-    .build(k);
+    .build(k)
+}
+
+fn with_thread(mut content: El, s: &AppState, item: &OwnerRequest, k: &Kit) -> El {
+    if s.requests.expanded.as_ref() == Some(&item.id) {
+        match &s.requests.lines {
+            None => content = content.child(note("Loading…", k)),
+            Some(lines) if lines.is_empty() => {
+                content = content.child(note("Thread unavailable.", k))
+            }
+            Some(lines) => {
+                for line in lines {
+                    content = content.child(text(line).font(k.ty.body).color(k.c.text_base).wrap());
+                }
+            }
+        }
+    }
+    content
+}
+
+fn expiry(until: f64, expired: bool, k: &Kit) -> El {
+    let verb = if expired { "Expired" } else { "Expires" };
+    note(
+        &format!(
+            "{verb} {}. Verify and act manually.",
+            format_datetime(until)
+        ),
+        k,
+    )
+}
+
+fn history_row(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
+    let id = item.id.clone();
+    let open = s.requests.history_details.contains(&id);
+    let status = match item.decision {
+        Some(RequestDecision::Accept) => "Accepted",
+        Some(RequestDecision::Decline) => "Declined",
+        Some(RequestDecision::Reply) if item.delivery.as_deref() != Some("sent") => "Private chat",
+        Some(RequestDecision::Reply) => "Replied",
+        None => "Expired",
+    };
+    let when = item.answered.or(item.expires).unwrap_or(item.created);
+    let name_width = if phone { 92.0 } else { 114.0 };
+    let gap = if phone { 8.0 } else { 12.0 };
+    let name = text(&item.requester)
+        .font(k.ty.text_small_medium)
+        .color(k.c.text_base)
+        .w(name_width);
+    let mut summary = row()
+        .w_full()
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(gap)
+        .min_h(if phone { 44.0 } else { 36.0 })
+        .child(if open {
+            name.wrap_anywhere().py(6.0)
+        } else {
+            name.truncate()
+        });
+    if open && phone {
+        summary = summary.child(rune::spacer());
+    } else {
+        let ask = text(&item.ask)
+            .font(k.ty.text_small)
+            .color(k.c.text_base)
+            .grow(1.0)
+            .min_w(0.0);
+        summary = summary.child(if open {
+            ask.wrap_anywhere().py(7.0)
+        } else {
+            ask.wrap_anywhere().max_lines(1)
+        });
+    }
+    if !phone || open {
+        summary = summary.child(note(status, k)).child(
+            row()
+                .w(56.0)
+                .justify_end()
+                .child(note(&format_time(when), k)),
+        );
+    }
+    let mut entry = Collapsible::new(format!("{}: {} · {status}", item.requester, item.ask), open)
+        .key(format!("history-{id}"))
+        .arrow_always()
+        .arrow_end()
+        .arrow_glyph(&icons::CHEVRON_RIGHT)
+        .grow_header()
+        .title_with(move |_, _| summary)
+        .on_toggle(move |s: &mut AppState| {
+            if !s.requests.history_details.remove(&id) {
+                s.requests.history_details.insert(id.clone());
+            }
+        });
+    if open {
+        let mut details = col().w_full().gap(4.0).pb(8.0);
+        if phone {
+            details = details.child(
+                text(&item.ask)
+                    .font(k.ty.text_small)
+                    .color(k.c.text_base)
+                    .wrap_anywhere(),
+            );
+        } else {
+            details = details.pl(name_width + gap);
+        }
+        let mut meta = col().grow(1.0).min_w(0.0).gap(4.0).child(note(
+            &format!("{} · {}", item.place, format_datetime(item.created)),
+            k,
+        ));
+        if let Some(until) = item.expires {
+            meta = meta.child(expiry(until, item.expired, k));
+        }
+        if item.decision.is_some() {
+            let delivery = match item.delivery.as_deref() {
+                Some("sent" | "private") => "",
+                Some("blocked") => " · Not delivered. Check the original thread.",
+                Some("uncertain") => " · Delivery unconfirmed. Check the original thread.",
+                _ => " · Sending…",
+            };
+            let mut outcome = status.to_owned();
+            if let Some(when) = item.answered {
+                outcome.push_str(&format!(" · {}", format_datetime(when)));
+            }
+            outcome.push_str(delivery);
+            if let Some(value) = item.response.as_deref().filter(|v| !v.is_empty()) {
+                outcome.push_str(" · ");
+                outcome.push_str(value);
+            }
+            meta = meta.child(note(&outcome, k).wrap_anywhere());
+        }
+        details = details.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(meta)
+                .child(thread_button(s, item, k, phone)),
+        );
+        entry = entry.child(with_thread(details, s, item, k));
+    }
+    entry
+        .build(k)
+        .radius(0.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+}
+
+fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) -> El {
+    let expanded = s.requests.expanded.as_ref() == Some(&item.id);
     let header = row()
         .w_full()
         .gap(8.0)
@@ -126,7 +286,7 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) 
                     k,
                 )),
         )
-        .child(source);
+        .child(thread_button(s, item, k, phone));
     let mut body = col()
         .key(format!("request-{}", item.id))
         .w_full()
@@ -134,15 +294,13 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) 
         .py(20.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(header);
-    let pending = item.decision.is_none() && !item.expired;
     let side = if phone { 34.0 } else { 30.0 };
     let gap = if phone { 14.0 } else { 18.0 };
-    let mut content = col().min_w(0.0).gap(12.0);
-    if pending {
-        content = content
-            .grow(1.0)
-            .pt(((side - k.ty.body.line_height) / 2.0).max(0.0));
-    }
+    let mut content = col()
+        .min_w(0.0)
+        .gap(12.0)
+        .grow(1.0)
+        .pt(((side - k.ty.body.line_height) / 2.0).max(0.0));
     let show_ask =
         !expanded || item.expires.is_some() || s.requests.lines.as_ref().is_none_or(Vec::is_empty);
     if show_ask {
@@ -150,9 +308,8 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) 
             .font(k.ty.body)
             .color(k.c.text_base)
             .w_full();
-        let long = pending
-            && (item.ask.contains(['\n', '\r'])
-                || rune::text::measure(&item.ask, &[], k.ty.body, None).0 > width - side - gap);
+        let long = item.ask.contains(['\n', '\r'])
+            || rune::text::measure(&item.ask, &[], k.ty.body, None).0 > width - side - gap;
         if long {
             let id = item.id.clone();
             let full = s.requests.full_asks.contains(&id);
@@ -184,87 +341,45 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) 
             content = content.child(ask.wrap());
         }
     }
-    if expanded {
-        match &s.requests.lines {
-            None => content = content.child(note("Loading…", k)),
-            Some(lines) if lines.is_empty() => {
-                content = content.child(note("Thread unavailable.", k))
-            }
-            Some(lines) => {
-                for line in lines {
-                    content = content.child(text(line).font(k.ty.body).color(k.c.text_base).wrap());
-                }
-            }
-        }
-    }
-    if pending {
-        let id = item.id.clone();
-        let open = s.requests.responding.contains(&id);
-        let arrow = if open {
-            &icons::CHEVRON_UP
-        } else {
-            &icons::CHEVRON_DOWN
-        };
-        let respond = IconButton::from_el(icon(arrow, 20.0).color(k.c.text_base))
-            .variant(IconButtonVariant::Ghost)
-            .side(side)
-            .label(if open {
-                "Close composer"
-            } else {
-                "Respond privately"
-            })
-            .expanded(open)
-            .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                tx.animated();
-                if !s.requests.responding.remove(&id) {
-                    s.requests.responding.insert(id.clone());
-                    tx.focus_when_shown(&format!("instruction-{id}-input"), false);
-                }
-            })
-            .build(k)
-            .key(format!("respond-{}", item.id))
-            .radius(side / 2.0)
-            .fill(k.c.layer_02);
-        body = body.child(
-            row()
-                .w_full()
-                .items_start()
-                .gap(gap)
-                .child(content)
-                .child(respond),
-        );
+    let id = item.id.clone();
+    let open = s.requests.responding.contains(&id);
+    let arrow = if open {
+        &icons::CHEVRON_UP
     } else {
-        body = body.child(content.w_full());
-    }
+        &icons::CHEVRON_DOWN
+    };
+    let respond = IconButton::from_el(icon(arrow, 20.0).color(k.c.text_base))
+        .variant(IconButtonVariant::Ghost)
+        .side(side)
+        .label(if open {
+            "Close composer"
+        } else {
+            "Respond privately"
+        })
+        .expanded(open)
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            tx.animated();
+            if !s.requests.responding.remove(&id) {
+                s.requests.responding.insert(id.clone());
+                tx.focus_when_shown(&format!("instruction-{id}-input"), false);
+            }
+        })
+        .build(k)
+        .key(format!("respond-{}", item.id))
+        .radius(side / 2.0)
+        .fill(k.c.layer_02);
+    body = body.child(
+        row()
+            .w_full()
+            .items_start()
+            .gap(gap)
+            .child(with_thread(content, s, item, k))
+            .child(respond),
+    );
     if let Some(until) = item.expires {
-        let verb = if item.expired { "Expired" } else { "Expires" };
-        body = body.child(note(
-            &format!(
-                "{verb} {}. Verify and act manually.",
-                format_datetime(until)
-            ),
-            k,
-        ));
+        body = body.child(expiry(until, false, k));
     }
-    if let Some(decision) = item.decision {
-        let label = match decision {
-            RequestDecision::Accept => "Accepted",
-            RequestDecision::Decline => "Declined",
-            RequestDecision::Reply if item.delivery.as_deref() != Some("sent") => "Private chat",
-            RequestDecision::Reply => "Replied",
-        };
-        let delivery = match item.delivery.as_deref() {
-            Some("sent" | "private") => "",
-            Some("blocked") => " · Not delivered. Check the original thread.",
-            Some("uncertain") => " · Delivery unconfirmed. Check the original thread.",
-            _ => " · Sending…",
-        };
-        let when = item.answered.map(format_datetime).unwrap_or_default();
-        body = body.child(note(&format!("{label} · {when}{delivery}"), k));
-        if let Some(value) = &item.response {
-            body = body.child(note(value, k));
-        }
-    } else if pending && s.requests.responding.contains(&item.id) {
+    if open {
         body = body.child(instruction(s, &item.id, k).transition(Transition::reveal(Edge::Top)));
     }
     body

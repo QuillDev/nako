@@ -145,8 +145,14 @@ fn build_app(headless: bool) -> (rune::App<AppState>, AppHandle<AppState>) {
         app
     };
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
+    #[cfg(target_os = "android")]
     let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
+    #[cfg(target_os = "ios")]
+    let app = app.on_open_url(|s, url, tx| {
+        if !crate::auth::deliver_callback_url(url) {
+            s.open_notification(url, tx);
+        }
+    });
     let app = app.on_visibility(|s, visible, _| {
         if visible {
             // The socket may have died while the app was hidden, with nothing to say so.

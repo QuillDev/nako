@@ -1319,8 +1319,10 @@ async fn run_worker(
                     }
                     match auth::begin_signin(&origin).await {
                         Ok(pending) => {
-                            let url = pending.browser_url.clone();
-                            emit(BackendEvent::SignInUrl { url });
+                            if !pending.uses_native_session {
+                                let url = pending.browser_url.clone();
+                                emit(BackendEvent::SignInUrl { url });
+                            }
                             let emit_done = emit.clone();
                             let origin_done = origin.clone();
                             let handle = tokio::spawn(async move {
@@ -1400,12 +1402,9 @@ async fn run_worker(
                     };
                     match c.call(api::link_desktop(body)).await {
                         Ok(v) => {
-                            let query = url::form_urlencoded::Serializer::new(String::new())
-                                .append_pair("code", &v.code)
-                                .append_pair("state", &link.state)
-                                .finish();
-                            let target = format!("http://127.0.0.1:{}/callback?{query}", link.port);
-                            if let Some(w) = web_sys::window() {
+                            if let Some(target) = link.callback_url(&v.code)
+                                && let Some(w) = web_sys::window()
+                            {
                                 let _ = w.location().set_href(&target);
                             }
                         }

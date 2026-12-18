@@ -9,6 +9,7 @@ import { CustomProviderSchema } from "../providers/custom.ts";
 export const McpServerConfigSchema = z
   .object({
     command: z.string().optional(),
+    team_stdio: z.boolean().optional(),
     args: z.array(z.string()).optional(),
     env: z.record(z.string(), z.string()).optional(),
     url: z.string().optional(),

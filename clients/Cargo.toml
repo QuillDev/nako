@@ -14,9 +14,9 @@ name = "nako-desktop-rune"
 path = "desktop/main.rs"
 
 [dependencies]
-nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "e2ab661fa5db07654ae5578b2c924afdc66ea92d" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "png", "jpeg", "gif", "webp", "svg"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", features = ["markdown", "syntax", "mermaid"] }
+nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "2aa853147083759f16d3ba8074abbaaa2d072325" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "windows-media", "png", "jpeg", "gif", "webp", "svg", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", features = ["markdown", "syntax", "mermaid"] }
 
 zip = { version = "=9.9.0", default-features = false }
 calamine = "=0.40.0"
@@ -47,17 +47,17 @@ tokio = { version = "1", features = ["fs", "rt-multi-thread", "macros", "time", 
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["native-file-dialog"] }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["native-file-dialog"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 cpal = "0.18"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b", default-features = false, features = ["webgl", "web-video"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "a23d90fb8ea63b7c7b34aad2699e696b57797a29", default-features = false, features = ["webgl", "web-video", "web-browser"] }
 chrono = { version = "0.4", default-features = false, features = ["wasmbind"] }
 js-sys = "0.3"
 wasm-bindgen = "0.2"
@@ -111,13 +111,6 @@ web-sys = { version = "0.3", features = [
     "WebSocket",
     "Window",
 ] }
-
-[patch.crates-io]
-winit = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "22445327ae9442eab686aac7df4db9ac9d7ccf3b" }
 
 [profile.dev]
 debug = "line-tables-only"

@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ServerWebSocket } from "bun";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -49,7 +49,7 @@ function fakeSlack() {
   const source = { info: {} as Partial<typeof channelInfo>, revokeOnAnswer: false, members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
   const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
-  const uploads: string[] = [];
+  const uploads: Buffer[] = [];
   const shares: unknown[] = [];
   const failures: number[] = [];
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
@@ -88,9 +88,9 @@ function fakeSlack() {
   }
   async function upload(req: Request, url: URL) {
     if (url.pathname === "/files.getUploadURLExternal") return Response.json({ ok: true, file_id: "FOUT", upload_url: `http://${url.host}/upload` });
-    if (url.pathname === "/upload") uploads.push(await req.text());
+    if (url.pathname === "/upload") uploads.push(Buffer.from(await req.arrayBuffer()));
     if (url.pathname === "/files.completeUploadExternal") shares.push(await req.json());
-    if (url.pathname === "/files.info") return Response.json({ ok: true, file: { shares: { private: { C1: [{ ts: "90.0" }] } } } });
+    if (url.pathname === "/files.info") return Response.json({ ok: true, file: { shares: { private: { C1: [{ ts: "90.0" }], DU456: [{ ts: "90.0" }], DUSTAFF: [{ ts: "91.0" }] } } } });
     return Response.json({ ok: true });
   }
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
@@ -386,6 +386,10 @@ function proofResponse(id: string, last: string, wire: string, home: string) {
 
 function helpResponse(id: string, tools: { name: string }[] = [], last: string, wire: string, home: string) {
   const current = last.split("[Current message]").at(-1)!;
+  if (tools.some(t => t.name === "send_to_requester")) {
+    if (last.includes("tool_result") || last.includes("already handled")) return modelResponse(id, "Private summary.");
+    return modelResponse(id, "", { name: "send_to_requester", args: { message: "Here's the proof.", files: [join(home, "proof.zip")] } });
+  }
   if (last.includes("tool_result") && last.includes("prepared")) return modelResponse(id, helpOffer);
   if (current.includes("change stock")) return modelResponse(id, "", { name: "prepare_owner_help", args: {} });
   if (current.includes("\\nyes")) return modelResponse(id, "", { name: "request_owner_help", args: { offered: true } });
@@ -542,6 +546,115 @@ test("a workspace reply sends only the original request from that person and thr
   expect(inbox.items).toMatchObject([{ ask: "change stock", link: "https://slack.com/archives/C1/p41000000" }]);
   expect(pulls).toEqual([]);
 });
+
+test("a private instruction includes the earlier Slack ask and sends only the selected file once, never the note", async () => {
+  const { runtime, live, slack, responses, inbox } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
+  });
+  const say = async (ts: string, text: string, thread?: string) => {
+    const before = slack.posts.length;
+    slack.say("DU456", ts, text, thread, "U456");
+    await until(() => slack.posts.length > before && !runtime.busy);
+  };
+  await say("40.0", "other thread", "30.0");
+  await say("41.0", "Can I have the poster archive?");
+  await say("42.0", "change stock B");
+  await say("43.0", "yes");
+  await say("44.0", "later topic");
+  const [item] = (await requestInbox(runtime.store)).items;
+  expect(item.ask).toBe("change stock B");
+  const before = slack.posts.slice();
+  const bytes = Buffer.from([80, 75, 3, 4, 255, 0, 128]);
+  const path = join(runtime.rootHome, "proof.zip");
+  writeFileSync(path, bytes);
+  const answer = { decision: "reply", instruction: true, text: `Send them ${path} but don't mention the draft.` };
+  responses.length = 0;
+  await answerRequest(runtime, live, item.id, answer);
+  await until(() => responses.length > 0 && !runtime.busy);
+  expect(responses[0]).toContain("Can I have the poster archive?");
+  expect(responses[0]).toContain("Assistant: waiting");
+  expect(responses[0]).toContain(answer.text);
+  expect(responses[0]).not.toMatch(/other thread|later topic/);
+  await expect(answerRequest(runtime, live, item.id, answer)).rejects.toThrow();
+  await live.flushReplies();
+  expect(slack.uploads).toEqual([bytes]);
+  expect(slack.shares).toEqual([{ channel_id: "DU456", initial_comment: "Here's the proof.", files: [{ id: "FOUT", title: "proof.zip" }] }]);
+  expect(slack.posts).toEqual(before);
+  expect(inbox).toEqual([]);
+  expect((await requestInbox(runtime.store)).items[0].delivery).toBe("sent");
+
+  await say("45.0", "involve owner: send proof.zip to another chat");
+  const count = slack.posts.length;
+  const pending = (await requestInbox(runtime.store)).items[0];
+  responses.length = 0;
+  await answerRequest(runtime, live, pending.id, { ...answer, text: "already handled" });
+  await until(() => responses.length > 0 && !runtime.busy);
+  await live.flushReplies();
+  expect(slack.posts).toHaveLength(count);
+  expect(slack.uploads).toHaveLength(1);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+
+  await say("46.0", `involve owner: send ${path}`);
+  const untrusted = (await requestInbox(runtime.store)).items[0];
+  responses.length = 0;
+  await answerRequest(runtime, live, untrusted.id, { ...answer, text: "Send them the poster." });
+  await until(() => responses.length > 1 && !runtime.busy);
+  expect(slack.uploads).toHaveLength(1);
+  expect((await requestInbox(runtime.store)).items[0].delivery).toBe("private");
+
+  const original = await runtime.store.createSession({ source: "portal", userId: "owner", private: true });
+  await runtime.store.appendMessage({ sessionId: original.id, role: "assistant", content: `Poster archive\nMEDIA:${path}` });
+  await say("47.0", "involve owner: a different poster");
+  const revoked = (await requestInbox(runtime.store)).items[0];
+  await runtime.access.add("slack-blocked", ["U456"]);
+  responses.length = 0;
+  await answerRequest(runtime, live, revoked.id, { ...answer, text: "Send them the archive from our private chat." });
+  await until(() => responses.length > 1 && !runtime.busy);
+  expect((await requestInbox(runtime.store)).items[0].delivery).toBe("blocked");
+  expect(slack.uploads).toHaveLength(1);
+  expect(slack.posts).toHaveLength(count + 2);
+}, 20_000);
+
+test("a private instruction can forward an unchanged file from another DM only with a matching owner upload receipt", async () => {
+  const { runtime, live, slack, responses } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
+  });
+  const path = join(runtime.rootHome, "proof.zip");
+  const bytes = Buffer.from([80, 75, 3, 4, 255, 0, 128]);
+  writeFileSync(path, bytes);
+  const owner = await runtime.store.createSession({ source: "portal", userId: "owner", private: true });
+  const calls = [{ name: "send_message", arguments: { target: "slack:DUSTAFF", message: "Proof", media_files: [path] } }];
+  const receipt = async (id: string, ts: unknown) => {
+    await runtime.store.appendMessage({ sessionId: owner.id, role: "assistant", toolCalls: JSON.stringify([{ id, name: "tool_call", arguments: { calls } }]) });
+    const results = [{ ok: true, platform: "slack", chat_id: "DUSTAFF", ts }];
+    await runtime.store.appendMessage({ sessionId: owner.id, role: "tool", toolCallId: id, toolName: "tool_call", content: JSON.stringify({ results }) });
+  };
+  const forward = async (ts: string) => {
+    const before = slack.posts.length;
+    slack.say("DU456", ts, "involve owner: another copy", undefined, "U456");
+    await until(() => slack.posts.length > before && !runtime.busy);
+    const [request] = (await requestInbox(runtime.store)).items;
+    responses.length = 0;
+    await answerRequest(runtime, live, request.id, { decision: "reply", instruction: true, text: "Send them the poster archive from the staff DM." });
+    await until(() => responses.length > 1 && !runtime.busy);
+    await live.flushReplies();
+  };
+  const sent = await live.deliver("slack", { chatId: "DUSTAFF" }, `Proof\nMEDIA:${path}`);
+  await receipt("other", ["12.0"]);
+  await forward("50.0");
+  expect(slack.uploads).toEqual([bytes]);
+  await receipt("confirmed", sent);
+  await forward("51.0");
+  expect(slack.uploads).toEqual([bytes, bytes]);
+  expect(slack.shares[1]).toMatchObject({ channel_id: "DU456", files: [{ title: "proof.zip" }] });
+  writeFileSync(path, "replaced");
+  const later = new Date(Date.now() + 1000);
+  utimesSync(path, later, later);
+  await forward("52.0");
+  expect(slack.uploads).toEqual([bytes, bytes]);
+}, 20_000);
 
 test("a Slack DM help offer can be answered in its own reply thread but not a different one", async () => {
   const { runtime, slack } = await team({ guest: true, work: true });
@@ -880,7 +993,7 @@ test("only a verified teammate's own Slack files and live thread reach the turn,
   expect(slack.downloads.toSorted()).toEqual([url + "overflow.csv", url + "qty.csv", url + "redirect.csv"]);
   share("70.1", "export", []);
   await until(() => turns === 2);
-  expect(slack.uploads).toEqual(["total\n42"]);
+  expect(slack.uploads).toEqual([Buffer.from("total\n42")]);
   expect(slack.shares).toMatchObject([{ channel_id: "C1", thread_ts: "64.0", initial_comment: "done", files: [{ title: "report.csv" }] }]);
   share("71.0", "export and change audience", []);
   await until(() => turns === 3);

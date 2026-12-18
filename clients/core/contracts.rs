@@ -2232,6 +2232,8 @@ pub struct OwnerAnswer {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub private_reply: Option<True>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub instruction: Option<True>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

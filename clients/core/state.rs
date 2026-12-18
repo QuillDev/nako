@@ -530,8 +530,9 @@ pub struct DesktopsState {
 pub struct RequestsState {
     pub pending: i64,
     pub items: Option<Vec<contracts::OwnerRequest>>,
-    pub replying: Option<String>,
-    pub draft: TextEdit,
+    pub full_asks: HashSet<String>,
+    pub responding: HashSet<String>,
+    pub drafts: HashMap<String, TextEdit>,
     pub sending: bool,
     pub error: Option<String>,
     pub expanded: Option<String>,
@@ -2176,20 +2177,17 @@ impl AppState {
         }
     }
 
-    pub fn answer_owner_request(&mut self, id: String, decision: contracts::RequestDecision) {
+    pub fn instruct_request(&mut self, id: String) {
         if !self.owner() || self.requests.sending { return; }
-        let text = if self.requests.replying.as_ref() == Some(&id) {
-            self.requests.draft.text.trim().to_owned()
-        } else {
-            String::new()
-        };
-        if decision == contracts::RequestDecision::Reply && text.is_empty() { return; }
+        let Some(draft) = self.requests.drafts.get(&id) else { return; };
+        if draft.text.trim().is_empty() { return; }
+        let text = draft.text.clone();
         self.requests.seq += 1;
         self.requests.sending = true;
         self.requests.error = None;
         self.send_cmd(BackendCmd::AnswerOwnerRequest {
             seq: self.requests.seq, id, body: contracts::OwnerAnswer {
-                decision, text, private_reply: (decision == contracts::RequestDecision::Reply).then_some(crate::wire::True),
+                decision: contracts::RequestDecision::Reply, text, private_reply: None, instruction: Some(crate::wire::True),
             },
         });
     }
@@ -5235,10 +5233,10 @@ impl AppState {
                     Ok(inbox) => {
                         self.requests.pending = inbox.pending;
                         self.requests.error = None;
-                        if let Some(id) = &self.requests.replying && !inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired) {
-                            self.requests.replying = None;
-                            self.requests.draft = TextEdit::default();
-                        }
+                        let pending = |id: &String| inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired);
+                        self.requests.full_asks.retain(pending);
+                        self.requests.responding.retain(pending);
+                        self.requests.drafts.retain(|id, _| pending(id));
                         self.requests.items = Some(inbox.items);
                         if self.route == ActiveRoute::Requests && let Some(session) = inbox.reply_session {
                             self.open_session(session, tx);

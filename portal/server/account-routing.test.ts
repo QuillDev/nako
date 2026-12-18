@@ -490,7 +490,7 @@ test("only the owner can see or decide saved help requests, and racing replies c
   const [item] = (await inbox()).items;
   expect(item).toMatchObject({ requester: "Mira Lee", ask: "Can we list poster sizes?\n\nYes, ask.", expires: null });
   const detail = `${path}/${item.id}`;
-  const answer = { decision: "reply", text: "Send a proof.", private_reply: true };
+  const answer = { decision: "reply", text: "Send a proof.", instruction: true };
   for (const role of ["user", "admin"]) {
     if (role === "admin") await owner(`users/${artist}/role`, { role });
     for (const read of [path, `${path}/count`, `${detail}/conversation`]) expect((await request(member, `/api/${read}`)).status).toBe(403);

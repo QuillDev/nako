@@ -538,7 +538,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
             k.c.layer_02
         })
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            if send_enabled {
+            if send_enabled || offline {
                 s.send_composer(tx);
             }
         })

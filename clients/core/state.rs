@@ -743,6 +743,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         let config = AppConfig::load();
+        let drafts = crate::config::load_drafts();
         let kit_theme = crate::theme::nako_theme(config.theme);
         let initial_origin = config
             .origin
@@ -835,9 +836,9 @@ impl AppState {
             chat_find_open: false,
             chat_find_input: TextEdit::default(),
             chat_find_idx: 0,
-            composer: TextEdit::default(),
+            composer: TextEdit::new(drafts.get("new").cloned().unwrap_or_default()),
             composer_menu_idx: 0,
-            drafts: HashMap::new(),
+            drafts,
             attachments: Vec::new(),
             drop_hover: false,
             commands: Vec::new(),
@@ -1147,6 +1148,7 @@ impl AppState {
         self.config.save();
         #[cfg(target_arch = "wasm32")]
         crate::web_auth::clear_page_hash();
+        crate::config::save_drafts(&HashMap::new());
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
         fresh.requests.seq = self.requests.seq + 1;
@@ -2713,6 +2715,28 @@ impl AppState {
         }
     }
 
+    /// Writes every unsent draft, the one being typed included, where a restart finds it.
+    pub fn store_drafts(&self) {
+        if self.demo_mode {
+            return;
+        }
+        let mut drafts = self.drafts.clone();
+        if let Some(key) = self.current_draft_key() {
+            let text = self.composer_text();
+            if text.is_empty() {
+                drafts.remove(&key);
+            } else {
+                drafts.insert(key, text);
+            }
+        }
+        crate::config::save_drafts(&drafts);
+    }
+
+    /// Reopens the live socket; the portal answers with whether Nako is online right now.
+    pub fn relink(&self) {
+        self.send_cmd(BackendCmd::Relink);
+    }
+
     fn restore_draft(&mut self, key: &str) {
         let text = self.drafts.get(key).cloned().unwrap_or_default();
         self.set_composer_text(text);
@@ -3185,6 +3209,8 @@ impl AppState {
     }
     pub fn send_composer(&mut self, tx: &mut Tx) {
         if !self.connected && !self.demo_mode {
+            // "Offline" may be stale: ask again so the next press can send.
+            self.relink();
             return;
         }
         if self.current.as_ref().is_some_and(OpenSession::is_read_only) {
@@ -3223,6 +3249,7 @@ impl AppState {
         if let Some(key) = self.current_draft_key() {
             self.drafts.remove(&key);
         }
+        self.store_drafts();
         self.banner_error = None;
 
         if self.group_dock.stage == GroupDockStage::Chat

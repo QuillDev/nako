@@ -279,6 +279,8 @@ export class Front {
       fetch: (request, server) => this.#answer(request, server, local),
       websocket: {
         maxPayloadLength: MAX_FRAME,
+        // A client too far behind is closed, so it reconnects and reads the current state, instead of silently losing frames.
+        closeOnBackpressureLimit: true,
         ...(local ? { idleTimeout: LINK_IDLE_S } : {}),
         open: (ws) => ws.data.opened(ws),
         message: (ws, message) => ws.data.message(message),

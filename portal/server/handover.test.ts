@@ -207,6 +207,27 @@ test.each([["by 127.0.0.1", undefined], ["behind a reverse proxy", "portal.examp
   expect(agent.ws.readyState).toBe(WebSocket.OPEN);
 }, 60_000);
 
+test("a browser still hears Nako leave and come back after a reply too big to send in one write", async () => {
+  const portal = await start();
+  let agent = fakeAgent(portal.port + 1, "local-token");
+  await agent.opened;
+  const client = await browser(portal);
+  const heard = () => client.frames.map((frame) => frame.kind).filter((kind) => kind === "hub.connected" || kind === "hub.disconnected");
+  expect(await until(() => heard().at(-1) === "hub.connected")).toBe(true);
+  await Bun.sleep(300);
+  const before = heard().length;
+
+  agent.call("turn_started", "c1");
+  for (let i = 0; i < 4; i++) agent.call("outgoing", "c1", `m${i}`, "x".repeat(8_000_000));
+  await Bun.sleep(2000);
+  agent.ws.close();
+  expect(await until(() => heard().at(-1) === "hub.disconnected")).toBe(true);
+  agent = fakeAgent(portal.port + 1, "local-token");
+  await agent.opened;
+  expect(await until(() => heard().at(-1) === "hub.connected")).toBe(true);
+  expect(heard().slice(before)).toEqual(["hub.disconnected", "hub.connected"]);
+}, 60_000);
+
 test("a signed-out browser is refused as signed out, before and during a handover", async () => {
   const portal = await start("portal.example.invalid");
   const agent = fakeAgent(portal.port + 1, "local-token");

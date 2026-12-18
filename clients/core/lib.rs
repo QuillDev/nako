@@ -153,9 +153,13 @@ pub fn start() {
     #[cfg(target_os = "android")]
     let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
     let app = app.on_visibility(|s, visible, _| {
-        if !visible {
+        if visible {
+            // The socket may have died while the app was hidden, with nothing to say so.
+            s.relink();
+        } else {
             s.hide_desktops();
             s.hide_video();
+            s.store_drafts();
         }
         #[cfg(target_os = "android")]
         s.set_on_screen(visible);

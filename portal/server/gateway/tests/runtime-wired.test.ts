@@ -1,3 +1,4 @@
+import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
 import { requestInbox } from "../delegation/requests.ts";
 import { conversation } from "../delegation/request-source.ts";
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
@@ -278,7 +279,7 @@ test.each(["user", "admin"])("Portal %s gets context search but cannot use owner
   expect((await runtime.store.getMessages(chat!.id)).filter(m => m.role === "user").map(m => m.content)).toEqual(["write it"]);
 });
 
-test("a teammate can use shared skills and search in Portal without inheriting the owner's chats or credentials", async () => {
+test("a teammate can use shared host tools only after opt-in and never gets raw tool output in Portal", async () => {
   const root = makeTempDir("nako-team-");
   ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
@@ -318,10 +319,16 @@ test("a teammate can use shared skills and search in Portal without inheriting t
     const call = calls.shift();
     const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
     const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text: "ok" };
+    const index = call?.name === "terminal" ? 1 : 0;
     return sse([
-      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
-      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
-      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      ...(index ? [
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "checking the manifest" } } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      ] : []),
+      { event: "content_block_start", data: { type: "content_block_start", index, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index } },
     ]);
   } });
   const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "shipping", title: "named", accountId: "work", userId: "member", text });
@@ -371,6 +378,36 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   expect(wire).toContain("Only discuss returns.");
   expect(wire).not.toContain("depot address");
   expect(wire).not.toContain("Help with shipping.");
+
+  // Opting into the host changes the model's resources, not the person or the chat transcript.
+  const liveSkill = join(root, "skills", "routing");
+  mkdirSync(liveSkill, { recursive: true });
+  writeFileSync(join(liveSkill, "SKILL.md"), "---\nname: routing\ndescription: Find a route.\n---\n\nRoute via the north depot.\n");
+  writeFileSync(join(root, "manifest"), "parcel 581");
+  await runtime.config.update(config => { config.slack!.coworker_access = true; });
+  calls.push({ name: "skill_view", args: { name: "routing" } },
+    { name: "terminal", args: { command: `cat '${root}/manifest'` } },
+    { name: "search_context", args: { query: "courier" } });
+  const progress: string[] = [];
+  const answer = await runtime.handleInbound({ platform: "portal", chatId: "shipping", accountId: "work", userId: "member", text: "route the return" },
+    { tool: (_, event) => { progress.push(event.context); } });
+  expect(answer.text).toBe("ok");
+  expect(wire).toContain("Only discuss returns.");
+  expect(wire).toContain("Route via the north depot.");
+  expect(wire).toContain("checking the manifest");
+  expect(wire).toContain("parcel 581");
+  expect(wire).toContain("private destination");
+  expect(wire).not.toContain("Private owner notes");
+  expect(progress.join("")).not.toContain("manifest");
+  const member = await runtime.findChat("portal", "shipping", "work");
+  expect(wire).toContain("<coworker_request>");
+  const page = await readThreadPage(runtime.store, member!, null, null);
+  expect(JSON.stringify(page.messages)).not.toMatch(/manifest|parcel 581|private destination|north depot/);
+  expect(page.messages.at(-1)?.text).toBe("ok");
+  expect(page.messages.some(message => message.text === "route the return")).toBe(true);
+  await runtime.config.update(config => { delete config.slack!.coworker_access; });
+  await say("another return");
+  expect(wire).not.toMatch(/parcel 581|route the return|private destination|north depot/);
 });
 
 describe("Skills named in a message", () => {

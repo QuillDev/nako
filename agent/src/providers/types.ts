@@ -97,8 +97,10 @@ export interface ProviderClient {
 export type ToolContext = {
   sessionId: string;
   accountId: string;
-  /** A restricted turn must never fall back to an unrestricted context reader. */
+  /** Keep requester attribution and chat delivery separate from host access. */
   restricted?: boolean;
+  /** Verified coworker turn using the owner's resources, never an account change. */
+  coworkerAccess?: boolean;
   disabledTools?: ReadonlySet<string>;
   rootHome: string;
   cwd: string;

@@ -32,9 +32,10 @@ export function createSessionTools(store: SessionStore): RegisteredTool[] {
         include_archived: z.boolean().default(true),
       }),
       execute: async ({ query, session_id, limit, offset, include_archived }, ctx) => {
+        const accountId = ctx.coworkerAccess ? "default" : ctx.accountId;
         if (session_id) {
           const session = await store.getSession(session_id);
-          if (!session || session.account_id !== ctx.accountId || session.user_id === "member") return { error: `No session ${session_id}` };
+          if (!session || session.account_id !== accountId || session.user_id === "member") return { error: `No session ${session_id}` };
           const messages = await store.getMessages(session_id, { activeOnly: false });
           const page = messages.slice(offset, offset + limit);
           return {
@@ -51,7 +52,7 @@ export function createSessionTools(store: SessionStore): RegisteredTool[] {
           };
         }
         if (!query?.trim()) return { error: "Pass a query to search, or a session_id to read" };
-        const hits = await store.searchMessages(query, { limit, includeArchived: include_archived, accountId: ctx.accountId });
+        const hits = await store.searchMessages(query, { limit, includeArchived: include_archived, accountId });
         return {
           results: hits.map((h) => ({
             session_id: h.sessionId,

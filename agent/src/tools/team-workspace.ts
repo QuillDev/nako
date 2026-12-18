@@ -9,7 +9,7 @@ import { runInWorkspace } from "./team-sandbox.ts";
 const filePath = z.string().min(1).max(4096);
 const text = z.string().max(256_000);
 
-// Only publish bytes staged by this turn. No path supplied by a model is ever opened on the host.
+// Only publish bytes staged by this turn. Never resolve paths from the reply itself.
 export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>, reply: string) {
   for (const [path, bytes] of files) {
     const match = TEAM_EXPORT.exec(path);
@@ -25,20 +25,36 @@ export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer
   return platformChat(request.session.source) && files.size ? files : undefined;
 }
 
-export function teamWorkspaceTools(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>): RegisteredTool[] {
-  // A fresh closure per turn. Parallel tool calls must not overwrite one another's changes.
-  let snapshot = "";
+function stageFile(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
   let remaining = 8 * 1024 ** 2;
-  function stage(path: string, data: string) {
+  return (path: string, bytes: Buffer<ArrayBuffer>) => {
     const name = basename(path);
     if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/.test(name)) return { error: "Use a short filename without spaces" };
-    const bytes = Buffer.from(data, "base64");
     if (!bytes.length || bytes.length > remaining || files.size >= 10) return { error: "Export nonempty files, up to 10 and 8 MiB total" };
     const ref = `/team-exports/${request.session.id}/${crypto.randomUUID()}/${name}`;
     remaining -= bytes.length;
     files.set(ref, bytes);
     return { media: `MEDIA:${ref}` };
-  }
+  };
+}
+
+export function coworkerExport(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
+  const stage = stageFile(request, files);
+  return defineTool({
+    name: "export_file", description: "Attach a finished deliverable by absolute path. Include its returned MEDIA: line in the final answer. Up to 10 files, 8 MiB total.",
+    parameters: z.strictObject({ path: filePath }),
+    async execute({ path }) {
+      const file = Bun.file(path);
+      if (!path.startsWith("/") || !(await file.stat()).isFile() || file.size > 8 * 1024 ** 2) return { error: "Choose a regular file up to 8 MiB" };
+      return stage(path, Buffer.from(await file.arrayBuffer()));
+    },
+  });
+}
+
+export function teamWorkspaceTools(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>): RegisteredTool[] {
+  // A fresh closure per turn. Parallel tool calls must not overwrite one another's changes.
+  let snapshot = "";
+  const stage = stageFile(request, files);
   let queue = Promise.resolve();
   function tool<T extends z.ZodType>(name: string, description: string, parameters: T) {
     return defineTool({
@@ -53,7 +69,7 @@ export function teamWorkspaceTools(request: TurnRequest, files: Map<string, Buff
           if (result.snapshot !== undefined) snapshot = result.snapshot;
           if (name === "export_file") {
             const exported = z.object({ data: z.string() }).safeParse(result.response);
-            if (exported.success) return stage(z.object({ path: filePath }).parse(args).path, exported.data.data);
+            if (exported.success) return stage(z.object({ path: filePath }).parse(args).path, Buffer.from(exported.data.data, "base64"));
           }
           return result.response;
         });

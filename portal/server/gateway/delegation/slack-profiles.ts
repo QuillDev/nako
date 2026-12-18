@@ -39,6 +39,7 @@ export function profileScope(config: AppConfig, profile: SlackProfile | undefine
   if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");
   if (!workspace) policy.push("outside-workspace");
+  if (workspace && slack.coworker_access) policy.push("coworker_access");
   if (workspace) {
     const { channel } = workspace;
     // Never replay another channel's tool results in a later turn.

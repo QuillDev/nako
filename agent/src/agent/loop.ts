@@ -141,6 +141,7 @@ export type RunTurnOptions = {
   routes: ModelRoute[];
   systemPrompt: string;
   presetInstructions?: string;
+  coworker?: boolean;
   /** Revalidate sensitive replies before saving or acting on them. */
   checkReply?: () => Promise<void>;
   /** Appended to the session before the first round; omit to continue from stored history. */
@@ -522,6 +523,14 @@ class TurnRunner {
       const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.rootHome, "attachments"));
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
+    }
+    // Label only the model input. Keep exact human text for attribution, approvals and the transcript.
+    if (this.#opts.coworker) {
+      for (const row of conversation) {
+        if (row.role !== "user" || row.sender_type !== "user") continue;
+        const text = (row.content ?? "").replace(/<(?=\/?coworker_request\b)/gi, "&lt;");
+        row.content = `<coworker_request>\n${text}\n</coworker_request>`;
+      }
     }
     return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(conversation.map(rowToMessage))] };
   }

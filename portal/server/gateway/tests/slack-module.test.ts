@@ -1136,6 +1136,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   const turn = JSON.parse(responses.at(-1)!);
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
   expect(JSON.stringify(turn.messages)).toContain("Yes, please.");
+  expect(JSON.stringify(turn.messages)).toMatch(/<coworker_request>.*warehouse\/orders.*<\/coworker_request>/s);
   expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage|secret_share|"send_message/);
   expect(responses.at(-1)).not.toMatch(/Only totals|Manages stock/);
   slack.event({ type: "app_mention", user: "USTAFF", channel: "C1", ts: "80.1", text: "<@UBOT> warehouse/orders" });

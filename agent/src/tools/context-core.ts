@@ -55,6 +55,11 @@ function run(job: ContextJob): Promise<ContextReply> {
   }).finally(() => worker.terminate());
 }
 
+function searchAccount(ctx: ToolContext, reader: ContextReader) {
+  if (ctx.coworkerAccess && reader.all) return "default";
+  if (ctx.accountId === "default" && !ctx.restricted) return ctx.accountId;
+}
+
 function ownerDocIndex(deps: CoreContextDeps): string | undefined {
   const path = docIndexPath(resolveDocStoreRoot(deps.rootHome, deps.env));
   return existsSync(path) ? path : undefined;
@@ -125,7 +130,8 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
       execute: async (args, ctx) => {
         const reader = await policy.reader(ctx);
         if (reader.portal === "user" || reader.portal === "admin") return memberSearch(deps.path, policy, ctx, reader.portal, args);
-        if (ctx.accountId !== "default" || ctx.restricted || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
+        const accountId = searchAccount(ctx, reader);
+        if (!accountId || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
         const searching = Boolean(args.query?.trim() || args.sql);
         if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args) : { error: "docs are only searchable by the owner" };
         if (!searching) return { error: "Pass a query, sql, or a doc_id to read." };
@@ -135,7 +141,7 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
 
         const reply = await run({
           path: deps.path,
-          accountId: ctx.accountId,
+          accountId,
           portal: reader.portal,
           sources: [...policy.sources],
           docsPath: reader.all ? ownerDocIndex(deps) : undefined,

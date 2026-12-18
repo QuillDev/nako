@@ -422,7 +422,7 @@ export class DiscordTransport {
     const discord = config.modules?.discord;
     if (!discord?.enabled) return { token: null, team: false };
     const owner = sender === discord.settings?.my_account;
-    const team = !owner && !!(config.slack?.team_workspace && config.slack.default_profile);
+    const team = !owner;
     const allowed = z.array(z.string()).parse(await this.#host.access("discord-users"));
     if ((team || allowed.length) && !allowed.includes(sender)) return { token: null, team };
     if (!owner) return { token: await this.#host.binding(sender), team };
@@ -521,7 +521,7 @@ export class DiscordTransport {
       {
         platform: "discord",
         chatId,
-        text: team ? text : this.#labeled(message, text, token === "self", direct),
+        text: team ? text : this.#labeled(message, text, direct),
         files,
         userId,
         displayName: author.username,
@@ -536,12 +536,11 @@ export class DiscordTransport {
   }
 
   /** Who is speaking and where, verified by Discord rather than claimed in the text. Full-access commands go through bare. */
-  #labeled(message: z.infer<typeof MessageCreateSchema>, text: string, linked: boolean, direct: boolean): string {
-    const owner = direct && linked;
+  #labeled(message: z.infer<typeof MessageCreateSchema>, text: string, owner: boolean): string {
     if (owner && text.startsWith("/")) return text;
     const name = ` (${message.author.username})`;
-    const where = !direct ? `channel ${message.channel_id}` : `DM ${message.channel_id}`;
-    return `[Discord: from <@${message.author.id}>${linked ? ", the owner" : ""}${name}, ${owner ? "full access" : "a guest"}; ${where}; you are <@${this.#botId ?? "unknown"}>]\n${text}`;
+    const where = owner ? `DM ${message.channel_id}` : `channel ${message.channel_id}`;
+    return `[Discord: from <@${message.author.id}>, the owner${name}, ${owner ? "full access" : "a guest"}; ${where}; you are <@${this.#botId ?? "unknown"}>]\n${text}`;
   }
 
   async verifyRequest({ chat, user, external }: RequestDestination) {

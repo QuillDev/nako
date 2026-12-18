@@ -93,7 +93,7 @@ async function setup() {
   const check = async () => { if (!github.active) throw Error("private decision"); };
   function team(platform = "portal", settings: object = {}) {
     const config = AppConfigSchema.parse({ slack: {
-      team_workspace: true, default_profile: { team: "TTEST", permissions: "Read and propose code" },
+      default_profile: { team: "TTEST", permissions: "Read and propose code" },
       team_repos: [shared], ...settings,
     } });
     const registry = new ToolRegistry();
@@ -115,7 +115,7 @@ test("team browsing follows the configured branch and exposes only shared regula
   const find = "team_find_source", read = "team_read_source";
   const channel = { ...shared, preset: "internal" };
   for (const settings of [
-    { team_workspace: false }, { team_repos: [{ ...shared, team: "TOTHER" }] },
+    { default_profile: undefined }, { team_repos: [{ ...shared, team: "TOTHER" }] },
     { team_repos: undefined, draft_channels: { CTEST: channel } },
   ]) expect(await team("slack", settings)(find, { contains: "" })).toMatchObject(denied);
   expect(await team("other")(read, { path })).toMatchObject(denied);

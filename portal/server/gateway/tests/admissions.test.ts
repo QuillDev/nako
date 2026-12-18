@@ -77,7 +77,7 @@ test("self-service link codes cannot override a later owner assignment in either
   const one = await links.issue("discord", "123");
   const two = await links.issue("discord", "456");
   await config.update(draft => {
-    draft.slack = { team_workspace: true, default_profile: { team: "TTEST", permissions: "work" },
+    draft.slack = { default_profile: { team: "TTEST", permissions: "work" },
       people: [{ discord_id: "123", portal_account: "member" }] };
   });
   expect(await links.claim("other", one!)).toBe(false);

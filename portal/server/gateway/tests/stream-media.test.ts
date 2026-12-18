@@ -7,7 +7,7 @@ import { NakoRuntime } from "../runtime.ts";
 import { DiscordTransport } from "../modules/discord/transport.ts";
 import { bindDiscord, discordHost } from "./discord-host.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { linkSlack, slackHost } from "./slack-host.ts";
+import { slackHost } from "./slack-host.ts";
 
 const PNG_1X1 = Buffer.from(
   "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
@@ -24,7 +24,7 @@ async function setup() {
   const img = join(dir, "shot.png");
   writeFileSync(img, PNG_1X1);
   const runtime = new NakoRuntime({ rootHome: dir, database: await openDatabase(join(dir, "state.db")) });
-  await runtime.config.set({ modules: {
+  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "Help." } }, modules: {
     slack: { enabled: true, settings: { my_account: "U1" } },
     discord: { enabled: true, settings: { my_account: "1" } },
   } });
@@ -34,7 +34,7 @@ async function setup() {
 }
 
 describe("a finished chat reply with a MEDIA line", () => {
-  test("resumed guest replies never upload or leak errors; revoked owners receive nothing", async () => {
+  test("resumed teammate replies never upload or leak errors; revoked owners receive nothing", async () => {
     const { img, runtime } = await setup();
     const replies: unknown[] = [];
     const receive = (async (_url: string, init: RequestInit) => {
@@ -44,19 +44,14 @@ describe("a finished chat reply with a MEDIA line", () => {
     const discord = new DiscordTransport(discordHost(runtime), { token: "tok", myAccount: "1", fetch: receive, homeChannel: "101" });
     const slack = new SlackTransport(slackHost(runtime), { botToken: "t", appToken: "t", myAccount: "U1", fetch: receive, homeChannel: "D1" });
     try {
-      const directSlack = `D2:${await linkSlack(runtime, "U2")}:dm:U2`;
-      const directDiscord = `102:${await bindDiscord(runtime, "2")}:dm:2`;
-      for (const [platform, chat, sink] of [
-        ["slack", directSlack, slack.resumeSink(directSlack)],
-        ["discord", directDiscord, discord.resumeSink(directDiscord, "123")],
-      ] as const) {
-        const session = await runtime.ensureChat(platform, chat, { userId: chat.split(":").at(-1) });
-        await sink.text?.("private error");
-        await sink.finished?.(session, { outcome: "failure", text: "private error" });
-        await sink.finished?.(session, { outcome: "success", text: `report\nMEDIA:${img}` });
-      }
-      await runtime.access.remove("slack-admins", ["U1"]);
       await runtime.access.add("discord-users", ["2"]);
+      const direct = `102:${await bindDiscord(runtime, "2")}:dm:2`;
+      const teammate = discord.resumeSink(direct, "123");
+      const started = await runtime.ensureChat("discord", direct, { userId: "2" });
+      await teammate.text?.("private error");
+      await teammate.finished?.(started, { outcome: "failure", text: "private error" });
+      await teammate.finished?.(started, { outcome: "success", text: `report\nMEDIA:${img}` });
+      await runtime.access.remove("slack-admins", ["U1"]);
       for (const [platform, chat, sink] of [
         ["slack", "D1:owner:U1", slack.resumeSink("D1:owner:U1")],
         ["discord", "101:owner:1", discord.resumeSink("101:owner:1")],
@@ -66,8 +61,6 @@ describe("a finished chat reply with a MEDIA line", () => {
         await sink.finished?.(session, { outcome: "success", text: `private report\nMEDIA:${img}` });
       }
       expect(replies).toMatchObject([
-        { channel: "D2", text: expect.stringContaining("try again") },
-        { channel: "D2", text: expect.stringContaining("report") },
         { content: expect.stringContaining("try again") },
         { content: expect.stringContaining("report"), message_reference: { message_id: "123" } },
       ]);

@@ -46,9 +46,9 @@ for new chats without a personal setup, Portal can use an explicitly configured 
 
 portal users can search their chats and published context. admins can search spoken messages in unpublished portal chats too, not the inbox, integration DMs or tool records. don't use portal admin for someone who shouldn't see that history. neither role inherits owner tools.
 
-to also chat in Slack or Discord, DM `!link` to the agent there. enter the single-use code in Portal → Settings → Connected accounts within 10 minutes. only enter a code you requested yourself. never send it to someone else. disconnect there to remove linked permissions. the owner can also link a verified user ID or disconnect it under Settings → Users. no groups, bots or display names. Slack needs `users:read` and `im:write` to verify the sender and DM.
+to also chat in Slack or Discord, DM `!link` to the agent there. enter the single-use code in Portal → Settings → Connected accounts within 10 minutes. only enter a code you requested yourself. never send it to someone else. a link only ties that chat account to your Portal account. it grants nothing. disconnect there to remove it. the owner can also link a verified user ID or disconnect it under Settings → Users. no groups, bots or display names. Slack needs `users:read` and `im:write` to verify the sender and DM.
 
-by default, unlinked members can't use the agent in Slack or Discord. `slack-users` and `discord-users` can further limit who can talk to it. an empty list adds no restriction. revoking Portal access disconnects both accounts. each new link starts fresh conversations. the owner's “my account” is separate and also requires explicit membership in `slack-admins` or `discord-owners`. the verified owner gets owner tools in DMs and Slack channels and threads, not group DMs. commands are DM only.
+teammates use the agent in Slack or Discord only when the owner lists them in `slack-users` or `discord-users` and a default profile is set, linked or not. revoking Portal access disconnects both accounts. each new link starts fresh conversations. the owner's “my account” is separate and also requires explicit membership in `slack-admins` or `discord-owners`. the verified owner gets owner tools in DMs and Slack channels and threads, not group DMs. commands are DM only.
 
 Slack and Discord replies and the Slack and Google Drive reply filters use the owner's configured models, including Codex and Claude subscriptions. teammate requests count toward the owner's usage without granting owner access. this doesn't change private Portal chats. if the Slack filter is offline, replies to the bot's own posts can still reach the answering model with thread context.
 
@@ -62,7 +62,7 @@ nako config set slack.people '[{"slack_id":"UMEMBER","portal_account":"example-m
 nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]}' --profile default
 ```
 
-to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed full workspace members in Slack DMs, even without a linked account. it never admits a new user. Slack guest accounts, external users, unverified memberships, channels, group DMs and Discord get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
+to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed teammates in Slack and Discord. it never admits a new user. Slack guest accounts, external users, unverified memberships and group DMs get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Read and analyze order totals. No writes or approvals."}' --profile default
@@ -75,16 +75,15 @@ optionally set `portal_account` to the verified Portal member ID to use that sam
 
 use only shareable data: the member's chosen built-in provider can see work instructions and results. personal preset instructions don't apply and member-defined custom endpoints can't serve a profiled chat. existing Portal sharing settings still apply to replies.
 
-profiled users share sandbox analysis and the same work tools in Portal and verified Slack DMs. channels and threads get the prompt but not these tools unless the owner sets `slack.work_channels` to a list of channel IDs. channel requests need membership checks (`channels:read` or `groups:read`). everyone in that channel can see replies. no group DMs. profiles replace the optional Slack capabilities below. explicit Portal delegations still take precedence over the shared tools. removing the profile restores ordinary access, not a ban. changing the profile or pool separates chat histories; restoring the same settings can reopen the earlier conversation.
+profiled users share sandbox analysis and the same work tools in Portal, verified Slack DMs and verified internal channels. `slack.work_channels` limits the channels if set. channel requests need membership checks (`channels:read` or `groups:read`). everyone in that channel can see replies. no group DMs. profiles replace the optional Slack capabilities below. explicit Portal delegations still take precedence over the shared tools. removing the profile restores ordinary access, not a ban. changing the profile or pool separates chat histories; restoring the same settings can reopen the earlier conversation.
 
-### shared team workspace (opt in)
+### shared team workspace
 
-this mode replaces automatic Slack workspace admission with an explicit directory. existing Slack and Discord user lists and active Portal memberships stay in place. review those grants, prompts, data sources and providers before switching on. set a default profile. set a shared preset for Portal members without their own provider, or to override the gateway default:
+teammates are an explicit directory. setting a default profile turns the workspace on. without one, only the owner can use the agent in Slack and Discord. review the user lists, prompts, data sources and providers first. set a shared preset for Portal members without their own provider, or to override the gateway default:
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Help with ordinary work across our shared resources."}' --profile default
 nako config set slack.team_preset 'shared-model-id' --profile default
-nako config set slack.team_workspace true --profile default
 ```
 
 in a private, unpublished owner Portal chat, ask “add Alex with Slack ID UEXAMPLE and Discord ID 123456789012345678. help with shipping, no ERP writes.” no Portal login needed. later ask “link UEXAMPLE to active Portal account alex_work” or “set the verified Google email for UEXAMPLE to alex@example.org.” check identity independently. include exact IDs and any verified email in the current message. never identify someone by display name alone.
@@ -115,7 +114,7 @@ the owner manages one prompt per person across platforms. `slack.people` holds e
 - code: `slack.team_repos` takes an array of objects with `team`, `repo`, numeric `id`, `base`, `roots`, `app_id`, `installation` and vault key name `key` as in the draft example below. use a dedicated GitHub App for a private organization repo. review the entire source under those roots. reads cover up to 64 source files per repo per turn, 256 KiB each. review compares existing shared paths on open same-repository PRs against the configured base. only add `allow_same_repo: true` to enable draft edits to files read this turn. don't enable it with privileged automation: `[skip ci]` doesn't stop webhooks or `pull_request_target`.
 - files: Slack needs `files:read` and `files:write`. up to 10 uploads (25 MiB total) are read-only in `/inputs`. regular files in `/work` (8 MiB total) last one turn. use `export_file` and put each exact `MEDIA:` line alone in the answer (10 nonempty files, 8 MiB total). Slack and Discord send those bytes from memory. Discord team turns ignore inbound attachments. Portal serves downloads from `team-exports/<session>/<uuid>/<name>` only in the member's own active chat and needs Linux `/proc/self/fd`.
 
-offline shell and Python require a non-root Linux x86-64 host with Debian-style system paths, Python 3, bash, ripgrep, libseccomp, bubblewrap with `--disable-userns` and a systemd user manager with cgroup v2 CPU, memory, swap and task controls. no host fallback. unset `slack.team_workspace` to return to the previous mode. review personal prompts and admin access before switching back.
+offline shell and Python require a non-root Linux x86-64 host with Debian-style system paths, Python 3, bash, ripgrep, libseccomp, bubblewrap with `--disable-userns` and a systemd user manager with cgroup v2 CPU, memory, swap and task controls. no host fallback.
 
 ### work integrations
 
@@ -142,7 +141,7 @@ use a GitHub App with contents and pull requests write access and a vault key. c
 
 `allow_same_repo` means you trust those senders to propose code on new branches in that repository. the commit requests that GitHub skip push and pull request CI. this does **not** stop `pull_request_target`, webhooks or other automation. only enable it where unreviewed branches and drafts cannot run privileged jobs. review the patch and push a reviewed commit before running checks.
 
-to let a listed, linked teammate find their own earlier messages, set `slack.thread_links` to a list like `[{"team":"TEXAMPLE","user":"UMEMBER","channel":"CASK","source":"CNOTES"}]`. off by default. use one source per sender and destination. the sender must be an internal member and tag the bot in the destination. both channels must be private and unshared, with the bot in both and every destination member in the source. explicit profiles take precedence.
+to let a listed teammate find their own earlier messages, set `slack.thread_links` to a list like `[{"team":"TEXAMPLE","user":"UMEMBER","channel":"CASK","source":"CNOTES"}]`. off by default. use one source per sender and destination. the sender must be an internal member and tag the bot in the destination. both channels must be private and unshared, with the bot in both and every destination member in the source. explicit profiles take precedence.
 
 the model can look up a literal phrase from the current request. up to three logged matches are checked against Slack. only links, not excerpts, go to the model. approve the destination for permanent links: removing the rule stops new searches, not access to earlier replies or chat history. the bot needs `groups:read`, `groups:history` and `users:read`.
 

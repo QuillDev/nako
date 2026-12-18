@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { linkSlack, slackHost, slackUser } from "./slack-host.ts";
+import { linkSlack, slackAudience, slackHost, slackUser, teamSlack } from "./slack-host.ts";
 
 async function until(check: () => boolean) {
   for (let i = 0; i < 300; i++) { if (check()) return; await Bun.sleep(10); }
@@ -30,8 +30,10 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
     async fetch(req, local) {
       const url = new URL(req.url);
       if (url.pathname === "/socket" && local.upgrade(req)) return;
+      const audience = await slackAudience(req, ["UOWNER", "UCOWORKER", "UOTHER"], { UCOWORKER: "D2", UOTHER: "D3" });
+      if (audience) return audience;
       if (url.pathname === "/users.info") return slackUser(req);
-      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT" });
+      if (url.pathname === "/auth.test") return Response.json({ ok: true, team_id: "TTEST", user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/chat.postMessage") { const b = await req.json(); posts.push({ channel: b.channel, text: b.text }); }
       return Response.json({ ok: true, ts: `${posts.length}.5` });
@@ -41,11 +43,12 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
   await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } } });
   await linkSlack(runtime, "UCOWORKER");
   await linkSlack(runtime, "UOTHER");
+  await teamSlack(runtime, ["UOWNER", "UCOWORKER", "UOTHER"]);
   await runtime.access.add("slack-admins", ["UOWNER", "UOTHER"]);
   let n = 0;
   const send = async (event: Record<string, unknown>, answer = true) => {
     const before = posts.length;
-    sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: String(n++), payload: { event: { type: "message", ts: `${n}.0`, ...event } } }));
+    sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: String(n++), payload: { team_id: "TTEST", event: { type: "message", ts: `${n}.0`, ...event } } }));
     if (answer) await until(() => posts.length > before);
   };
   try {

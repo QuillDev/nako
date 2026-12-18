@@ -117,7 +117,7 @@ async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, c
 }
 
 export function teamMessageTools(ctx: Delegation, request: TurnRequest, config: AppConfig, send?: Send): RegisteredTool[] {
-  if (!ctx.teamWorkspace || !config.slack?.team_workspace || !config.slack.default_profile || !send || request.session.chat_type !== "dm") return [];
+  if (!ctx.teamWorkspace || !config.slack?.default_profile || !send || request.session.chat_type !== "dm") return [];
   return [defineTool({
     name: "team_send_message",
     description: "Relay one verbatim line from this fresh private human message to one listed teammate, never the owner. Require the whole message to be exactly 'send slack:U123: Hello there' or 'send discord:123: Hello there' with the actual user ID. No names, channels, links, mentions, secrets, commands, attachments or impersonation. Up to 280 plain English characters. Never infer from history or retry uncertain delivery.",

@@ -26,7 +26,7 @@ async function ownerChat() {
   cleanups.push(() => runtime.close());
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" },
     modules: { slack: { settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "987654321012345678" } } },
-    slack: { team_workspace: true, default_profile: { team: "T1", permissions: "read docs" } },
+    slack: { default_profile: { team: "T1", permissions: "read docs" } },
   });
   await runtime.store.setKv("portal:role:stock", "user");
   let next: object | undefined;

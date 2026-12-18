@@ -24,7 +24,7 @@ async function setup() {
     rmSync(rootHome, { recursive: true, force: true });
   });
   const config = await runtime.config.set({
-    slack: { team_workspace: true, default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }] },
+    slack: { default_profile: { team: "TTEST", permissions: "work" }, people: [{ slack_id: "UOLD" }] },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["UFIRST", "USECOND", "UOWNER", "UBLOCKED", "CROOM", "USLACKBOT"]);

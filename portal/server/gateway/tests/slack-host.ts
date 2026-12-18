@@ -1,5 +1,6 @@
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { ModuleHost } from "../modules/host.ts";
+import { slackWorkspace } from "../delegation/policy.ts";
 import { slack } from "../modules/slack/index.ts";
 import type { SlackHost } from "../modules/slack/transport.ts";
 import type { ModulePolicy } from "../policy.ts";
@@ -15,7 +16,27 @@ export async function linkSlack(runtime: NakoRuntime, userId: string) {
 
 export async function slackUser(req: Request, fields: Record<string, unknown> = {}) {
   const id = (await req.formData()).get("user");
-  return Response.json({ ok: true, user: { id, is_bot: false, deleted: false, ...fields } });
+  return Response.json({ ok: true, user: { id, is_bot: false, deleted: false, team_id: "TTEST", is_restricted: false, is_ultra_restricted: false, ...fields } });
+}
+
+/** Lists teammates and sets the default prompt they need to get a reply. */
+export async function teamSlack(runtime: NakoRuntime, users: string[]) {
+  await runtime.config.update(config => { config.slack = { ...config.slack, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
+  await runtime.access.add("slack-users", users);
+}
+
+/** Slack's answers that verify a teammate's audience: internal channels these members are in, and each person's own DM. */
+export async function slackAudience(req: Request, members: string[], dms: Record<string, string> = {}) {
+  const path = new URL(req.url).pathname;
+  if (path === "/conversations.info") {
+    const id = (await req.formData()).get("channel");
+    return Response.json({ ok: true, channel: { id, is_channel: true, is_private: false, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false } });
+  }
+  if (path === "/conversations.members") return Response.json({ ok: true, members });
+  if (path === "/conversations.open") {
+    const { users } = await req.json() as { users: string };
+    return Response.json({ ok: true, channel: { id: dms[users] ?? `D${users}` } });
+  }
 }
 
 /** What the Slack module's context gives its connection, straight over a runtime, for tests that drive the connection alone. */
@@ -23,6 +44,8 @@ export function slackHost(runtime: NakoRuntime): SlackHost {
   const bindings = new ChatBindings(runtime.store);
   return {
     binding: async id => (await bindings.resolve("slack", id))?.token ?? null,
+    slackWorkspace: async (config, user, identity, channel) =>
+      identity === ((await bindings.resolve("slack", user))?.token ?? "guest") && slackWorkspace(config, user, channel),
     containsCode: text => bindings.containsCode(text),
     linkCode: id => bindings.issue("slack", id),
     config: () => runtime.config.get(),

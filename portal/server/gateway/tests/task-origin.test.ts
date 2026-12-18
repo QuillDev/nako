@@ -214,7 +214,7 @@ async function permissionChat() {
   await runtime.config.update(config => {
     config.modules = { slack: { enabled: true, settings: { my_account: "UOWNER" } } };
     config.slack = {
-      team_workspace: true, team_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
+      team_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
       people: [{ slack_id: "UKAI", portal_account: linked, permissions: "check stock", context: "warehouse" }],
     };
   });
@@ -289,7 +289,7 @@ test("team permissions reject resumed, synthetic, shared, member and Slack turns
   expect(refused).toHaveLength(6);
   for (const result of refused) expect(result.error).toBeString();
   expect(await runtime.config.get()).toEqual(before);
-  await runtime.config.update(config => { config.slack!.team_workspace = false; });
+  await runtime.config.update(config => { delete config.slack!.default_profile; });
   const [off] = await ask([{ ...set, slack_id: "UCASEY" }]);
   expect(off.error).toBeString();
   expect((await runtime.config.get()).slack?.people).toEqual(before.slack?.people);

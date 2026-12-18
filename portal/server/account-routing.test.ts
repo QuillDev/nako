@@ -372,7 +372,7 @@ test("members share new chats by choice; promoting a member allows publishing, n
   expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: true });
   await api(alice)(`context/${old}`, { published: false });
   expect(await api(bob)("context")).toContainEqual(expect.objectContaining({ session: old, published: false }));
-  await runtime.config.update(config => { config.slack = { team_workspace: true }; });
+  await runtime.config.update(config => { config.slack = { default_profile: { team: "TTEST", permissions: "Help." } }; });
   expect(await api(bob)("context")).toMatchObject([{ session: privateChat, published: false }]);
   expect((await request(bob, `/api/context/${old}`, { published: true })).status).toBe(404);
   expect(await api(alice)(`sessions/${old}`)).toMatchObject({ published: false });
@@ -528,7 +528,7 @@ async function compress(runtime: NakoRuntime, sessionId: string) {
 }
 
 const continued = (messages: unknown, tools: string[]) => JSON.stringify(messages).includes("The new size is XL.") &&
-  JSON.stringify(messages).includes("batch 705") && tools.includes("request_owner_help") && !tools.includes("terminal");
+  JSON.stringify(messages).includes("batch 705") && tools.includes("request_owner_help") && !tools.includes("access_manage");
 
 function helpModel(text: string, call?: { name: string; args: unknown }) {
   const events = [
@@ -542,15 +542,17 @@ function helpModel(text: string, call?: { name: string; args: unknown }) {
 test("only fresh owner instructions can answer requests through the agent, with the same history as Portal", async () => {
   const { owner, api, invite, runtime, loc, defaultThread } = await memberPortal();
   const member = await invite("Mira Lee");
-  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
-    default_profile: { team: "TTEST", permissions: "Ask for help." },
+  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
+  await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
+    team_preset: "shared", default_profile: { team: "TTEST", permissions: "Ask for help." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   let beforeWork: string | undefined;
   let name = "request_owner_help";
   let args: Record<string, string | boolean> = { offered: false };
   let result = "";
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }), fetch: async (_, init) => {
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }),
+    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
     const { messages, tools } = JSON.parse(String(init?.body));
     const last = JSON.stringify(messages.at(-1));
     const names = tools?.map((t: { name: string }) => t.name) ?? [];
@@ -659,7 +661,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   const mine = api(member);
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
-    team_workspace: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
+    team_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false,
@@ -727,7 +729,7 @@ test("only opted-in members can attach files, and only real uploads reach the mo
     return new Response('data: {"choices":[{"index":0,"delta":{"content":"hello"},"finish_reason":"stop"}]}\n\n',
       { headers: { "content-type": "text/event-stream" } });
   } });
-  await runtime.config.set({ slack: { team_workspace: true, default_profile: { team: "TTEST", permissions: "Analyze files." } } });
+  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "Analyze files." } } });
   expect(await mine("me")).toMatchObject({ attachments: true });
   await mine("providers/openrouter/key", { value: "personal-key" });
   upload.set("model", JSON.stringify({ provider: "openrouter", model: "team/chat" }));
@@ -773,7 +775,7 @@ test("members can only download exports delivered by the assistant in their own 
   mkdirSync(join(runtime.rootHome, dir), { recursive: true });
   writeFileSync(file, "<script>1</script>");
   const url = `/api/file?session=${session}&path=${path}&download=1`;
-  const team = (enabled: boolean) => runtime.config.set({ slack: { team_workspace: enabled, default_profile: { team: "TTEST", permissions: "Analyze files." } } });
+  const team = (enabled: boolean) => runtime.config.set({ slack: enabled ? { default_profile: { team: "TTEST", permissions: "Analyze files." } } : {} });
   await team(true);
   const content = `MEDIA:${path}`;
   const forged = await runtime.store.appendMessage({ sessionId: session, role: "user", content });

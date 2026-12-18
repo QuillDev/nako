@@ -64,7 +64,7 @@ async function checkout(ctx: Delegation, target: Target, request: GitFetch) {
 
 export function teamRepoTools(ctx: Delegation, config: AppConfig, request: GitFetch = fetch): RegisteredTool[] {
   const slack = config.slack;
-  if (slack?.team_workspace !== true || !slack.default_profile) return [];
+  if (!slack?.default_profile) return [];
   const targets = (slack.team_repos ?? []).filter(item => item.team === slack.default_profile?.team);
   if (!targets.length) return [];
   const checkouts = new Map<string, ReturnType<typeof checkout>>();

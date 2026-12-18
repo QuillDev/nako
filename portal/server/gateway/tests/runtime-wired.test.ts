@@ -10,6 +10,8 @@ import { CoreRuntime } from "../../../../agent/src/agent/runtime.ts";
 import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { teamDiscordToken } from "../delegation/people.ts";
+import { profileScope } from "../delegation/slack-profiles.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { PortalLink } from "../transports/portal-link.ts";
@@ -287,7 +289,7 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(join(root, "state.db")) });
   cleanups.push(() => runtime.close());
   await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } }, model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
-    team_workspace: true, team_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
+    team_preset: "staff", team_skills: ["shipping"], default_profile: { team: "TTEST", permissions: "Help with shipping." },
   } });
   await runtime.store.setKv("portal:role:work", "admin");
   const privateChat = await runtime.store.createSession({ source: "portal", chatId: "private", accountId: "default" });
@@ -958,16 +960,8 @@ test("only verified owner chats get owner tools", async () => {
     modules: { slack: { enabled: true, settings: { my_account: "U1" } }, discord: { enabled: true } } });
   const links = new ChatBindings(runtime.store);
   let wire = "";
-  let judgeRequests = 0;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (_url, init) => {
     wire = String(init?.body);
-    if (wire.includes("question during unlink")) {
-      judgeRequests++;
-      if (judgeRequests === 1) {
-        await links.unlink("reader", "slack", "U2");
-        return new Response(null, { status: 503 });
-      }
-    }
     return sse([
       { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
       { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } } },
@@ -992,18 +986,12 @@ test("only verified owner chats get owner tools", async () => {
   expect(wire).toContain("Private owner notes");
   await runtime.store.setKv("portal:role:staff", "admin");
   await links.assign("staff", "slack", "U2");
-  await links.assign("staff", "discord", "22");
   const slack = (await links.resolve("slack", "U2"))!.token;
-  const discord = (await links.resolve("discord", "22"))!.token;
-  const dm = `D2:${slack}:dm:U2`;
-  expect((await say("U2", dm)).text).toBe("ok");
-  expect(wire).not.toContain("Private owner notes");
-  expect(wire).not.toContain("search_context");
-  await runtime.handleInbound({ platform: "discord", userId: "22", chatId: `101:${discord}:dm:22`, chatType: "dm", text: "hello" });
-  expect(wire).not.toContain("run_python_tests");
-  expect((await say("U2", `C1:${slack}:team:U2`, "channel")).text).toBe("ok");
-  expect(wire).not.toContain("run_python_tests");
-  expect(wire).not.toContain("Private owner notes");
+  wire = "";
+  // A link is identity only: it opens no chat without the allowlist and a verified workspace chat.
+  await expect(say("U2", `D2:${slack}:dm:U2`)).rejects.toThrow();
+  await expect(say("U2", `C1:${slack}:team:U2`, "channel")).rejects.toThrow();
+  expect(wire).toBe("");
   await expect(say("U2", "C1:owner-channel:U2", "channel")).rejects.toThrow();
   await expect(say("U2", "C1:owner-channel:U1", "channel")).rejects.toThrow();
   expect((await say("U1", "C1:self:team:U1", "channel")).text).toBe("ok");
@@ -1016,23 +1004,6 @@ test("only verified owner chats get owner tools", async () => {
   await runtime.access.remove("slack-admins", ["U1"]);
   await expect(say("U1", "D1:owner:U1")).rejects.toThrow();
   await expect(say("U1", "C1:owner-channel:U1", "channel")).rejects.toThrow();
-  await runtime.access.add("slack-users", ["U1"]);
-  await expect(say("U2", dm)).rejects.toThrow();
-  await runtime.access.remove("slack-users", ["U1"]);
-  await links.unlink("staff", "slack", "U2");
-  await runtime.store.setKv("portal:role:reader", "user");
-  await links.assign("reader", "slack", "U2");
-  const token = (await links.resolve("slack", "U2"))!.token;
-  wire = "";
-  await expect(say("U2", dm)).rejects.toThrow();
-  expect(wire).toBe("");
-  expect((await say("U2", `D2:${token}:dm:U2`)).text).toBe("ok");
-  expect(wire).not.toContain("run_python_tests");
-
-  await runtime.config.set({ ...config, fallback_model: { provider: "anthropic", model: "claude-haiku-5-5" } });
-  await runtime.facade.judgeSlack!({ userId: "U2", sessionId: null, chatId: `C1:${token}:team:U2`, channel: "C1",
-    tagged: true, recent: "", message: "question during unlink" });
-  expect(judgeRequests).toBe(1);
 });
 
 test("removing Slack admin access while the model is answering blocks its next action", async () => {
@@ -1104,9 +1075,11 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   expect((await inbox()).pending).toBe(1);
 
   await runtime.store.setKv("portal:role:reader", "user");
-  await runtime.config.set({ ...await runtime.config.get(), modules: { discord: { enabled: true } } });
+  const team = { default_profile: { team: "TTEST", permissions: "Propose merges." } };
+  await runtime.config.set({ ...await runtime.config.get(), modules: { discord: { enabled: true } }, slack: team });
+  await runtime.access.add("discord-users", ["22"]);
   await links.assign("reader", "discord", "22");
-  const token = (await links.resolve("discord", "22"))!.token;
+  const token = teamDiscordToken(await runtime.config.get(), "22", (await links.resolve("discord", "22"))!.token);
   const dm = () => runtime.handleInbound({ platform: "discord", userId: "22", chatId: `${pr}:${token}:dm:22`, chatType: "dm", text: "merge it",
     platformMessage: { id: "445", workspace: null, bot: "55", text: "merge it" } });
   pr++;
@@ -1119,12 +1092,17 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   expect(requests).toBe(1);
 
   await runtime.config.set({ ...await runtime.config.get(), modules: { slack: { enabled: true } } });
+  await runtime.access.add("slack-users", ["U2"]);
   await links.assign("reader", "slack", "U2");
   const slack = (await links.resolve("slack", "U2"))!.token;
   pr++;
-  const chatId = `C1:200.1:${slack}:team:U2`;
-  await runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "thread", channelType: "channel",
-    chatId, text: "review this sensitive request" });
+  const config = await runtime.config.get();
+  const workspace = { channel: "C1", user: "U2", verify: async () => true };
+  const text = "review this sensitive request";
+  const chatId = `C1:200.1:${slack}${profileScope(config, config.slack!.default_profile, workspace, "U2")}:team:U2`;
+  await runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "thread", channelType: "channel", chatId, text, replyThread: "200.1",
+    platformMessage: { id: "200.1", workspace: "TTEST", bot: "UBOT", text },
+    slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts: "200.1", length: text.length, workspace } });
   expect((await inbox()).items[0]).toMatchObject({ ask: "review this sensitive request", link: "https://slack.com/archives/C1/p200100000" });
   expect(JSON.stringify(await inbox())).not.toContain(slack);
   expect(sent).toEqual([]);

@@ -31,6 +31,7 @@ async function setup() {
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
     missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
+    created: [] as object[],
     catalog: [{ id: "shared_notes", name: "Shipping notes west" }], readerLimit: false, writerLimit: false, trashed: false, incomplete: false,
     permissions: [direct] as object[], files: new Set<string>(), writes: 0, credentials: new Set<string>(),
   };
@@ -47,11 +48,16 @@ async function setup() {
     return { id, copyRequiresWriterPermission: state.readerLimit,
       downloadRestrictions: { effectiveDownloadRestrictionWithContext: { restrictedForWriters: state.writerLimit, restrictedForReaders: state.readerLimit } },
       name: state.catalog.find(f => f.id === id)?.name ?? "Week's plan", permissions: state.permissions,
-      mimeType: `application/vnd.google-apps.${id === "shared_cells" ? "spreadsheet" : "document"}`,
-      version: state.revision, trashed: state.trashed, capabilities: { canCopy: true, canModifyContent: state.canEdit } };
+      mimeType: `application/vnd.google-apps.${id === "shared_cells" ? "spreadsheet" : id === "shared_folder" ? "folder" : "document"}`,
+      version: state.revision, trashed: state.trashed, capabilities: { canCopy: id !== "shared_folder", canModifyContent: state.canEdit } };
   }
-  function drive(route: string, query: string | null) {
+  function drive(route: string, params: URLSearchParams, method: string | undefined, body: { name: string; mimeType: string }) {
     if (route === "www.googleapis.com/drive/v3/files") {
+      if (method === "POST") {
+        if (params.get("ignoreDefaultVisibility") !== "true") throw Error("unexpected domain visibility");
+        return create(body);
+      }
+      const query = params.get("q");
       const literal = /name contains '((?:\\.|[^'\\])*)'/.exec(query ?? "")?.[1]?.replace(/\\(.)/g, "$1");
       if (!literal) throw Error("missing filename");
       const files = state.catalog.filter(f => f.name.toLowerCase().startsWith(literal.toLowerCase()));
@@ -65,6 +71,13 @@ async function setup() {
       return Response.json(metadata(id));
     }
   }
+  function create(body: { name: string; mimeType: string }) {
+    state.created.push(body);
+    if (state.loseReply) throw Error("lost creation response");
+    const id = body.mimeType.endsWith("spreadsheet") ? "shared_cells" : body.mimeType.endsWith("folder") ? "shared_folder" : "shared_notes";
+    state.catalog = [...state.catalog.filter(f => f.id !== id), { id, name: body.name }];
+    return Response.json({ id, name: body.name, mimeType: body.mimeType });
+  }
   async function google(target: string | URL, init: RequestInit = {}) {
     const { hostname, pathname, searchParams } = new URL(target);
     const auth = new Headers(init.headers).get("Authorization")!;
@@ -72,7 +85,7 @@ async function setup() {
     if (auth !== "Bearer work" || init.redirect !== "error") throw Error();
     const body = JSON.parse(String(init.body ?? "{}"));
     const route = hostname + decodeURIComponent(pathname);
-    const response = drive(route, searchParams.get("q"));
+    const response = drive(route, searchParams, init.method, body);
     if (response) return response;
     if (init.method === "POST") state.writes++;
     switch (route) {
@@ -121,7 +134,7 @@ async function setup() {
       }, config, { send: google }));
       const call = { platform, sessionId, chatId: session.chat_id!, accountId, restricted: true, rootHome, cwd: "/work" };
       return {
-        publish: () => runtime.store.setKv(publicationKey(session), "1"),
+        create: (input: object) => registry.call("team_create_drive", input, call),
         read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
         edit: (url: string, change: object) => registry.call("team_edit_document", { url, change }, call),
       };
@@ -146,27 +159,59 @@ test("quoted context, nested URLs and resumed turns cannot access work or person
   expect([...state.files]).toEqual(["shared_cells"]);
 });
 
-test("work edits need no sender grant, but unlisted links cannot expose content in channels", async () => {
+test("work edits need no sender grant or public listing, including a link provided in a channel", async () => {
   const { state, work, turn } = await setup();
   work();
   state.permissions = [{ type: "anyone", role: "reader", allowFileDiscovery: false }];
   const room = await (await turn("slack", `<${doc}>`, "channel"))();
   const guest = await (await turn("discord", `append ! to ${doc}`, "dm", true))();
-  expect(await room.read(doc)).toMatchObject(denied);
+  expect(await room.read(doc)).toMatchObject({ tabs: [{ text: "notes\n" }] });
   expect(await guest.read(doc, undefined, true)).toEqual({ tabs: [{ text: "notes\n", title: "Main", tabId: "t.0" }] });
   expect(await guest.edit(doc, append)).toEqual({ edited: true });
   expect(state.text).toBe("notes!\n");
 });
 
-test("publishing a Portal chat cuts off private access, even after a successful read", async () => {
+test("creating work items uses only the work account, with no sharing changes, and a new Doc can be filled immediately", async () => {
   const { state, work, turn } = await setup();
   work();
-  const writer = await (await turn("portal", `edit ${doc}`))();
-  expect(await writer.read(doc, undefined, true)).toMatchObject({ tabs: [{ text: "notes\n" }] });
-  await writer.publish();
-  expect(await writer.edit(doc, append)).toMatchObject(denied);
-  expect(await writer.read(doc, undefined, true)).toMatchObject(denied);
-  expect(state.writes).toBe(0);
+  const retry = await turn("portal", "create a folder, doc and sheet for Shipping");
+  const writer = await retry();
+  const folder = { kind: "folder", name: "Shipping" };
+  expect(await writer.create({ ...folder, permissions: [direct] })).toMatchObject(denied);
+  expect(await writer.create(folder)).toMatchObject({ url: "https://drive.google.com/drive/folders/shared_folder" });
+  const item = { kind: "doc", name: "Notes", parent: "shared_folder" };
+  const result = { url: "https://docs.google.com/document/d/shared_notes/edit" };
+  expect(await writer.create(item)).toMatchObject(result);
+  expect(await (await retry()).create(item)).toMatchObject(result);
+  await writer.read(result.url, undefined, true);
+  expect(await writer.edit(result.url, append)).toEqual({ edited: true });
+  expect(state.text).toBe("notes!\n");
+  const url = "https://docs.google.com/spreadsheets/d/shared_cells/edit";
+  expect(await writer.create({ kind: "sheet", name: "Weekly" })).toMatchObject({ url });
+  await writer.read(url, { sheetId: 4, start: "B2", rows: 1, columns: 1 }, true);
+  expect(await writer.edit(url, { sheetId: 4, start: "B2", values: [["Shipping"]] })).toEqual({ edited: true });
+  expect(state.value).toBe("Shipping");
+  expect(state.created).toEqual([
+    { name: "Shipping", mimeType: "application/vnd.google-apps.folder" },
+    { name: "Notes", mimeType: "application/vnd.google-apps.document", parents: ["shared_folder"] },
+    { name: "Weekly", mimeType: "application/vnd.google-apps.spreadsheet" },
+  ]);
+  expect([...state.credentials]).toEqual(["Bearer work"]);
+});
+
+test("a lost Drive creation receipt is never retried, and revoked or resumed requests cannot create", async () => {
+  const { state, work, turn } = await setup();
+  work();
+  const retry = await turn("discord", "make a doc", "channel", true);
+  const input = { name: "Shipping", kind: "doc" };
+  expect(await (await retry(false)).create(input)).toMatchObject(denied);
+  state.loseReply = true;
+  expect(await (await retry()).create(input)).toMatchObject(denied);
+  state.loseReply = false;
+  expect(await (await retry()).create(input)).toMatchObject(denied);
+  state.active = false;
+  expect(await (await retry()).create({ ...input, name: "Other" })).toMatchObject(denied);
+  expect(state.created).toEqual([{ name: "Shipping", mimeType: "application/vnd.google-apps.document" }]);
 });
 
 test("doc edits require a current read and live work access, and a lost append response cannot duplicate the text", async () => {
@@ -240,7 +285,6 @@ async function setupWorkspace() {
   await runtime.access.add("discord-users", ["121"]);
   await runtime.store.setKv("portal:role:staff", "user");
   const inbox: string[] = [];
-  const delivery = { revoke: false };
   let seq = 200;
   async function ask(platform: "portal" | "slack" | "discord", shared = false, said = "find shipping notes", reply?: string, id = String(++seq)) {
     const slack = platform === "slack";
@@ -262,7 +306,6 @@ async function setupWorkspace() {
     const policy = await turnPolicy(runtime, turn, config, {
       prompt: async () => "", restricted: async () => false,
       async sendTeamDM(destination, recipient, text, _id, verify) {
-        if (delivery.revoke) await runtime.access.remove(`${destination}-users`, [user]);
         if (!await verify()) throw Error();
         inbox.push(`${destination}:${recipient} ${text}`);
         if (state.loseReply) throw Error(`lost reply: ${text}`);
@@ -275,14 +318,14 @@ async function setupWorkspace() {
     const { session, accountId } = turn;
     const call = { platform, sessionId: session.id, chatId: session.chat_id!, accountId, restricted: true, rootHome: "", cwd: "" };
     return {
-      search: (query = "shipping notes", extra = {}) => registry.call("team_search_drive", { query, ...extra }, call),
+      search: (query = "shipping notes") => registry.call("team_search_drive", { query }, call),
       read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
       edit: (url: string, change: object = append) => registry.call("team_edit_document", { url, change }, call),
-      confirmed: () => registry.call("team_confirmed_document", {}, call),
+      create: (input: object) => registry.call("team_create_drive", input, call),
       publish: () => runtime.store.setKv(publicationKey(session), "1"),
     };
   }
-  return { ask, inbox, state, work, runtime, delivery };
+  return { ask, inbox, state, work, runtime };
 }
 
 const found = "https://docs.google.com/document/d/shared_notes/edit";
@@ -305,6 +348,7 @@ test("work lookup needs no Google assignment, but only live results can be read 
   const { ask, state, work, runtime } = await setupWorkspace();
   const portal = await ask("portal");
   expect(await portal.search()).toMatchObject(denied);
+  expect(await portal.create({ kind: "doc", name: "Notes" })).toMatchObject(denied);
   expect(state.credentials.size).toBe(0);
   work();
   state.permissions = [];
@@ -321,49 +365,31 @@ test("work lookup needs no Google assignment, but only live results can be read 
   expect([...state.credentials]).toEqual(["Bearer work"]);
   await portal.publish();
   expect(await portal.read(found)).toMatchObject(denied);
-  expect(await portal.search()).toMatchObject({ files: [] });
-  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "No shipping" } } });
   expect(await portal.search()).toMatchObject(denied);
+  expect(await portal.create({ kind: "doc", name: "Notes" })).toMatchObject(denied);
+  expect(state.created).toEqual([]);
+  const published = await ask("portal", false, "find the shipping folder");
+  state.catalog = [{ name: "Shipping", id: "shared_folder" }];
+  expect(await published.search("shipping")).toEqual({ files: [{ name: "Shipping", url: "https://drive.google.com/drive/folders/shared_folder" }] });
+  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "No shipping" } } });
+  expect(await published.search("shipping")).toMatchObject(denied);
 });
 
-test("an unlisted link is DM-only in channels, once per request even on lost receipts; only public results are readable there", async () => {
-  const { ask, state, work, inbox } = await setupWorkspace();
-  work();
-  const anyone = { type: "anyone", role: "reader", allowFileDiscovery: false };
-  state.permissions = [anyone];
-  state.loseReply = true;
+test("a teammate can work on unlisted files in a channel without automatic DMs or a public share", async () => {
   for (const platform of ["slack", "discord"] as const) {
-    const chat = await ask(platform, true, undefined, undefined, "123");
-    expect(await chat.search("shipping notes", { user: "UOTHER" })).toMatchObject(denied);
-    expect(await chat.search()).toEqual({ files: [] });
-    expect(await chat.read(found)).toMatchObject(denied);
-    expect(await (await ask(platform, true, undefined, undefined, "123")).search()).toEqual({ files: [] });
+    const { ask, state, work, inbox } = await setupWorkspace();
+    work();
+    const chat = await ask(platform, true, "append ! to shipping notes and make a sheet called Week");
+    state.incomplete = true;
+    expect(await chat.search()).toMatchObject(denied);
+    state.incomplete = false;
+    expect(await chat.search()).toEqual({ files: [match] });
+    expect(await chat.read(found, undefined, true)).toMatchObject({ tabs: [{ text: "notes\n" }] });
+    expect(await chat.edit(found)).toEqual({ edited: true });
+    expect(state.text).toBe("notes!\n");
+    expect(await chat.create({ kind: "sheet", name: "Week" })).toMatchObject({ url: expect.stringContaining("shared_cells") });
+    expect(inbox).toEqual([]);
   }
-  expect(inbox).toEqual([expect.stringMatching(/^slack:USTAFF .*Shipping notes west.*shared_notes/s),
-    expect.stringMatching(/^discord:121 .*Shipping notes west.*shared_notes/s)]);
-  const channel = await ask("slack", true);
-  state.permissions = [{ ...anyone, allowFileDiscovery: true }];
-  expect(await channel.search()).toEqual({ files: [match] });
-  expect(await channel.read(found)).toMatchObject({ tabs: [{ text: "notes\n" }] });
-  state.permissions = [anyone];
-  expect(await channel.read(found)).toMatchObject(denied);
-});
-
-test("broad, unrelated and ambiguous matches don't send private files and revocation stops a pending DM", async () => {
-  const { ask, state, work, inbox, delivery } = await setupWorkspace();
-  work();
-  const channel = await ask("slack", true);
-  expect(await channel.search("shipping")).toEqual({ files: [] });
-  state.catalog.push({ id: "another_file", name: "Shipping notes east" });
-  expect(await channel.search()).toEqual({ files: [] });
-  expect(await channel.search("shipping notes east")).toEqual({ files: [] });
-  state.catalog.pop();
-  state.incomplete = true;
-  expect(await channel.search()).toEqual({ files: [] });
-  state.incomplete = false;
-  delivery.revoke = true;
-  expect(await channel.search()).toMatchObject(denied);
-  expect(inbox).toEqual([]);
 });
 
 test("a literal Sheet lookup can edit by exact name without a link but cannot expose unsafe or stale results", async () => {
@@ -426,73 +452,13 @@ test("a named work edit needs one live target, a fresh request and a current rea
   expect(state.text).toBe("notes!!\n");
 });
 
-test("a channel edit continues only on a verified reply to the private DM, once and on that file", async () => {
-  for (const platform of ["slack", "discord"] as const) {
-    const { ask, inbox, state, work } = await setupWorkspace();
-    work();
-    const said = "append ! to shipping notes";
-    const room = await ask(platform, true, said);
-    expect(await room.search("shipping notes", { forEdit: true })).toEqual({ files: [] });
-    expect(await room.read(found, undefined, true)).toMatchObject(denied);
-    expect(inbox).toEqual([expect.stringMatching(/shared_notes.*reply.*yes/is)]);
-    for (const reply of [undefined, "555"]) {
-      const unrelated = await ask(platform, false, "yes", reply);
-      expect(await unrelated.confirmed()).toMatchObject(denied);
-      await unrelated.search();
-      await unrelated.read(found, undefined, true);
-      expect(await unrelated.edit(found)).toMatchObject(denied);
-    }
-    const dm = await ask(platform, false, "yes", "444");
-    expect(await dm.confirmed()).toMatchObject({ request: said, url: found });
-    expect(await dm.edit(found)).toMatchObject(denied);
-    await dm.read(found, undefined, true);
-    expect(await dm.edit(found)).toEqual({ edited: true });
-    expect(await (await ask(platform, false, "yes", "444")).confirmed()).toMatchObject(denied);
-    expect(state.text).toBe("notes!\n");
-  }
-});
-
-test("a private confirmation cannot edit a changed file or continue a superseded request", async () => {
-  const { ask, state, work } = await setupWorkspace();
-  work();
-  const prepare = async (reply: string) => {
-    const room = await ask("slack", true, `append ! to ${doc}`);
-    expect(await room.read(doc, undefined, true)).toMatchObject(denied);
-    return ask("slack", false, "yes", reply);
-  };
-  const stale = await prepare("444");
-  state.revision = "2";
-  expect(await stale.confirmed()).toMatchObject(denied);
-  const stopped = await prepare("445");
-  expect(await stopped.confirmed()).toMatchObject({ url: found });
-  await stopped.read(found, undefined, true);
-  await ask("slack", true, "never mind");
-  expect(await stopped.edit(found)).toMatchObject(denied);
-  expect(state.writes).toBe(0);
-});
-
-test("a private match stays out of the channel on an edit follow-up without the name or link", async () => {
-  const { ask, state, work, inbox } = await setupWorkspace();
-  work();
-  const room = await ask("slack", true);
-  expect(await room.search()).toEqual({ files: [] });
-  const followup = await ask("slack", true, "append ! to that doc");
-  expect(await followup.search("shipping notes", { forEdit: true })).toEqual({ files: [] });
-  expect(inbox).toHaveLength(2);
-  const dm = await ask("slack", false, "yes", "445");
-  expect(await dm.confirmed()).toMatchObject({ request: "append ! to that doc", url: found });
-  await dm.read(found, undefined, true);
-  await dm.edit(found);
-  expect(state.text).toBe("notes!\n");
-});
-
-test("viewer-only copy limits permit private work by a writer, never a channel copy or a writer-restricted edit", async () => {
+test("viewer-only copy limits permit work by a writer, never a writer-restricted edit", async () => {
   const { ask, state, work } = await setupWorkspace();
   work();
   state.permissions = [{ type: "anyone", allowFileDiscovery: true, role: "reader" }];
   state.readerLimit = true;
   const room = await ask("slack", true);
-  expect(await room.search()).toEqual({ files: [] });
+  expect(await room.search()).toEqual({ files: [match] });
   const dm = await ask("slack", false, `append ! to ${doc}`);
   state.canEdit = false;
   expect(await dm.read(doc)).toMatchObject(denied);

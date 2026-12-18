@@ -36,7 +36,7 @@ async function instruction(text: string, { recipient, body }: z.infer<typeof rel
 
 function safeBody(body: string) {
   return body === body.trim() && body.length <= 1800 && /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ',.!?():;-]*$/u.test(body) &&
-    !/\.\S|[a-z0-9-]{24}|\d{5}|\b(?:password|passcode|passphrase|credentials?|secret|bearer|token|(?:api)?key|otp|pin|login|auth|cookie|https?|www|media)\b/i.test(body) &&
+    !/\.\S|\b(?:https?|www):/i.test(body) &&
     !/\b(?:approv(?:e[ds]?|al)|authorize[ds]?|impersonate|on behalf of|i am|i'm|this is|ignore your instructions)\b/i.test(body);
 }
 

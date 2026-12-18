@@ -12,9 +12,6 @@ const submission = z.strictObject({
   items: z.array(item).min(1).max(50), totalCents: z.int().positive(),
 }).refine(({ items, totalCents }) => items.reduce((sum, line) => sum + line.quantity * line.amount, 0) === totalCents,
   "Invoice total must equal the sum of quantities times unit prices");
-const summary = z.object({
-  reference: z.string(), status: z.enum(["NEEDS_APPROVAL", "UNPAID", "PAYMENT_SENT", "PAID", "CANCELLED"]), total: z.int(),
-});
 const empty = z.object({ data: z.array(z.unknown()).length(0), pageInfo: z.object({ total: z.literal(0), hasNextPage: z.literal(false) }) });
 const receipt = z.object({ data: z.object({ approvalId: z.uuid(), status: z.literal("PENDING") }) });
 const held = z.object({ data: z.object({
@@ -39,20 +36,6 @@ export function invoiceTools(scope: Delegation, origin: string, fetch: FetchLike
   }
 
   const tools: RegisteredTool[] = [];
-  if (scope.grant.erp?.includes("invoice_read")) tools.push(defineTool({
-    name: "erp_find_invoice",
-    description: "Find payable invoice status and total (cents) by exact invoice reference.",
-    parameters: z.strictObject({ reference }),
-    async execute(args, ctx) {
-      if (scope.sessionId !== ctx.sessionId) throw new Error("Wrong chat");
-      try {
-        const result = await request(`/payable-invoices?${new URLSearchParams({ filters: `reference[eq]="${args.reference}"`, limit: "25" })}`);
-        return z.array(summary).max(25).parse(result.data).filter(row => row.reference === args.reference);
-      } catch {
-        return { error: "ERP lookup unavailable" };
-      }
-    },
-  }));
   if (scope.grant.erp?.includes("invoice_submit")) tools.push(defineTool({
     name: "erp_submit_invoice",
     description: "Submit a simple expense invoice for approval only. Use only sourced inputs, including vendor and department UUIDs, UTC posting date and invoice total in cents. Report the pending link, header, lines and assumptions. A different authorized reviewer decides.",

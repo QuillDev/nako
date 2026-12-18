@@ -42,7 +42,7 @@ export function slackProfile(config: AppConfig, sender: string, useDefault: bool
 export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string; linkedTurn?: string }, sender?: string) {
   const slack = config.slack;
   if (!profile || !slack) return "";
-  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp, config.delegation];
+  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp];
   const person = sender ? personFor(config, "slack", sender) : personFor(config, "portal", profile.portal_account ?? "");
   if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");

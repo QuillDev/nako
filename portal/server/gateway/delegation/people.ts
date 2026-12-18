@@ -52,6 +52,6 @@ export function teamDiscordToken(config: AppConfig, user: string, bindingToken?:
   const slack = config.slack;
   const policy = ["team", user, bindingToken, personFor(config, "discord", user), personProfile(config, "discord", user),
     slack?.profile_instructions, slack?.guest_preset, slack?.team_skills, slack?.team_repos, slack?.team_invoice_submissions,
-    config.delegation, config.modules?.erp, slack?.work_tools, workSources(config)];
+    config.modules?.erp, slack?.work_tools, workSources(config)];
   return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }

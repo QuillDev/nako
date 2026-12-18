@@ -448,7 +448,7 @@ export class ModuleHost {
       ...this.#actions(module, settings),
       slackWorkspace: chatPlatform === "slack" ? async (config, user, identity, channel) => {
         const binding = await bindings.resolve("slack", user);
-        return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel, binding?.accountId ?? null);
+        return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel);
       } : undefined,
       binding: async user => {
         if (chatPlatform !== "slack" && chatPlatform !== "discord") return null;

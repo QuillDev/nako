@@ -1043,13 +1043,6 @@ test("team work follows the verified speaker into internal Slack threads and Por
   slack.channel.is_shared = false;
   await runtime.config.update(config => { config.slack!.work_channels = []; });
   expect(await ask("U456")).toBe("waiting");
-  await runtime.config.update(config => {
-    delete config.slack!.work_channels;
-    config.delegation = { "portal:member-USTAFF": { platforms: { slack: [] } } };
-  });
-  expect(await ask("USTAFF")).toBe("waiting");
-  expect((await portal("warehouse/orders")).text).toBe("waiting");
-  expect(responses.at(-1)).not.toMatch(/order-789|run_python_tests/);
 });
 
 test("team members discover and call only shared operations with the service identity, even when another source is down", async () => {
@@ -1238,15 +1231,6 @@ test("Slack profile edits keep visible DMs, not private work reads or old permis
   await until(() => turns === 7);
   expect(slack.posts[5]?.text).toBe("waiting");
   expect(responses.at(-1)).not.toMatch(/order totals only|shipping|order-789/);
-  await runtime.config.update(config => { config.delegation = { "portal:member-USTAFF": { platforms: { slack: [] } } }; });
-  slack.say("DUSTAFF", "8.0", "warehouse/orders", undefined, "USTAFF");
-  await until(() => turns === 8);
-  expect(slack.posts[6]?.text).toBe("waiting");
-  expect(responses.at(-1)).not.toContain("order-789");
-  slack.event({ type: "app_mention", channel: "C1", user: "USTAFF", ts: "9.0", text: "<@UBOT> warehouse/orders" });
-  await until(() => turns === 9);
-  expect(responses.at(-1)).toContain("Explain returns only.");
-  expect(responses.at(-1)).not.toContain("order-789");
 });
 
 test("a linked teammate can find only their own live thread link for an approved private audience", async () => {
@@ -1271,9 +1255,6 @@ test("a linked teammate can find only their own live thread link for an approved
   expect(await ask("U456", "find thread about blue posters", "app_mention")).toContain(link);
   expect(responses.join("")).not.toMatch(/private parent|surprise|web_search|owner_requests|search_context|terminal/);
   expect(await ask("USTAFF")).not.toContain(link);
-  await runtime.config.update(config => { config.delegation = { "portal:member-U456": { platforms: { slack: [] } } }; });
-  expect(await ask()).not.toContain(link);
-  await runtime.config.update(config => { delete config.delegation; });
   expect(await ask("U456", "find thread about travel")).not.toContain(link);
   reply.user = "USTAFF";
   expect(await ask()).not.toContain(link);

@@ -947,7 +947,7 @@ test("Portal discovers a custom provider's models and chats with its own credent
   expect(await offered()).toBeUndefined();
 });
 
-test("only verified owner chats get owner tools and linked channel actions require an explicit grant", async () => {
+test("only verified owner chats get owner tools", async () => {
   const root = makeTempDir("nako-dm-");
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   writeFileSync(join(root, "SOUL.md"), "Private owner notes");
@@ -955,9 +955,7 @@ test("only verified owner chats get owner tools and linked channel actions requi
   cleanups.push(() => runtime.close());
   await runtime.access.add("slack-admins", ["U1", "U2"]);
   await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" },
-    modules: { slack: { enabled: true, settings: { my_account: "U1" } }, discord: { enabled: true } },
-    delegation: { "portal:staff": { code: true, platforms: { discord: [] }, slack_channels: { C2: ["code"] } }, "slack:U2": { code: true },
-      "portal:reader": { platforms: { slack: ["code"] } } } });
+    modules: { slack: { enabled: true, settings: { my_account: "U1" } }, discord: { enabled: true } } });
   const links = new ChatBindings(runtime.store);
   let wire = "";
   let judgeRequests = 0;
@@ -1000,14 +998,11 @@ test("only verified owner chats get owner tools and linked channel actions requi
   const dm = `D2:${slack}:dm:U2`;
   expect((await say("U2", dm)).text).toBe("ok");
   expect(wire).not.toContain("Private owner notes");
-  expect(wire).toContain("run_python_tests");
   expect(wire).not.toContain("search_context");
   await runtime.handleInbound({ platform: "discord", userId: "22", chatId: `101:${discord}:dm:22`, chatType: "dm", text: "hello" });
   expect(wire).not.toContain("run_python_tests");
   expect((await say("U2", `C1:${slack}:team:U2`, "channel")).text).toBe("ok");
   expect(wire).not.toContain("run_python_tests");
-  expect((await say("U2", `C2:${slack}:team:U2`, "channel")).text).toBe("ok");
-  expect(wire).toContain("run_python_tests");
   expect(wire).not.toContain("Private owner notes");
   await expect(say("U2", "C1:owner-channel:U2", "channel")).rejects.toThrow();
   await expect(say("U2", "C1:owner-channel:U1", "channel")).rejects.toThrow();

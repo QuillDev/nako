@@ -148,6 +148,23 @@ fn expiry(until: f64, expired: bool, k: &Kit) -> El {
     )
 }
 
+fn nako_ask(question: &str, k: &Kit) -> El {
+    col()
+        .gap(2.0)
+        .min_w(0.0)
+        .child(
+            text("Nako asks")
+                .font(k.ty.body_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(question)
+                .font(k.ty.body)
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        )
+}
+
 fn history_row(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
     let id = item.id.clone();
     let open = s.requests.history_details.contains(&id);
@@ -223,6 +240,9 @@ fn history_row(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         } else {
             details = details.pl(name_width + gap);
         }
+        if let Some(question) = &item.nako_ask {
+            details = details.child(nako_ask(question, k).py(6.0));
+        }
         let mut meta = col().grow(1.0).min_w(0.0).gap(4.0).child(note(
             &format!("{} · {}", item.place, format_datetime(item.created)),
             k,
@@ -296,20 +316,21 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, widt
         .child(header);
     let side = if phone { 34.0 } else { 30.0 };
     let gap = if phone { 14.0 } else { 18.0 };
-    let mut content = col()
-        .min_w(0.0)
-        .gap(12.0)
-        .grow(1.0)
-        .pt(((side - k.ty.body.line_height) / 2.0).max(0.0));
+    let mut content = col().min_w(0.0).gap(12.0);
     let show_ask =
         !expanded || item.expires.is_some() || s.requests.lines.as_ref().is_none_or(Vec::is_empty);
+    let message_width = if item.nako_ask.is_some() {
+        width
+    } else {
+        width - side - gap
+    };
     if show_ask {
         let ask = text(&item.ask)
             .font(k.ty.body)
             .color(k.c.text_base)
             .w_full();
         let long = item.ask.contains(['\n', '\r'])
-            || rune::text::measure(&item.ask, &[], k.ty.body, None).0 > width - side - gap;
+            || rune::text::measure(&item.ask, &[], k.ty.body, None).0 > message_width;
         if long {
             let id = item.id.clone();
             let full = s.requests.full_asks.contains(&id);
@@ -368,12 +389,23 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, widt
         .key(format!("respond-{}", item.id))
         .radius(side / 2.0)
         .fill(k.c.layer_02);
+    let content = with_thread(content, s, item, k);
+    let beside_response = if let Some(question) = &item.nako_ask {
+        body = body.child(content.w_full());
+        nako_ask(question, k)
+    } else {
+        content
+    };
     body = body.child(
         row()
             .w_full()
             .items_start()
             .gap(gap)
-            .child(with_thread(content, s, item, k))
+            .child(
+                beside_response
+                    .grow(1.0)
+                    .pt(((side - k.ty.body.line_height) / 2.0).max(0.0)),
+            )
             .child(respond),
     );
     if let Some(until) = item.expires {

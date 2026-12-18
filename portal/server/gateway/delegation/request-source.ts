@@ -16,6 +16,7 @@ const origin = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
   channelType: z.string().optional(), profile: z.string().nullable().optional(),
   contextIds: z.array(z.int()).max(6).optional(),
+  nakoAsk: z.string().optional(),
   currentOnly: z.literal(true).optional(), noticeId: z.uuid().optional(),
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
   external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable(), linkedTurn: z.uuid().optional() }).nullable(),

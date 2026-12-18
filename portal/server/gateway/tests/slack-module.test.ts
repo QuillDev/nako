@@ -366,7 +366,7 @@ function teamCall(last: string) {
   if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
   if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
-  if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false } };
+  if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false, question: "Can I check the catalog and reply here?" } };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
   return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
 }
@@ -392,7 +392,7 @@ function helpResponse(id: string, tools: { name: string }[] = [], last: string, 
   }
   if (last.includes("tool_result") && last.includes("prepared")) return modelResponse(id, helpOffer);
   if (current.includes("change stock")) return modelResponse(id, "", { name: "prepare_owner_help", args: {} });
-  if (current.includes("\\nyes")) return modelResponse(id, "", { name: "request_owner_help", args: { offered: true } });
+  if (current.includes("\\nyes")) return modelResponse(id, "", { name: "request_owner_help", args: { offered: true, question: "Can I update the stock count and confirm in this DM?" } });
   if (tools.some(t => t.name === "return_result")) return proofResponse(id, last, wire, home);
   if (!tools.length && last.includes("The proof is ready.") && last.includes("poster proof") && !wire.includes("blue ink")) {
     return modelResponse(id, "Your poster is ready.");
@@ -563,7 +563,7 @@ test("a private instruction includes the earlier Slack ask and sends only the se
   await say("43.0", "yes");
   await say("44.0", "later topic");
   const [item] = (await requestInbox(runtime.store)).items;
-  expect(item.ask).toBe("change stock B");
+  expect(item).toMatchObject({ ask: "change stock B", nako_ask: "Can I update the stock count and confirm in this DM?" });
   const before = slack.posts.slice();
   const bytes = Buffer.from([80, 75, 3, 4, 255, 0, 128]);
   const path = join(runtime.rootHome, "proof.zip");
@@ -574,6 +574,7 @@ test("a private instruction includes the earlier Slack ask and sends only the se
   await until(() => responses.length > 0 && !runtime.busy);
   expect(responses[0]).toContain("Can I have the poster archive?");
   expect(responses[0]).toContain("Assistant: waiting");
+  expect(responses[0]).toContain(item.nako_ask!);
   expect(responses[0]).toContain(answer.text);
   expect(responses[0]).not.toMatch(/other thread|later topic/);
   await expect(answerRequest(runtime, live, item.id, answer)).rejects.toThrow();

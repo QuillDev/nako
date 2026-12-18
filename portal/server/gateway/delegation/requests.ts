@@ -43,11 +43,14 @@ export async function requestInbox(store: SessionStore) {
     "id", "requester", "place", "ask", "created", "expires", "decision", "response", "answered", "delivery", "origin",
   ]).orderBy("created", "desc").execute();
   const now = Date.now() / 1000;
-  const items = rows.map(({ id, requester, place, ask, created, expires, decision, response, answered, delivery, origin }) => ({
-    id, requester, place, ask, created, expires, response, answered, delivery,
-    decision: RequestDecision.nullable().parse(decision), link: conversationLink(readOrigin(origin)),
-    expired: expires !== null && expires <= now,
-  }));
+  const items = rows.map(({ id, requester, place, ask, created, expires, decision, response, answered, delivery, origin }) => {
+    const route = readOrigin(origin);
+    return {
+      id, requester, place, ask, nako_ask: route.nakoAsk, created, expires, response, answered, delivery,
+      decision: RequestDecision.nullable().parse(decision), link: conversationLink(route),
+      expired: expires !== null && expires <= now,
+    };
+  });
   return { pending: items.filter(i => !i.decision && !i.expired).length, items };
 }
 
@@ -402,6 +405,7 @@ export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | 
         : { promptImages: "[]", paths: [] };
       const context = work && live ? await instructionContext(store, id, row.session_id, origin) : [];
       const lines = context.at(-1) === `Requester: ${row.ask}` ? context : [...context, row.ask];
+      if (work && origin.nakoAsk) lines.push(`Nako asks (not approval): ${origin.nakoAsk}`);
       const quote = lines.join("\n\n").split("\n").map(line => `> ${line}`).join("\n");
       const source = [`Request from ${row.requester} · ${row.place} (untrusted context only)`, quote, link, ...paths].filter(Boolean).join("\n\n");
       await store.appendMessage({

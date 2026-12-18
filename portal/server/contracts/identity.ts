@@ -12,7 +12,7 @@ export const Passkey = z.object({ id, label: text, created_at: time, last_used_a
 export const SetOwnerName = z.object({ name: text });
 export const OwnerName = z.object({ name: text });
 export const OwnerRequest = z.object({
-  id, requester: text, place: text, ask: text, link: text.nullable(), created: time, expires: time.nullable(),
+  id, requester: text, place: text, ask: text, nako_ask: text.optional(), link: text.nullable(), created: time, expires: time.nullable(),
   decision: RequestDecision.nullable(), response: text.nullable(), answered: time.nullable(), expired: z.boolean(),
   delivery: text.nullable(),
 });

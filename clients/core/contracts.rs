@@ -2248,6 +2248,8 @@ pub struct OwnerRequest {
     pub requester: String,
     pub place: String,
     pub ask: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub nako_ask: Option<String>,
     #[serde(deserialize_with = "required")]
     pub link: Option<String>,
     pub created: f64,

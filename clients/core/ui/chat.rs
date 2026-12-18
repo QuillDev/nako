@@ -452,7 +452,7 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
                         phone,
                         cx.is_reduced_motion() || cx.system_reduced_motion(),
                     ))
-                    .children(chat_files::floating_preview(s, k, cx))
+                    .on_layout(|s: &mut AppState, r| s.desktops.chat_bottom = r[1] + r[3])
             } else if s.loading_session {
                 let pad_x = if phone { 12.0 } else { 24.0 };
                 outer.child(

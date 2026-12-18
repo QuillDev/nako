@@ -1,5 +1,7 @@
 /** Workspace JSON shared with Rune: chat search, desktops, environments, machine load, release updates and docs. */
 import { z } from "zod";
+import { DesktopInput, DesktopReply, DesktopRequest } from "../gateway/desktops/request.ts";
+export { DesktopInput, DesktopReply, DesktopRequest };
 
 const text = z.string();
 const flag = z.boolean();
@@ -14,7 +16,7 @@ export const OpenedDesktop = z.object({
   name: text, state: DesktopState, since: time.nullable(), viewer: text, cdp: text, owner: text.nullable(),
 });
 export const DesktopInfo = OpenedDesktop.extend({
-  owner_chat: text.nullable(), task: text.optional(), stack: text.optional(), preview: text.optional(),
+  instance: text.optional(), owner_chat: text.nullable(), task: text.optional(), stack: text.optional(), preview: text.optional(),
 });
 
 export const ChatDesktopQuery = z.object({ preview: text.optional() });
@@ -71,6 +73,7 @@ export const endpoints = {
   "GET /api/sessions/{session}/desktops": { name: "chat_desktops", query: ChatDesktopQuery, response: ChatDesktops },
   "GET /api/desktops": { name: "list_desktops", response: DesktopInfo.array() },
   "POST /api/desktops": { name: "create_desktop", body: CreateDesktop, response: OpenedDesktop },
+  "POST /api/desktops/{name}/view": { name: "view_desktop", body: DesktopRequest, response: DesktopReply },
   "POST /api/desktops/{name}/start": { name: "start_desktop", response: OpenedDesktop },
   "POST /api/desktops/{name}/stop": { name: "stop_desktop", response: z.null() },
   "POST /api/desktops/{name}/purge": { name: "purge_desktop", response: z.null() },

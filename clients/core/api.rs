@@ -499,6 +499,11 @@ pub fn stop_desktop(name: &str) -> Call<()> {
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
+pub fn view_desktop(name: &str, body: DesktopRequest) -> Call<DesktopReply> {
+    let path = format!("/api/desktops/{}/view", segment(name));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn update_dictation(body: DictationUpdate) -> Call<DictationState> {
     let path = "/api/dictation".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))

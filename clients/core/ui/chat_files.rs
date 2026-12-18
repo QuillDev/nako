@@ -10,7 +10,8 @@ use crate::model::{
 use crate::state::{ActiveModal, ActiveRoute, AppState, LightboxItem};
 use nako_rune_ui::TextInput;
 use rune::{
-    Align, Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text,
+    Align, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, col,
+    el, icon, row, text,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SidebarRow, WindowTitlebar,
@@ -356,7 +357,12 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
                 .px(8.0)
                 .pb(DOCK_PADDING),
         )
-        .children(preview(s, k, false, false).map(|p| col().px(12.0).pb(12.0).child(p)))
+        .children(
+            (s.desktops.position.is_none() && live_desktop(s).is_some()).then(|| {
+                el().key("chat-desktop-slot")
+                    .h(preview_height(false, s.desktops.minimized) + 12.)
+            }),
+        )
         .on_mount(|s: &mut AppState, tx| {
             // The window widened with the phone sheet still open.
             if matches!(s.modal, ActiveModal::ChatFiles) {
@@ -412,7 +418,7 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             .height(if phone { 44.0 } else { 32.0 })
             .trailing(status);
         if !s.desktops.busy.contains(&desk.name)
-            && let Some(action) = primary_action(s, desk)
+            && let Some(action) = primary_action(desk)
         {
             item = item.on_select(move |s: &mut AppState, tx| action.run(s, tx));
         }
@@ -515,54 +521,117 @@ fn rail_heading(label: &str, index: usize, files: &ChatFiles, k: &Kit) -> El {
         .on_press(move |s: &mut AppState| s.chat_files.folded[index] = open)
 }
 
-pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
-    if s.files_open(cx.window_size().0)
-        || s.mobile_drawer_open
-        || !matches!(s.modal, ActiveModal::None)
-    {
-        return None;
-    }
-    let pip = preview(s, k, true, super::is_phone(cx))?;
-    Some(
-        col()
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .items_end()
-            .justify_end()
-            .padding(10.0)
-            .child(pip),
-    )
-}
-
-fn preview(s: &AppState, k: &Kit, floating: bool, phone: bool) -> Option<El> {
+fn live_desktop(s: &AppState) -> Option<&DesktopInfo> {
     let active = s.desktops.active.as_ref()?;
-    let desk = s.chat_desktops().iter().find(|d| &d.name == active)?;
     if !s.current.as_ref()?.running {
         return None;
     }
-    let action = primary_action(s, desk)?;
-    let open = action.clone();
+    s.chat_desktops()
+        .iter()
+        .find(|d| &d.name == active && d.state == DesktopState::Running)
+}
+
+fn preview_height(phone: bool, mini: bool) -> f32 {
+    let (bar, image) = if phone { (40., 180.) } else { (44., 290.) };
+    bar + if mini { 0. } else { image * 9. / 16. }
+}
+
+pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
+    if s.mobile_drawer_open || !matches!(s.modal, ActiveModal::None) {
+        return None;
+    }
+    let desk = live_desktop(s)?;
+    let active = &desk.name;
+    let action = primary_action(desk)?;
+    let phone = super::is_phone(cx);
+    let (vw, vh) = cx.window_size();
+    let [top, right, bottom, left] = cx.safe_area();
     let mini = s.desktops.minimized;
-    let bar = row()
-        .w_full()
-        .h(if floating { 32.0 } else { 40.0 })
-        .center_y()
-        .pl(4.0)
-        .child(sidebar::dot(if desk.state == DesktopState::Running {
-            k.c.success.icon
+    let height = preview_height(phone, mini);
+    let (width, inset, radius) = if phone {
+        (190., 5., 8.)
+    } else {
+        (304., 7., 11.)
+    };
+    let dock = !phone && s.files_open(vw);
+    let min_x = left + 10.;
+    let min_y = top.max(cx.chrome_insets().top) + 10.;
+    let max_x = (vw - width - right - 10.).max(min_x);
+    let max_y = (vh - bottom.max(cx.keyboard_inset()) - height - 10.).max(min_y);
+    let home = if dock {
+        [max_x + 5., max_y]
+    } else {
+        [
+            max_x,
+            (s.desktops.chat_bottom - height - 10.).clamp(min_y, max_y),
+        ]
+    };
+    let clamp = move |[x, y]: [f32; 2]| [x.clamp(min_x, max_x), y.clamp(min_y, max_y)];
+    let pos = s.desktops.position.map(clamp).unwrap_or(home);
+    let open = action.clone();
+    let drag = move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+        if matches!(d.phase, Phase::Down) {
+            d.set_data_xy(pos);
+            return;
+        }
+        if d.cancelled() {
+            return;
+        }
+        if d.data == 0. && d.dx.hypot(d.dy) < 5. {
+            if matches!(d.phase, Phase::Up) {
+                action.run(s, tx);
+            }
+            return;
+        }
+        d.data = 1.;
+        let [x, y] = d.data_xy();
+        let at = [x + d.dx, y + d.dy];
+        if matches!(d.phase, Phase::Move) {
+            s.desktops.position = Some(clamp(at));
+            tx.instant();
+            return;
+        }
+        let [vx, vy] = d.velocity();
+        let coast = if vx.hypot(vy) > 480. { 0.145 } else { 0. };
+        let [mut x, y] = clamp([at[0] + vx * coast, at[1] + vy * coast]);
+        if phone {
+            x = if x < (min_x + max_x) / 2. {
+                min_x
+            } else {
+                max_x
+            };
+        }
+        s.desktops.position = if dock && x > max_x - 48. && y > max_y - 88. {
+            None
         } else {
-            k.c.warning.icon
-        }))
+            Some([x, y])
+        };
+        tx.animated();
+        tx.motion(Spring::new(0.34, 0.12));
+    };
+    let handle = row()
+        .grow(1.)
+        .min_w(0.)
+        .h_full()
+        .center_y()
+        .pl(4.)
+        .cursor(Cursor::Grab)
+        .on_drag(drag.clone())
+        .child(sidebar::dot(k.c.success.icon))
         .child(
             text(active)
-                .pl(8.0)
+                .pl(8.)
                 .font(k.ty.text_small)
                 .color(k.c.text_muted)
-                .min_w(0.0)
-                .grow(1.0)
+                .min_w(0.)
+                .grow(1.)
                 .truncate(),
-        )
+        );
+    let bar = row()
+        .w_full()
+        .h(preview_height(phone, true) - inset - 1.)
+        .center_y()
+        .child(handle)
         .child(
             IconButton::new(if mini {
                 &icons::PLUS
@@ -584,7 +653,7 @@ fn preview(s: &AppState, k: &Kit, floating: bool, phone: bool) -> Option<El> {
             .key("desktop-minimize"),
         )
         .child(
-            IconButton::new(&icons::ARROW_UP_RIGHT)
+            IconButton::new(&icons::EXPAND_DESKTOP)
                 .variant(IconButtonVariant::Ghost)
                 .side(28.0)
                 .label("Open interactive desktop")
@@ -592,41 +661,31 @@ fn preview(s: &AppState, k: &Kit, floating: bool, phone: bool) -> Option<El> {
                 .build(k)
                 .key("desktop-open"),
         );
-    let (width, inset, radius) = if phone {
-        (190.0, 5.0, 8.0)
+    let image_width = width - 2. * inset;
+    let mut panel = col()
+        .key("chat-desktop-preview")
+        .absolute(pos[0], pos[1])
+        .size(width, height)
+        .px(inset - 1.)
+        .fill(k.c.bg_base)
+        .radius(radius + inset);
+    panel = if dock && s.desktops.position.is_none() {
+        panel.border_sides([1., 1., 1., 1.], k.c.bg_base)
     } else {
-        (282.0, 6.0, 9.0)
-    };
-    let (mut panel, image_width, image_radius) = if floating {
-        (
-            col()
-                .w(width)
-                .padding(inset - 1.0)
-                .fill(k.c.bg_base)
-                .border(1.0, k.c.border_base)
-                .radius(radius + inset),
-            width - 2.0 * inset,
-            radius,
-        )
-    } else {
-        (
-            col()
-                .w_full()
-                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base),
-            DOCK_WIDTH - 25.0,
-            11.0,
-        )
-    };
-    panel = panel.key("chat-desktop-preview").child(bar);
+        panel
+            .border(1., k.c.border_base)
+            .shadow(6., 22., Color::BLACK.alpha(0.22))
+    }
+    .child(bar);
     if !mini {
         let mut screen = el()
             .size(image_width, image_width * 9.0 / 16.0)
-            .radius(image_radius)
+            .radius(radius)
             .fill(k.c.layer_01)
             .role("button")
             .cursor(Cursor::Pointer)
             .label(format!("Open {}", desk.name))
-            .on_press(move |s: &mut AppState, tx: &mut Tx| action.run(s, tx));
+            .on_drag(drag);
         if let Some(frame) = s.desktops.previews.get(active) {
             screen = screen.pixels_fit(frame.pixels(), SurfaceFit::Fit);
         } else {

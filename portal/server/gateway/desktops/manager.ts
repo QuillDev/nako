@@ -4,7 +4,7 @@
  * and last use so idle desktops and desktops of finished chats can be closed.
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -131,7 +131,7 @@ function fill(template: string, d: Pick<Desktop, "name" | "viewerPort">): string
 const previews = new Map<string, Promise<string | null>>();
 
 // A missing socket must never capture the host display instead.
-function waylandEnv(d: Desktop, prefix: string) {
+export function waylandEnv(d: Desktop, prefix: string) {
   const dir = process.env.XDG_RUNTIME_DIR;
   if (!dir) throw new Error("XDG_RUNTIME_DIR is not set");
   const socket = readFileSync(join(dir, `${prefix}-${d.name}.wl`), "utf8").trim();
@@ -243,6 +243,13 @@ export class DesktopManager {
     return `http://127.0.0.1:${d.viewerPort}/`;
   }
 
+  viewerInstance(d: Desktop) {
+    // Older profiles predate DESK_ID. Their directory outlives rewrites of env, but not purge.
+    if (d.instance) return d.instance;
+    const { ino, birthtimeNs } = statSync(this.#dir(d.name), { bigint: true });
+    return `${ino}:${birthtimeNs}`;
+  }
+
   async status(d: Desktop): Promise<DesktopStatus> {
     const res = await run(["systemctl", "--user", "show", "-p", "ActiveState", "-p", "ActiveEnterTimestamp", "--timestamp=unix", d.target]);
     const props = parseEnv(res.stdout.replaceAll(/^(\w+)=/gm, (_, k: string) => `${k.toUpperCase()}=`));
@@ -250,7 +257,7 @@ export class DesktopManager {
     const since = active ? num(props.ACTIVEENTERTIMESTAMP?.replace(/^@/, "")) : null;
     const cdp = `http://127.0.0.1:${d.cdpPort}`;
     const state: DesktopState = !active ? "stopped" : (await reachable(`${cdp}/json/version`)) ? "running" : "starting";
-    return { ...d, state, since, viewer: this.viewerUrl(d), cdp };
+    return { ...d, instance: this.viewerInstance(d), state, since, viewer: this.viewerUrl(d), cdp };
   }
 
   async statuses(): Promise<DesktopStatus[]> {

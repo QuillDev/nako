@@ -1,0 +1,17 @@
+import { z } from "zod";
+
+export const DesktopInput = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("motion"), x: z.uint32(), y: z.uint32() }),
+  z.object({ kind: z.literal("button"), right: z.boolean(), down: z.boolean() }),
+  z.object({ kind: z.literal("scroll"), dx: z.number(), dy: z.number() }),
+  z.object({ kind: z.literal("key"), code: z.uint32(), down: z.boolean() }),
+  z.object({ kind: z.literal("text"), value: z.string() }),
+  z.object({ kind: z.literal("release") }),
+]);
+export const DesktopRequest = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("open"), instance: z.string() }),
+  z.object({ action: z.literal("frame"), ticket: z.string(), previous: z.string() }),
+  z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array() }),
+  z.object({ action: z.literal("close"), ticket: z.string() }),
+]);
+export const DesktopReply = z.object({ ticket: z.string(), hash: z.string().optional(), jpeg: z.string().optional() });

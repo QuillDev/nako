@@ -7,6 +7,7 @@ import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { createDesktopTools } from "../tools/desktop.ts";
 import { DesktopManager, reapDesktops } from "../desktops/manager.ts";
+import { viewDesktop } from "../desktops/viewer.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 
 const root = mkdtempSync(join(tmpdir(), "nako-desktops-test-"));
@@ -19,7 +20,11 @@ if (ready) {
   const unit = join(root, `${service}@.service`);
   writeFileSync(join(root, "session.ts"), `
     for (const port of [process.env.CDP_PORT, process.env.VIEWER_PORT]) {
-      Bun.serve({ hostname: "127.0.0.1", port: Number(port), fetch: () => new Response("ok") });
+      Bun.serve({
+        hostname: "127.0.0.1", port: Number(port),
+        fetch: (request, server) => server.upgrade(request) ? undefined : new Response("ok"),
+        websocket: { message: (socket, text) => { if (text === "acquire") socket.send(JSON.stringify({ type: "control-state", state: "active" })); } },
+      });
     }
   `);
   writeFileSync(unit, `[Service]\nEnvironmentFile=${root}/%i/env\nExecStart=${process.execPath} ${root}/session.ts\n`);
@@ -104,6 +109,21 @@ describe.if(ready)("desktops", () => {
     expect((await first()).rows).toEqual([]);
     await manager.purge("reports");
   }, 90_000);
+
+  test("a viewer only controls the desktop it opened, not a later one with the same name", async () => {
+    const first = await manager.open("shared", null);
+    const { ticket } = await viewDesktop(manager, "shared", { action: "open", instance: first.instance });
+    const click = { action: "input", ticket, events: [{ kind: "button", right: false, down: true }] };
+    expect(await viewDesktop(manager, "shared", click)).toEqual({ ticket });
+    await expect(viewDesktop(manager, "work", click)).rejects.toThrow("expired");
+
+    await manager.purge("shared");
+    const second = await manager.open("shared", null);
+    expect(second.instance).not.toBe(first.instance);
+    await expect(viewDesktop(manager, "shared", click)).rejects.toThrow();
+    await expect(viewDesktop(manager, "shared", { action: "open", instance: first.instance })).rejects.toThrow("changed");
+    await manager.purge("shared");
+  });
 
   test("desktops nobody owns are never reaped, and can still be purged explicitly", async () => {
     const db = await openDatabase(":memory:");

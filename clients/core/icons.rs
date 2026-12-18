@@ -157,3 +157,15 @@ pub static MUTED: Icon = Icon {
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" d="M3 9h4l5-4v14l-5-4H3zM16 10l5 5m0-5-5 5"/>"#,
 };
+
+pub static EXPAND_DESKTOP: Icon = Icon {
+    name: "expand-desktop",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M15 3h6v6m0-6-7 7M3 15v6h6m-6 0 7-7"/>"#,
+};
+
+pub static DESKTOP_KEYBOARD: Icon = Icon {
+    name: "desktop-keyboard",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 5h20v14H2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M8 12h.1M12 12h.1M16 12h.1M8 15h8"/>"#,
+};

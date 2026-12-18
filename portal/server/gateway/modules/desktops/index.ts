@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createDesktopTools, defineModule, desktopManager, reapDesktops } from "../api.ts";
+import { createDesktopTools, defineModule, desktopManager, reapDesktops, viewDesktop } from "../api.ts";
 
 const Name = z.string();
 
@@ -34,6 +34,7 @@ export const desktops = defineModule({
       open: (value, createOnly) => manager.open(Name.parse(value), null, { createOnly: createOnly === true }),
       stop: (value) => action("stop", value),
       purge: (value) => action("purge", value),
+      view: (name, request) => viewDesktop(manager, Name.parse(name), request),
       preview: (value) => manager.preview(Name.parse(value)),
     };
   },

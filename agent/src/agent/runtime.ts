@@ -213,7 +213,8 @@ export type InboundMessage = {
   channelType?: string;
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean;
-    workspace?: { channel: string; user: string; verify: () => Promise<boolean> };
+    workspace?: { channel: string; user: string; linkedTurn?: string; verify: () => Promise<boolean> };
+    linkedThread?: (query: string) => Promise<{ user: string | null; text: string; link: string }[]> | undefined;
     teamHistory?: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<{ text: string; link: string }[]>;
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;

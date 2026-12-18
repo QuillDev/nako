@@ -18,7 +18,7 @@ const origin = z.object({
   contextIds: z.array(z.int()).max(6).optional(),
   currentOnly: z.literal(true).optional(), noticeId: z.uuid().optional(),
   generation: z.string().nullable(), message: z.int(), thread: z.string().nullable(),
-  external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable() }).nullable(),
+  external: z.object({ id: z.string(), workspace: z.string().nullable(), bot: z.string().nullable(), linkedTurn: z.uuid().optional() }).nullable(),
 });
 export type Origin = z.infer<typeof origin>;
 export const readOrigin = (raw: string) => origin.parse(JSON.parse(raw));
@@ -148,7 +148,7 @@ function messageOrigin(session: SessionRow, message: number, request?: TurnReque
   if (!chat || !user || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff")) return;
   if (source !== "portal" && source !== "slack" && source !== "discord") return;
   const inbound = request?.platformMessage;
-  const external = inbound ? { id: inbound.id, bot: inbound.bot, workspace: inbound.workspace } : null;
+  const external = inbound ? { id: inbound.id, bot: inbound.bot, workspace: inbound.workspace, linkedTurn: request?.slackEvent?.workspace?.linkedTurn } : null;
   return { source, chat, user, account, generation: null, message, external, channelType: request?.channelType, thread: request?.replyThread ?? null };
 }
 

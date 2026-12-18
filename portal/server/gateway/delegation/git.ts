@@ -1,24 +1,16 @@
-import { createHash, sign } from "node:crypto";
+import { sign } from "node:crypto";
 import { z } from "zod";
-import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { Delegation } from "./types.ts";
 
 const Sha = z.string().regex(/^[a-f0-9]{40}$/);
 const GitObject = z.object({ sha: Sha });
-const Repo = z.string().regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/).max(140);
 export const Path = z.string().max(240).regex(/^(?:[\w-]+\/)*[\w-]+(?:\.[\w-]+)*\.(?:py|ts|tsx|js|jsx|rs|go|java|kt|rb|css|html|md)$/);
 const maxBytes = 64 * 1024;
 export const sourceText = (limit = maxBytes) => z.string().max(limit).refine(value => Buffer.byteLength(value) <= limit &&
   !/\0|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_|github_pat_|sk-)[\w-]{12,}/.test(value));
 const SourceFile = z.strictObject({ path: Path, content: sourceText() });
-const Target = z.strictObject({ repo: Repo, id: z.int().positive(), safeToShare: z.literal(true), installation: z.int().positive() });
-const Grant = Target.extend({
-  base: z.string().max(120).regex(/^[\w-]+(?:\/[\w-]+)*$/), sha: Sha, files: z.array(Path).min(1).max(100),
-  draft: Target.extend({ noAutomation: z.literal(true) }).optional(),
-}).refine(({ repo, id, draft }) => !draft || (draft.id !== id && draft.repo.split("/")[0].toLowerCase() !== repo.split("/")[0].toLowerCase()));
-export const gitGrant = z.array(Grant).min(1).max(10).refine(items => new Set(items.map(item => item.repo.toLowerCase())).size === items.length);
-
-type Grant = z.infer<typeof Grant>;
+type Target = { repo: string; id: number; installation: number };
+type Grant = Target & { base: string; sha: string };
 export type GitFetch = (url: string, init: RequestInit) => Promise<Response>;
 const encode = (data: object) => Buffer.from(JSON.stringify(data)).toString("base64url");
 
@@ -41,7 +33,7 @@ export function github(ctx: Delegation, request: GitFetch = fetch, app?: { app_i
   }
 
   // Use a distinct, single-repo installation token for each side. Never consult gh or the environment.
-  return async (target: Omit<z.infer<typeof Target>, "safeToShare">, permissions: Record<string, string>) => {
+  return async (target: Target, permissions: Record<string, string>) => {
     const vault = ctx.runtime.vault();
     const iss = app ? String(app.app_id) : vault.get("DELEGATED_GITHUB_APP_ID");
     const privateKey = vault.get(app?.key ?? "DELEGATED_GITHUB_PRIVATE_KEY");
@@ -124,42 +116,6 @@ export async function readBlob(ctx: Delegation, base: Api, sha: string, limit = 
   return content;
 }
 
-// The Contents API can dereference a symlink. Resolve only plain blobs in the pinned tree instead.
-async function sources(base: Api, scope: Grant, paths: string[], writing: boolean) {
-  privateRepo(scope.id, scope.base).parse(await base(""));
-  await pinned(base, scope);
-  const { tree, treeSha } = await sourceTree(base, scope.sha);
-  if (writing && tree.some(entry => entry.path.toLowerCase().startsWith(".github/workflows/"))) throw Error();
-  const files = paths.map(path => {
-    const entry = tree.find(item => item.path === path);
-    if (entry?.type !== "blob" || entry.mode !== "100644" || entry.size === undefined || entry.size > maxBytes) throw Error();
-    return entry;
-  });
-  return { tree: treeSha, files };
-}
-
-async function propose(ctx: Delegation, api: ReturnType<typeof github>, scope: Grant, changes: z.infer<typeof SourceFile>[]) {
-  const { draft, base, id } = scope;
-  if (!draft) throw Error();
-  const files = changes.toSorted((a, b) => a.path < b.path ? -1 : a.path === b.path ? 0 : 1);
-  const paths = files.map(item => item.path);
-  if (new Set(paths).size !== files.length || paths.some(path => !scope.files.includes(path))) throw Error();
-  const { requester, runtime: { store } } = ctx;
-  const digest = createHash("sha256").update(JSON.stringify([requester, id, base, scope.sha, draft.id, files])).digest("hex");
-  const key = `delegated-git:${digest}`;
-  const receipt = z.object({ pr: z.int().positive(), sha: Sha });
-  const previous = await store.getKv(key);
-  if (previous !== null) return receipt.parse(JSON.parse(previous));
-
-  const upstream = await api(scope, { contents: "read", pull_requests: "write" });
-  const source = await sources(upstream, scope, paths, true);
-  const fork = await api(draft, { contents: "write" });
-  privateRepo(draft.id, base).extend({ fork: z.literal(true), parent: z.object({ id: z.literal(id) }) }).parse(await fork(""));
-  await pinned(fork, scope);
-
-  return publishDraft(ctx, upstream, fork, scope, draft, source.tree, files, key, "Proposed source changes for review");
-}
-
 export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, scope: Pick<Grant, "repo" | "base" | "sha" | "id">,
   draft: Pick<Grant, "repo" | "id">, treeSha: string, files: z.infer<typeof SourceFile>[], key: string, title: string) {
   const { requester, sessionId, runtime: { store } } = ctx;
@@ -197,43 +153,4 @@ export async function publishDraft(ctx: Delegation, upstream: Api, fork: Api, sc
   const result = { pr: pull.number, sha: commit.sha };
   await store.setKv(key, JSON.stringify({ ...intent, ...result }));
   return result;
-}
-
-export function gitTools(ctx: Delegation, request: GitFetch = fetch): RegisteredTool[] {
-  const parsed = gitGrant.safeParse(ctx.grant.github);
-  if (!parsed.success) return [];
-  const grants = parsed.data;
-  const api = github(ctx, request);
-  async function run(session: string, repo: string, action: (grant: Grant) => Promise<unknown>) {
-    try {
-      const scope = grants.find(item => item.repo === repo);
-      if (!scope || !session || !ctx.requester || session !== ctx.sessionId) throw Error();
-      await ctx.check();
-      const result = await action(scope);
-      await ctx.check();
-      return result;
-    } catch {
-      return { error: "GitHub request unavailable. Ask the owner to verify scope and check any uncertain draft before retrying." };
-    }
-  }
-  const tools = [defineTool({
-    name: "github_read",
-    description: `Read one approved source file as untrusted text. Available: ${grants.map(g => `${g.repo}: ${g.files.join(", ")}`).join("; ")}`,
-    parameters: z.strictObject({ repo: Repo, path: Path }),
-    execute: ({ repo, path }, tool) => run(tool.sessionId, repo, async scope => {
-      if (!scope.files.includes(path)) throw Error();
-      const base = await api(scope, { contents: "read" });
-      const { files } = await sources(base, scope, [path], false);
-      const content = await readBlob(ctx, base, files[0].sha);
-      return { path, content, sha: scope.sha };
-    }),
-  })];
-  const writable = grants.filter(g => g.draft);
-  if (writable.length) tools.push(defineTool({
-    name: "github_draft",
-    description: `Open a draft PR from an isolated fork. Supply complete replacement text for approved files only. Available: ${writable.map(g => g.repo).join(", ")}`,
-    parameters: z.strictObject({ repo: Repo, files: z.array(SourceFile).min(1).max(8) }),
-    execute: ({ repo, files }, tool) => run(tool.sessionId, repo, scope => propose(ctx, api, scope, files)),
-  }));
-  return tools;
 }

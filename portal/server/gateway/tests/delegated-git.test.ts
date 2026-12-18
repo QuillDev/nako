@@ -6,13 +6,11 @@ import { join } from "node:path";
 import { AppConfigSchema } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
-import { gitTools } from "../delegation/git.ts";
 import { teamRepoTools } from "../delegation/team-repos.ts";
 import { NakoRuntime } from "../runtime.ts";
 
 const repo = "project/app", path = "src/add.py", sha = "a".repeat(40), head = "b".repeat(40);
 const draft = { repo: "sandbox/app", id: 3, installation: 4, safeToShare: true, noAutomation: true };
-const grant = { repo, id: 1, installation: 2, safeToShare: true, base: "main", sha, files: [path], draft };
 const file = { path, content: "return a + b" };
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const cleanups: Array<() => Promise<void>> = [];
@@ -93,11 +91,6 @@ async function setup() {
     }
   };
   const check = async () => { if (!github.active) throw Error("private decision"); };
-  const call = (name: string, args: unknown, grants: unknown = [grant], sessionId = "chat") => {
-    const registry = new ToolRegistry();
-    registry.registerAll(gitTools({ runtime, requester: "portal:guest", sessionId: "chat", grant: { github: grants }, check }, api));
-    return registry.call(name, args, { sessionId, accountId: "guest", rootHome, cwd: rootHome });
-  };
   function team(platform = "portal", settings: object = {}) {
     const config = AppConfigSchema.parse({ slack: {
       team_workspace: true, default_profile: { team: "TTEST", permissions: "Read and propose code" },
@@ -109,86 +102,10 @@ async function setup() {
       sessionId, platform, restricted: true, accountId: "guest", rootHome: "", cwd: "",
     });
   }
-  return { github, vault, call, team };
+  return { github, vault, team };
 }
 
 const denied = { error: expect.any(String) };
-
-test("only the granted regular source at the pinned revision is visible, never a link target, credential or changed branch", async () => {
-  const { github, call, vault } = await setup();
-  const read = () => call("github_read", { repo, path });
-  expect(await read()).toMatchObject({ content: "return a - b", sha });
-  expect(await call("github_read", { repo, path }, [{ ...grant, safeToShare: false }])).toMatchObject(denied);
-  expect(await call("github_read", { repo, path: "src/private.py" })).toMatchObject(denied);
-  expect(await call("github_read", { repo: "other/app", path })).toMatchObject(denied);
-  github.broadToken = true;
-  expect(await read()).toMatchObject(denied);
-  github.broadToken = false;
-  github.entries[1].mode = "120000";
-  expect(await read()).toMatchObject(denied);
-  github.entries[1].mode = "100644";
-  github.ref = head;
-  expect(await read()).toMatchObject(denied);
-  expect(github.blobs).toBe(1);
-  github.ref = sha;
-  github.source = "-----BEGIN PRIVATE KEY-----";
-  expect(await read()).toMatchObject(denied);
-  vault.put("EXAMPLE", "sample-secret");
-  github.source = "return 'sample-secret'";
-  expect(await read()).toMatchObject(denied);
-  github.source = "return 0";
-  vault.remove("DELEGATED_GITHUB_PRIVATE_KEY");
-  vault.put("GITHUB_TOKEN", "unrelated");
-  expect(await read()).toMatchObject(denied);
-  expect(github.writes).toEqual([]);
-});
-
-test("no writes without an active, exact file grant, automation opt-out and verified fork", async () => {
-  const { github, call } = await setup();
-  const propose = (grants = [grant], files = [file]) => call("github_draft", { repo, files }, grants);
-  expect(await propose([])).toMatchObject(denied);
-  expect(await call("github_draft", { repo, files: [file] }, [grant], "other")).toMatchObject(denied);
-  expect(await propose([grant], [file, { path: "src/private.py", content: "print(0)" }])).toMatchObject(denied);
-  expect(await propose([{ ...grant, draft: { ...draft, noAutomation: false } }])).toMatchObject(denied);
-  expect(await propose([{ ...grant, draft: { ...draft, safeToShare: false } }])).toMatchObject(denied);
-  github.visibility = "internal";
-  expect(await propose()).toMatchObject(denied);
-  github.visibility = "private";
-  github.forkRef = head;
-  expect(await propose()).toMatchObject(denied);
-  github.forkRef = sha;
-  github.entries.push({ ...github.entries[1], path: ".github/workflows/watch.yml" });
-  expect(await propose()).toMatchObject(denied);
-  github.entries.pop();
-  github.parent = 9;
-  expect(await propose()).toMatchObject(denied);
-  github.parent = 1;
-  github.revokeAfterForkCheck = true;
-  expect(await propose()).toMatchObject(denied);
-  expect(github.writes).toEqual([]);
-});
-
-test("a retry across registries opens only one draft, changing only the fork, even after losing the receipt", async () => {
-  const { github, call } = await setup();
-  const propose = (change = file) => call("github_draft", { repo, files: [change] });
-  const results = await Promise.all([propose(), propose()]);
-  const receipt = { pr: 7, sha: head };
-  expect(results).toContainEqual(receipt);
-  expect(await propose()).toEqual(receipt);
-  expect(github.tree).toEqual([{ ...file, mode: "100644", type: "blob" }]);
-  expect(github.pulls).toMatchObject([{ draft: true, base: "main", head: expect.stringMatching(/^sandbox:/), maintainer_can_modify: false }]);
-  expect(github.writes.filter(route => !route.startsWith(`/repos/${draft.repo}/`))).toEqual([`/repos/${repo}/pulls`]);
-  github.loseResponse = true;
-  const other = { path, content: "return a * b" };
-  const lost = await propose(other);
-  expect(JSON.stringify(lost)).not.toContain("ghs_fixture");
-  expect(lost).toMatchObject(denied);
-  github.loseResponse = false;
-  const writes = [...github.writes];
-  expect(await propose(other)).toMatchObject(denied);
-  expect(github.writes).toEqual(writes);
-  expect(github.pulls).toHaveLength(2);
-});
 
 const shared = { team: "TTEST", repo, base: "main", id: 1, installation: 2, app_id: 123, key: "DELEGATED_GITHUB_PRIVATE_KEY", roots: ["src/"], allow_same_repo: true };
 const proposal = { title: "Add the values", edits: [{ path, before: "a - b", after: "a + b" }] };

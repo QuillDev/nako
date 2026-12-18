@@ -15,7 +15,7 @@ import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
-import { personFor, personProfile, teamDiscordToken } from "./people.ts";
+import { personProfile, teamDiscordToken } from "./people.ts";
 import { teamDocumentTools } from "./team-documents.ts";
 import { takeDriveReply, type DriveReply } from "./team-drive-dm.ts";
 import { teamMessageTools } from "./team-message.ts";
@@ -25,15 +25,7 @@ import { threadLinkTools } from "./slack-reads.ts";
 import { draftFollowup } from "./slack-followup.ts";
 import { approvalTools, draftHelp, takeHelpOffer } from "./approval.ts";
 import { codeTools } from "./code.ts";
-import { gitGrant, gitTools } from "./git.ts";
 import type { Delegation } from "./types.ts";
-
-const permissions = z.array(z.enum(["code", "github", "invoice_read", "invoice_submit"]));
-const grants = z.record(z.string(), z.strictObject({
-  code: z.boolean().optional(), github: gitGrant.optional(), erp: z.array(z.enum(["invoice_read", "invoice_submit"])).optional(),
-  slack_channels: z.record(z.string().regex(/^[CG][A-Z0-9]+$/), permissions).optional(),
-  platforms: z.strictObject({ slack: permissions.optional(), discord: permissions.optional() }).optional(),
-}));
 
 type ChatAudience = { scope: "team" | "dm"; accountId: string | null; guest?: true; draftOnly?: true; teamWorkspace?: true; profile?: SlackProfile };
 
@@ -89,7 +81,7 @@ async function teammateAudience(store: SessionStore, config: AppConfig, source: 
   if (source === "discord") return event ? null : discordAudience(config, sender, scope, matches, binding);
   const workspace = event?.workspace;
   if (!binding && (!admitted || !(config.slack?.guest_preset || workspace))) return null;
-  const profile = eventProfile(config, sender, admitted, scope, channel, accountId, event);
+  const profile = eventProfile(config, sender, admitted, scope, channel, event);
   if (profile === null) return null;
   const identity = binding?.token ?? "guest";
   if (!matches(`${identity}${profileScope(config, profile, workspace, sender)}:${scope}`)) return null;
@@ -102,16 +94,15 @@ function discordAudience(config: AppConfig, sender: string, scope: ChatAudience[
   const profile = personProfile(config, "discord", sender);
   if (!profile) return binding && matches(`${binding.token}:${scope}`) ? { scope, accountId } : null;
   if (profile.team !== config.slack?.default_profile?.team || !matches(`${teamDiscordToken(config, sender, binding?.token)}:${scope}`)) return null;
-  const work = platformReads(config, "discord", sender, accountId);
-  return { scope, accountId, profile, teamWorkspace: work ? true : undefined };
+  return { scope, accountId, profile, teamWorkspace: true };
 }
 
 function eventProfile(config: AppConfig, sender: string, admitted: boolean, scope: ChatAudience["scope"],
-  channel: string, accountId: string | null, event: TurnRequest["slackEvent"] | RequestAudience) {
+  channel: string, event: TurnRequest["slackEvent"] | RequestAudience) {
   const workspace = event?.workspace;
   const internal = admitted && event?.internal === true && event.team === config.slack?.default_profile?.team;
   if (workspace && (!internal || workspace.channel !== channel || workspace.user !== sender ||
-      typeof workspace.verify !== "function" || !slackWorkspace(config, sender, channel, accountId))) return null;
+      typeof workspace.verify !== "function" || !slackWorkspace(config, sender, channel))) return null;
   const profile = slackProfile(config, sender, internal && (scope === "dm" || !!workspace));
   return profile && !admitted ? null : profile;
 }
@@ -137,31 +128,6 @@ export async function chatScope(runtime: NakoRuntime, request: TurnRequest) {
   const scope = await audience(runtime.store, await new ConfigStore(runtime.store).get(), source, chat_id, chat_type, user_id, request.slackEvent);
   if (!scope) throw new Error("Chat unavailable");
   return scope;
-}
-
-function grantAccount(config: AppConfig, session: SessionRow, scope: ChatAudience | "member") {
-  if (scope === "member") return session.account_id;
-  if (teamEnabled(config) && personFor(config, session.source, session.user_id!)?.portal_account !== scope.accountId) return null;
-  return scope.accountId;
-}
-
-function memberGrant(config: AppConfig, request: TurnRequest, scope: ChatAudience | "member"): Delegation["grant"] {
-  const { source, chat_id } = request.session;
-  const accountId = grantAccount(config, request.session, scope);
-  if (!accountId) return {};
-  const team = scope !== "member" && scope.scope === "team";
-  if (team && (source !== "slack" || !["channel", "group"].includes(request.channelType ?? ""))) return {};
-  const parsed = grants.safeParse(config.delegation);
-  const grant = parsed.success && parsed.data[`portal:${accountId}`];
-  if (!grant) return {};
-  const platform = platformChat(source) ? grant.platforms?.[source] : undefined;
-  const allowed = team ? (grant.slack_channels?.[chat_id!.split(":")[0]!] ?? []).filter(p => !platform || platform.includes(p)) : platform;
-  if (!allowed) return grant;
-  return {
-    code: grant.code && allowed.includes("code"),
-    github: allowed.includes("github") ? grant.github : undefined,
-    erp: grant.erp?.filter(permission => allowed.includes(permission)),
-  };
 }
 
 export function teamPreset(config: AppConfig, scope: ChatAudience) {
@@ -201,33 +167,21 @@ function slackInstructions(home: string, draft?: boolean) {
 }
 
 function webAllowed(grant: Delegation["grant"], request: TurnRequest, trusted: boolean) {
-  return !trusted && !grant.github && !grant.erp?.length && !request.history.some(row => row.tool_name === "find_my_slack_thread");
-}
-
-export function permitsTeamReads(config: AppConfig, accountId: string | null) {
-  // An explicit per-account policy always wins, including an empty platform/channel list.
-  const explicit = grants.safeParse(config.delegation ?? {});
-  return explicit.success && !explicit.data[`portal:${accountId}`];
-}
-
-// A self-service binding never confers a grant, nor can unlinking bypass an owner restriction.
-function platformReads(config: AppConfig, source: string, sender: string, accountId: string | null) {
-  const assigned = personFor(config, source, sender)?.portal_account;
-  return permitsTeamReads(config, accountId) && (!assigned || assigned === accountId || permitsTeamReads(config, assigned));
+  return !trusted && !grant.erp?.length && !request.history.some(row => row.tool_name === "find_my_slack_thread");
 }
 
 export function portalTeamWorkspace(config: AppConfig, accountId: string): boolean {
   const slack = config.slack;
   return !!accountId && accountId !== "default" && slack?.team_workspace === true && !!slack.default_profile &&
-    portalAssignment(config, accountId).profile?.team === slack.default_profile.team && permitsTeamReads(config, accountId);
+    portalAssignment(config, accountId).profile?.team === slack.default_profile.team;
 }
 
-export function slackWorkspace(config: AppConfig, sender: string, channel: string, accountId: string | null) {
+export function slackWorkspace(config: AppConfig, sender: string, channel: string) {
   const slack = config.slack;
   return config.modules?.slack?.enabled === true && config.modules.slack.settings?.my_account !== sender &&
     slack?.team_workspace === true && !!slack.default_profile &&
     slackProfile(config, sender, true)?.team === slack.default_profile.team &&
-    (channel.startsWith("D") || !slack.work_channels || slack.work_channels.includes(channel)) && platformReads(config, "slack", sender, accountId);
+    (channel.startsWith("D") || !slack.work_channels || slack.work_channels.includes(channel));
 }
 
 async function checkRequester(runtime: NakoRuntime, sender: string, scope: ChatAudience) {
@@ -250,7 +204,7 @@ function draftAccess(config: AppConfig, request: TurnRequest, scope: ChatAudienc
   const event = request.slackEvent;
   const target = draftTarget(config, chat_id, event);
   if (source === "slack" && user_id && message && event && event.length > 0 && event.length <= request.text.length &&
-      target && platformReads(config, source, user_id, scope.accountId) && draftRequester(target, user_id, !!scope.draftOnly)) return target;
+      target && draftRequester(target, user_id, !!scope.draftOnly)) return target;
   if (scope.draftOnly) throw new Error("Chat unavailable");
 }
 
@@ -264,7 +218,7 @@ async function workAccess(store: SessionStore, config: AppConfig, request: TurnR
   if (scope === "member") {
     const teamWorkspace = portalTeamWorkspace(config, request.accountId);
     const profile = await portalProfile(store, config, request.accountId, request.session.id, teamWorkspace, message);
-    return { profile, teamWorkspace, work: !!profile && permitsTeamReads(config, request.accountId), help: profile ? message : undefined };
+    return { profile, teamWorkspace, work: !!profile, help: profile ? message : undefined };
   }
   const { profile, teamWorkspace } = scope;
   if (!profile) return { profile, teamWorkspace, work: false, help: message };
@@ -276,14 +230,12 @@ async function workAccess(store: SessionStore, config: AppConfig, request: TurnR
   if (!message || !request.text || request.slackEvent?.team !== profile.team) throw new Error("Missing verified Slack event");
   const channel = request.session.chat_id!.split(":")[0]!;
   // Never fall back to the old profile's tools if internal audience verification failed.
-  const work = config.slack?.team_workspace ? teamWorkspace : permitsTeamReads(config, scope.accountId) &&
-    (scope.scope === "dm" || config.slack?.work_channels?.includes(channel));
+  const work = config.slack?.team_workspace ? teamWorkspace : scope.scope === "dm" || config.slack?.work_channels?.includes(channel);
   return { profile, teamWorkspace, work, help: message };
 }
 
 async function threadLinks(runtime: NakoRuntime, config: AppConfig, request: TurnRequest, scope: ChatAudience | "member", message?: number) {
-  if (scope === "member" || scope.scope !== "team" || (!teamEnabled(config) && scope.profile) || !scope.accountId || !message || !request.slackEvent?.threadLinks || request.slackEvent.draft ||
-      !platformReads(config, "slack", request.session.user_id!, scope.accountId) || !(await runtime.access.get("slack-users")).includes(request.session.user_id!)) return [];
+  if (scope === "member" || scope.scope !== "team" || (!teamEnabled(config) && scope.profile) || !scope.accountId || !message || !request.slackEvent?.threadLinks || request.slackEvent.draft || !(await runtime.access.get("slack-users")).includes(request.session.user_id!)) return [];
   return threadLinkTools(runtime, request, config);
 }
 
@@ -308,9 +260,9 @@ async function requestActions(ctx: Delegation, request: TurnRequest, config: App
 // Model routing, work sources and grants affect access. An unrelated desktop or terminal
 // setting changing mid-turn should not discard a verified teammate's result.
 function workSettings(config: AppConfig) {
-  const { slack, delegation, model, fallback_model, custom_providers, modules, mcp_servers } = config;
+  const { slack, model, fallback_model, custom_providers, modules, mcp_servers } = config;
   const sources = Object.keys(slack?.work_tools ?? {}).map(name => mcp_servers?.[name]);
-  return JSON.stringify([slack, delegation, model, fallback_model, custom_providers, modules, sources]);
+  return JSON.stringify([slack, model, fallback_model, custom_providers, modules, sources]);
 }
 
 async function currentSettings(store: SessionStore, initial: AppConfig) {
@@ -419,7 +371,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const links = await threadLinks(runtime, config, request, scope, messageId);
   const listed = [draft, links.length].some(Boolean);
   const direct = directWork(request, teamWorkspace, messageId);
-  const grant = work ? sharedGrant(config, direct) : memberGrant(config, request, scope);
+  const grant = work ? sharedGrant(config, direct) : {};
 
   const { check, checkWrite } = await accessChecks(runtime, request, scope, listed, config, teamWorkspace);
   const ctx: Delegation = { runtime, sessionId, requester, grant, check, checkWrite, teamWorkspace };
@@ -432,7 +384,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   }
   const actions = await requestActions(ctx, request, config, scope, draft, send, help);
   if (actions.reply) return { guest: true, isolated: true, tools: new Set(), reply: actions.reply };
-  const tools = [...codeTools(ctx), ...gitTools(ctx), ...actions.tools, ...links];
+  const tools = [...codeTools(ctx), ...actions.tools, ...links];
   if (direct) tools.push(...await directTools(ctx, request, config, modules));
   if (work) tools.push(...workTools(ctx, config, workServers, teamWorkspace));
   if (grant.erp?.length) tools.push(...modules?.delegatedTools?.(config, ctx) ?? []);

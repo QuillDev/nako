@@ -82,22 +82,6 @@ async function world() {
   return { state, tools: await connect(), connect };
 }
 
-test("invoice lookup only discloses matching summaries with a read grant and app login", async () => {
-  const { state, tools } = await world();
-  const summary = { reference: invoice.reference, status: "PAID", total: 420 };
-  state.invoices.push({ ...summary, documents: ["private"] }, { ...summary, reference: "OTHER" });
-  const read = tools(["invoice_read"]);
-  const lookup = { reference: invoice.reference };
-  expect(await read("erp_find_invoice", lookup)).toEqual([summary]);
-  expect(await tools(["invoice_submit"])("erp_find_invoice", lookup)).toHaveProperty("error");
-  expect(await tools(["invoice_read"], false)("erp_find_invoice", lookup)).toHaveProperty("error");
-  state.invoices.length = 0;
-  expect(await read("erp_submit_invoice", input)).toHaveProperty("error");
-  state.revoked = true;
-  expect(await read("erp_find_invoice", lookup)).toHaveProperty("error");
-  expect(state.writes).toEqual([]);
-});
-
 test("a checked invoice goes only to the approval queue, once across concurrent submissions and a reopened database", async () => {
   const { state, tools, connect } = await world();
   const submit = () => tools(["invoice_submit"])("erp_submit_invoice", input);

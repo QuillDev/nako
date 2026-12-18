@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
-import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { bindDiscord } from "./discord-host.ts";
@@ -190,20 +189,4 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   expect(changed.system).toContain("Only check dates");
   expect(changed.last).not.toContain("private return");
 
-  // Account ownership alone doesn't transfer a grant, and unlinking can't remove a restriction.
-  await runtime.access.add("discord-users", ["202"]);
-  await runtime.config.update(config => { config.delegation = { "portal:member-202": { code: true } }; });
-  const unverified = await say("202", "run a calculation", "102");
-  expect(unverified.last).toContain("run a calculation");
-  expect(unverified.tools).not.toContain("run_python_tests");
-  await runtime.config.update(config => { config.slack!.people!.push({ discord_id: "202", portal_account: "member-202" }); });
-  const verified = await say("202", "try again", "102");
-  expect(verified.tools).toContain("run_python_tests");
-  expect(verified.tools).not.toContain("export_file");
-  expect(verified.last).not.toContain("run a calculation");
-  await new ChatBindings(runtime.store).unlink("member-202", "discord", "202");
-  const unlinked = await say("202", "what can I do now?", "102");
-  expect(unlinked.last).toContain("what can I do now?");
-  expect(unlinked.tools).not.toContain("run_python_tests");
-  expect(unlinked.tools).not.toContain("export_file");
 });

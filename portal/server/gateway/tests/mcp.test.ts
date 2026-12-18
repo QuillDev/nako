@@ -61,6 +61,40 @@ await server.connect(new StdioServerTransport());
 }
 
 describe("MCP stdio servers", () => {
+  test("team members can discover and call only selected operations on trusted command servers until access is revoked", async () => {
+    const home = tempDir();
+    const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+    cleanups.push(() => runtime.close());
+    const local = { command: process.execPath, args: [writeStdioServer(home)], disabled_tools: ["explode"] };
+    const shared = { ...local, team_stdio: true };
+    const config = {
+      slack: { team_workspace: true, work_tools: { calculator: ["add", "explode"], personal: ["add"], off: ["add"] } },
+      mcp_servers: { calculator: shared, personal: local, off: { ...shared, enabled: false } },
+    };
+    let active = true;
+    const scope = { runtime, sessionId: "s1", requester: "discord:member", grant: {},
+      check: async () => { if (!active) throw Error("Access revoked"); } };
+    const registry = new ToolRegistry();
+    registry.registerAll(workTools({ ...scope, teamWorkspace: true }, config, () => [], true));
+    const caller = ctx(home);
+    const found = await registry.call("tool_search", { queries: ["add two numbers"] }, caller);
+    expect(found).toMatchObject({ results: [{ tools: [{ name: "mcp__calculator__add" }] }] });
+    const args = { a: 4, b: 3 };
+    const call = () => registry.call("tool_call", { calls: [{ name: "mcp__calculator__add", arguments: args }] }, caller);
+    expect(await call()).toEqual({ results: ["7"] });
+    expect(await registry.call("work_read", { operation: "calculator/add", arguments: args }, caller)).toBe("7");
+    for (const [server, tool] of [["calculator", "greet-user"], ["calculator", "explode"], ["personal", "add"], ["off", "add"]] as const) {
+      const schema = await registry.call("tool_describe", { names: mcpToolName(server, tool) }, caller);
+      expect(schema).toMatchObject({ tools: [{ error: expect.any(String) }] });
+      expect(await registry.call("work_read", { operation: `${server}/${tool}` }, caller)).toHaveProperty("error");
+    }
+    const legacy = new ToolRegistry();
+    legacy.registerAll(workTools(scope, config, () => []));
+    expect(await legacy.call("work_read", { operation: "calculator/add", arguments: args }, caller)).toHaveProperty("error");
+    active = false;
+    expect(await call()).toMatchObject({ results: [{ error: expect.any(String) }] });
+  });
+
   test("connects, registers deferred tools, calls them, and enable/disable persists through onSaveEnabled", async () => {
     const home = tempDir();
     const script = writeStdioServer(home);

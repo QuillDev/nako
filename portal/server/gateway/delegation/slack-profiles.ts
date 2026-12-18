@@ -106,11 +106,16 @@ export function profileInstructions(voice: string, instructions: string | undefi
   ].filter(Boolean).join("\n\n");
 }
 
-function workServer(server: McpServerConfig | undefined, teamWorkspace: boolean): server is McpServerConfig & { url: string } {
-  if (!server?.url || server.enabled === false || (server.auth && server.auth !== "header")) return false;
+function workServer(server: McpServerConfig | undefined, teamWorkspace: boolean, reserved: boolean) {
+  if (!server || server.enabled === false) return;
+  if (server.command) {
+    if (!teamWorkspace || reserved || server.team_stdio !== true || server.url !== undefined || server.auth !== undefined) return;
+    return { server, endpoint: undefined };
+  }
+  if (!server.url || (server.auth && server.auth !== "header")) return;
   const url = URL.parse(server.url);
-  if (!url || (teamWorkspace && (url.username || url.password || server.url.includes("${")))) return false;
-  return url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1");
+  if (!url || (teamWorkspace && (url.username || url.password || server.url.includes("${")))) return;
+  if (url.protocol === "https:" || (url.protocol === "http:" && url.hostname === "127.0.0.1")) return { server, endpoint: url };
 }
 
 const teamErpTools = ["search_operations", "describe_operation", "read", "search_context", "read_context", "write"];
@@ -123,10 +128,10 @@ function* workConnections(config: AppConfig, managed: ModuleMcpServer[], teamWor
   if (teamWorkspace && app && !pool.has(app.name)) pool.set(app.name, []);
   for (const [name, tools] of pool) {
     const module = managed.find(server => server.name === name);
-    const server = module ? module.config : config.mcp_servers?.[name];
-    if (!workServer(server, teamWorkspace)) continue;
-    const endpoint = new URL(server.url);
-    const erp = name === erpName || /\/erp-gpt\/mcp\/?$/.test(endpoint.pathname);
+    const source = workServer(module ? module.config : config.mcp_servers?.[name], teamWorkspace, !!module || name === erpName);
+    if (!source) continue;
+    const { server, endpoint } = source;
+    const erp = endpoint && (name === erpName || /\/erp-gpt\/mcp\/?$/.test(endpoint.pathname));
     const selected = new Set(tools.filter(tool => toolAllowed(server, tool)));
     if (teamWorkspace && erp) for (const tool of teamErpTools) selected.add(tool);
     yield { name, module, server, endpoint, erp, selected };
@@ -153,9 +158,19 @@ export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServ
           return (transport ?? fetch)(target, { ...init, redirect: "error", signal: combined });
         },
       });
+      // Stdio never goes through the guarded HTTP fetch. Recheck after process startup too.
+      const check = async () => {
+        await ctx.check();
+        signal?.throwIfAborted();
+      };
       try {
+        if (!endpoint) await check();
         await connection.connect();
+        if (!endpoint) await check();
         return await use(connection);
+      } catch (error) {
+        if (!endpoint) throw new Error("Work operation unavailable", { cause: error }); // Command errors can include stderr.
+        throw error;
       } finally { await connection.close(); }
     };
     // Share discovery only within this turn. Bound the wait even for a module doing its own auth.
@@ -172,7 +187,7 @@ export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServ
     for (const tool of selected) {
       const writing = erp && tool === "write";
       const run = (args?: Record<string, unknown>, signal?: AbortSignal) => {
-        if (writing && args) return deliverErpWrite(ctx, endpoint.origin, args,
+        if (writing && endpoint && args) return deliverErpWrite(ctx, endpoint.origin, args,
           () => connect(connection => connection.callTool(tool, args, signal), signal, true));
         return connect(async connection => {
           if (!args) return (await connection.listTools()).find(t => t.name === tool) ?? { error: "Operation unavailable" };

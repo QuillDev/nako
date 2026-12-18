@@ -327,6 +327,11 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       const skillName = searchedSkill(command);
       const skill = skillName && skills?.find(skillName);
       if (skill) return { error: `Search not started. ${skillName} is in ${skill.dir}. Use that folder or skill_view instead of scanning the disk.` };
+      if (ctx.restricted) {
+        if (pty) return { error: "No PTY in this workspace" };
+        notify = false;
+        background ||= timeout > FOREGROUND_LIMIT_S;
+      }
       const chat = manager.canResume(ctx);
       const polling = /^(while|until|for)\s/.test(command.trim()) &&
         ["poll: ci or review", "poll: process", "poll: systemd unit"].includes(waitingOn("terminal", { command }) ?? "");

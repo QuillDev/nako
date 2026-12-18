@@ -18,6 +18,7 @@ import { createCoreContextTools } from "../tools/context-core.ts";
 import { coreRegistry, createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import { teamSkills, teamSourceInstructions, teamSourceTools } from "../tools/team-sources.ts";
+import { Workspaces } from "../tools/team-sandbox.ts";
 import { publishTeamFiles, teamWorkspaceTools } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
@@ -81,6 +82,7 @@ export class CoreAgent implements CoreFacade {
   readonly #claudeResets: ClaudeResets;
   readonly #providers: ProvidersService;
   readonly #models: ModelService;
+  readonly #workspaces = new Workspaces();
   readonly #members: MemberModels;
   readonly #mcp: McpService;
 
@@ -526,7 +528,7 @@ export class CoreAgent implements CoreFacade {
     });
     const files = new Map<string, Buffer<ArrayBuffer>>();
     const builtins = [
-      ...teamWorkspaceTools(request, files),
+      ...(policy.workspace ? teamWorkspaceTools(request, files, await this.#workspaces.open(request, policy.workspace)) : []),
       ...teamSourceTools(request, config, this.#runtime.database, skills),
     ];
     if (source === "portal" && this.#options.contextPolicy) {
@@ -828,6 +830,7 @@ export class CoreAgent implements CoreFacade {
   }
 
   async shutdown(): Promise<void> {
+    this.#workspaces.close();
     this.signIns.shutdown();
     await this.#reloadContext();
     this.#modelContext = undefined;

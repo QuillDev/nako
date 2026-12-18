@@ -18,6 +18,7 @@ import { draftRequester, portalAssignment, portalProfile, profileInstructions, p
 import { personFor, personProfile, teamDiscordToken } from "./people.ts";
 import { teamDocumentTools } from "./team-documents.ts";
 import { teamMessageTools } from "./team-message.ts";
+import { teamGithub } from "./team-github.ts";
 import { teamRepoTools } from "./team-repos.ts";
 import { draftTool } from "./slack-draft.ts";
 import { threadLinkTools } from "./slack-reads.ts";
@@ -346,10 +347,6 @@ function teamName(profile: SlackProfile | undefined, work?: boolean) {
   return profile.team;
 }
 
-function teamPolicy(instructions: string, turnTools: RegisteredTool[], sharedPresetId: string | undefined, checkAccess: Delegation["check"]): TurnPolicy {
-  return { teamWorkspace: true, instructions, turnTools, sharedPresetId, checkAccess };
-}
-
 export async function restrictedPolicy(runtime: NakoRuntime, request: TurnRequest, initial: AppConfig, scope: ChatAudience | "member",
   modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers): Promise<TurnPolicy> {
   const { store } = runtime;
@@ -373,7 +370,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   if (teamWorkspace) await rememberSlackContact(store, request.session, teamName(profile, work));
   const actions = await requestActions(ctx, request, config, scope, draft, send, help);
   if (actions.reply) return { guest: true, isolated: true, tools: new Set(), reply: actions.reply };
-  const tools = [...codeTools(ctx), ...actions.tools, ...links];
+  const tools = [...(teamWorkspace ? [] : codeTools(ctx)), ...actions.tools, ...links];
   if (direct) tools.push(...await directTools(ctx, request, config, modules));
   if (work) tools.push(...workTools(ctx, config, workServers, teamWorkspace));
   if (grant.erp?.length) tools.push(...modules?.delegatedTools?.(config, ctx) ?? []);
@@ -381,7 +378,10 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
     tools.push(...createWebTools({ rootHome: "", env: {}, fetch: (url, init) => fetch(url, { ...init, redirect: "error" }) }).filter(t => t.name === "web_search"));
   }
   const instructions = restrictedInstructions(runtime, request, config, actor, published, profile, !!draft, teamWorkspace, actions.canAsk);
-  if (teamWorkspace) return teamPolicy(instructions, tools, preset, check);
+  if (teamWorkspace) return {
+    teamWorkspace: true, instructions, turnTools: tools, sharedPresetId: preset, checkAccess: check,
+    workspace: direct ? { checkAccess: check, github: teamGithub(ctx, config) } : undefined,
+  };
   return {
     instructions, sharedPresetId: preset, workProfile: !!profile,
     guest: true, isolated: true, checkAccess: check, tools: new Set(member ? ["search_context"] : []),

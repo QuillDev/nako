@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { AppConfigSchema } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
+import { teamGithub } from "../delegation/team-github.ts";
 import { teamRepoTools } from "../delegation/team-repos.ts";
 import { NakoRuntime } from "../runtime.ts";
 
@@ -24,7 +25,7 @@ async function setup() {
   vault.put("DELEGATED_GITHUB_APP_ID", "123");
   vault.put("DELEGATED_GITHUB_PRIVATE_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString());
   const github = {
-    owner: "Organization", messages: [] as string[], forkPR: false,
+    owner: "Organization", messages: [] as string[],
     active: true, broadToken: false, loseResponse: false, revokeAfterForkCheck: false, parent: 1, visibility: "private", forkRef: sha, ref: sha, source: "return a - b", blobs: 0,
     entries: ["src/private.py", path].map(name => ({ path: name, type: "blob", mode: "100644", sha: "c".repeat(40), size: 12 })),
     writes: [] as string[], pulls: [] as unknown[], tree: [] as unknown[],
@@ -42,18 +43,6 @@ async function setup() {
     if (body.base_tree !== "d".repeat(40)) throw Error("would discard unrelated files");
     github.tree = body.tree;
     return Response.json({ sha: "e".repeat(40) }, { status: 201 });
-  }
-  function review(route: string) {
-    switch (route) {
-      case `/repos/${repo}/pulls/4`: return Response.json({ number: 4, state: "open",
-        base: { ref: "main", repo: base, sha }, head: { repo: github.forkPR ? fork : base, sha: head } });
-      case `/repos/${repo}/git/commits/${head}`:
-        return Response.json({ sha: head, tree: { sha: (github.ref === head ? "d" : "f").repeat(40) } });
-      case `/repos/${repo}/git/trees/${"f".repeat(40)}?recursive=1`: return Response.json({ truncated: false,
-        tree: github.entries.map(entry => ({ ...entry, sha: "e".repeat(40) })) });
-      case `/repos/${repo}/git/blobs/${"e".repeat(40)}`: return Response.json({ encoding: "base64", content: Buffer.from("return a + b").toString("base64") });
-      default: throw Error(`unexpected route: ${route}`);
-    }
   }
   const api = async (url: string, init: RequestInit) => {
     const route = url.replace(/^https:\/\/api\.github\.com/, "");
@@ -87,7 +76,7 @@ async function setup() {
           head: { ref: body.head.split(":").at(-1), repo: body.head.includes(":") ? fork : base, sha: head },
           base: { ref: body.base, repo: base, sha },
         }, { status: 201 });
-      default: return review(route);
+      default: throw Error(`unexpected route: ${route}`);
     }
   };
   const check = async () => { if (!github.active) throw Error("private decision"); };
@@ -102,7 +91,19 @@ async function setup() {
       sessionId, platform, restricted: true, accountId: "guest", rootHome: "", cwd: "",
     });
   }
-  return { github, vault, team };
+  function cli() {
+    const config = AppConfigSchema.parse({ slack: { default_profile: { team: "TTEST", permissions: "Review code" }, team_repos: [shared] } });
+    return teamGithub({ runtime, requester: "discord:staff", sessionId: "chat", eventId: "current", grant: {}, check, teamWorkspace: true }, config, async (url, init) => {
+      const headers = new Headers(init.headers);
+      if (url === `https://api.github.com/repos/${repo}/pulls/4` && headers.get("accept") === "application/vnd.github.v3.diff" &&
+          headers.get("authorization") === "Bearer ghs_fixture1" && init.method === "GET") {
+        return new Response("new file mode 100644\n+added\ndeleted file mode 100644\n-removed\nrename from a\nrename to b", { headers: { "set-cookie": "private" } });
+      }
+      if (url === "https://api.github.com/graphql") return Response.json({ title: "Add the values" });
+      return api(url, init);
+    });
+  }
+  return { github, vault, team, cli };
 }
 
 const denied = { error: expect.any(String) };
@@ -178,16 +179,39 @@ test("team proposals require writable scope, live access and exact edits to the 
   expect(github.pulls).toHaveLength(2);
 });
 
-test("a teammate reviews changed source only in shared paths on the configured repo and branch, never a fork", async () => {
-  const { github, team } = await setup();
-  const review = () => team("discord")("team_review_source", { pr: 4, path });
-  github.forkPR = true;
-  expect(await review()).toMatchObject(denied);
-  github.forkPR = false;
-  github.entries.push({ ...github.entries[0], path: "src/policy.ts" });
-  expect(await team()("team_review_source", { pr: 4, path: "src/policy.ts" })).toMatchObject(denied);
-  expect(await review()).toMatchObject({ before: "return a - b", after: "return a + b", head });
+test("a PR link gives a teammate metadata and the complete patch without knowing a base file", async () => {
+  const { cli, github } = await setup();
+  const read = cli();
+  const variables = { owner: "project", repo: "app", pr_number: 4 };
+  const query = `query PullRequestByNumber($owner: String!, $repo: String!, $pr_number: Int!) {
+    repository(owner: $owner, name: $repo) { pullRequest(number: $pr_number) {title,files(first: 100) {nodes {path,changeType}},id,number} }
+  }`;
+  const graphql = (operation: string) => read(new Request("http://guest/graphql", { method: "POST", body: JSON.stringify({ variables, query: operation }) }));
+  expect(await (await graphql(query)).json()).toEqual({ title: "Add the values" });
+  const diff = () => read(new Request(`http://guest/repos/${repo}/pulls/4`, { headers: { accept: "application/vnd.github.v3.diff", authorization: "guest" } }));
+  const response = await diff();
+  expect(await response.text()).toContain("+added\ndeleted file mode 100644\n-removed\nrename from a\nrename to b");
+  expect(response.headers.has("set-cookie")).toBeFalse();
+  for (const operation of ["mutation { mergePullRequest }", query + " mutation { approve }", query.replace("title", "title} } viewer { login")]) {
+    await expect(graphql(operation)).rejects.toThrow();
+  }
+  for (const route of [`/repos/${repo}/pulls/4/merge`, `/repos/${repo}/pulls`, `/${repo}.git/git-receive-pack`, `/repos/${repo}/actions/workflows/4/dispatches`]) {
+    await expect(read(new Request(`http://guest${route}`, { method: "POST" }))).rejects.toThrow();
+  }
+  await expect(read(new Request("http://guest/repos/personal/app/pulls/4"))).rejects.toThrow();
   expect(github.writes).toEqual([]);
+  github.active = false;
+  await expect(diff()).rejects.toThrow();
+});
+
+test("a workspace cannot read a transferred personal repo or use an overprivileged grant", async () => {
+  const { github, cli } = await setup();
+  const read = () => cli()(new Request(`http://guest/repos/${repo}`));
+  github.owner = "User";
+  await expect(read()).rejects.toThrow();
+  github.owner = "Organization";
+  github.broadToken = true;
+  await expect(read()).rejects.toThrow();
 });
 
 const add = (name: string) => ({ path: name, before: "", after: "return 1" });

@@ -11,6 +11,7 @@ import type { RunTurnOptions } from "./loop.ts";
 import type { CommandInfo, TurnRequest } from "./runtime.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
+import type { WorkNetwork } from "../tools/team-network.ts";
 import type { CoreToolDeps, BuiltinTools } from "../tools/core.ts";
 
 export const BUILTIN_COMMANDS: CommandInfo[] = [
@@ -61,7 +62,7 @@ export type AgentContext = ModelContext & {
 /** Only the application resolves external identities. The core enforces the resulting scope. */
 export type TurnPolicy = { disabledTools?: ReadonlySet<string>; instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
   | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
-  | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
+  | { teamWorkspace: true; workspace?: WorkNetwork; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
   | { guest: true; reply?: string; workProfile?: boolean; teamWorkspace?: never; tools: ReadonlySet<string>; isolated?: true; delegatedTools?: RegisteredTool[] }
 );
 

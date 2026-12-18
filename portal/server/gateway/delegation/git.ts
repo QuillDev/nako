@@ -20,7 +20,16 @@ function pem(key: string) {
     (_, start, data: string, end) => [start, ...(data.replace(/\s/g, "").match(/.{1,64}/g) ?? []), end].join("\n"));
 }
 
-export function github(ctx: Delegation, request: GitFetch = fetch, app?: { app_id: number; key: string }) {
+type App = { app_id: number; key: string };
+
+export function github(ctx: Delegation, request: GitFetch = fetch, app?: App) {
+  return async (target: Target, permissions: Record<string, string>) => {
+    const { api } = await installation(ctx, request, app, target, permissions);
+    return api;
+  };
+}
+
+export async function installation(ctx: Delegation, request: GitFetch, app: App | undefined, target: Target, permissions: Record<string, string>) {
   async function send(token: string, route: string, body?: object): Promise<unknown> {
     await ctx.check();
     const response = await request(`https://api.github.com${route}`, {
@@ -33,25 +42,24 @@ export function github(ctx: Delegation, request: GitFetch = fetch, app?: { app_i
   }
 
   // Use a distinct, single-repo installation token for each side. Never consult gh or the environment.
-  return async (target: Target, permissions: Record<string, string>) => {
-    const vault = ctx.runtime.vault();
-    const iss = app ? String(app.app_id) : vault.get("DELEGATED_GITHUB_APP_ID");
-    const privateKey = vault.get(app?.key ?? "DELEGATED_GITHUB_PRIVATE_KEY");
-    if (!iss || !privateKey) throw Error();
-    const now = Math.floor(Date.now() / 1000);
-    const data = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ iss, iat: now - 60, exp: now + 300 })}`;
-    const jwt = `${data}.${sign("RSA-SHA256", Buffer.from(data), app ? pem(privateKey) : privateKey).toString("base64url")}`;
-    const result = await send(jwt, `/app/installations/${target.installation}/access_tokens`, { repository_ids: [target.id], permissions });
-    const { token, permissions: issued } = z.object({
-      permissions: z.record(z.string(), z.string()),
-      token: z.string().startsWith("ghs_"),
-      repositories: z.tuple([z.object({ id: z.literal(target.id), full_name: z.literal(target.repo) })]),
-    }).parse(result);
-    const allowed: Record<string, string> = { metadata: "read", ...permissions };
-    if (Object.entries(issued).some(([key, value]) => allowed[key] !== value) ||
-        Object.entries(permissions).some(([key, value]) => issued[key] !== value)) throw Error();
-    return (route: string, body?: object) => send(token, `/repos/${target.repo}${route}`, body);
-  };
+  const vault = ctx.runtime.vault();
+  const iss = app ? String(app.app_id) : vault.get("DELEGATED_GITHUB_APP_ID");
+  const privateKey = vault.get(app?.key ?? "DELEGATED_GITHUB_PRIVATE_KEY");
+  if (!iss || !privateKey) throw Error();
+  const now = Math.floor(Date.now() / 1000);
+  const data = `${encode({ alg: "RS256", typ: "JWT" })}.${encode({ iss, iat: now - 60, exp: now + 300 })}`;
+  const jwt = `${data}.${sign("RSA-SHA256", Buffer.from(data), app ? pem(privateKey) : privateKey).toString("base64url")}`;
+  const result = await send(jwt, `/app/installations/${target.installation}/access_tokens`, { repository_ids: [target.id], permissions });
+  const { token, permissions: issued } = z.object({
+    permissions: z.record(z.string(), z.string()),
+    token: z.string().startsWith("ghs_"),
+    repositories: z.tuple([z.object({ id: z.literal(target.id), full_name: z.literal(target.repo) })]),
+  }).parse(result);
+  const allowed: Record<string, string> = { metadata: "read", ...permissions };
+  if (Object.entries(issued).some(([key, value]) => allowed[key] !== value) ||
+      Object.entries(permissions).some(([key, value]) => issued[key] !== value)) throw Error();
+  const api = (route: string, body?: object) => send(token, `/repos/${target.repo}${route}`, body);
+  return { api, token };
 }
 
 type Api = (route: string, body?: object) => Promise<unknown>;

@@ -19,7 +19,6 @@ use rune_kit::{
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-pub(super) const DOCK_WIDTH: f32 = 314.0;
 const DOCK_PADDING: f32 = 16.0;
 
 #[derive(Default)]
@@ -30,6 +29,7 @@ pub(crate) struct ChatFiles {
     folded: [bool; 3],
     collapsed: HashMap<String, Vec<String>>,
     pub(super) docked: bool,
+    pub(super) drag_width: Option<f32>,
     pub return_to_grid: bool,
     pub video: Option<super::video::Video>,
     thumbnails: HashMap<String, Thumbnail>,
@@ -93,27 +93,35 @@ impl AppState {
         }
     }
 
-    pub(super) fn files_pinned(&self, viewport: f32) -> bool {
+    pub(super) fn files_wide(&self, viewport: f32) -> bool {
         self.owner()
             && viewport >= super::BOTH_SIDEBARS_WIDTH
             && matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat)
     }
 
     pub(super) fn files_open(&self, viewport: f32) -> bool {
-        self.files_pinned(viewport)
+        (self.files_wide(viewport) && self.config.files_open)
             || self.chat_files.docked
             || matches!(self.modal, ActiveModal::ChatFiles)
     }
 
-    pub(super) fn set_files_docked(&mut self, docked: bool, tx: &mut Tx) {
-        if !docked && tx.focus_within("chat-files-dock") {
+    fn set_files_open(&mut self, wide: bool, open: bool, tx: &mut Tx) {
+        if !open && tx.focus_within("chat-files-dock") {
             tx.return_focus("chat-files-trigger", tx.focus_visible());
         }
-        self.chat_files.docked = docked;
-        tx.instant();
-        if self.chat_at_bottom {
-            tx.scroll_to_bottom_instant("chat-scroll");
+        self.chat_files.drag_width = None;
+        // Only wide windows keep the panel across chats. Compact docks are temporary.
+        self.chat_files.docked = !wide && open;
+        if wide {
+            self.config.files_open = open;
+            self.save_sidebar_layout(tx);
+        } else {
+            self.sidebar_layout_changed(tx);
         }
+    }
+
+    pub(super) fn set_files_docked(&mut self, docked: bool, tx: &mut Tx) {
+        self.set_files_open(false, docked, tx);
     }
 
     pub fn reset_chat_files(&mut self) {
@@ -232,7 +240,9 @@ impl AppState {
     }
 }
 
-pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
+pub(super) fn trigger(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
+    let phone = super::is_phone(cx);
+    let wide = s.files_wide(cx.window_size().0);
     let mut images = s
         .chat_files
         .all()
@@ -307,12 +317,14 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
             if phone {
                 s.modal = ActiveModal::ChatFiles;
             } else {
-                s.set_files_docked(true, tx);
+                s.set_files_open(wide, true, tx);
             }
         })
 }
 
 pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
+    let wide = s.files_wide(cx.window_size().0);
+    let width = sidebar::files_width(s, cx.window_size().0);
     let mut insets = cx.chrome_insets();
     insets.leading = 0.0;
     let mut header = WindowTitlebar::from_insets(insets)
@@ -326,17 +338,15 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             text("Chat files")
                 .font(k.ty.body_medium)
                 .color(k.c.text_base),
-        );
-    if !s.files_pinned(cx.window_size().0) {
-        header = header.leading(
+        )
+        .leading(
             IconButton::new(&icons::CLOSE)
                 .variant(IconButtonVariant::Ghost)
                 .label("Close chat files")
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.set_files_docked(false, tx))
+                .on_press(move |s: &mut AppState, tx: &mut Tx| s.set_files_open(wide, false, tx))
                 .build(k)
                 .key("chat-files-close"),
         );
-    }
     if let Some(controls) = super::window_controls(k, super::needs_custom_window_controls()) {
         header = header.trailing(controls);
     }
@@ -344,7 +354,7 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         .key("chat-files-dock")
         .role("region")
         .label("Chat files")
-        .w(DOCK_WIDTH)
+        .w(width)
         .h_full()
         .min_h(0.0)
         .fill(k.c.bg_base)
@@ -360,7 +370,7 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         .children(
             (s.desktops.position.is_none() && live_desktop(s).is_some()).then(|| {
                 el().key("chat-desktop-slot")
-                    .h(preview_height(false, s.desktops.minimized) + 12.)
+                    .h(preview_height(false, s.desktops.minimized, preview_width(width) - 14.) + 12.)
             }),
         )
         .on_mount(|s: &mut AppState, tx| {
@@ -384,7 +394,7 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let width = if phone {
         vw - 2.0 * MODAL_PADDING
     } else {
-        DOCK_WIDTH - 1.0 - 2.0 * DOCK_PADDING
+        sidebar::files_width(s, vw) - 1.0 - 2.0 * DOCK_PADDING
     };
     let edge = ((width - 12.0) / 3.0).floor();
     let height = (edge * if phone { 0.96 } else { 0.90 }).round();
@@ -537,9 +547,16 @@ fn live_desktop(s: &AppState) -> Option<&DesktopInfo> {
         .find(|d| &d.name == active && d.state == DesktopState::Running)
 }
 
-fn preview_height(phone: bool, mini: bool) -> f32 {
-    let (bar, image) = if phone { (40., 180.) } else { (44., 290.) };
-    bar + if mini { 0. } else { image * 9. / 16. }
+fn preview_width(dock_width: f32) -> f32 {
+    (dock_width - 10.).min(304.)
+}
+
+fn preview_bar_height(phone: bool) -> f32 {
+    if phone { 40. } else { 44. }
+}
+
+fn preview_height(phone: bool, mini: bool, image_width: f32) -> f32 {
+    preview_bar_height(phone) + if mini { 0. } else { image_width * 9. / 16. }
 }
 
 pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
@@ -553,13 +570,16 @@ pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Opti
     let (vw, vh) = cx.window_size();
     let [top, right, bottom, left] = cx.safe_area();
     let mini = s.desktops.minimized;
-    let height = preview_height(phone, mini);
+    let dock = !phone && s.files_open(vw);
     let (width, inset, radius) = if phone {
         (190., 5., 8.)
+    } else if dock && s.desktops.position.is_none() {
+        (preview_width(sidebar::files_width(s, vw)), 7., 11.)
     } else {
         (304., 7., 11.)
     };
-    let dock = !phone && s.files_open(vw);
+    let image_width = width - 2. * inset;
+    let height = preview_height(phone, mini, image_width);
     let min_x = left + 10.;
     let min_y = top.max(cx.chrome_insets().top) + 10.;
     let max_x = (vw - width - right - 10.).max(min_x);
@@ -635,7 +655,7 @@ pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Opti
         );
     let bar = row()
         .w_full()
-        .h(preview_height(phone, true) - inset - 1.)
+        .h(preview_bar_height(phone) - inset - 1.)
         .center_y()
         .child(handle)
         .child(
@@ -676,7 +696,6 @@ pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Opti
                 .build(k)
                 .key("desktop-dismiss"),
         );
-    let image_width = width - 2. * inset;
     let mut panel = col()
         .key("chat-desktop-preview")
         .absolute(pos[0], pos[1])

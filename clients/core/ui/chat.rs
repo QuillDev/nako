@@ -85,14 +85,14 @@ pub fn header(
             }
         }
         if s.owner()
-            && !s.files_pinned(cx.window_size().0)
+            && cx.window_size().0 < super::BOTH_SIDEBARS_WIDTH
             && (!s.chat_files.is_empty()
                 || !s.chat_desktops().is_empty()
                 || s.current
                     .as_ref()
                     .is_some_and(|c| c.older_cursor().is_some()))
         {
-            trailing.push(chat_files::trigger(s, k, super::is_phone(cx)));
+            trailing.push(chat_files::trigger(s, k, cx));
         }
         if !s.processes.is_empty() {
             trailing.push(processes_popover(s, id, k, cx, layer));
@@ -146,6 +146,11 @@ pub fn header(
                 .build(k)
                 .key("chat-header-refresh"),
         );
+    }
+
+    let viewport = cx.window_size().0;
+    if s.files_wide(viewport) && !s.files_open(viewport) {
+        trailing.push(chat_files::trigger(s, k, cx));
     }
 
     trailing.push(

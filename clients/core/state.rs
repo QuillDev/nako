@@ -999,10 +999,7 @@ impl AppState {
         tx.request_poll();
         self.sidebar_open = !self.sidebar_open;
         self.config.sidebar_open = self.sidebar_open;
-        if !self.demo_mode {
-            self.config.save();
-        }
-        self.sidebar_layout_changed(tx);
+        self.save_sidebar_layout(tx);
     }
 
     pub fn poll_sidebar(&mut self, now: f64, tx: &mut Tx) -> bool {
@@ -1020,8 +1017,7 @@ impl AppState {
         true
     }
 
-    pub fn set_sidebar_width(&mut self, width: f32, tx: &mut Tx) {
-        self.config.sidebar_width = width;
+    pub fn save_sidebar_layout(&self, tx: &mut Tx) {
         if !self.demo_mode {
             self.config.save();
         }

@@ -6,7 +6,7 @@ import type { Database as BunSqlite } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import { sql, type Kysely } from "kysely";
 import { BadRequestError, isRecord, squash, trimLines } from "../errors.ts";
-import { publicationKey, sessionAccount, SessionStore } from "./sessions.ts";
+import { sessionAccount } from "./sessions.ts";
 import type { AppDatabase } from "./database.ts";
 import type { ChatGroupRow, Database, SessionPrRow } from "./schemas.ts";
 
@@ -167,44 +167,6 @@ export class PortalStateStore {
 
   get db(): Kysely<Database> {
     return this.#appDb.db;
-  }
-
-  async contextChats(accountId: string | null, search: string, before?: string, matchingAccountIds: string[] = []) {
-    let query = this.db.selectFrom("sessions").select(["id", "title", "account_id", "chat_id", "started_at", "parent_session_id", "source", "user_id"])
-      .where("source", "=", "portal").where("chat_id", "!=", "inbox").where("chat_id", "!=", "").where("chat_id", "not like", "legacy-inbox-%")
-      .where("ended_at", "is", null).where("hidden", "=", 0);
-    if (accountId !== null) query = query.where(sessionAccount(accountId));
-    else query = query.where(eb => eb.or([
-      sessionAccount(),
-      eb.and([eb("account_id", "not in", ["default", ""]), eb("user_id", "=", "member"),
-        sql<boolean>`EXISTS (SELECT 1 FROM kv WHERE key = 'portal:role:' || sessions.account_id)`]),
-    ]));
-    if (search) {
-      const pattern = `%${search.toLowerCase().replaceAll(/[!%_]/g, "!$&")}%`;
-      query = query.where(eb => eb.or([
-        sql<boolean>`lower(title) like ${pattern} escape '!'`,
-        eb.exists(eb.selectFrom("messages").select("id").whereRef("messages.session_id", "=", "sessions.id")
-          .where("role", "=", "user").where("display_kind", "is", null)
-          .where(sql<boolean>`coalesce(sender_type, 'user') = 'user' and lower(content) like ${pattern} escape '!'`)),
-        ...(matchingAccountIds.length ? [eb("account_id", "in", matchingAccountIds)] : []),
-        eb("id", "=", search),
-      ]));
-    }
-    if (before) {
-      const cursor = await query.where("id", "=", before).executeTakeFirst();
-      if (!cursor) return [];
-      query = query.where(eb => eb.or([eb("started_at", "<", cursor.started_at),
-        eb.and([eb("started_at", "=", cursor.started_at), eb("id", "<", before)])]));
-    }
-    const rows = await query.orderBy("started_at", "desc").orderBy("id", "desc").limit(100).execute();
-    if (!rows.length) return [];
-    const keys = await this.db.selectFrom("kv").select("key").where("key", "in", rows.map(publicationKey)).where("value", "=", "1").execute();
-    const titles = await new SessionStore(this.#appDb).displayTitles(rows);
-    const published = new Set(keys.map(row => row.key));
-    return rows.map(row => ({
-      session: row.id, account_id: row.account_id, title: titles.get(row.id)!,
-      published: published.has(publicationKey(row)), started_at: Number(row.started_at),
-    }));
   }
 
   // Model presets and favorites

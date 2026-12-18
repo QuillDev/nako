@@ -105,7 +105,7 @@ async function setup() {
 test("only a human DM or guild mention requests Discord access, with one private notice and no chat", async () => {
   const { runtime, discord, host, inbox } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } }, slack: {
-    default_profile: { team: "TTEST", permissions: "Find stock" },
+    coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" },
   } });
   await bindDiscord(runtime, "201");
   const live = host();
@@ -136,10 +136,28 @@ test("only a human DM or guild mention requests Discord access, with one private
   expect(await runtime.platformLog.query({ kinds: ["message"] })).toEqual([]);
 });
 
+test("without host opt-in Discord ignores listed and unlisted teammates", async () => {
+  const { runtime, discord, host, inbox } = await setup();
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: {
+    default_profile: { team: "TTEST", permissions: "Find stock" },
+  } });
+  await runtime.access.add("discord-users", ["201"]);
+  const live = host();
+  live.start();
+  await until(() => discord.opened.length === 1);
+  discord.say("1", "question");
+  discord.say("2", "request", false, { channel_id: "104", author: { id: "202", username: "alex" } });
+  await until(async () => (await runtime.platformLog.query({ kinds: ["decision"] })).length >= 2);
+  expect(discord.posts).toEqual([]);
+  expect(inbox).toEqual([]);
+  expect(await runtime.platformLog.query({ kinds: ["message"] })).toEqual([]);
+  expect(await pendingAdmissions(runtime.store)).toEqual([]);
+});
+
 test("a listed Discord sender receives only staged bytes and revocation stops resumed replies even with an empty list", async () => {
   const { runtime, discord, host } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } }, slack: {
-    default_profile: { team: "TTEST", permissions: "Find stock" },
+    coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" },
   } });
   await runtime.access.add("discord-users", ["201"]);
   const live = host();
@@ -169,7 +187,7 @@ test("a listed Discord sender receives only staged bytes and revocation stops re
 
 test("only a private Discord !link gets a code, without forwarding unlinked messages or logging the code", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" } } });
   await runtime.access.add("discord-users", ["201", "202"]);
   const live = host();
   live.start();
@@ -210,7 +228,7 @@ test("only a private Discord !link gets a code, without forwarding unlinked mess
 
 test("resumed Discord replies stop at ACL revocation or unlink, and re-linking opens a fresh chat", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" } } });
   await runtime.access.add("discord-users", ["201"]);
   const chatId = `101:${await bindDiscord(runtime, "201")}:dm:201`;
   const live = host();
@@ -240,7 +258,7 @@ test("resumed Discord replies stop at ACL revocation or unlink, and re-linking o
 
 test("a handover resumes Discord's session in the new Nako, each message is answered once, and the old Nako can still send while it finishes", async () => {
   const { runtime, discord, host } = await setup();
-  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Find stock" } } });
+  await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" } } });
   await runtime.access.add("discord-users", ["201"]);
   const old = host();
   old.start();

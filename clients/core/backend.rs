@@ -1062,7 +1062,6 @@ async fn run_worker(
     let mut emit = output.clone();
     let mut active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut owner = false;
-    let mut pending_search: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
     let mut ws_abort: Option<WsStop> = None;
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
@@ -1187,7 +1186,6 @@ async fn run_worker(
             continue;
         };
         if matches!(cmd, BackendCmd::Connect { .. } | BackendCmd::SignOut | BackendCmd::Disconnect) {
-            drop(pending_search.take());
             active.store(false, std::sync::atomic::Ordering::Release);
             active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let current = active.clone();
@@ -1202,14 +1200,7 @@ async fn run_worker(
             BackendCmd::Access(generation, request) => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    let (cancel, mut cancelled) = tokio::sync::oneshot::channel();
-                    drop(pending_search.replace(cancel));
                     spawn_task(async move {
-                        if matches!(&request, crate::access::AccessRequest::Snapshots(q) if q.q.is_some())
-                            && sleep_or_cancel(350, &mut cancelled).await
-                        {
-                            return;
-                        }
                         match request.run(&c).await {
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             result => emit(BackendEvent::Access(generation, result)),

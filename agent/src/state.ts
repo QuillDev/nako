@@ -6,19 +6,16 @@
 import type { Database as BunSqlite } from "bun:sqlite";
 import { join } from "node:path";
 import { resolveDatabaseTarget } from "./config/index.ts";
-import { ConfigStore } from "./db/config.ts";
 import { ChatBindings } from "./db/bindings.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
-import { SnapshotStore } from "./db/snapshots.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { hasMediaLine } from "./transcript/media.ts";
 import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
 
 export type { AppDatabase } from "./db/database.ts";
 export type { Group, ModelPreset, PortalStateOptions, SessionPr, ThreadMeta } from "./db/portal-state.ts";
-export { publicationKey } from "./db/sessions.ts";
 export type { SessionRow } from "./db/schemas.ts";
 
 /** Portal-owned rows in the agent database, without the raw query handle. */
@@ -37,14 +34,9 @@ export type SessionReads = Pick<
   threadStatus(row: SessionRow, last: number, tools: number): ReturnType<typeof readThreadStatus>;
 };
 
-export async function teamWorkspaceEnabled(sessions: Pick<SessionReads, "getKv" | "setKv">) {
-  return (await new ConfigStore(sessions).get()).slack?.default_profile !== undefined;
-}
-
 export type AgentState = {
   readonly bindings: ChatBindings;
   readonly portalState: PortalState;
-  readonly snapshots: SnapshotStore;
   readonly sessions: SessionReads;
   close(): Promise<void>;
 };
@@ -121,7 +113,7 @@ export function stateForDatabase(appDb: AppDatabase, options: PortalStateOptions
 function stateStores(appDb: AppDatabase, portalState: PortalStateStore) {
   const store = new SessionStore(appDb);
   return {
-    portalState, snapshots: new SnapshotStore(appDb),
+    portalState,
     bindings: new ChatBindings(store), sessions: sessionReads(store),
   };
 }

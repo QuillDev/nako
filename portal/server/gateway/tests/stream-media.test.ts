@@ -24,7 +24,7 @@ async function setup() {
   const img = join(dir, "shot.png");
   writeFileSync(img, PNG_1X1);
   const runtime = new NakoRuntime({ rootHome: dir, database: await openDatabase(join(dir, "state.db")) });
-  await runtime.config.set({ slack: { default_profile: { team: "TTEST", permissions: "Help." } }, modules: {
+  await runtime.config.set({ slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help." } }, modules: {
     slack: { enabled: true, settings: { my_account: "U1" } },
     discord: { enabled: true, settings: { my_account: "1" } },
   } });

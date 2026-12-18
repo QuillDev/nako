@@ -14,7 +14,6 @@ import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, Tu
 import { makePortalCaller } from "./tools/groups.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
 import { setSlackNames, slackNames } from "./transports/slack-names.ts";
-import { portalContextPolicy } from "./context.ts";
 import { type ModulePolicy, turnPolicy } from "./policy.ts";
 
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
@@ -64,7 +63,6 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
   return new PortalAgent(runtime, {
     ...core,
     createTools,
-    contextPolicy: portalContextPolicy(runtime.store, runtime.access),
     toolsets: TOOLSETS,
     policy: (turn, config) => turnPolicy(runtime, turn, config, modules, onSendMessage, workServers, portal),
     autoApprove: async ({ session, accountId }) => accountId === "default" && session.user_id !== "member" && session.source === "portal" && await runtime.store.getKv(`yolo:portal:default:${session.chat_id ?? session.id}`) === "1",

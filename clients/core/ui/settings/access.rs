@@ -2,10 +2,8 @@ use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
     AccountStatus, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser, SetConnection,
-    ShareSnapshot, SnapshotSource,
 };
 use crate::icons;
-use crate::model::format_datetime;
 use crate::state::{ActiveModal, AppState};
 use crate::ui::{
     is_phone,
@@ -15,9 +13,7 @@ use crate::ui::{
 };
 use nako_rune_ui::{TextInput, dropdown};
 use rune::{Cx, El, col, el, icon, row, text};
-use rune_kit::{
-    Button, ButtonVariant, ComboboxOption, ControlSize, CopyButton, Kit, SegmentedControl, Switch,
-};
+use rune_kit::{Button, ButtonVariant, ComboboxOption, ControlSize, CopyButton, Kit};
 
 fn note(label: &str, k: &Kit) -> El {
     text(label)
@@ -27,38 +23,12 @@ fn note(label: &str, k: &Kit) -> El {
         .wrap()
 }
 
-fn role_label(role: PortalRole) -> &'static str {
+pub(super) fn role_label(role: PortalRole) -> &'static str {
     match role {
         PortalRole::Owner => "Owner",
         PortalRole::Admin => "Admin",
         PortalRole::User => "User",
     }
-}
-
-pub fn defaults(s: &AppState, k: &Kit) -> Option<El> {
-    let me = s.me.as_ref()?;
-    let published = me.publish_default?;
-    let role = role_label(me.role?);
-    let label = "Publish my context by default";
-    let toggle = Switch::new(published)
-        .label(label)
-        .hide_label()
-        .on_toggle(move |s: &mut AppState| {
-            if !s.access.busy {
-                s.request_access(AccessRequest::PublishDefault(!published));
-            }
-        })
-        .build(k);
-    let help = "Everyone signed in can ask Nako about published chats. This only affects new Portal chats. Change individual chats in Settings → Context.";
-    Some(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(section_heading(role, k))
-            .child(setting_row(label, k, toggle))
-            .child(note(help, k))
-            .children(s.access.error.as_deref().map(|err| inline_error(err, k))),
-    )
 }
 
 fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
@@ -255,137 +225,6 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     list
 }
 
-fn team_workspace(s: &AppState) -> bool {
-    s.me.as_ref().is_some_and(|me| me.team_workspace == Some(true))
-}
-
-pub fn context(s: &AppState, k: &Kit) -> El {
-    let a = &s.access;
-    let mut list = col().w_full().gap(10.0);
-    if s.me
-        .as_ref()
-        .is_some_and(|me| me.role == Some(PortalRole::Owner)
-            || (me.role == Some(PortalRole::Admin) && !team_workspace(s)))
-    {
-        list = list.child(
-            SegmentedControl::new(&["Chats", "Docs & Slack"], Some(a.snapshots as usize))
-                .fit()
-                .label("Context source")
-                .on_pick(|s: &mut AppState, i, _| {
-                    s.access.snapshots = i == 1;
-                    s.access.query = Default::default();
-                    s.load_context(false);
-                })
-                .build(k),
-        );
-    }
-    let (help, placeholder) = if a.snapshots {
-        (
-            "Publish a copy for everyone signed in. Later changes aren’t included. Unpublish and publish again to update it.",
-            "Search cached docs and Slack threads",
-        )
-    } else {
-        (
-            if team_workspace(s) {
-                "Everyone signed in can ask Nako about published chats, including future messages. Only you and the owner can search your unpublished chats."
-            } else {
-                "Everyone signed in can ask Nako about published chats, including future messages. Owners and admins can also search unpublished chats."
-            },
-            "Search chats",
-        )
-    };
-    list = list.child(note(help, k)).child(
-        TextInput::new("context-search", &a.query)
-            .width(None)
-            .leading_icon(&icons::SEARCH)
-            .placeholder(placeholder)
-            .label(placeholder)
-            .on_edit(|s: &mut AppState| &mut s.access.query)
-            .on_change(|s: &mut AppState, _| s.load_context(false))
-            .build(k),
-    );
-    if let Some(err) = a.error.as_deref() {
-        list = list.child(inline_error(err, k));
-    }
-    if a.items.is_empty() && a.chats.is_empty() {
-        if a.busy {
-            return list.child(skeleton::list_rows(4, true, k));
-        }
-        if a.error.is_some() {
-            return list;
-        }
-        return list.child(note(
-            if a.snapshots && a.query.text.trim().is_empty() {
-                "No published copies. Search for a doc or thread to publish."
-            } else {
-                "No matches."
-            },
-            k,
-        ));
-    }
-    for chat in &a.chats {
-        let title = if chat.title.is_empty() {
-            "Untitled chat"
-        } else {
-            &chat.title
-        };
-        let meta = format!("{} · {}", chat.name, format_datetime(chat.started_at));
-        list = list.child(publication_row(
-            title,
-            &meta,
-            chat.published,
-            AccessDialog::Publish {
-                title: format!("{title} · {}", chat.name),
-                session: chat.session.clone(),
-                published: chat.published,
-            },
-            k,
-        ));
-    }
-    for item in &a.items {
-        let source = match item.source {
-            SnapshotSource::Doc => "Doc".to_owned(),
-            SnapshotSource::Slack => format!("Slack · {}", item.channel),
-        };
-        list = list.child(publication_row(
-            &item.title,
-            &source,
-            item.published,
-            AccessDialog::Snapshot(item.clone()),
-            k,
-        ));
-    }
-    if a.more {
-        list = list.child(
-            Button::new("Load more")
-                .disabled(a.busy)
-                .on_press(|s: &mut AppState| s.load_context(true))
-                .build(k),
-        );
-    }
-    list
-}
-
-fn publication_row(title: &str, meta: &str, published: bool, dialog: AccessDialog, k: &Kit) -> El {
-    let label = if published { "Unpublish" } else { "Publish" };
-    row()
-        .w_full()
-        .center_y()
-        .min_h(50.0)
-        .gap(10.0)
-        .child(two_lines(title, meta, k))
-        .child(
-            Button::new(label)
-                .control_size(ControlSize::Small)
-                .variant(ButtonVariant::Neutral)
-                .on_press(move |s: &mut AppState| {
-                    s.access.error = None;
-                    s.modal = ActiveModal::Access(dialog.clone());
-                })
-                .build(k),
-        )
-}
-
 fn user_form(
     s: &AppState,
     user: Option<&PortalUser>,
@@ -437,15 +276,7 @@ fn user_form(
         })
     })
     .build(k, layer);
-    let scope = match role {
-        MemberRole::Admin if !team_workspace(s) => {
-            "Can search and publish everyone’s context, but can’t manage users or gateway settings."
-        }
-        MemberRole::Admin | MemberRole::User => "Can search their own context and anything published to everyone.",
-    };
-    body = body
-        .child(setting_row("Role", k, picker))
-        .child(note(scope, k));
+    body = body.child(setting_row("Role", k, picker));
     let Some(user) = user else { return body };
     if user.active_member() {
         body = body
@@ -520,15 +351,6 @@ fn submit(s: &mut AppState) {
             })
         }
         AccessDialog::Revoke(user) => AccessRequest::Revoke(user.account_id),
-        AccessDialog::Publish {
-            session, published, ..
-        } => AccessRequest::Publish(session, !published),
-        AccessDialog::Snapshot(item) => AccessRequest::Share(ShareSnapshot {
-            source: item.source,
-            channel: item.channel,
-            id: item.id,
-            published: !item.published,
-        }),
         AccessDialog::InviteLink { .. } => return,
     };
     s.request_access(request);
@@ -636,64 +458,6 @@ pub fn dialog(
                 k,
             ),
         ),
-        AccessDialog::Publish {
-            title, published, ..
-        } => {
-            if *published {
-                (
-                    "Unpublish chat?",
-                    "Unpublish",
-                    note(
-                        &format!(
-                            "Stop sharing “{title}” through Nako. {} can still search it.",
-                            if team_workspace(s) { "The owner" } else { "Owners and admins" }
-                        ),
-                        k,
-                    ),
-                )
-            } else {
-                (
-                    "Publish chat?",
-                    "Publish",
-                    note(
-                        &format!(
-                            "Everyone signed in can ask Nako about “{title}”, including past and future messages. They can’t control the chat."
-                        ),
-                        k,
-                    ),
-                )
-            }
-        }
-        AccessDialog::Snapshot(item) => {
-            let target = match item.source {
-                SnapshotSource::Doc => format!("the document “{}”", item.title),
-                SnapshotSource::Slack => format!(
-                    "the entire Slack thread matching “{}” ({})",
-                    item.title, item.channel
-                ),
-            };
-            if item.published {
-                (
-                    "Unpublish copy?",
-                    "Unpublish",
-                    note(
-                        &format!("Stop sharing the saved copy of {target} through Nako."),
-                        k,
-                    ),
-                )
-            } else {
-                (
-                    "Publish a copy?",
-                    "Publish",
-                    note(
-                        &format!(
-                            "Everyone signed in can ask Nako about the current text of {target}. Future changes won’t be shared."
-                        ),
-                        k,
-                    ),
-                )
-            }
-        }
     };
     let busy = s.access.busy;
     let destructive = matches!(

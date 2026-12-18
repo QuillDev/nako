@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { createCoreAgent } from "../src/agent/facade.ts";
+import { CoreAgent, createCoreAgent } from "../src/agent/facade.ts";
 import { CoreRuntime, type TurnOutput } from "../src/agent/runtime.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { PortalStateStore } from "../src/db/portal-state.ts";
@@ -79,6 +79,39 @@ test("handoff and restart preserve the requester and skip unverified platform re
   expect((await finished.promise).text).toBe("for U1");
 });
 
+function modelReply() {
+  return new Response('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n' +
+    'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+}
+
+test("workspace turns and follow-up replies require explicit coworker access before sending any text", async () => {
+  writeFileSync(join(rootHome, ".env"), "OPENAI_API_KEY=test\n");
+  const policy = { teamWorkspace: true as const, instructions: "Help with work", checkAccess: async () => {}, turnTools: [] };
+  const sent: string[] = [];
+  const facade = new CoreAgent(runtime, {
+    connectMcp: false, policy: async () => policy,
+    fetch: async (_, init) => {
+      sent.push(String(init?.body));
+      return modelReply();
+    },
+  });
+  runtime.facade = facade;
+  const session = await runtime.ensureChat(chat.platform, chat.chatId, chat);
+  const request = { session, rootHome, accountId: "default", text: "follow up", attachments: [], history: [], signal: AbortSignal.timeout(5000) };
+  const settings = { default_profile: { team: "T1", permissions: "Help" } };
+  const model = { provider: "openai", default: "shared" };
+  const enabled = await runtime.config.set({ model, slack: { ...settings, coworker_access: true } });
+  expect((await runtime.handleInbound(chat)).text).toBe("ok");
+  expect(await facade.restrictedReply(request, enabled, policy)).toBe("ok");
+  sent.length = 0;
+  for (const slack of [settings, { ...settings, coworker_access: false }]) {
+    const disabled = await runtime.config.set({ model, slack });
+    expect((await runtime.handleInbound(chat)).outcome).toBe("failure");
+    await expect(facade.restrictedReply(request, disabled, policy)).rejects.toThrow();
+    expect(sent).toEqual([]);
+  }
+});
+
 test("a guest can use the delegated tool until revocation without seeing owner instructions or exception details", async () => {
   writeFileSync(join(rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key\n");
   writeFileSync(join(rootHome, "SOUL.md"), "Private owner instructions");
@@ -89,7 +122,7 @@ test("a guest can use the delegated tool until revocation without seeing owner i
   runtime.facade = createCoreAgent(runtime, {
     connectMcp: false,
     policy: async turn => ({
-      guest: true, tools: new Set(["read_file"]), instructions: "restricted",
+      guest: true, instructions: "restricted",
       delegatedTools: allowed ? [{
         name: "lookup", description: "find ticket", parameters: z.object({}),
         execute: async () => {
@@ -141,12 +174,11 @@ test("a personal conversation never switches to the shared API after a disconnec
   await runtime.config.set({ model: { provider: "openai", default: "shared" } });
   const sent: string[] = [];
   const facade = createCoreAgent(runtime, {
-    policy: async () => ({ guest: true, tools: new Set(), checkAccess: async () => {}, instructions: "restricted" }),
+    policy: async () => ({ guest: true, checkAccess: async () => {}, instructions: "restricted" }),
     fetch: async (_, init) => {
       if (!init?.body) return Response.json({ models: [{ slug: "personal" }] });
       sent.push(JSON.parse(String(init.body)).model);
-      return new Response('event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n' +
-        'event: response.completed\ndata: {"type":"response.completed","response":{"usage":{"input_tokens":1,"output_tokens":1}}}\n\n');
+      return modelReply();
     },
   });
   runtime.facade = facade;

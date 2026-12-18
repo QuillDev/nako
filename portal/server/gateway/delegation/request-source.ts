@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
-import { teamDiscordToken } from "./people.ts";
+import { teamDiscordToken, workspaceEnabled } from "./people.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
@@ -94,7 +94,7 @@ async function currentIdentity(store: SessionStore, source: string, user: string
   if (source === "discord") {
     const config = await new ConfigStore(store).get();
     if (user !== config.modules?.discord?.settings?.my_account) {
-      return !!config.slack?.default_profile && token === teamDiscordToken(config, user, binding) &&
+      return workspaceEnabled(config.slack) && token === teamDiscordToken(config, user, binding) &&
         (await new AccessStore(store).get("discord-users")).includes(user);
     }
   }

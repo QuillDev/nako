@@ -21,7 +21,7 @@ export async function slackUser(req: Request, fields: Record<string, unknown> = 
 
 /** Lists teammates and sets the default prompt they need to get a reply. */
 export async function teamSlack(runtime: NakoRuntime, users: string[]) {
-  await runtime.config.update(config => { config.slack = { ...config.slack, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
+  await runtime.config.update(config => { config.slack = { ...config.slack, coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
   await runtime.access.add("slack-users", users);
 }
 

@@ -30,7 +30,6 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
             (SettingsPage::Account, &icons::USER),
             (SettingsPage::Connections, &icons::MESSAGE_SQUARE),
             (SettingsPage::Users, &icons::USERS),
-            (SettingsPage::Context, &icons::BRAIN),
         ],
     ),
     (
@@ -149,7 +148,6 @@ pub fn view(
         SettingsPage::Account => account_page(s, k),
         SettingsPage::Connections => access::connections(s, k),
         SettingsPage::Users => access::users(s, k, phone),
-        SettingsPage::Context => access::context(s, k),
         SettingsPage::Models => models::view(s, k, layer),
         SettingsPage::Errors => observability::errors_page(s, k),
         SettingsPage::Performance => observability::performance_page(s, k),
@@ -713,6 +711,9 @@ fn account_page(s: &AppState, k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(text("Session").font(k.ty.small).color(k.c.text_muted))
+        .children(s.me.as_ref().and_then(|me| me.role).map(|role| {
+            kv_row("Role", access::role_label(role), k)
+        }))
         .child(setting_row(
             "Sign out of this device",
             k,
@@ -722,7 +723,6 @@ fn account_page(s: &AppState, k: &Kit) -> El {
                 .on_press(AppState::sign_out)
                 .build(k),
         ))
-        .children(access::defaults(s, k))
         .child(section_heading("Passkeys", k))
         .child(row().w_full().justify_end().child(add.build(k)))
         .child(list)

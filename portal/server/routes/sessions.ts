@@ -6,7 +6,7 @@ import { FileQuery, PageQuery, SendNow } from "../contracts/chat.ts";
 import { ModelSelection } from "../contracts/models.ts";
 import { realpathSync, statSync } from "node:fs";
 import { dirname } from "node:path";
-import { publicationKey, type PortalState } from "../../../agent/src/state.ts";
+import type { PortalState } from "../../../agent/src/state.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { ChatRefs } from "../chat-refs.ts";
 import { BadRequestError } from "../errors.ts";
@@ -176,10 +176,6 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       const { before, since } = pageBounds(request);
       const page = await shown.page(hub, session, before, since);
       const liveSession = page.moved_to ?? session;
-      const db = await stateDb.sessions();
-      const row = await db.getSession(liveSession);
-      const opened = row?.source === "portal" && row.chat_id && row.chat_id !== "inbox" && !row.chat_id.startsWith("legacy-inbox-")
-        ? { ...page, published: await db.getKv(publicationKey(row)) === "1" } : page;
       if (hub.connected && (hub.inboxes === null || hub.inboxes.has(liveSession))) {
         const listed = (await hub.sessions()).find((row) => row.id === liveSession);
         if (listed && listed.notifications) store.setMeta(`seen:${liveSession}`, listed.message_count);
@@ -191,9 +187,9 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
       } catch {
         // Ignore inspector fallback errors so the thread still opens.
       }
-      if (!prs.length) return json(opened);
+      if (!prs.length) return json(page);
       const links = [...new Map(prs.map((pr) => [pr.key, pr])).values()];
-      return json({ ...opened, prs: OpenSession.shape.prs.parse(links) });
+      return json({ ...page, prs: OpenSession.shape.prs.parse(links) });
     },
   };
 }

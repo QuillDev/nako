@@ -3,7 +3,7 @@ import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { ACCESS_LISTS, type AccessList, AccessStore } from "../../../../agent/src/db/access.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
-import { publicationKey, SessionStore } from "../../../../agent/src/db/sessions.ts";
+import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool } from "../../../../agent/src/tools/registry.ts";
 import { pendingAdmissions, resolveAdmission } from "../delegation/admissions.ts";
@@ -219,7 +219,7 @@ export function accessTools(runtime: NakoRuntime, turn: TurnRequest, trusted: (s
         await db.selectFrom("kv").select("key").where("key", "=", "config:default").forUpdate().executeTakeFirstOrThrow();
       }
       const config = await new ConfigStore(store).get();
-      if (await store.getKv(publicationKey(turn.session)) === "1" || !await trusted(store) || turn.signal.aborted || caller.signal?.aborted) {
+      if (!await trusted(store) || turn.signal.aborted || caller.signal?.aborted) {
         throw Error("Private owner message required.");
       }
       return apply(store, config);

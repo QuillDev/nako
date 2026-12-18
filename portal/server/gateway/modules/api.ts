@@ -25,6 +25,7 @@ export { erpProvider, erpConfigured } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 export { acceptsOffer, draftStamp, ownerOffer } from "../delegation/slack-followup.ts";
+export { workspaceEnabled } from "../delegation/people.ts";
 export { draftRequester, profileScope, slackProfile } from "../delegation/slack-profiles.ts";
 export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
 export { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";

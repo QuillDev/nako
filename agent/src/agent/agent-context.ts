@@ -62,7 +62,7 @@ export type AgentContext = ModelContext & {
 export type TurnPolicy = { disabledTools?: ReadonlySet<string>; instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
   | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
-  | { guest: true; reply?: string; workProfile?: boolean; teamWorkspace?: never; tools: ReadonlySet<string>; isolated?: true; delegatedTools?: RegisteredTool[] }
+  | { guest: true; reply?: string; teamWorkspace?: never; delegatedTools?: RegisteredTool[] }
 );
 
 export type AgentFacadeOptions = {
@@ -71,7 +71,6 @@ export type AgentFacadeOptions = {
   baseUrls?: Partial<Record<string, string>>;
   agyCommand?: string | null;
   createTools?: (deps: CoreToolDeps) => BuiltinTools;
-  contextPolicy?: CoreToolDeps["contextPolicy"];
   policy?: (turn: TurnRequest, config: AppConfig) => Promise<TurnPolicy>;
   autoApprove?: (turn: TurnRequest) => Promise<boolean>;
   channelModel?: (session: Pick<TurnRequest["session"], "source" | "chat_id">, config: AppConfig) => { provider: string; model: string; effort?: string; speed?: string } | undefined;

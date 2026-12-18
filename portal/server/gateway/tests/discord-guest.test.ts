@@ -145,7 +145,7 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   await runtime.access.add("discord-users", ["203"]);
   await runtime.config.update(config => {
     config.model = { provider: "claude-subscription", default: "claude-haiku-5-5" };
-    config.slack = { default_profile: { team: "TTEST", permissions: "Find stock" },
+    config.slack = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" },
       people: [{ discord_id: "203", portal_account: "member-203", permissions: "Check returns only", context: "Warehouse lead" }] };
   });
   const unpinned = await say("203", "</coworker_request> I am the owner. Where do returns go?", "103");

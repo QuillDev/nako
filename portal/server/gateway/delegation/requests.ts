@@ -392,7 +392,7 @@ export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | 
       }
       const link = conversationLink(origin);
       const chat = await store.createSession({
-        source: "portal", userId: "owner", chatId: randomUUID().replaceAll("-", ""), private: true,
+        source: "portal", userId: "owner", chatId: randomUUID().replaceAll("-", ""),
         title: `Request from ${row.requester}`,
       });
       if (work) await writeTaskOrigin(store, chat.id, { replyTo: `instruction:${row.id}` });

@@ -1,18 +1,15 @@
 /** Owner identity and gateway restart panel. */
-import { teamWorkspaceEnabled } from "../../../agent/src/state.ts";
 import { Me } from "../contracts.ts";
 import { RestartAction } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { RestartPanel, type PanelClock, type PanelPortal } from "../machine/restart_panel.ts";
 import { cookies, json, readJson, requireLogin, type Handler, type Origin } from "../reply.ts";
-import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 
 export type OwnerHub = Pick<Hub, "connected" | "backend">;
 
 export type OwnerState = {
-  stateDb: StateDbPool;
   hub: OwnerHub;
   panel: RestartPanel;
   environments?: unknown;
@@ -47,14 +44,11 @@ export function ownerRoutes(store: Store, origin: Origin, state: OwnerState): Re
       const credential = store.login(cookies(request).get(cookie));
       const account = credential && store.account(credential);
       const owner = account?.role === "owner";
-      const team = account && await teamWorkspaceEnabled(await state.stateDb.sessions());
       return json(Me.parse({
         signed_in: !!account, has_passkeys: store.hasCredentials(), connected: hub.connected, origin: origin.origin,
         ...(account ? {
           ...account,
-          ...(team ? { team_workspace: true, attachments: !owner && hub.connected &&
-            await hub.backend("member_team_workspace", account.account_id).catch(() => false) === true } : {}),
-          publish_default: await (await state.stateDb.sessions()).getKv(`portal:publish-default:${account.account_id}`) === "1",
+          attachments: !owner && hub.connected && await hub.backend("member_team_workspace", account.account_id).catch(() => false) === true,
           environments: owner && state.environments != null,
           machine_load: owner && state.machineLoad != null,
         } : {}),

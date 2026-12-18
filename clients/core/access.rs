@@ -1,9 +1,8 @@
 use crate::api;
 use crate::backend::{BackendCmd, SessionCreds};
 use crate::contracts::{
-    AccountStatus, ChangeRole, ChatConnection, ChatPlatform, ClaimConnection, ContextItem,
-    ContextQuery, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, Publication,
-    SetConnection, ShareSnapshot, SnapshotItem, SnapshotQuery,
+    AccountStatus, ChangeRole, ChatConnection, ChatPlatform, ClaimConnection, InviteUser,
+    MemberRole, PortalRole, PortalUser, PortalUsers, SetConnection,
 };
 use crate::state::{ActiveModal, AppState, SettingsPage};
 use rune::TextEdit;
@@ -27,12 +26,6 @@ pub enum AccessRequest {
     Invite(InviteUser),
     Role(String, MemberRole),
     Revoke(String),
-    Defaults,
-    PublishDefault(bool),
-    Chats(ContextQuery),
-    Snapshots(SnapshotQuery),
-    Publish(String, bool),
-    Share(ShareSnapshot),
 }
 
 #[derive(Debug)]
@@ -42,11 +35,6 @@ pub enum AccessResult {
     Users(PortalUsers),
     Invitation(String),
     Changed,
-    PublishedDefault(bool),
-    Chats(Vec<ContextItem>, bool),
-    Snapshots(Vec<SnapshotItem>),
-    Published(String, bool),
-    Shared,
 }
 
 impl AccessRequest {
@@ -90,33 +78,6 @@ impl AccessRequest {
                 c.call(api::revoke_user(&account_id)).await?;
                 Changed
             }
-            Self::Defaults => {
-                let me = c.call(api::get_me()).await?;
-                if !me.signed_in {
-                    return Err("401".into());
-                }
-                PublishedDefault(me.publish_default.unwrap_or(false))
-            }
-            Self::PublishDefault(published) => PublishedDefault(
-                c.call(api::set_publish_default(Publication { published }))
-                    .await?
-                    .published,
-            ),
-            Self::Chats(query) => {
-                let more = query.before.is_some();
-                Chats(c.call(api::list_context(query)).await?, more)
-            }
-            Self::Snapshots(query) => Snapshots(c.call(api::list_snapshots(query)).await?),
-            Self::Publish(id, published) => Published(
-                id.clone(),
-                c.call(api::publish_context(&id, Publication { published }))
-                    .await?
-                    .published,
-            ),
-            Self::Share(body) => {
-                c.call(api::share_snapshot(body)).await?;
-                Shared
-            }
         })
     }
 }
@@ -129,11 +90,6 @@ pub struct AccessState {
     pub users: Option<PortalUsers>,
     pub invite_name: TextEdit,
     pub role_picker: ComboboxState,
-    pub query: TextEdit,
-    pub snapshots: bool,
-    pub chats: Vec<ContextItem>,
-    pub more: bool,
-    pub items: Vec<SnapshotItem>,
     pub busy: bool,
     pub error: Option<String>,
     generation: u64,
@@ -155,12 +111,6 @@ pub enum AccessDialog {
         copied: bool,
     },
     Revoke(PortalUser),
-    Publish {
-        title: String,
-        session: String,
-        published: bool,
-    },
-    Snapshot(SnapshotItem),
 }
 
 impl PortalUser {
@@ -186,7 +136,6 @@ impl AppState {
             SettingsPage::Connections => self.me.as_ref().is_some_and(|m| {
                 m.signed_in && matches!(m.role, Some(PortalRole::User | PortalRole::Admin))
             }),
-            SettingsPage::Context => self.me.as_ref().is_some_and(|m| m.role.is_some()),
             SettingsPage::Users => self
                 .me
                 .as_ref()
@@ -223,26 +172,6 @@ impl AppState {
             } else {
                 MemberRole::User
             },
-        });
-    }
-
-    pub fn load_context(&mut self, more: bool) {
-        if !more {
-            self.access.chats.clear();
-            self.access.items.clear();
-            self.access.more = false;
-        }
-        let term = self.access.query.text.trim();
-        let q = (!term.is_empty()).then(|| term.to_owned());
-        self.request_access(if self.access.snapshots {
-            AccessRequest::Snapshots(SnapshotQuery { q })
-        } else {
-            let before = if more {
-                self.access.chats.last().map(|c| c.session.clone())
-            } else {
-                None
-            };
-            AccessRequest::Chats(ContextQuery { q, before })
         });
     }
 
@@ -285,33 +214,6 @@ impl AppState {
             Changed => {
                 self.close_modal();
                 self.request_access(AccessRequest::Users);
-            }
-            PublishedDefault(value) => {
-                if let Some(me) = &mut self.me {
-                    me.publish_default = Some(value);
-                }
-            }
-            Chats(rows, more) => {
-                self.access.more = rows.len() == 100;
-                if !more {
-                    self.access.chats.clear();
-                }
-                self.access.chats.extend(rows);
-            }
-            Snapshots(rows) => self.access.items = rows,
-            Published(id, published) => {
-                if let Some(chat) = self.access.chats.iter_mut().find(|chat| chat.session == id) {
-                    chat.published = published;
-                }
-                if let Some(chat) = self.current.as_mut().filter(|chat| chat.session == id) {
-                    chat.published = Some(published);
-                }
-                self.invalidate_cached_session(&id);
-                self.close_modal();
-            }
-            Shared => {
-                self.close_modal();
-                self.load_context(false);
             }
         }
     }

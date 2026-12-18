@@ -45,8 +45,8 @@ function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
   const channelInfo = { is_channel: true, is_private: true, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
-  const history = { broken: false, pages: new Map<string, object[]>(), shareOnRead: "" };
-  const source = { info: {} as Partial<typeof channelInfo>, revokeOnAnswer: false, members: ["U123", "U456", "USTAFF", "ULOCAL"],
+  const history = { broken: false, pages: new Map<string, object[]>() };
+  const source = { members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
   const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
   const uploads: Buffer[] = [];
@@ -57,7 +57,6 @@ function fakeSlack() {
     const params = await req.formData();
     const channel = String(params.get("channel"));
     const key = params.has("ts") ? `${channel}:${params.get("ts")}` : channel;
-    if (key === history.shareOnRead) channelInfo.is_shared = true;
     const saved = history.pages.get(key);
     if (saved) return Response.json({ ok: true, messages: saved });
     if (channel.startsWith("D")) {
@@ -73,7 +72,7 @@ function fakeSlack() {
     return Response.json({ ok: true, response_metadata: replies && history.broken ? { next_cursor: "next" } : {}, messages: [
       ...(replies ? Array.from({ length: 18 }, (_, i) => ({ ts: `40.${20 + i}`, user: "USTAFF", text: "following" })) : []),
       { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>" + " ".repeat(800) + "\n*Feedback:* show quantity on items" },
-      { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
+      { ts: "40.9", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
       { ts: "50.0", text: "!link", user: "U123" },
       { ts: "69.0", user: "U456", thread_ts: "64.0", text: "Yes, please." },
       { ts: "51.0", text: "private", user: "U456" },
@@ -99,7 +98,7 @@ function fakeSlack() {
       if (url.pathname === "/users.info") return userInfo(req);
       if (url.pathname === "/conversations.info") {
         const id = (await req.formData()).get("channel");
-        return Response.json({ ok: true, channel: { ...channelInfo, ...(id === "C2" && source.info), id } });
+        return Response.json({ ok: true, channel: { ...channelInfo, id } });
       }
       if (url.pathname === "/conversations.members") {
         const id = (await req.formData()).get("channel");
@@ -114,7 +113,7 @@ function fakeSlack() {
       }
       if (url.pathname === "/socket" && srv.upgrade(req)) return;
       if (/^\/(?:files\.|upload$)/.test(url.pathname)) return upload(req, url);
-      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TTEST", url: "https://example.slack.com/" });
+      if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TTEST" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/chat.postMessage") return postMessage(req);
       return Response.json({ ok: true });
@@ -208,7 +207,7 @@ test("Slack connects only while enabled, --no-slack keeps it off, and turning it
 
 test("after a handover each message is answered once by the new Nako, the old one still posts without reconnecting, and old thread links still route", async () => {
   const { runtime, slack, host } = await setup();
-  await runtime.config.set({ modules: { slack: { enabled: true } }, slack: { default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
+  await runtime.config.set({ modules: { slack: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
   await runtime.access.add("slack-users", ["U123"]);
   const token = await linkSlack(runtime, "U123");
   // A thread the bot replied in before Slack was a module, linked to the chat it continues.
@@ -269,7 +268,7 @@ test("Slack identifies the linked account, not an admin with the same display na
   live.start();
   await live.set("slack", { enabled: true, settings: { my_account: "U123" } });
   await until(() => slack.sockets.length === 1);
-  await runtime.config.update(config => { config.slack = { default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
+  await runtime.config.update(config => { config.slack = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
   await runtime.access.add("slack-users", ["U123", "U456"]);
   await linkSlack(runtime, "U456");
   slack.say("D1", "1.0", "hello");
@@ -304,7 +303,7 @@ test("only a verified human's own DM gets a claimable !link code, kept out of ch
   const code = post.text.match(/\b[A-Z0-9]{5}-[A-Z0-9]{5}\b/)?.[0];
   await runtime.store.setKv("portal:role:staff", "user");
   expect(await new ChatBindings(runtime.store).claim("staff", code ?? "")).toBe(true);
-  await runtime.config.update(config => { config.slack = { default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
+  await runtime.config.update(config => { config.slack = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } }; });
   await runtime.access.add("slack-users", ["U123"]);
   slack.say("D9", "1.0", post.text, undefined, "UBOT");
   slack.event({ ...dm, ts: "13.0", text: "forwarded", attachments: [{ text: post.text }] });
@@ -348,9 +347,6 @@ function teamReply(last: string, stalled: boolean) {
 }
 
 function teamCall(last: string) {
-  const linked = /read linked thread(?: (https:[^"\\ ]+))?/.exec(last);
-  if (linked) return { name: "search_context", args: { query: linked[1] ?? "https://example.slack.com/archives/C2/p10000000" } };
-  if (last.includes("find the log")) return { name: "search_context", args: { query: "decision" } };
   if (last.includes("list team members")) return { name: "tool_call", args: { calls: [
     { name: "team_permissions", arguments: { action: "list" } },
   ] } };
@@ -368,7 +364,6 @@ function teamCall(last: string) {
   if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false, question: "Can I check the catalog and reply here?" } };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
-  return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
 }
 
 function proofResponse(id: string, last: string, wire: string, home: string) {
@@ -418,17 +413,13 @@ async function team(options: { guest?: boolean; work?: boolean; github?: (url: s
   await runtime.access.add("slack-admins", ["U123", "USTAFF"]);
   await runtime.config.set({
     model: { provider: "anthropic", default: "claude-sonnet-5-5" },
-    slack: { team_preset: options.guest ? "shared" : undefined, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } },
+    slack: { coworker_access: true, team_preset: options.guest ? "shared" : undefined, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } },
     modules: {
       slack: { enabled: true, settings: { my_account: "U123" } },
     },
   });
   if (!options.guest) await linkSlack(runtime, "U456");
   await linkSlack(runtime, "USTAFF");
-  const key = 'portal:shared-item:["doc","default","","sensitive-source-id"]';
-  await runtime.store.setKv(key, JSON.stringify({ title: "schedule", text: "widgets ship Friday", published_at: 42 }));
-  const owner = await runtime.store.createSession({ source: "portal", userId: "owner" });
-  await runtime.store.appendMessage({ sessionId: owner.id, role: "user", content: "widgets ship secretly" });
   const responses: string[] = [];
   const inbox: string[] = [];
   runtime.facade = createAgentFacade(runtime, { githubFetch: options.github, connectMcp: !!options.work, modules: live, moduleMcp: config => live.mcp(config),
@@ -450,7 +441,6 @@ async function team(options: { guest?: boolean; work?: boolean; github?: (url: s
       throw Error("Missing draft context");
     }
     const run = authoring ? !clarify && !last.includes("proposed") : !stalled && body.tools?.length && !last.includes("tool_result");
-    if (slack.source.revokeOnAnswer && last.includes(slack.source.reply.text)) slack.source.info.is_member = false;
     const text = teamReply(last, stalled);
     return modelResponse(id, text, run ? (authoring ? draftCall(wire, last) : teamCall(last)) : undefined);
   } });
@@ -494,7 +484,7 @@ async function draftTeam() {
   const { runtime, slack, responses, inbox, live, host } = await team({ guest: true, work: true, github });
   runtime.vault().put("SHOP_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString().replaceAll("\n", " "));
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read team orders." }, draft_channels: { C1: {
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read team orders." }, draft_channels: { C1: {
       team: "TTEST", feedback_bot: "BREPORT", requesters: ["U456"], draft_only: ["ULOCAL"], repo: repo.full_name, id: 1, base: "develop", roots: ["src/"],
       app_id: 123, key: "SHOP_KEY", installation: 2, preset: "shared", allow_same_repo: true,
     } } };
@@ -550,7 +540,7 @@ test("a workspace reply sends only the original request from that person and thr
 test("a private instruction includes the earlier Slack ask and sends only the selected file once, never the note", async () => {
   const { runtime, live, slack, responses, inbox } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
   });
   const say = async (ts: string, text: string, thread?: string) => {
     const before = slack.posts.length;
@@ -604,7 +594,7 @@ test("a private instruction includes the earlier Slack ask and sends only the se
   expect(slack.uploads).toHaveLength(1);
   expect((await requestInbox(runtime.store)).items[0].delivery).toBe("private");
 
-  const original = await runtime.store.createSession({ source: "portal", userId: "owner", private: true });
+  const original = await runtime.store.createSession({ source: "portal", userId: "owner" });
   await runtime.store.appendMessage({ sessionId: original.id, role: "assistant", content: `Poster archive\nMEDIA:${path}` });
   await say("47.0", "involve owner: a different poster");
   const revoked = (await requestInbox(runtime.store)).items[0];
@@ -620,12 +610,12 @@ test("a private instruction includes the earlier Slack ask and sends only the se
 test("a private instruction can forward an unchanged file from another DM only with a matching owner upload receipt", async () => {
   const { runtime, live, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review stock." } };
   });
   const path = join(runtime.rootHome, "proof.zip");
   const bytes = Buffer.from([80, 75, 3, 4, 255, 0, 128]);
   writeFileSync(path, bytes);
-  const owner = await runtime.store.createSession({ source: "portal", userId: "owner", private: true });
+  const owner = await runtime.store.createSession({ source: "portal", userId: "owner" });
   const calls = [{ name: "send_message", arguments: { target: "slack:DUSTAFF", message: "Proof", media_files: [path] } }];
   const receipt = async (id: string, ts: unknown) => {
     await runtime.store.appendMessage({ sessionId: owner.id, role: "assistant", toolCalls: JSON.stringify([{ id, name: "tool_call", arguments: { calls } }]) });
@@ -660,7 +650,7 @@ test("a private instruction can forward an unchanged file from another DM only w
 test("a Slack DM help offer can be answered in its own reply thread but not a different one", async () => {
   const { runtime, slack } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read stock only." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read stock only." } };
   });
   const say = async (ts: string, text: string, thread?: string) => {
     const before = slack.posts.length;
@@ -742,7 +732,7 @@ test("a draft clarification cannot be used by another requester, in another thre
   expect(pulls).toHaveLength(0);
 });
 
-test("an internal teammate tagging the bot under feedback gets one draft in that thread, never source or host access", async () => {
+test("a draft-only requester gets one draft in the feedback thread without source or host access", async () => {
   const { slack, responses, inbox, path, pulls, refs, trees, commits, faults, reply } = await draftTeam();
   const request = "Asked for that earlier this week too! <@UBOT> - get on it.";
   slack.event({ type: "message", channel_type: "channel", channel: "C1", user: "U456", bot_id: "BREPORT", ts: "40.0", text: request });
@@ -756,6 +746,7 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   await until(() => slack.posts.length === 2);
   expect(pulls).toEqual([]);
   expect(responses.at(-1)).toContain("show quantity on items");
+  const draftStart = responses.length;
   slack.history.broken = true;
   slack.say("DLOCAL", "42.2", request, undefined, "ULOCAL");
   slack.say("C2", "42.3", request, "40.0", "ULOCAL");
@@ -771,7 +762,8 @@ test("an internal teammate tagging the bot under feedback gets one draft in that
   expect(pulls[0]!.head).not.toBe("develop");
   expect(trees).toMatchObject([[{ path, content: "const privateMarker = ['name', 'quantity'];" }]]);
   expect(inbox).toEqual([]);
-  expect(responses.join("")).not.toMatch(/infra\/access|spawn_thread|secret_share|unrelated bot/);
+  expect(responses.join("")).not.toMatch(/infra\/access|unrelated bot/);
+  expect(responses.slice(draftStart).join("")).not.toMatch(/spawn_thread|secret_share/);
   expect(responses.at(-1)).not.toContain("privateMarker");
   slack.say("C1", "44.0", request, "40.0", "U456");
   await until(() => slack.posts.length === 5);
@@ -824,159 +816,42 @@ function warehouse(writes: string[], beforeRead: () => Promise<void>, identities
   return server;
 }
 
-test("team search finds live bot and human replies across the same Slack channel, never stale text or another chat", async () => {
-  const { runtime, slack, responses } = await team({ guest: true, work: true });
-  await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Find prior decisions." } };
-  });
-  const bot = { user: "UBOT", bot_id: "BSELF" };
-  const reply = { ...bot, ts: "12.123456", thread_ts: "10.0", text: "<https://example.org/log|packaging notes>: record each decision here" };
-  const pages = slack.history.pages;
-  pages.set("C1", [
-    { ts: "10.0", user: "U456", text: "track major decisions" },
-    { ...bot, ts: "11.0", text: "setting up a decision log" },
-    { ...bot, ts: "14.0", text: "decision !link" },
-    { ...bot, ts: "15.0", bot_id: "BOTHER", text: "other bot decision" },
-    { ts: "16.0", user: "ULOCAL", text: "unadmitted decision" },
-    { ...bot, ts: "17.0", hidden: true, text: "hidden decision" },
-    { ...bot, ts: "18.0", subtype: "tombstone", text: "deleted decision" },
-    { ...bot, ts: "90.0", text: "future decision" },
-  ]);
-  pages.set("C1:10.0", [reply, { ...reply, ts: "12.5", text: "sibling decision" },
-    { ts: "13.0", thread_ts: "10.0", user: "USTAFF", text: "final decision" }]);
-  pages.set("C1:64.0", [{ ts: "65.0", thread_ts: "64.0", user: "U456", text: "local decision" }]);
-  const entry = { platform: "slack", channel: "C1", threadId: "10.0", text: "old decision", kind: "sent", userId: "UBOT" } as const;
-  await runtime.platformLog.record({ ...entry, messageId: reply.ts });
-  await runtime.platformLog.record({ ...entry, messageId: "13.0", userId: "USTAFF", kind: "message" });
-  for (const channel of ["C2", "DU456"]) {
-    await runtime.platformLog.record({ ...entry, channel, messageId: "21.0", threadId: "20.0" });
-  }
-  pages.set("C1:20.0", [{ ...bot, ts: "21.0", thread_ts: "20.0", text: "wrong chat decision" }]);
-  let turns = 0;
-  cleanups.push(runtime.onThread(event => { if (event.event === "turn_finished") turns++; }));
-  const search = async (channel: string, thread?: string) => {
-    const count = turns;
-    slack.say(channel, `${80 + count}.0`, "<@UBOT> find the log", thread, "U456");
-    await until(() => turns > count);
-    const last = JSON.parse(responses.at(-1)!).messages.at(-1);
-    expect(last.content[0].type).toBe("tool_result");
-    return last.content[0].content as string;
-  };
-  for (const thread of [undefined, "64.0"]) {
-    const result = await search("C1", thread);
-    expect(result).toContain("track major decisions");
-    expect(result).toContain(reply.text);
-    expect(result).toContain("https://slack.com/archives/C1/p12123456?thread_ts=10.0&cid=C1");
-    expect(result).toContain("setting up a decision log");
-    expect(result).toContain("final decision");
-    if (thread) expect(result).toContain("local decision");
-    expect(result).not.toMatch(/old decision|wrong chat|other bot|!link|unadmitted|hidden|deleted|future|sibling/);
-  }
-  reply.text = "removed";
-  pages.set("C1:10.0", [reply]);
-  const changed = await search("C1");
-  expect(changed).toContain("track major decisions");
-  expect(changed).not.toMatch(/removed|old decision|final decision|example.org|p12123456/);
-  pages.set("DU456", [{ ...bot, ts: "30.0", text: "private decision" }]);
-  expect(await search("DU456")).not.toContain("decision");
-  slack.history.shareOnRead = "C1:10.0";
-  const revoked = await search("C1");
-  expect(revoked).toContain("unavailable");
-  expect(revoked).not.toContain("decision");
-  expect(slack.posts).toHaveLength(4);
-});
-
-test("a teammate can still get the owner's answer later when the request included a Slack link", async () => {
+test("a teammate can still get the owner's answer to a request saved under an old Slack link scope", async () => {
   const { runtime, live, slack } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
   });
   writeFileSync(join(runtime.rootHome, "proof.txt"), "print approved. blue ink");
-  slack.say("C1", "19.0", "<@UBOT> involve owner: check the poster proof <https://example.slack.com/archives/C2/p10000000>", "7.0", "U456");
-  await until(async () => (await requestInbox(runtime.store)).pending === 1 && !runtime.busy);
-  const [item] = (await requestInbox(runtime.store)).items;
-  await answerRequest(runtime, live, item.id, { decision: "accept", text: "" });
+  // Stored by the previous release, before linked thread snapshots were retired.
+  const linkedTurn = "62b2876c-99b7-4014-8323-c5b8382a2162";
+  const chat = "C1:7.0:guest:p4fbe4d3f7b8e6ce6b740806a332b7fa8:team:U456";
+  const session = await runtime.ensureChat("slack", chat, { userId: "U456", chatType: "thread" });
+  const ask = "check the poster proof <https://example.slack.com/archives/C2/p10000000>";
+  const message = await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: ask, sender: { type: "user", id: "U456" } });
+  const id = crypto.randomUUID();
+  const origin = { source: "slack", chat, user: "U456", account: "default", generation: null, message: message.id, thread: "7.0",
+    channelType: "channel", currentOnly: true, external: { id: "19.0", workspace: "TTEST", bot: "UBOT", linkedTurn } };
+  await runtime.store.db.insertInto("owner_requests").values({ id, session_id: session.id, origin: JSON.stringify(origin),
+    requester: "sky", place: "Slack channel", ask, created: Date.now() / 1000, expires: null }).execute();
+  await answerRequest(runtime, live, id, { decision: "accept", text: "" });
   await until(async () => !runtime.busy && ["sent", "blocked"].includes((await requestInbox(runtime.store)).items[0].delivery ?? ""));
   expect(slack.posts.at(-1)).toEqual({ channel: "C1", thread_ts: "7.0", text: "Your poster is ready." });
 });
 
-test("teammates can use a linked Slack thread without matching memberships, but only while the bot can read it", async () => {
-  const { runtime, slack, responses } = await team({ guest: true, work: true });
-  await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Find prior decisions." } };
-  });
-  const url = "https://example.slack.com/archives/C2/p10000000";
-  const link = `<${url}|${url}>`;
-  const { reply, members } = slack.source;
-  members.splice(0, members.length, "USTAFF");
-  slack.history.pages.set("C2:10.000000", [
-    { ts: reply.thread_ts, user: "USTAFF", text: "private parent" }, reply,
-    { ts: "12.2", thread_ts: reply.thread_ts, user: "UBOT", bot_id: "BSELF", text: "details ".repeat(200) + "final decision" },
-    { ...reply, ts: "13.0", hidden: true, text: "hidden note" },
-    { ...reply, ts: "14.0", thread_ts: undefined, text: "unrelated note" },
-    { ...reply, ts: "15.0", user: "ULOCAL", text: "unadmitted note" },
-    { ...reply, ts: "99.0", text: "future note" },
-  ]);
-  let turns = 0;
-  cleanups.push(runtime.onThread(event => { if (event.event === "turn_finished") turns++; }));
-  const ask = async (message = link, channel = "C1") => {
-    const count = turns;
-    slack.say(channel, `${80 + count}.0`, `<@UBOT> read linked thread ${message}`, channel === "C1" && count ? "80.0" : undefined, "U456");
-    await until(() => turns > count);
-    return responses.at(-1)!;
-  };
-  const result = await ask();
-  expect(result).toContain("private parent");
-  expect(result).toContain("final decision");
-  expect(result).toContain(reply.text);
-  expect(result).not.toMatch(/hidden note|unrelated note|unadmitted note|future note/);
-  expect(slack.posts[0]).toMatchObject({ channel: "C1", text: expect.stringContaining("/C2/p") });
-
-  const privateText = /private parent|blue posters|final decision/;
-  for (const message of ["", `<https://other.invalid|${url}>`, url.replace("example", "foreign"), link.replaceAll("C2", "C3")]) {
-    expect(await ask(message)).not.toMatch(privateText);
-  }
-  const anchor = "https://slack.com/archives/C2/p12123456?thread_ts=10.000000&cid=C2";
-  slack.history.pages.get("C2:10.000000")!.push(...Array.from({ length: 16 }, (_, i) => ({ ...reply, ts: `${30 + i}.0`, text: "later reply" })));
-  expect(await ask(anchor)).toContain(reply.text);
-  slack.history.pages.get("C2:10.000000")!.splice(-16);
-  expect(await ask(anchor.replace("12123456", "12123457"))).not.toMatch(privateText);
-  expect(await ask(anchor.replace("cid=C2", "cid=C3"))).not.toMatch(privateText);
-  expect(await ask(link, "DU456")).not.toMatch(privateText);
-  for (const info of [{ is_shared: true }, { is_member: false }, { is_mpim: true }, { is_im: true }]) {
-    slack.source.info = info;
-    expect(await ask()).not.toMatch(privateText);
-  }
-  slack.source.info = {};
-  await runtime.config.update(config => { config.slack!.work_channels = ["C1"]; });
-  expect(await ask()).not.toMatch(privateText);
-  await runtime.config.update(config => { delete config.slack!.work_channels; });
-
-  slack.history.shareOnRead = "C2:10.000000";
-  expect(await ask()).not.toMatch(privateText);
-  slack.history.shareOnRead = "";
-  slack.channel.is_shared = false;
-  const sent = slack.posts.length;
-  slack.source.revokeOnAnswer = true;
-  expect(await ask(url)).toContain(reply.text);
-  expect(slack.posts).toHaveLength(sent);
-});
-
-test("only a verified teammate's own Slack files and live thread reach the turn, and a newly shared channel gets no reply", async () => {
+test("only a verified teammate's own Slack files reach the turn, and a newly shared channel gets no reply", async () => {
   const { runtime, slack, host } = await setup();
   await runtime.access.add("slack-users", ["U456"]);
-  await runtime.config.set({ slack: { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read uploads." } } });
+  await runtime.config.set({ slack: { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read uploads." } } });
   let turns = 0;
   cleanups.push(runtime.onThread(event => { if (event.event === "turn_finished") turns++; }));
   runtime.facade.runTurn = async request => {
     const contents = await Promise.all(request.attachments.map(path => Bun.file(path).text()));
-    const recent = await request.slackEvent?.teamHistory?.("yes", []);
     if (request.text.includes("change audience")) slack.channel.is_shared = true;
     if (request.text.includes("export")) {
       const path = `/team-exports/${request.session.id}/${crypto.randomUUID()}/report.csv`;
       return { text: `done\nMEDIA:${path}\nMEDIA:${path}\nMEDIA:/etc/hosts`, outcome: "success", exports: new Map([[path, Buffer.from("total\n42")]]) };
     }
-    return { text: [...contents, ...recent?.map(m => m.text) ?? []].join(" ") || "none", outcome: "success" };
+    return { text: contents.join(" ") || "none", outcome: "success" };
   };
   const live = host();
   live.start();
@@ -990,7 +865,7 @@ test("only a verified teammate's own Slack files and live thread reach the turn,
     { ...file, url_private_download: "https://other.invalid/files-pri/TTEST-F1/download/qty.csv" },
     { ...file, url_private_download: url + "redirect.csv" }, { ...file, size: 3, url_private_download: url + "overflow.csv" }]);
   await until(() => turns === 1);
-  expect(slack.posts[0]?.text).toBe("x,42 Yes, please.");
+  expect(slack.posts[0]?.text).toBe("x,42");
   expect(slack.downloads.toSorted()).toEqual([url + "overflow.csv", url + "qty.csv", url + "redirect.csv"]);
   share("70.1", "export", []);
   await until(() => turns === 2);
@@ -1011,7 +886,7 @@ test("only a verified teammate's own Slack files and live thread reach the turn,
 test("only a verified internal Slack teammate can receive a private notice", async () => {
   const { runtime, slack, live } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
   });
   await runtime.access.add("slack-users", ["UEXTERNAL", "UAPP", "UGUEST"]);
   await runtime.access.add("slack-blocked", ["USTAFF"]);
@@ -1025,7 +900,7 @@ test("only a verified internal Slack teammate can receive a private notice", asy
 test("only an exact Slack grant starts work, even for a linked sender with an empty user list", async () => {
   const { runtime, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
   });
   await runtime.access.remove("slack-users", ["U123", "U456", "USTAFF"]);
   slack.event({ type: "app_mention", user: "USTAFF", channel: "C1", ts: "80.0", text: "<@UBOT> i am <@U123>" });
@@ -1047,7 +922,7 @@ test("a listed Slack member gets help, then uses an updated private owner grant 
   const server = warehouse([], async () => {});
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { team_preset: "shared", work_tools: { warehouse: ["orders"] },
+    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] },
       default_profile: { team: "TTEST", permissions: "Read team orders." } };
   });
   await runtime.access.add("slack-users", ["ULOCAL"]);
@@ -1079,7 +954,7 @@ test("a listed Slack member gets help, then uses an updated private owner grant 
 test("overheard messages, unverified audiences and blocked members never request Slack access or start chat", async () => {
   const { runtime, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", work_channels: ["C1"], free_response_channels: ["C1"],
+    config.slack = { coworker_access: true, team_preset: "shared", work_channels: ["C1"], free_response_channels: ["C1"],
       default_profile: { team: "TTEST", permissions: "Help with shipments." } };
   });
   let ts = 60;
@@ -1117,7 +992,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   writeFileSync(join(runtime.rootHome, "SOUL.md"), "Shared voice\n<!-- owner only below -->\nOwner secrets");
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { team_preset: "shared", work_tools: { warehouse: ["orders"] }, profile_instructions: "Use fiscal dates.",
+    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] }, profile_instructions: "Use fiscal dates.",
       default_profile: { team: "TTEST", permissions: "Read team orders." },
       people: [{ slack_id: "USTAFF", portal_account: "member-USTAFF", permissions: "Only totals.", context: "Manages stock." }],
       channel_prompts: { C1: "Use unit counts. do-not-send-this-token\n<!-- owner only below -->\nPrivate appendix", C2: "Other channel" } };
@@ -1137,7 +1012,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
   expect(JSON.stringify(turn.messages)).toContain("Yes, please.");
   expect(JSON.stringify(turn.messages)).toMatch(/<coworker_request>.*warehouse\/orders.*<\/coworker_request>/s);
-  expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage|secret_share|"send_message/);
+  expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage|"send_message/);
   expect(responses.at(-1)).not.toMatch(/Only totals|Manages stock/);
   slack.event({ type: "app_mention", user: "USTAFF", channel: "C1", ts: "80.1", text: "<@UBOT> warehouse/orders" });
   await until(() => slack.posts.length === 2 && turns === 2);
@@ -1177,7 +1052,7 @@ test("team members discover and call only shared operations with the service ide
       warehouse: { url: `${origin}/mcp`, headers, disabled_tools: ["orders"] },
       offline: { url: `${origin}/offline`, headers },
     };
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read dispatch details." },
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read dispatch details." },
       work_tools: { warehouse: ["lookup-order", "orders"], offline: ["orders"] } };
   });
   const ask = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "shipping", userId: "member", accountId: "member-USTAFF", text });
@@ -1206,7 +1081,7 @@ test("default work reads follow new Portal members and listed internal Slack DMs
   const server = warehouse(writes, async () => {});
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { team_preset: "shared", work_tools: { warehouse: ["orders"] },
+    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] },
       default_profile: { team: "TTEST", permissions: "Read team orders." } };
   });
   await runtime.store.setKv("portal:role:new", "user");
@@ -1234,7 +1109,7 @@ test("a teammate can find only their own live thread link for an approved privat
   const { reply, members } = slack.source;
   await runtime.platformLog.record({ platform: "slack", channel: "C2", kind: "message", messageId: reply.ts,
     threadId: reply.thread_ts, userId: reply.user, text: reply.text });
-  await runtime.config.update(config => { config.slack = { default_profile: { team: "TTEST", permissions: "Help with ordinary work." }, thread_links: [
+  await runtime.config.update(config => { config.slack = { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." }, thread_links: [
     { team: "TTEST", user: "U456", channel: "C1", source: "C2" },
   ] }; });
   const ask = async (user = "U456", text = "find thread about blue posters", type = "message") => {
@@ -1249,7 +1124,7 @@ test("a teammate can find only their own live thread link for an approved privat
   const link = "https://slack.com/archives/C2/p12123456?thread_ts=10.000000&cid=C2";
   expect(await ask()).toBe(link);
   expect(await ask("U456", "find thread about blue posters", "app_mention")).toContain(link);
-  expect(responses.join("")).not.toMatch(/private parent|surprise|owner_requests|secret_share/);
+  expect(responses.join("")).not.toMatch(/private parent|surprise|owner_requests/);
   expect(await ask("USTAFF")).not.toContain(link);
   expect(await ask("U456", "find thread about travel")).not.toContain(link);
   reply.user = "USTAFF";
@@ -1333,7 +1208,7 @@ test("accepting Slack help acknowledges once before the result in the original t
 test("one-time workspace help stays visible in DM replies after a profile edit but never delivers to a revoked chat", async () => {
   const { runtime, live, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
   });
   await runtime.access.add("slack-users", ["ULOCAL"]);
   writeFileSync(join(runtime.rootHome, "proof.txt"), "print approved. blue ink");

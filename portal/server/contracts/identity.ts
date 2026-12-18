@@ -72,18 +72,7 @@ export const ChatConnection = SetConnection.extend({ account_id: id });
 export const ChatConnections = z.strictObject({ connections: ChatConnection.array() });
 export const ClaimConnection = z.strictObject({ code: id });
 
-export const Publication = z.object({ published: z.boolean() });
-export const ContextQuery = z.object({ q: text.optional(), before: text.optional() });
-export const ContextItem = z.object({ session: id, title: text, name: text, published: z.boolean(), started_at: time });
-
-export const SnapshotSource = z.enum(["doc", "slack"]);
-export const SnapshotQuery = z.object({ q: text.optional() });
-export const ShareSnapshot = z.strictObject({ source: SnapshotSource, channel: text, id, published: z.boolean() });
-export const SnapshotItem = ShareSnapshot.extend({ title: text });
-
 export const endpoints = {
-  "GET /api/snapshots": { name: "list_snapshots", query: SnapshotQuery, response: SnapshotItem.array() },
-  "POST /api/snapshots": { name: "share_snapshot", body: ShareSnapshot, response: Publication },
   "GET /api/users": { name: "list_users", response: PortalUsers },
   "POST /api/users/invite": { name: "invite_user", body: InviteUser, response: InviteLink },
   "POST /api/users/{account_id}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },
@@ -93,9 +82,6 @@ export const endpoints = {
   "GET /api/me/connections": { name: "list_connections", response: ChatConnections },
   "POST /api/me/connections": { name: "claim_connection", body: ClaimConnection, response: Acknowledged },
   "POST /api/me/disconnect": { name: "disconnect_self", body: SetConnection, response: Acknowledged },
-  "POST /api/me/publishing": { name: "set_publish_default", body: Publication, response: Publication },
-  "GET /api/context": { name: "list_context", query: ContextQuery, response: ContextItem.array() },
-  "POST /api/context/{session}": { name: "publish_context", body: Publication, response: Publication },
   "GET /api/me": { name: "get_me", response: Me },
   "POST /api/me/name": { name: "set_owner_name", body: SetOwnerName, response: OwnerName },
   "GET /api/passkeys": { name: "list_passkeys", response: Passkey.array() },

@@ -50,7 +50,6 @@ pub enum SettingsPage {
     Account,
     Connections,
     Users,
-    Context,
     Models,
     Errors,
     Performance,
@@ -71,7 +70,6 @@ impl SettingsPage {
             Self::Account => "Account",
             Self::Connections => "Connected accounts",
             Self::Users => "Users",
-            Self::Context => "Context",
             Self::Models => "Models",
             Self::Errors => "Errors",
             Self::Performance => "Performance",
@@ -2372,20 +2370,12 @@ impl AppState {
                 self.settings.name_input = TextEdit::new(name);
             }
             SettingsPage::Notifications => {}
-            SettingsPage::Account => {
-                self.send_cmd(BackendCmd::LoadPasskeys);
-                if self.me.as_ref().is_some_and(|me| me.role.is_some()) {
-                    self.request_access(crate::access::AccessRequest::Defaults);
-                }
-            }
+            SettingsPage::Account => self.send_cmd(BackendCmd::LoadPasskeys),
             SettingsPage::Connections => {
                 self.access.link_code = TextEdit::default();
                 self.load_connections();
             }
             SettingsPage::Users => self.request_access(crate::access::AccessRequest::Users),
-            SettingsPage::Context => {
-                self.load_context(false);
-            }
             SettingsPage::Models => {
                 self.send_cmd(BackendCmd::LoadDefaultModel {
                     force_refresh: manual,
@@ -4071,19 +4061,6 @@ impl AppState {
                 if let Some(ref name) = me.name {
                     self.settings.name_input = TextEdit::new(name.clone());
                 }
-                if me.team_workspace == Some(true)
-                    && me.role == Some(contracts::PortalRole::Admin)
-                    && !self.me.as_ref().is_some_and(|old| old.team_workspace == Some(true))
-                {
-                    self.access.snapshots = false;
-                    self.access.query = Default::default();
-                    if matches!(self.modal, ActiveModal::Access(_)) {
-                        self.modal = ActiveModal::None;
-                    }
-                    if self.route == ActiveRoute::Settings(SettingsPage::Context) {
-                        self.load_context(false);
-                    }
-                }
                 self.me = Some(me);
                 if !self.can_attach() {
                     self.attachments.clear();
@@ -4269,7 +4246,6 @@ impl AppState {
                         .or_else(|| crate::model::last_row_id(&cur.messages))
                         .or(Some(from));
                     cur.merge_chat_titles(session.chat_titles);
-                    cur.published = session.published;
                     cur.title = session.title;
                     cur.source = session.source;
                     cur.running = session.running;
@@ -5463,9 +5439,7 @@ impl AppState {
             machine_load: Some(true),
             account_id: Some("default".into()),
             role: Some(contracts::PortalRole::Owner),
-            publish_default: Some(false),
             attachments: None,
-            team_workspace: None,
         });
         self.settings.name_input = TextEdit::new("Alex");
         self.agent = Some(AgentBuild {

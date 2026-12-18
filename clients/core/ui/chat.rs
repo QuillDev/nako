@@ -114,26 +114,6 @@ pub fn header(
                 .key("chat-header-find"),
         );
 
-        if let Some(chat) = s.current.as_ref().filter(|chat| chat.session == *id)
-            && let Some(published) = chat.published
-        {
-            let session = id.clone();
-            let title = chat.title.clone();
-            trailing.push(
-                IconButton::new(if published { &icons::EYE } else { &icons::EYE_OFF })
-                    .variant(IconButtonVariant::Ghost)
-                    .label(if published { "Unpublish chat context" } else { "Publish chat context" })
-                    .pressed(published)
-                    .on_press(move |s: &mut AppState| {
-                        s.access.error = None;
-                        s.modal = crate::state::ActiveModal::Access(crate::access::AccessDialog::Publish {
-                            session: session.clone(), title: title.clone(), published,
-                        });
-                    })
-                    .build(k)
-                    .key("chat-header-publish"),
-            );
-        }
         if super::is_phone(cx) {
             trailing.push(chat_actions(s, open_in_browser_url, k, layer));
             return page_header("chat-header", title, s, k, cx, trailing);

@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
-import { publicationKey, teamWorkspaceEnabled, type SessionRow } from "../../../agent/src/state.ts";
-import { ChangeRole, ClaimConnection, ContextQuery, InviteUser, Publication, SetConnection } from "../contracts/identity.ts";
+import type { SessionRow } from "../../../agent/src/state.ts";
+import { ChangeRole, ClaimConnection, InviteUser, SetConnection } from "../contracts/identity.ts";
 import { BadRequestError } from "../errors.ts";
-import { cookies, httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
+import { cookies, httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool, StateHandle } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import type { Sockets } from "./ws.ts";
@@ -26,7 +26,6 @@ const sharedRoutes = new Set([
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
   "GET /api/model-picks", "POST /api/model-picks/presets", "POST /api/model-picks/presets/{id}/remove", "POST /api/model-picks/favorites",
-  "POST /api/me/publishing", "GET /api/context", "POST /api/context/{session}",
 ]);
 
 /** New routes are owner-only. Members use dedicated handlers for their own chats. */
@@ -48,7 +47,6 @@ export function authorizeRoutes(store: Store, cookie: string, db: StateDbPool, s
       const sessions = await db.sessions();
       if (await sessions.getKv(`portal:role:${account.account_id}`) !== account.role) throw httpError(403, "Account access changed");
       if (sharedRoutes.has(key)) return handler(request, params);
-      if (account.role === "admin" && (key === "GET /api/snapshots" || key === "POST /api/snapshots")) return handler(request, params);
       const member = members[key];
       if (!member) throw httpError(403, "Owner access required");
       if (params.session && !memberChat(await sessions.getSession(params.session), account.account_id)) throw httpError(404);
@@ -145,33 +143,5 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       return editConnection(request, undefined, (bindings, id) => bindings.claim(id, code));
     },
     "POST /api/me/disconnect": unlink,
-    "POST /api/me/publishing": async request => {
-      const body = await readBody(request, Publication);
-      const { account_id: accountId } = actor(request);
-      await (await db.sessions()).setKv(`portal:publish-default:${accountId}`, body.published ? "1" : "0");
-      return json(body);
-    },
-    "GET /api/context": async request => {
-      const { q, before } = readQuery(request, ContextQuery);
-      const { role, account_id } = actor(request);
-      const names = new Map(store.accounts().map(user => [user.account_id, user.name || "Owner"]));
-      const search = q?.trim() ?? "";
-      const matching = search ? [...names].filter(([, name]) => name.toLowerCase().includes(search.toLowerCase())).map(([id]) => id) : [];
-      const { portalState, sessions } = await db.get();
-      const ownOnly = role === "user" || (role === "admin" && await teamWorkspaceEnabled(sessions));
-      const rows = await portalState.contextChats(ownOnly ? account_id : null, search, before, matching);
-      return json(rows.map(({ account_id, ...row }) => ({ ...row, name: names.get(account_id) ?? "Member" })));
-    },
-    "POST /api/context/{session}": async (request, params) => {
-      const body = await readBody(request, Publication);
-      const sessions = await db.sessions();
-      const row = await sessions.getSession(params.session!);
-      const { account_id: accountId, role } = actor(request);
-      if (!row?.chat_id || row.chat_id === "inbox" || row.chat_id.startsWith("legacy-inbox-") || row.hidden) throw httpError(404);
-      if (!memberChat(row, row.account_id) && !ownerChat(row)) throw httpError(404);
-      if (row.account_id !== accountId && (role === "user" || (role === "admin" && await teamWorkspaceEnabled(sessions)))) throw httpError(404);
-      await sessions.setKv(publicationKey(row), body.published ? "1" : "0");
-      return json(body);
-    },
   };
 }

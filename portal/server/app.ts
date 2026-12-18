@@ -39,7 +39,6 @@ import { secretsRoutes } from "./routes/secrets.ts";
 import { servicesRoutes } from "./routes/services.ts";
 import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
 import { signupRoutes } from "./routes/signup.ts";
-import { snapshotRoutes } from "./routes/snapshots.ts";
 import { staticRoutes } from "./routes/static.ts";
 import { authorizeRoutes, ownerChat, userRoutes } from "./routes/users.ts";
 import { voiceRoutes } from "./routes/voice.ts";
@@ -199,7 +198,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       stateDb,
     }),
     ...userRoutes(store, origin, stateDb, sockets, activeHome),
-    ...snapshotRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
     ...agentRoutes(store, origin, agent.call),
@@ -217,7 +215,6 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...locationRoutes(store, origin, location),
     ...wakeRoutes(store, origin, wake, phoneAlerts),
     ...ownerRoutes(store, origin, {
-      stateDb,
       hub: api,
       panel,
       environments,

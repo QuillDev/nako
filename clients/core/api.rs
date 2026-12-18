@@ -27,16 +27,6 @@ pub fn list_comment_watches() -> Call<Vec<CommentWatch>> {
     Call::new(Method::GET, path, Body::None)
 }
 
-pub fn list_context(query: ContextQuery) -> Call<Vec<ContextItem>> {
-    let mut path = "/api/context".to_owned();
-    let mut params = url::form_urlencoded::Serializer::new(String::new());
-    if let Some(value) = &query.q { params.append_pair("q", value); }
-    if let Some(value) = &query.before { params.append_pair("before", value); }
-    let query = params.finish();
-    if !query.is_empty() { path.push('?'); path.push_str(&query); }
-    Call::new(Method::GET, path, Body::None)
-}
-
 pub fn desktop_session(query: DesktopSessionQuery) -> Call<Raw> {
     let mut path = "/api/desktop/session".to_owned();
     let mut params = url::form_urlencoded::Serializer::new(String::new());
@@ -397,15 +387,6 @@ pub fn get_slack_judge() -> Call<SlackJudge> {
     Call::new(Method::GET, path, Body::None)
 }
 
-pub fn list_snapshots(query: SnapshotQuery) -> Call<Vec<SnapshotItem>> {
-    let mut path = "/api/snapshots".to_owned();
-    let mut params = url::form_urlencoded::Serializer::new(String::new());
-    if let Some(value) = &query.q { params.append_pair("q", value); }
-    let query = params.finish();
-    if !query.is_empty() { path.push('?'); path.push_str(&query); }
-    Call::new(Method::GET, path, Body::None)
-}
-
 pub fn list_timings(query: TimingsQuery) -> Call<TimingsPage> {
     let mut path = "/api/timings".to_owned();
     let mut params = url::form_urlencoded::Serializer::new(String::new());
@@ -466,11 +447,6 @@ pub fn set_comment_judge(body: ModelSelection) -> Call<CommentJudge> {
 
 pub fn add_comment_watch(body: AddCommentWatch) -> Call<CommentWatch> {
     let path = "/api/comment-watch".to_owned();
-    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
-}
-
-pub fn publish_context(session: &str, body: Publication) -> Call<Publication> {
-    let path = format!("/api/context/{}", segment(session));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
@@ -626,11 +602,6 @@ pub fn disconnect_self(body: SetConnection) -> Call<Acknowledged> {
 
 pub fn set_owner_name(body: SetOwnerName) -> Call<OwnerName> {
     let path = "/api/me/name".to_owned();
-    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
-}
-
-pub fn set_publish_default(body: Publication) -> Call<Publication> {
-    let path = "/api/me/publishing".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
@@ -834,11 +805,6 @@ pub fn set_vote(session: &str, body: ReplyVote) -> Call<Acknowledged> {
 
 pub fn set_slack_judge(body: SlackJudgeUpdate) -> Call<SlackJudge> {
     let path = "/api/slack-judge".to_owned();
-    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
-}
-
-pub fn share_snapshot(body: ShareSnapshot) -> Call<Publication> {
-    let path = "/api/snapshots".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

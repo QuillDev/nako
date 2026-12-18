@@ -5,7 +5,6 @@ import { join } from "node:path";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import { flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
 import { createAgentFacade } from "../facade.ts";
 import { type InboundMessage, NakoRuntime } from "../runtime.ts";
@@ -120,10 +119,8 @@ test("owner IDs, conflicting links, blocked accounts and IDs absent from the own
 
 test("only a fresh private owner turn can change the raw allowlist", async () => {
   const { ask, runtime } = await ownerChat();
-  const chat = await runtime.ensureChat("portal", "shared", { title: "settings" });
-  await runtime.store.setKv(publicationKey(chat), "1");
   const add = { action: "add", list: "slack-users", ids: ["UADD"] };
-  for (const turn of [{ chatId: "shared" }, { trigger: "resume" }, { sender: undefined }, { text: "who has access?" }] satisfies Partial<InboundMessage>[]) {
+  for (const turn of [{ trigger: "resume" }, { sender: undefined }, { text: "who has access?" }] satisfies Partial<InboundMessage>[]) {
     expect((await ask(add, turn, "access_manage")).error).toBeString();
     expect(await runtime.access.get("slack-users")).toEqual([]);
   }

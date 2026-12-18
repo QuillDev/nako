@@ -1,7 +1,7 @@
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import type { DiscordHost } from "../modules/discord/transport.ts";
 import type { NakoRuntime } from "../runtime.ts";
-import { teamDiscordToken } from "../delegation/people.ts";
+import { teamDiscordToken, workspaceEnabled } from "../delegation/people.ts";
 
 export async function bindDiscord(runtime: NakoRuntime, userId: string) {
   const bindings = new ChatBindings(runtime.store);
@@ -17,7 +17,7 @@ export function discordHost(runtime: NakoRuntime): DiscordHost {
   return {
     binding: async id => {
       const config = await runtime.config.get();
-      if (!config.slack?.default_profile || !(await runtime.access.get("discord-users")).includes(id)) return null;
+      if (!workspaceEnabled(config.slack) || !(await runtime.access.get("discord-users")).includes(id)) return null;
       return teamDiscordToken(config, id, (await bindings.resolve("discord", id))?.token);
     },
     containsCode: text => bindings.containsCode(text),

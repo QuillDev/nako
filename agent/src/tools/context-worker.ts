@@ -111,9 +111,8 @@ function scopedCopy(source: Database, userId: string, sources: ContextSource[]):
 }
 
 /** Only spoken Portal messages can cross accounts. Never include tools, injected prompts or the notification inbox. */
-function visibleChat(schema: string, accountId: string, portal: ContextJob["portal"]): string {
+function visibleChat(schema: string, portal: ContextJob["portal"]): string {
   if (!portal) return OWNER_CHAT;
-  const published = `EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:published:' || json_array(s.account_id, s.chat_id) AND value = '1')`;
   const member = `s.account_id NOT IN ('', 'default') AND s.user_id = 'member'
     AND EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.account_id)`;
   const spoken = `s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
@@ -122,13 +121,11 @@ function visibleChat(schema: string, accountId: string, portal: ContextJob["port
     AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
     AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%'
     AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'`;
-  if (portal === "owner") return `((${OWNER_CHAT}) OR (${spoken} AND ${member}))`;
-  const valid = `${spoken} AND ((${OWNER_CHAT}) OR (${member}))`;
-  return portal === "admin" ? valid : `${valid} AND (s.account_id = ${sqlString(accountId)} OR ${published})`;
+  return `((${OWNER_CHAT}) OR (${spoken} AND ${member}))`;
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, accountId: string, sources: ContextSource[], portal: ContextJob["portal"]): void {
+function defineViews(db: Database, history: boolean, docs: boolean, schema: string, sources: ContextSource[], portal: ContextJob["portal"]): void {
   const parts: string[] = [];
   if (history) {
     const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
@@ -143,7 +140,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
         COALESCE(NULLIF(s.title, ''), NULLIF(s.display_name, ''), s.chat_id, s.id) AS place, s.id AS place_id, NULL AS thread,
         m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
       FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id
-      WHERE ${visibleChat(schema, accountId, portal)}
+      WHERE ${visibleChat(schema, portal)}
         AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') <> 'handoff_hidden'
         AND (coalesce(s.profile_name, 'default') <> 'default'
           OR m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18))`);
@@ -217,19 +214,6 @@ function search(db: Database, job: ContextJob, history: boolean, docs: boolean, 
       FROM docs.chunks_fts JOIN context_doc v ON v.rid = chunks_fts.rowid
       WHERE chunks_fts MATCH ?1 AND ${time} ORDER BY bm25(chunks_fts, 4.0, 2.0, 3.0, 1.0) LIMIT ?4`).all(...bounds) as Row[]);
   }
-  if (history && job.portal && (job.channels.includes("doc") || job.channels.includes("slack"))) {
-    // Index only the published copy, never the source, its ID or its channel.
-    db.run("CREATE VIRTUAL TABLE temp.shared_fts USING fts5(title, text, channel UNINDEXED, at UNINDEXED)");
-    db.run(`INSERT INTO shared_fts(title, text, channel, at)
-      SELECT json_extract(value, '$.title'), json_extract(value, '$.text'),
-             json_extract(substr(key, length('portal:shared-item:') + 1), '$[0]'), json_extract(value, '$.published_at')
-      FROM ${schema}.kv WHERE key GLOB 'portal:shared-item:*'`);
-    lists.push(db.query(`SELECT channel, at, NULL AS who, title AS place, 'shared:' || rowid AS place_id,
-        NULL AS thread, snippet(shared_fts, 1, '<<', '>>', '...', 24) AS snippet,
-        NULL AS link, 'shared:' || rowid AS id, 'published snapshot' AS detail
-      FROM shared_fts v WHERE shared_fts MATCH ?1 AND ${time} AND channel IN (?5, ?6)
-      ORDER BY bm25(shared_fts) LIMIT ?4`).all(...bounds, job.channels.includes("doc") ? "doc" : null, job.channels.includes("slack") ? "slack" : null) as Row[]);
-  }
   const scored = lists.flatMap((list) => list.map((row, i) => ({ row, score: 1 / (60 + i) })));
   scored.sort((a, b) => b.score - a.score || (b.row.at ?? 0) - (a.row.at ?? 0));
   return scored.slice(0, job.limit).map(({ row }, i) => ({
@@ -244,13 +228,8 @@ function cell(value: unknown, max: number): unknown {
   return `${value.slice(0, half)}\n[... ${value.length - max} chars cut ...]\n${value.slice(-half)}`;
 }
 
-function invalidScope(job: ContextJob): boolean {
-  if (job.portal !== "user" && job.portal !== "admin") return job.accountId !== "default";
-  return !job.accountId || job.accountId === "default" || Boolean(job.sql || job.docsPath || job.sources.length || job.onlyUser);
-}
-
 export function runContextJob(job: ContextJob): ContextReply {
-  if (invalidScope(job)) return { error: "Only Portal search is available" };
+  if (job.accountId !== "default") return { error: "Search unavailable" };
   let db: Database;
   let schema = "main";
   if (job.path && job.onlyUser !== undefined) {
@@ -272,7 +251,7 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, job.accountId, job.sources, job.portal);
+    defineViews(db, history, Boolean(job.docsPath), schema, job.sources, job.portal);
     const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };

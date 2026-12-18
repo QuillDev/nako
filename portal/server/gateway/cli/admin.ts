@@ -1,6 +1,5 @@
-/** Administrative CLI subcommands: migrate, sessions, config, access, desktop, slack, secret, status, auth, cron, and docs. */
+/** Administrative CLI subcommands: sessions, config, access, desktop, slack, secret, status, auth, cron, and docs. */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import process from "node:process";
 import { parseArgs } from "node:util";
@@ -18,31 +17,12 @@ import { listCachedDocs, resolveDocStoreRoot } from "../../../../agent/src/docs-
 import { DocStore } from "../../../../agent/src/docs/store.ts";
 import { driveProvider } from "../docs/sync-drive.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
-import { describeTarget, migrate } from "../../../../agent/src/migrate/migrator.ts";
 import type { NakoRuntime } from "../runtime.ts";
 import { SkillsStore } from "../../../../agent/src/skills/store.ts";
 import { secretError } from "../modules/host.ts";
 import { MODULES, erpDocuments, type SlackHost, SlackTransport } from "../modules/index.ts";
 import { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { databaseTarget, fail, pipedText, printTable, readSecretValue, when, withRuntime } from "./helpers.ts";
-
-export async function migrateCommand(argv: string[]): Promise<void> {
-  const { values } = parseArgs({
-    args: argv,
-    options: {
-      from: { type: "string" },
-      to: { type: "string" },
-      db: { type: "string" },
-      days: { type: "string" },
-      all: { type: "boolean" },
-    },
-  });
-  const from = resolve(values.from ?? join(homedir(), ".nako"));
-  const to = resolve(values.to ?? getRootHome());
-  const days = values.days === undefined ? undefined : z.coerce.number().positive().parse(values.days);
-  const report = await migrate({ from, to, db: values.db, days, all: values.all ?? false, log: (line) => console.log(line) });
-  console.log(`migrated ${report.from} -> ${report.to} (database ${describeTarget(report.db)})`);
-}
 
 export async function sessionsCommand(argv: string[]): Promise<void> {
   const [sub = "list", ...rest] = argv;
@@ -317,6 +297,10 @@ export async function secretCommand(argv: string[]): Promise<void> {
   } finally {
     vault.close();
   }
+}
+
+function describeTarget(target: string): string {
+  return target.replace(/\/\/([^:/@]+):[^@]*@/, "//$1:***@");
 }
 
 export async function statusCommand(): Promise<void> {

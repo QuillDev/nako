@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { hydrateUserImages } from "../../../../agent/src/agent/compaction.ts";
 import { createAgentFacade } from "../facade.ts";
 import { CronScheduler, nextCronTime, parseWakeGate } from "../cron/scheduler.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
-import { migrate } from "../../../../agent/src/migrate/migrator.ts";
 import type { FetchLike } from "../../../../agent/src/providers/http.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { createCronTools } from "../tools/cron.ts";
@@ -222,7 +221,7 @@ describe("cron parity", () => {
   });
 });
 
-describe("messaging, groups, media uploads, effort, MCP config, migrator", () => {
+describe("messaging, groups, media uploads, effort, MCP config", () => {
   test("send_message appends MEDIA lines and routes target", async () => {
     const calls: Array<{ target: string; message: string }> = [];
     const [tool] = createMessagingTools(async (args) => {
@@ -392,19 +391,6 @@ describe("messaging, groups, media uploads, effort, MCP config, migrator", () =>
     )) as { output: string };
     expect(out.output).toBe(`sess-env-1|${dir}`);
     tm.shutdown();
-  });
-
-  test("migrator copies scripts/ and cron/output/ without touching source", async () => {
-    const src = makeTempDir("mig-src-");
-    const dst = makeTempDir("mig-dst-");
-    mkdirSync(join(src, "scripts", "sub"), { recursive: true });
-    mkdirSync(join(src, "cron", "output", "job1"), { recursive: true });
-    writeFileSync(join(src, "scripts", "sub", "watch.sh"), "#!/bin/sh\necho hi\n", { mode: 0o755 });
-    writeFileSync(join(src, "cron", "output", "job1", "monitor_last_output.txt"), "snap", "utf8");
-
-    await migrate({ from: src, to: dst });
-    expect(existsSync(join(dst, "scripts", "sub", "watch.sh"))).toBe(true);
-    expect(readFileSync(join(dst, "cron", "output", "job1", "monitor_last_output.txt"), "utf8")).toBe("snap");
   });
 });
 

@@ -8,7 +8,7 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { databaseTargetPath, loadEnv, oldDatabaseTarget, pickActiveConfig, readOldConfig, slackSettings } from "../../../agent/src/config/index.ts";
-import { legacyHomes, migrateVault } from "../../../agent/src/migrate/migrator.ts";
+import { legacyHomes, migrateVault } from "../../../agent/src/vault/upgrade.ts";
 import { docIndexPath, resolveDocStoreRoot } from "../../../agent/src/docs/index-reader.ts";
 import { desktopManager } from "./desktops/reaper.ts";
 import { prefixedStore, queueMarked } from "./modules/host.ts";

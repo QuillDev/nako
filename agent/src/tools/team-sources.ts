@@ -4,6 +4,7 @@ import { z } from "zod";
 import type { TurnRequest } from "../agent/runtime.ts";
 import type { AppConfig } from "../config/index.ts";
 import type { AppDatabase } from "../db/database.ts";
+import { slackSearchCandidates } from "../db/platform-log.ts";
 import { SnapshotStore } from "../db/snapshots.ts";
 import { parseFrontmatter, SKILL_NAME_RE } from "../skills/store.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
@@ -47,26 +48,19 @@ export function teamSourceInstructions(config: AppConfig): string {
 
 function publishedContext(request: TurnRequest, database: AppDatabase) {
   const snapshots = new SnapshotStore(database);
-  const history = request.session.source === "slack" ? request.slackEvent?.teamHistory : undefined;
+  const event = request.session.source === "slack" ? request.slackEvent : undefined;
+  const channel = event?.workspace?.channel;
   return defineTool({
     name: "search_context",
-    description: "Search published document and Slack copies by literal phrase. Also searches recent human messages in this channel or thread when available.",
+    description: "Search published document and Slack copies by literal phrase. In Slack channels, also checks recent posts, this thread and recorded matches across this channel, including my replies. Not exhaustive. Try a distinctive word if a phrase misses.",
     parameters: z.strictObject({ query: z.string().trim().min(2).max(200) }),
     execute: async ({ query }) => {
       const published = await snapshots.searchPublished(query);
-      if (!history) return { published };
-      const messages = await history().catch(() => null);
-      if (!messages) return { published, conversation: { error: "Conversation search unavailable" } };
+      if (!channel || !event?.teamHistory) return { published };
       const phrase = query.toLowerCase();
-      const conversation: string[] = [];
-      for (const message of messages) {
-        const index = message.toLowerCase().indexOf(phrase);
-        if (index < 0) continue;
-        const start = Math.max(0, index - 200);
-        conversation.push(message.slice(start, start + 800));
-        if (conversation.length === 10) break;
-      }
-      return { published, conversation };
+      const candidates = await slackSearchCandidates(database, channel, phrase).catch(() => []);
+      const conversation = await event.teamHistory(phrase, candidates).catch(() => ({ error: "Conversation search unavailable" }));
+      return { published, conversation, scope: "Partial channel search. Narrow the phrase for more specific matches." };
     },
   });
 }

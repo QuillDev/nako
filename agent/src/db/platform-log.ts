@@ -5,6 +5,7 @@
  * order things happened in; the one exception is items integrations keep searchable through putItem.
  */
 import { sql } from "kysely";
+import type { AppDatabase } from "./database.ts";
 import type { Database } from "./schemas.ts";
 import type { SessionStore } from "./sessions.ts";
 
@@ -32,6 +33,21 @@ export type PlatformEvent = {
   sessionId?: string | null;
   raw?: unknown;
 };
+
+/** Return only addresses to check with Slack. Edits can omit the original thread ID. */
+export async function slackSearchCandidates(database: AppDatabase, channel: string, query: string) {
+  const pattern = `%${query.replace(/[!%_]/g, "!$&")}%`;
+  const { rows } = await sql<Pick<LogRow, "message_id" | "thread_id">>`
+    SELECT message_id, max(thread_id) AS thread_id FROM platform_events
+    WHERE profile = 'default' AND platform = 'slack' AND channel = ${channel}
+      AND message_id IS NOT NULL AND kind IN ('message','sent','edited','deleted')
+    GROUP BY message_id
+    HAVING count(*) FILTER (WHERE kind = 'deleted') = 0
+      AND count(*) FILTER (WHERE lower(text) LIKE ${pattern} ESCAPE '!') > 0
+    ORDER BY max(at) DESC LIMIT 20
+  `.execute(database.db);
+  return rows;
+}
 
 export class PlatformLog {
   readonly #store: SessionStore;

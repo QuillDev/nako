@@ -80,13 +80,14 @@ test("Slack finds published copies and live same-conversation excerpts, never th
   await log.record({ ...event, kind: "edited", text: "Shipping private edit" });
   await log.record({ ...event, kind: "message", messageId: "2.0", text: "Shipping unpublished" });
   await store.appendMessage({ sessionId: request.session.id, role: "tool", content: "Shipping private tool data" });
-  request.slackEvent!.teamHistory = async () => ["Shipping on Friday", "Unrelated"];
+  request.slackEvent!.workspace = { channel: "C1", user: "U1", verify: async () => true };
+  request.slackEvent!.teamHistory = async () => [{ text: "Shipping on Friday", link: "https://slack.com/archives/C1/p12000000" }];
   const call = start();
   const query = { query: "shipping" };
   const result = JSON.stringify(await call("search_context", query));
   expect(result).toContain("Shipping by rail");
   expect(result).toContain("Shipping on Friday");
-  expect(result).not.toMatch(/C2|private|Unrelated|unpublished/);
+  expect(result).not.toMatch(/C2|private|unpublished/);
   await snapshots.share(rootHome, { ...item, published: false });
   expect(JSON.stringify(await call("search_context", query))).not.toContain("by rail");
   expect(await call("search_context", { ...query, sql: "SELECT * FROM messages" })).toHaveProperty("error");

@@ -39,7 +39,7 @@ export function slackProfile(config: AppConfig, sender: string, useDefault: bool
 
 // Keep both the identity binding and the policy in the conversation key. Changing either
 // invalidates in-flight delivery and can't expose the previous conversation's tool results.
-export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string }, sender?: string) {
+export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string; linkedTurn?: string }, sender?: string) {
   const slack = config.slack;
   if (!profile || !slack) return "";
   const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp, config.delegation];
@@ -49,6 +49,8 @@ export function profileScope(config: AppConfig, profile: SlackProfile | undefine
   if (slack.team_workspace && !workspace) policy.push("outside-workspace");
   if (workspace) {
     const { channel } = workspace;
+    // Never replay another channel's tool results in a later turn.
+    if (workspace.linkedTurn) policy.push(workspace.linkedTurn);
     policy.push("team", slack.team_invoice_submissions, slack.team_skills, slack.team_repos, channel && slack.channel_prompts?.[channel],
       channel && slack.draft_channels?.[channel], channel && slack.thread_links?.filter(rule => rule.channel === channel));
   }

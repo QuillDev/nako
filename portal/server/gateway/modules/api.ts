@@ -52,7 +52,7 @@ export type ChatTarget = { chatId: string | null; threadId?: string | null };
 export type RequestAudience = Pick<NonNullable<InboundMessage["slackEvent"]>, "team" | "internal" | "workspace">;
 export type RequestDestination = {
   chat: string; user: string; thread: string | null;
-  external: Omit<NonNullable<InboundMessage["platformMessage"]>, "text"> | null;
+  external: (Omit<NonNullable<InboundMessage["platformMessage"]>, "text"> & { linkedTurn?: string }) | null;
 };
 export type RequestReply = RequestDestination & {
   id: string; text: string;

@@ -30,6 +30,11 @@ test("every Slack message names its real sender and separates earlier speakers",
       if (audience) return audience;
       if (url.pathname === "/auth.test") return Response.json({ ok: true, team_id: "TTEST", user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
+      if (url.pathname === "/users.list") {
+        const next = (await req.formData()).get("cursor");
+        return Response.json({ ok: true, members: next ? [{ id: "UOTHER", real_name: "Jules Wong" }] : [{ id: "UCOWORKER", real_name: "Jules Lee" }],
+          response_metadata: { next_cursor: next ? "" : "more" } });
+      }
       if (url.pathname === "/users.info") {
         const user = new URLSearchParams(await req.text()).get("user")!;
         return Response.json({ ok: true, user: { id: user, is_bot: false, deleted: false, team_id: "TTEST", is_restricted: false, is_ultra_restricted: false, profile: { display_name: names[user] } } });
@@ -55,6 +60,8 @@ test("every Slack message names its real sender and separates earlier speakers",
   ];
   try {
     await slack.start(); await until(() => sockets.length === 1);
+    expect(await slack.resolveRecipient("Jules")).toBeUndefined();
+    expect(await slack.resolveRecipient("jules lee")).toBe("UCOWORKER");
     for (const [i, [event]] of cases.entries()) {
       sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: String(i), payload: { team_id: "TTEST", event: { type: "message", ...event } } }));
       await until(() => prompts.length > i);

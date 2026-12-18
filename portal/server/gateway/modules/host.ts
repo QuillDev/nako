@@ -661,6 +661,10 @@ export class ModuleHost {
     if (this.#active) await flushReplies(this.#deps.runtime, platform => this.#connectors().get(platform)?.connector, id);
   }
 
+  async resolveSlackRecipient(name: string) {
+    return this.#running.get("slack")?.connectors.get("slack")?.resolveRecipient?.(name);
+  }
+
   async sendTeamDM(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>) {
     const connector = this.#running.get(platform)?.connectors.get(platform);
     const config = await new ConfigStore(this.#deps.runtime.store).get();

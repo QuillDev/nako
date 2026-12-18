@@ -30,16 +30,49 @@ function deliveryKey(origin: string, { method, path, query, body }: Record<strin
   return `erp:write:${createHash("sha256").update(request).digest("hex")}`;
 }
 
-// A claim is never released or replayed. The server is not idempotent, so a
-// crash between the insert and the receipt always requires reconciliation.
+// These reporting calls use POST for a request body, not a change. Match concrete
+// routes only: caller-supplied operation names are not evidence of a read.
+function reportingCall({ method, path }: Record<string, unknown>) {
+  if (typeof path !== "string") return;
+  const [, resource, id, action, ...extra] = path.split("/");
+  if (!path.startsWith("/") || extra.length) return;
+  if (method === "POST" && (path === "/erp-datasets/preview" || path === "/erp-widgets/looks")) return "read";
+  if (!["erp-datasets", "erp-widgets", "erp-dashboards"].includes(resource)) return;
+  if (method === "POST" && id === undefined) return "save";
+  if (!z.uuid().safeParse(id).success) return;
+  if (method === "PUT" && action === undefined) return "save";
+  if (method !== "POST") return;
+  if (resource === "erp-datasets" && ["rows", "groups"].includes(action)) return "read";
+  if (resource === "erp-widgets" && ["data", "page", "export", "column-values", "groups"].includes(action)) return "read";
+}
+
+// Keep a global hold until a reporting save is acknowledged, and a permanent
+// receipt per human event. A late replay must not overwrite a newer change.
+async function reserve(ctx: Delegation, key: string, value: string, event?: string) {
+  const { store } = ctx.runtime;
+  if (event) {
+    const once = `${key}:${createHash("sha256").update(event).digest("hex")}`;
+    const fresh = await store.db.insertInto("kv").values({ key: once, value: "1" })
+      .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
+    if (!fresh) return false;
+    const previous = await store.getKv(key);
+    if (previous !== null) {
+      if (![200, 201].includes(JSON.parse(previous).status)) return false;
+      return store.db.updateTable("kv").set({ value }).where("key", "=", key).where("value", "=", previous).returning("key").executeTakeFirst();
+    }
+  }
+  return store.db.insertInto("kv").values({ key, value })
+    .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
+}
+
 export async function deliverErpWrite(ctx: Delegation, origin: string, args: Record<string, unknown>, send: () => Promise<unknown>) {
   const { store } = ctx.runtime;
+  await (ctx.checkWrite ?? ctx.check)();
+  const reporting = reportingCall(args);
+  if (reporting === "read") return send();
   const key = deliveryKey(origin, args);
   const intent = { requester: ctx.requester, session: ctx.sessionId, origin, args };
-  await (ctx.checkWrite ?? ctx.check)();
-  const claimed = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
-    .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
-  if (!claimed) return uncertain;
+  if (!await reserve(ctx, key, JSON.stringify(intent), reporting === "save" ? ctx.eventId : undefined)) return uncertain;
   try {
     const result = await send();
     if (typeof result !== "string") return uncertain;

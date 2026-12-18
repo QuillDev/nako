@@ -12,7 +12,7 @@ const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
 class SlackDenied extends Error {}
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
-const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members", "conversations.info"]);
+const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members", "conversations.info", "users.list"]);
 export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:owner(?:-channel)?|(?:self|guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+)$/;
 
@@ -576,6 +576,30 @@ export class SlackTransport {
         config?.slack?.default_profile?.team !== this.#team || (await this.#host.access("slack-blocked")).includes(user)) {
       throw new Error("Slack recipient unavailable");
     }
+  }
+
+  // Match across the whole workspace, not just contacts seen so far. Admission and
+  // live human checks still run on the resulting ID before any message goes out.
+  async resolveRecipient(name: string) {
+    const wanted = name.toLowerCase();
+    const member = z.object({
+      id: z.string(), name: z.string().optional(), real_name: z.string().optional(),
+      profile: z.object({ display_name: z.string().optional() }).optional(),
+      deleted: z.boolean().optional(), is_bot: z.boolean().optional(),
+    });
+    let cursor: string | undefined, match: string | undefined;
+    do {
+      const page = await this.#call("users.list", { cursor: cursor ?? "", limit: 200 }, { read: true });
+      for (const user of z.array(member).parse(page.members)) {
+        if (user.deleted || user.is_bot) continue;
+        const names = [user.name, user.real_name, user.real_name?.split(" ")[0], user.profile?.display_name];
+        if (!names.some(n => n?.toLowerCase() === wanted)) continue;
+        if (match && match !== user.id) return;
+        match = user.id;
+      }
+      cursor = z.object({ next_cursor: z.string().optional() }).optional().parse(page.response_metadata)?.next_cursor;
+    } while (cursor);
+    return match;
   }
 
   async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>) {

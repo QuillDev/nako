@@ -7,7 +7,7 @@ import type { ModelRoute } from "../../../../agent/src/providers/registry.ts";
 import { defineTool, ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { runTraced, TurnTrace } from "../../../../agent/src/trace.ts";
 import type { DraftClarification, TurnRequest } from "../runtime.ts";
-import { applyEdits, branchTip, github, type GitFetch, Path, privateRepo, Proposal, publishDraft, readBlob, sourceLimit, sourcePaths, sourceTree } from "./git.ts";
+import { applyEdits, branchTip, github, type GitFetch, Path, privateRepo, Proposal, publishPull, readBlob, sourceLimit, sourcePaths, sourceTree } from "./git.ts";
 import type { Delegation } from "./types.ts";
 
 type Target = NonNullable<NonNullable<AppConfig["slack"]>["draft_channels"]>[string];
@@ -134,6 +134,6 @@ export async function draftSlackChange(input: DraftRequest, routes: ModelRoute[]
   signal.throwIfAborted();
   const write = await api(target, { contents: "write", pull_requests: "write" });
   privateRepo(target.id, target.base).parse(await write(""));
-  const result = await publishDraft(ctx, write, write, { ...target, sha }, target, treeSha, proposal.files, key, proposal.title);
+  const result = await publishPull(ctx, write, write, { ...target, sha }, target, treeSha, proposal.files, key, proposal.title, true);
   return result.pr;
 }

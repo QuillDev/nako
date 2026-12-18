@@ -5,6 +5,7 @@ export type Delegation = {
   requester: string;
   teamWorkspace?: boolean;
   sessionId: string;
+  eventId?: string;
   grant: { code?: boolean; erp?: string[] };
   check: () => Promise<void>;
   checkWrite?: () => Promise<void>;

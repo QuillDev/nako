@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
-import { applyEdits, branchTip, github, type GitFetch, Path, privateRepo, Proposal, publishDraft, readBlob, sourceLimit, sourcePaths, sourceTree } from "./git.ts";
+import { applyEdits, branchTip, github, type GitFetch, Path, privateRepo, TeamProposal, publishPull, sharedSource, readBlob, sourceLimit, sourcePaths, sourceTree } from "./git.ts";
 import type { Delegation } from "./types.ts";
 
 type Target = NonNullable<NonNullable<AppConfig["slack"]>["team_repos"]>[number];
@@ -21,6 +21,25 @@ async function checkout(ctx: Delegation, target: Target, request: GitFetch) {
   const { tree, treeSha } = await sourceTree(read, sha);
   const paths = sourcePaths(tree, target.roots);
   for (const path of paths.keys()) if (protectedPath.test(path)) paths.delete(path);
+  // Check the complete tree, including filtered files, symlinks and submodules.
+  const entries = new Map(tree.map(entry => [entry.path.toLowerCase(), entry]));
+  function additions() {
+    const added = new Map<string, string>();
+    return (path: string) => {
+      if (!sharedSource(path, target.roots) || protectedPath.test(path) || entries.has(path.toLowerCase())) return false;
+      for (let i = path.indexOf("/"); i !== -1; i = path.indexOf("/", i + 1)) {
+        const parent = path.slice(0, i);
+        const entry = entries.get(parent.toLowerCase());
+        if (entry && (entry.type !== "tree" || entry.path !== parent)) return false;
+        const existing = added.get(parent.toLowerCase());
+        if (existing && existing !== parent) return false;
+        added.set(parent.toLowerCase(), parent);
+      }
+      if (added.has(path.toLowerCase())) return false;
+      added.set(path.toLowerCase(), path);
+      return true;
+    };
+  }
   const originals = new Map<string, string>();
   return {
     base: target.base, sha, paths,
@@ -47,16 +66,16 @@ async function checkout(ctx: Delegation, target: Target, request: GitFetch) {
       const after = await readBlob(ctx, read, changed, sourceLimit);
       return { path, base: sha, head: head.sha, before, after };
     },
-    async propose(proposal: z.infer<typeof Proposal>) {
+    async propose(proposal: z.infer<typeof TeamProposal>) {
       if (!target.allow_same_repo) throw Error();
-      const files = applyEdits(ctx, originals, proposal).toSorted((a, b) => a.path < b.path ? -1 : 1);
+      const files = applyEdits(ctx, originals, proposal, additions()).toSorted((a, b) => a.path < b.path ? -1 : 1);
       const digest = createHash("sha256").update(JSON.stringify([ctx.requester, target.id, target.base, sha, files])).digest("hex");
       const key = `team-git:${digest}`;
       const previous = await ctx.runtime.store.getKv(key);
       if (previous !== null) return z.object({ pr: z.int().positive() }).parse(JSON.parse(previous)).pr;
       const write = await api(target, { contents: "write", pull_requests: "write" });
       repo.parse(await write(""));
-      const result = await publishDraft(ctx, write, write, { ...target, sha }, target, treeSha, files, key, proposal.title);
+      const result = await publishPull(ctx, write, write, { ...target, sha }, target, treeSha, files, key, proposal.title, proposal.draft ?? false);
       return result.pr;
     },
   };
@@ -80,7 +99,7 @@ export function teamRepoTools(ctx: Delegation, config: AppConfig, request: GitFe
       await ctx.check();
       return result;
     } catch {
-      return { error: "GitHub action unavailable. Check source scope or edits. Verify any uncertain draft on GitHub before retrying." };
+      return { error: "GitHub action unavailable. Check source scope or edits. Verify any uncertain PR on GitHub before retrying." };
     }
   }
   const page = { repo: z.enum(targets.map(t => t.repo)), offset: z.int().nonnegative().optional() };
@@ -115,9 +134,9 @@ export function teamRepoTools(ctx: Delegation, config: AppConfig, request: GitFe
   ];
   const writable = targets.filter(t => t.allow_same_repo);
   if (writable.length) tools.push(defineTool({
-    name: "team_open_draft",
-    description: "Only when explicitly requested by the current human, open one draft PR. Replace unique literal snippets in files read this turn, in order. No policy, automation, deployment or secret changes. No merge or CI.",
-    parameters: Proposal.extend({ repo: z.enum(writable.map(t => t.repo)) }),
+    name: "team_open_pr",
+    description: "Only when explicitly requested by the current human, open one PR. Set draft for draft requests or draft-only permissions. Replace unique snippets in files read this turn. For new source files use empty before and full content in after. No policy, automation, deployment or secret changes. No merge or CI.",
+    parameters: TeamProposal.extend({ repo: z.enum(writable.map(t => t.repo)) }),
     execute: ({ repo, ...proposal }, call) => run(call, repo, async source => {
       const pr = await source.propose(proposal);
       return { url: `https://github.com/${repo}/pull/${pr}` };

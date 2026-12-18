@@ -516,7 +516,7 @@ async function sharedErp() {
       slack: { work_tools: { office: ["read"] } },
     };
     const caller = { ...ctx(home), sessionId: crypto.randomUUID() };
-    const scope = { runtime, teamWorkspace: true, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},
+    const scope = { runtime, teamWorkspace: true, eventId: caller.sessionId, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},
       checkWrite: async () => { if (!state.active) throw new Error("Workspace changed"); } };
     const registry = new ToolRegistry();
     registry.registerAll(workTools(scope, config, host.mcp.bind(host), true));
@@ -568,6 +568,24 @@ test("shared ERP returns saved records for direct creates and updates without re
   state.receipt = JSON.stringify({ status: 200, body: { success: true, data: { id, ...update.body } } });
   expect(await exact(update)).toBe(state.receipt);
   expect(writes).toEqual([create, update]);
+});
+
+test("shared ERP refreshes previews and accepts a new dashboard save without replaying an uncertain one", async () => {
+  const { write, exact, state, writes, restart } = await sharedErp();
+  const preview = { method: "POST", path: "/erp-datasets/preview", body: { sql: "select 1" } };
+  const save = { method: "PUT", path: `/erp-dashboards/${crypto.randomUUID()}`, body: { name: "Stock" } };
+  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: [1] } });
+  expect(await write(preview)).toBe(state.receipt);
+  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: [2] } });
+  expect(await exact(preview)).toBe(state.receipt);
+  expect(await exact(save)).toBe(state.receipt);
+  expect(await write(save)).toHaveProperty("error");
+  const next = await restart();
+  state.status = 503;
+  expect(await next.write(save)).toHaveProperty("error");
+  state.status = 200;
+  expect(await (await restart()).write(save)).toHaveProperty("error");
+  expect(writes).toEqual([preview, preview, save, save]);
 });
 
 test("shared ERP never repeats an interrupted write or treats a missing receipt as success", async () => {

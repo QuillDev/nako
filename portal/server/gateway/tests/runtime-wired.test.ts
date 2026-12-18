@@ -307,6 +307,7 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   let wire = "";
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, modules: {
     prompt: async () => "", restricted: async () => false,
+    async resolveSlackRecipient(name) { return name === "Jules" ? "URELAY" : undefined; },
     async sendTeamDM(platform, user, text, _id, verify) {
       if (!await verify()) throw Error();
       relays.push(`${platform}:${user} ${text}`);
@@ -338,8 +339,8 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   await say("review https://docs.google.com/spreadsheets/d/exampleWorkSheet/edit");
   expect(offered()).toContain("team_read_document");
   expect(offered()).toContain("team_edit_document");
-  const relay = "send slack:URELAY: Please check the shipment";
-  calls.push({ name: "team_send_message", args: {} });
+  const relay = "message Jules: Please check the shipment";
+  calls.push({ name: "team_send_message", args: { recipient: "Jules", body: "Please check the shipment" } });
   await say(relay);
   expect(relays).toEqual([expect.stringMatching(/^slack:URELAY .*portal:work.*Please check the shipment/s)]);
   calls.push({ name: "team_send_message", args: {} });

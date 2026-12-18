@@ -321,6 +321,11 @@ function directWork(request: TurnRequest, workspace?: boolean, message?: number)
   return !!workspace && request.freshHuman === true && !!message && request.enabledToolsets == null;
 }
 
+function humanEvent({ platformMessage: event, session }: TurnRequest, actor: string, messageId?: number) {
+  if (event) return JSON.stringify([actor, event.workspace, session.chat_id?.split(":")[0], event.id]);
+  if (session.source === "portal") return JSON.stringify([actor, session.id, messageId]);
+}
+
 function sharedGrant(config: AppConfig, direct: boolean): Delegation["grant"] {
   return direct && config.slack?.team_invoice_submissions ? { code: true, erp: ["invoice_submit"] } : { code: true };
 }
@@ -328,7 +333,7 @@ function sharedGrant(config: AppConfig, direct: boolean): Delegation["grant"] {
 async function directTools(ctx: Delegation, request: TurnRequest, config: AppConfig, modules?: ModulePolicy) {
   const dm = modules?.sendTeamDM?.bind(modules);
   const documents = await teamDocumentTools(ctx, request, config, { dm });
-  return [...teamRepoTools(ctx, config), ...documents, ...teamMessageTools(ctx, request, config, dm)];
+  return [...teamRepoTools(ctx, config), ...documents, ...teamMessageTools(ctx, request, config, dm, modules?.resolveSlackRecipient?.bind(modules))];
 }
 
 function teamName(profile: SlackProfile | undefined, work?: boolean) {
@@ -358,7 +363,8 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const grant = work ? sharedGrant(config, direct) : {};
 
   const { check, checkWrite } = await accessChecks(runtime, request, scope, listed, config, teamWorkspace);
-  const ctx: Delegation = { runtime, sessionId, requester, grant, check, checkWrite, teamWorkspace };
+  const eventId = direct ? humanEvent(request, actor, messageId) : undefined;
+  const ctx: Delegation = { runtime, sessionId, requester, grant, check, checkWrite, teamWorkspace, eventId };
   if (teamWorkspace) await rememberSlackContact(store, request.session, teamName(profile, work));
   const reply = await takeDriveReply(ctx, request, config, direct);
   if (reply) {
@@ -415,7 +421,7 @@ function restrictedInstructions(runtime: NakoRuntime, request: TurnRequest, conf
       "Use the shared voice for style. Use only this workspace, not owner commands, credentials, personal accounts, private conversations or host paths. Never change agent settings. Only the owner may merge, deploy, spend or change production. Explicitly authorized ERP submissions and direct saves below are ordinary work, not production administration.",
       "Use tool_search for connected work services, work_read for exact operations, and shared repository tools for source. Uploads in /inputs and files in /work last for this turn only. To send a file, call export_file and include its exact MEDIA: line in the final answer. Use the offline workspace in place of host commands.",
       ...driveGuidance(config, reply),
-      request.session.chat_type === "dm" && "Use team_send_message only for a direct, exact relay request in an unpublished private chat: send slack:U123: Hello there or send discord:123: Hello there. Never impersonate or relay approvals.",
+      request.session.chat_type === "dm" && "Use team_send_message only when this human explicitly asks you in this private message to DM a teammate. Use their words and named recipient. Clarify ambiguous names. Never impersonate, relay approvals or forward private data.",
       "ERP: apply the shared instructions and this person's permissions. A lookup or proposal is not a request to write. Never initiate payments, decide or withdraw approvals, bypass review, or attempt changes with uncertain effects. Never post a journal entry outside a normal entity flow.",
       "Consult the ERP guide if available and call describe_operation before writing. Source every input, verify the math and prerequisites, and check for duplicates in the records and any applicable approval queues. Resolve conflicts and missing facts first. Use erp_submit_invoice only for explicitly permitted simple expenses. Use one tool once, never both. If the outcome is uncertain, reconcile records and approvals; never retry.",
       "If the change saves immediately, proceed only when the sender's owner-assigned permissions explicitly allow that kind of direct change. Summarize the exact change, get the sender's confirmation, then save and read it back before reporting success.",

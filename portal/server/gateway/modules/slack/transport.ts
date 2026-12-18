@@ -1576,6 +1576,13 @@ export class SlackTransport {
     if (suffix) return { base: route.chatId, suffix, workspace, displayName };
   }
 
+  #inboundText(event: SlackMessage) {
+    const said = unalias(event.text.replaceAll(`<@${this.#botUserId}>`, "").trim());
+    // With another addressee, stripping our tag makes a joint request look like theirs alone.
+    const body = event.channel_type !== "im" && /<@[UW][A-Z0-9]+>/.test(said) ? event.text.trim() : said;
+    return { said, body };
+  }
+
   async #route(event: SlackMessage, userId: string, identity: string, internal: boolean, team?: string, verified?: Workspace) {
     const route = await this.#conversation(event, userId, identity, internal, team, verified);
     if (!route) return;
@@ -1584,18 +1591,17 @@ export class SlackTransport {
     const owner = /^:owner(?:-channel)?:/.test(suffix);
     const chatId = `${base}${suffix}`;
     if (!await this.#verifiedScope(chatId, { internal, verified: workspace })) return;
-    const said = unalias(event.text.replaceAll(`<@${this.#botUserId}>`, "").trim());
+    const { said, body } = this.#inboundText(event);
     if (owner) event.files = event.files.filter(f => f.url_private_download && URL.parse(f.url_private_download)?.origin === FILES_ORIGIN);
     if (!said && !((workspace || owner) && event.files.length)) {
       await this.#decided(event, "ignored", "empty");
       return;
     }
-    const { feedbackBot, slackEvent } = await this.#readEvent(event, team, said.length, suffix, internal, workspace);
+    const { feedbackBot, slackEvent } = await this.#readEvent(event, team, body.length, suffix, internal, workspace);
     if (identity === "draft" && !slackEvent?.draft) return;
     const command = await this.#command(event, said, owner);
     if (command === "denied") return;
-    // Commands go through bare so the command handler sees them; everything else names its sender.
-    const text = command ? said : `${await this.#origin(event, displayName)}${said}`;
+    const text = command ? said : `${await this.#origin(event, displayName)}${body}`;
     const threadTs = event.thread_ts ?? (slackEvent?.draft ? event.ts : null);
     await this.#settled(
       event,

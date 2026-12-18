@@ -725,6 +725,7 @@ fn transcript_view(
                     .justify_end()
                     .child(
                         col()
+                            .shrink()
                             .max_w(560.0)
                             .gap(4.0)
                             .px(14.0)
@@ -746,6 +747,7 @@ fn transcript_view(
                 .justify_end()
                 .child(
                     col()
+                        .shrink()
                         .max_w(560.0)
                         .gap(4.0)
                         .px(14.0)

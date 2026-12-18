@@ -1,4 +1,6 @@
-use crate::{api, contracts, links};
+use crate::{api, contracts};
+#[cfg(any(target_os = "ios", test))]
+use crate::links;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;

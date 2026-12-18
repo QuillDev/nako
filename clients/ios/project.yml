@@ -25,11 +25,11 @@ targets:
       - path: Sources
       - path: Resources/Assets.xcassets
       - path: Resources/PrivacyInfo.xcprivacy
-    info:
-      path: Resources/Info.plist
     settings:
       base:
         PRODUCT_NAME: Nako
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
         SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/Sources/RuneBridge.h
         NAKO_RUST_LIB_DIR[sdk=iphonesimulator*]: $(SRCROOT)/../target/aarch64-apple-ios-sim/debug
         NAKO_RUST_LIB_DIR[sdk=iphoneos*]: $(SRCROOT)/../target/aarch64-apple-ios/debug

@@ -87,19 +87,6 @@ const SlackSchema = z.object({
     .refine(items => new Set(items.map(item => item.repo.toLowerCase())).size === items.length, "Duplicate shared repository").optional(),
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   default_profile: z.strictObject({ team, permissions }).optional(),
-  team_profiles: z.record(authority, z.strictObject({ team, permissions })).optional(),
-  portal_profiles: z.record(z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default"), z.strictObject({
-    permissions, context: z.string().trim().max(8000).optional(),
-  })).optional(),
-  profiles: z.record(authority, z.strictObject({
-    team,
-    portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default").optional(),
-    permissions,
-    context: z.string().trim().max(8000).optional(),
-  })).refine(profiles => {
-    const accounts = Object.values(profiles).flatMap(p => p.portal_account ?? []);
-    return new Set(accounts).size === accounts.length;
-  }, "Assign each Portal account to only one profile").optional(),
   team_workspace: z.boolean().optional(),
   team_invoice_submissions: z.boolean().optional(),
   team_skills: z.array(z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/)).optional(),
@@ -116,10 +103,7 @@ const SlackSchema = z.object({
     speed: z.string().optional(),
   })).optional(),
   free_response_channels: z.union([z.string(), z.array(z.string())]).optional(),
-}).refine(slack => !slack.people?.some(({ slack_id, portal_account }) =>
-  (slack_id && (slack.profiles?.[slack_id] || slack.team_profiles?.[slack_id])) ||
-  (portal_account && (slack.portal_profiles?.[portal_account] || Object.values(slack.profiles ?? {}).some(p => p.portal_account === portal_account)))
-), "Move the previous profile into the person before linking");
+});
 
 const DesktopsSchema = z.object({
   root: z.string().optional(),

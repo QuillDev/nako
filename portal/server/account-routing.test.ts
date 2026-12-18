@@ -173,7 +173,7 @@ test("a personal subscription and preset serve only the signed-in member's chats
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
     if (!String(url).endsWith("/responses")) return Response.json({ models: ["gpt-5.4", pick.model].map(slug => ({ slug, display_name: slug, visibility: "list" })) });
     sent.push({ auth: new Headers(init?.headers).get("authorization"), body: String(init?.body) });
-    if (revoke) await runtime.config.update(config => { delete config.slack!.profiles!.USTAFF; });
+    if (revoke) await runtime.config.update(config => { delete config.slack!.default_profile; });
     const events = [{ type: "response.output_text.delta", delta: "hello" }, { type: "response.completed", response: { usage: { input_tokens: 1, output_tokens: 1 } } }];
     return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
   } });
@@ -231,7 +231,7 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   }
   expect(await api(alice)(`sessions/${session}/model`, { reset: true })).toMatchObject({ model: "gpt-5.4" });
   await runtime.config.update(config => {
-    config.slack = { profiles: { USTAFF: { team: "TTEST", portal_account: aliceId, permissions: "Read orders only." } } };
+    config.slack = { default_profile: { team: "TTEST", permissions: "Read orders only." } };
   });
   await api(alice)("sessions", form);
   await until(() => runtime.turns().length === 0);
@@ -304,7 +304,7 @@ test("a member's keys and custom endpoints serve their own chats and cannot be r
   ]);
   const account = String((await mine("me")).account_id);
   await runtime.config.update(config => {
-    config.slack = { profiles: { USTAFF: { team: "TTEST", portal_account: account, permissions: "Read orders only." } } };
+    config.slack = { default_profile: { team: "TTEST", permissions: "Read orders only." } };
   });
   await mine("model", { provider: slug, model: "team/chat" });
   const blocked = await runtime.handleInbound({ platform: "portal", accountId: account, userId: "member", chatId: "private", text: "orders" });

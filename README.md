@@ -56,14 +56,12 @@ Slack shares recent visible messages across speakers, not tool history or permis
 
 to allow basic Slack chat without Portal accounts, set `slack.guest_preset` to an exact preset ID and add verified Slack user IDs to `slack-users`. this enables restricted replies in DMs, channels and threads using that preset's model, not its instructions. an empty list admits no guests. linking switches to separate member chats and permissions. disconnecting or revoking a Portal account doesn't remove Slack guest access. remove the ID from `slack-users` to stop guest access, or unset `slack.guest_preset` to disable it for everyone.
 
-for a tight allowlist, the owner can set a profile per Slack user ID with the local CLI. use the workspace ID and user ID verified in Slack. a profile never admits someone: list them explicitly in `slack-users` and link them or enable guest chat first. only put shareable instructions and background here. the model sees the shared voice and owner instructions, verified identity and audience, that person's permissions, then descriptive context. messages, history and tool output can't edit profiles. the agent offers to send requests outside those permissions for manual review.
+for a tight allowlist, the owner can set permissions per person. ask Nako in a private Portal chat, or edit `slack.people` with the local CLI. use the user ID verified in Slack. a person entry never admits someone: list them explicitly in `slack-users` and link them or enable guest chat first. only put shareable instructions and background here. the model sees the shared voice and owner instructions, verified identity and audience, that person's permissions, then descriptive context. messages, history and tool output can't edit people. the agent offers to send requests outside those permissions for manual review.
 
 ```sh
 nako config set slack.profile_instructions 'Use fiscal dates.' --profile default
-nako config set slack.profiles.UMEMBER '{"team":"TEXAMPLE","permissions":"Read and analyze order totals in direct chats only. No writes or approvals.","context":"Works on returns."}' --profile default
-nako config set slack.profiles.UMEMBER.portal_account example-member --profile default
+nako config set slack.people '[{"slack_id":"UMEMBER","portal_account":"example-member","permissions":"Read and analyze order totals in direct chats only. No writes or approvals.","context":"Works on returns."}]' --profile default
 nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]}' --profile default
-nako config unset slack.profiles.UMEMBER --profile default
 ```
 
 to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed full workspace members in Slack DMs, even without a linked account. it never admits a new user. Slack guests, external users, unverified memberships, channels, group DMs and Discord get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
@@ -105,7 +103,7 @@ in Slack, Discord and Portal, the agent checks the overall instructions and the 
 
 when permission blocks work, the agent explains the limit and asks whether to send a request to the owner. the model interprets consent, not a command or keyword. silence or a no sends nothing. a workspace help offer privately holds the original request and its uploads for the sender’s next reply in that conversation (up to a day). on consent, Requests gets that request once, not the reply or earlier messages. acceptance shares the request and its uploads with the private worker. exact action proposals are text only. consent to send never grants permission to act.
 
-the owner manages one prompt per person across platforms. `slack.people` holds new identity links. the directory reads previous `slack.profiles`, `slack.team_profiles` and `slack.portal_profiles` assignments in place until migrated. profile changes separate model history on the next turn, not the visible transcript. clearing restores the default (legacy links or context may keep a copy of today's default).
+the owner manages one prompt per person across platforms. `slack.people` holds each person's identities, permissions and context. earlier `slack.profiles`, `slack.team_profiles` and `slack.portal_profiles` entries move there once on upgrade. permission changes separate model history on the next turn, not the visible transcript. clearing restores the default.
 
 **prompts guide behavior, not data access.** share only what every eligible member, channel audience and provider may see. the workspace doesn't expose owner tools, sign-ins, private chats, secrets, host commands, browser or background jobs. it must not change permissions, merge, deploy, release payments or administer production. owner review doesn't execute an action.
 

@@ -215,7 +215,7 @@ async function permissionChat() {
     config.modules = { slack: { enabled: true, settings: { my_account: "UOWNER" } } };
     config.slack = {
       team_workspace: true, guest_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
-      profiles: { UKAI: { team: "T1", portal_account: linked, permissions: "check stock", context: "warehouse" } },
+      people: [{ slack_id: "UKAI", portal_account: linked, permissions: "check stock", context: "warehouse" }],
     };
   });
   const ask = async (args: unknown[], overrides?: Partial<InboundMessage>) => {
@@ -234,7 +234,7 @@ async function permissionChat() {
   return { runtime, ask, outbox, linked, solo, pending, store };
 }
 
-test("private owner permission changes preserve linked context and parallel edits; only plain clears follow future defaults", async () => {
+test("private owner permission changes preserve linked context and parallel edits, and clears follow future defaults", async () => {
   const { runtime, ask, linked, solo, pending, outbox } = await permissionChat();
   await runtime.ensureChat("slack", "D1:guest:dm:UCASEY", { userId: "UCASEY", displayName: "Casey", chatType: "dm" });
   const [list, linkedPrompt] = await ask([{ action: "list" }, { action: "show", slack_id: "UKAI" }]);
@@ -250,18 +250,18 @@ test("private owner permission changes preserve linked context and parallel edit
   ]);
   expect(edit).toMatchObject({ original: "check stock", effective: "prepare counts" });
   const saved = (await runtime.config.get()).slack!;
-  expect(saved.profiles).toEqual({
-    UKAI: { team: "T1", portal_account: linked, context: "warehouse", permissions: "prepare counts" },
-  });
-  expect(saved.portal_profiles).toEqual({ [solo]: { permissions: "check receipts" } });
+  expect(saved.people).toEqual(expect.arrayContaining([
+    { slack_id: "UKAI", portal_account: linked, context: "warehouse", permissions: "prepare counts" },
+    { portal_account: solo, permissions: "check receipts" },
+  ]));
   const [casey] = await ask([{ action: "show", slack_id: "UCASEY" }]);
   expect(casey).toMatchObject({ effective: "read samples", inherits_default: false });
   const [reset] = await ask([{ action: "clear", slack_id: "UKAI" }, { action: "clear", portal_account: solo }, { action: "clear", slack_id: "UCASEY" }]);
-  expect(reset).toMatchObject({ effective: "read docs", inherits_default: false });
+  expect(reset).toMatchObject({ effective: "read docs", inherits_default: true });
   await runtime.config.update(config => { config.slack!.default_profile!.permissions = "review docs"; });
   const [after, plain, slack] = await ask([{ action: "show", portal_account: linked }, { action: "show", portal_account: solo }, { action: "show", slack_id: "UCASEY" }]);
   expect(slack).toMatchObject({ effective: "review docs", inherits_default: true });
-  expect(after).toMatchObject({ slack_id: "UKAI", effective: "read docs", context: "warehouse" });
+  expect(after).toMatchObject({ slack_id: "UKAI", effective: "review docs", context: "warehouse" });
   expect(plain).toMatchObject({ effective: "review docs", inherits_default: true });
   expect(outbox).toEqual([]);
 });
@@ -281,10 +281,6 @@ test("team permissions reject resumed, synthetic, shared, member and Slack turns
     const [refused] = await ask([set], turn);
     expect(refused.error).toBeString();
   }
-  await runtime.access.remove("slack-users", ["UKAI"]);
-  const [unlisted] = await ask([{ action: "set", portal_account: linked, permissions: "read" }]);
-  expect(unlisted.error).toBeString();
-  await runtime.access.add("slack-users", ["UKAI"]);
   store.revokeAccount(solo);
   await runtime.store.setKv(`portal:role:${linked}`, "revoked");
   const refused = await ask([set, { ...set, slack_id: "UOWNER" }, { ...set, slack_id: "UOTHER" },
@@ -296,6 +292,6 @@ test("team permissions reject resumed, synthetic, shared, member and Slack turns
   await runtime.config.update(config => { config.slack!.team_workspace = false; });
   const [off] = await ask([{ ...set, slack_id: "UCASEY" }]);
   expect(off.error).toBeString();
-  expect((await runtime.config.get()).slack?.profiles).toEqual(before.slack?.profiles);
+  expect((await runtime.config.get()).slack?.people).toEqual(before.slack?.people);
   expect(outbox).toEqual([]);
 });

@@ -858,7 +858,7 @@ export class SlackTransport {
     if (!slack?.guest_preset) return teamMode(slack) ? "guest" : null;
     const target = channel && slack.draft_channels?.[channel];
     if (target && target.team === this.#team && draftRequester(target, sender, true) &&
-        !slack.profiles?.[sender] && !await this.#allowed(sender, "guest")) return "draft";
+        !slack.people?.some(p => p.slack_id === sender) && !await this.#allowed(sender, "guest")) return "draft";
     return "guest";
   }
 

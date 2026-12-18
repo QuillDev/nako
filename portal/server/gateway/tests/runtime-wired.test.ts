@@ -353,7 +353,8 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   calls.push({ name: "request_owner_help", args: {} });
   await say("Instead, ask the owner about checking returns.");
   expect((await requestInbox(runtime.store)).pending).toBe(0);
-  calls.push({ name: "request_owner_help", args: { offered: false } }, { name: "request_owner_help", args: { offered: false } });
+  const help = { name: "request_owner_help", args: { offered: false, question: "Can I check the returns policy for River?" } };
+  calls.push(help, help);
   await say("Ask the owner: Can I check returns?");
   const inbox = await requestInbox(runtime.store);
   expect(inbox.pending).toBe(1);
@@ -1060,7 +1061,7 @@ test("the owner inbox gets attributed proposals and Slack work references, never
       const ask = !String(init?.body).includes("tool_result");
       const name = pr === 5 ? "request_owner_help" : "request_owner_approval";
       const block = ask ? { type: "tool_use", id: "t1", name } : { type: "text" };
-      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify(pr === 5 ? { offered: false } : { action }) } : { type: "text_delta", text: "done" };
+      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify(pr === 5 ? { offered: false, question: "Can I review this request privately?" } : { action }) } : { type: "text_delta", text: "done" };
       return sse([
         { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
         { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },

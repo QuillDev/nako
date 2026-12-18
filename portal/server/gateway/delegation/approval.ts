@@ -3,7 +3,8 @@ import { z } from "zod";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import type { TurnRequest } from "../runtime.ts";
-import { type Origin, readOrigin, snapshot } from "./request-source.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { type Origin, privateContent, readOrigin, snapshot } from "./request-source.ts";
 import type { Delegation } from "./types.ts";
 
 // Identifiers only: no commands, instructions, links or Markdown in the owner's inbox.
@@ -128,7 +129,7 @@ async function prepareHelp(ctx: Delegation, request: TurnRequest, message: numbe
   return { status: "prepared", next: "Nothing sent. Ask whether to send this request and any uploads to the owner, then wait." };
 }
 
-async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action, { context, offer }: { context?: string; offer?: Offer } = {}) {
+async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action, { context, offer, question }: { context?: string; offer?: Offer; question?: string } = {}) {
   await ctx.check();
   const { requester, runtime: { store } } = ctx;
   const last = currentMessage(ctx, request);
@@ -148,6 +149,7 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
     row.origin = offer.origin;
     row.ask = offer.ask;
   }
+  if (question) row.origin = JSON.stringify({ ...readOrigin(row.origin), nakoAsk: question });
   await (ctx.checkWrite ?? ctx.check)();
   const id = randomUUID();
   const created = Date.now();
@@ -172,7 +174,9 @@ const requesterPattern = /^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|
 
 export async function draftHelp(ctx: Delegation, request: TurnRequest, message: number, context: string) {
   if (!requesterPattern.test(ctx.requester) || !identifier.safeParse(ctx.sessionId).success) return "i couldn’t verify the request.";
-  const result = await requestApproval(ctx, request, { kind: "review_slack_request", session: ctx.sessionId, message }, { context }).catch(unconfirmed);
+  const result = await requestApproval(ctx, request, { kind: "review_slack_request", session: ctx.sessionId, message }, {
+    context, question: "Can I prepare a draft PR for this change and share the link in this Slack thread?",
+  }).catch(unconfirmed);
   return "status" in result ? "sent the request to the owner’s inbox with a link to this thread." : "i couldn’t confirm the owner got the request.";
 }
 
@@ -199,12 +203,17 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
   tools.push(defineTool({
     name: "request_owner_help",
     description: "Only after the sender agrees to involve the owner, send one permission-blocked request. No access or approval is granted. Use request_owner_approval for exact merges, deploys, production changes or spend instead.",
-    parameters: z.strictObject({ offered: z.boolean().describe("True for acceptance of a prepared help offer. False for a new complete request the sender explicitly asks to send.") }),
-    execute: async ({ offered }, caller) => {
+    parameters: z.strictObject({
+      offered: z.boolean().describe("True for acceptance of a prepared help offer. False for a new complete request the sender explicitly asks to send."),
+      question: z.string().trim().min(1).max(350).describe("Ask the owner one short ‘Can I …?’ question in your own words. State the specific action, what you need to access, and what you would share with whom and where. Use only the agreed request. No secrets or unrelated chat details."),
+    }),
+    execute: async ({ offered, question }, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
       if (offered && !offer) return { error: "No matching help offer. Ask the sender to restate the request with any relevant uploads. Do not forward the reply." };
+      if (privateContent.test(question) || /[\p{Cc}\p{Cf}]/u.test(question) || ctx.runtime.vault().redact(question) !== question ||
+          await new ChatBindings(ctx.runtime.store).containsCode(question)) return { error: "Use one plain question without secrets or private markers. Nothing sent." };
       const kind = source === "portal" ? "review_portal_request" : source === "discord" ? "review_discord_request" : "review_slack_request";
-      return requestApproval(ctx, request, { kind, session: ctx.sessionId, message }, { offer: offered ? offer : undefined }).catch(unconfirmed);
+      return requestApproval(ctx, request, { kind, session: ctx.sessionId, message }, { question, offer: offered ? offer : undefined }).catch(unconfirmed);
     },
   }));
   return tools;

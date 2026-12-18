@@ -549,7 +549,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   let beforeWork: string | undefined;
   let name = "request_owner_help";
-  let args: Record<string, string | boolean> = { offered: false };
+  let args: Record<string, string | boolean> = { offered: false, question: "Can I check the catalog and send Mira the available sizes?" };
   let result = "";
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }),
     portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
@@ -595,7 +595,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   expect(JSON.stringify((await api(member)(`sessions/${chat}`)).messages)).toContain("Owner response: Declined.");
 
   name = "request_owner_help";
-  args = { offered: false };
+  args = { offered: false, question: "Can I check the catalog and send Mira the available sizes?" };
   const prints = await ask(api(member), "Can we sell posters?");
   const shirts = await ask(api(member), "Add more shirt sizes.");
   name = "owner_requests";
@@ -650,7 +650,7 @@ function uploadHelp(messages: unknown[], tools: { name: string }[] = []) {
   }
   if (last.includes("review these files")) return helpModel("", { name: "prepare_owner_help", args: {} });
   if (last.includes("tool_result") && last.includes("prepared")) return helpModel("Send the request and files to the owner?");
-  if (last.includes("yes, go for it")) return helpModel("", { name: "request_owner_help", args: { offered: true } });
+  if (last.includes("yes, go for it")) return helpModel("", { name: "request_owner_help", args: { offered: true, question: "Can I review the uploads and send Alex a report?" } });
   return helpModel("ok");
 }
 
@@ -686,7 +686,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   await mine(`sessions/${session}/messages`, form);
   await until(() => !runtime.busy);
   const inbox = RequestInbox.parse(await owner("owner-requests"));
-  expect(inbox.items.map(item => item.ask)).toEqual(["review these files"]);
+  expect(inbox.items).toMatchObject([{ ask: "review these files", nako_ask: "Can I review the uploads and send Alex a report?" }]);
   const [item] = inbox.items;
   expect(await owner(`owner-requests/${item.id}/conversation`)).toEqual({ lines: ["Requester: review these files"] });
   await compress(runtime, String(session));
@@ -695,6 +695,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   await until(() => !runtime.busy);
   const messages = JSON.stringify((await mine(`sessions/${live.id}`)).messages);
   expect(messages).toContain("Your report is attached.");
+  expect(RequestInbox.parse(await owner("owner-requests")).items[0]).toMatchObject({ decision: "accept", nako_ask: item.nako_ask });
   const path = messages.match(/\/team-exports\/[^"\\ ]+\/proof.csv/)?.[0];
   const url = `/api/file?session=${live.id}&path=${path}&download=1`;
   expect(await (await request(member, url)).text()).toBe("total\n42");

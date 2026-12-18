@@ -416,7 +416,7 @@ export class PortalLink {
   }
 
   /** Posts into the owner's Portal outside a turn (cron, another platform). */
-  async post(chat: string, text: string): Promise<string> {
+  async post(chat: string, text: string, options?: { displayOnly?: boolean }): Promise<string> {
     const target = chat || HOME_CHANNEL;
     let session: SessionRow | null;
     if (target === NEW_THREAD) {
@@ -437,7 +437,7 @@ export class PortalLink {
       }
     }
     if (!ownerSession(session) || !session.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
-    await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text });
+    await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text, active: !options?.displayOnly });
     this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
     this.tell("sessions_changed");
     return session.chat_id;

@@ -18,7 +18,7 @@ function originTarget(platform: string, id?: string) {
 
 /** Sends a message to a platform's chat, as the send_message tool asks. */
 function messageSender(deliverers: () => Record<string, Deliverer>, portalLink: () => PortalLink | null, modules: () => ModuleHost) {
-  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }) => {
+  return async (args: { target: string; message: string; blocks?: Array<Record<string, unknown>>; platform?: string; chatId?: string }, options?: { displayOnly?: boolean }) => {
     const raw = args.target.trim();
     const resolved = raw === "origin" && args.platform ? originTarget(args.platform, args.chatId) : raw;
     const colon = resolved.indexOf(":");
@@ -27,7 +27,7 @@ function messageSender(deliverers: () => Record<string, Deliverer>, portalLink: 
     const portal = portalLink();
     if (platform === "portal") {
       if (!portal) throw new Error("Portal isn't connected");
-      const chat = await portal.post(rest ?? "inbox", args.message);
+      const chat = await portal.post(rest ?? "inbox", args.message, options);
       return { ok: true, platform: "portal", chat_id: chat };
     }
     const deliver = deliverers()[platform];
@@ -102,7 +102,7 @@ function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string
     off,
     portal: makePortalCaller(portalDir),
     notify: async (text) => { await sendMessage({ target: "portal:inbox", message: text }); },
-    post: async (target, message) => { await sendMessage({ target, message }); },
+    post: async (target, message, options) => { await sendMessage({ target, message }, options); },
     judge: async ({ session, instructions, text }) => (await runtime.facade.judgeComment?.({ sessionId: session, instructions, text })) ?? null,
   });
 }

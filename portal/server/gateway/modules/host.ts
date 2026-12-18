@@ -45,7 +45,7 @@ export type ModuleHostDeps = {
   /** Portal's loopback API. */
   portal: PortalApiCall;
   notify: (text: string) => Promise<void>;
-  post: (target: string, text: string) => Promise<void>;
+  post: (target: string, text: string, options?: { displayOnly?: boolean }) => Promise<void>;
   judge: (ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
   /** Modules this process never starts, like Discord under --no-discord. */
   off?: readonly string[];
@@ -71,6 +71,8 @@ export type HandedOver = Record<string, unknown>;
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 const logged = (error: unknown) => console.error("modules:", error);
 const digest = (text: string) => createHash("sha256").update(text).digest("hex").slice(0, 24);
+const deliveryId = (module: string, key: string) => digest(JSON.stringify([module, "default", key]));
+const markerName = (module: string) => module === "review" ? "review-owner" : module;
 
 function validReference(vault: () => SecretsVault, name: unknown) {
   if (name === null || name === undefined || name === "") return true;
@@ -617,6 +619,7 @@ export class ModuleHost {
         if (row?.source !== "portal" || row.account_id !== "default" || row.user_id === "member" || !row.chat_id) return false;
         return assertTrustedOrigin(runtime.store, session).then(() => true, () => false);
       },
+      failedToStart: (session, key, includeThreadStart) => this.#failedToStart(module.name, session, key, includeThreadStart),
       sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
@@ -647,11 +650,36 @@ export class ModuleHost {
     await this.#deps.notify(text).catch((error: unknown) => console.error("modules: couldn't post to the inbox:", error));
   }
 
+  async #failedToStart(module: string, session: string, key: string, includeThreadStart: boolean) {
+    const { runtime } = this.#deps;
+    if (runtime.turns().some(turn => turn.session === session)) return false;
+    const [turn] = await runtime.store.listTraces({ sessionId: session, limit: 1 });
+    // The first provider event sets the route, even for a tool call with no token usage.
+    if (turn?.started_by !== "message" || turn.outcome !== "failure" || turn.status !== "error" || turn.rounds !== 1 || turn.provider !== null) return false;
+    // Plain assistant posts (including notices from before the upgrade) aren't turn results.
+    const [result, prompt] = await runtime.store.db.selectFrom("messages").select(["role", "finish_reason", "content", "timestamp", "sender_type", "sender_id"])
+      .where("session_id", "=", session).where(eb => eb.or([eb("role", "!=", "assistant"), eb("finish_reason", "is not", null)]))
+      .orderBy("id", "desc").limit(2).execute();
+    if (result?.role !== "assistant" || result.finish_reason !== "failure" || prompt?.role !== "user" || prompt.timestamp < turn.started_at) return false;
+    if (prompt.sender_type !== "user" || prompt.sender_id !== "owner") return false;
+    return this.#matchesDelivery(module, session, key, includeThreadStart, prompt.content ?? "");
+  }
+
+  async #matchesDelivery(module: string, session: string, key: string, includeThreadStart: boolean, content: string) {
+    const marker = /\n\n\(([^:\n]+):([0-9a-f]{24})\)$/.exec(content);
+    if (marker?.[1] !== markerName(module)) return false;
+    if (marker[2] === deliveryId(module, key)) return true;
+    // A replacement thread got its first prompt via startThread, not sendToThread.
+    if (!includeThreadStart) return false;
+    const saved = await this.#deps.runtime.store.getKv(THREAD + marker[2]);
+    return saved !== null && JSON.parse(saved).session === session;
+  }
+
   async #send(module: string, session: string, text: string, key: string, { giveUpAfterMs = GIVE_UP_MS, notifyOnly }: Parameters<ModuleActions["sendToThread"]>[3] = {}) {
     const { store } = this.#deps.runtime;
-    const id = digest(JSON.stringify([module, "default", key]));
+    const id = deliveryId(module, key);
     if (await store.getKv(SENT + id) || await store.getKv(OUTBOX + id)) return;
-    const marker = `${module === "review" ? "review-owner" : module}:${id}`;
+    const marker = `${markerName(module)}:${id}`;
     const entry: OutboxEntry = { module, session, text: `${text}\n\n(${marker})`, marker, since: this.#now(), giveUpAfterMs, notifyOnly };
     await store.setKv(OUTBOX + id, JSON.stringify(entry));
     await this.#deliver(id);
@@ -720,7 +748,7 @@ export class ModuleHost {
       if (!live) throw new Error("that thread doesn't exist");
       await assertTrustedOrigin(store, live.id, entry.module === "review" && entry.notifyOnly ? "review-notice" : "work");
       if (!(await this.#chatHas(live, entry.marker))) {
-        if (entry.notifyOnly) await this.#deps.post(`portal:${live.id}`, entry.text);
+        if (entry.notifyOnly) await this.#deps.post(`portal:${live.id}`, entry.text, { displayOnly: entry.module === "review" });
         else await this.#deps.portal("POST", `/sessions/${encodeURIComponent(live.id)}/messages`, { text: entry.text });
       }
     } catch (error) {
@@ -746,7 +774,7 @@ export class ModuleHost {
   }
 
   #startThread(module: string, thread: Parameters<ModuleActions["startThread"]>[0]): Promise<string> {
-    const id = digest(JSON.stringify([module, "default", thread.key]));
+    const id = deliveryId(module, thread.key);
     const run = this.#starting.get(id) ?? this.#startOnce(id, module, thread).finally(() => this.#starting.delete(id));
     this.#starting.set(id, run);
     return run;
@@ -757,7 +785,7 @@ export class ModuleHost {
     const raw = await store.getKv(THREAD + id);
     const saved = raw ? (JSON.parse(raw) as { at: number; session?: string }) : null;
     if (saved?.session) return saved.session;
-    const marker = `${module === "review" ? "review-owner" : module}:${id}`;
+    const marker = `${markerName(module)}:${id}`;
     let session: string | undefined;
     if (saved) {
       // An earlier start whose answer was lost may have made it.

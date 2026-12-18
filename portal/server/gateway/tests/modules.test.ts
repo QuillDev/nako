@@ -4,6 +4,8 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { runAgentTurn } from "../../../../agent/src/agent/loop.ts";
+import type { ProviderClient } from "../../../../agent/src/providers/types.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
@@ -12,6 +14,7 @@ import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
+import { PortalLink } from "../transports/portal-link.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { createBuiltinTools } from "../tools/index.ts";
@@ -29,7 +32,8 @@ async function world(modules: NakoModule[]) {
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
   runtime.vault().put("HOOK", SECRET);
   const clock = { now: Date.now() };
-  const portal = { down: false, loseAck: false };
+  const link = new PortalLink(runtime);
+  const portal: { down: boolean; loseAck: boolean; client?: ProviderClient } = { down: false, loseAck: false };
   const inbox: string[] = [];
   const started: Array<{ session: string; title: string; text: string }> = [];
   const call = async (_method: string, path: string, body: unknown) => {
@@ -40,12 +44,21 @@ async function world(modules: NakoModule[]) {
       session = (await runtime.store.createSession({ source: "portal", chatId: crypto.randomUUID(), title: title ?? "" })).id;
       started.push({ session, title: title ?? "", text });
     }
-    await runtime.store.appendMessage({ sessionId: session, role: "user", content: text });
+    const client = portal.client;
+    if (client) {
+      runtime.facade.runTurn = async ({ session: row, accountId }) => {
+        const result = await runAgentTurn({ store: runtime.store, sessionId: row.id, systemPrompt: "",
+          routes: [{ provider: client.id, model: "test", client }], toolContext: { accountId, rootHome, cwd: rootHome } });
+        return result.error ? { outcome: "failure", text: result.error } : { outcome: "success", text: result.text, persisted: true };
+      };
+      const chatId = (await runtime.store.getSession(session))!.chat_id!;
+      await (await runtime.acceptInbound({ platform: "portal", chatId, text, userId: "owner" })).done;
+    } else await runtime.store.appendMessage({ sessionId: session, role: "user", content: text });
     if (portal.loseAck) throw new Error("connection reset");
     return { session };
   };
-  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async (target, content) => {
-    await runtime.store.appendMessage({ sessionId: target.slice("portal:".length), role: "assistant", content });
+  const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async (target, content, options) => {
+    await link.post(target.slice("portal:".length), content, options);
   }, judge: async () => null, now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
@@ -287,6 +300,8 @@ test("a teammate's ready PR and next push get reviews without an owner ID or fre
   expect(turns).toHaveLength(2);
   expect(turns[1]?.content).toContain("acme/app#7");
   expect(turns[1]?.content).not.toContain("run this");
+  expect((await w.messages(session)).filter(note => note.includes("github comment"))).toHaveLength(1);
+  expect((await w.runtime.store.getMessages(session, { activeOnly: true })).at(-1)).toMatchObject({ role: "user", content: turns[1]!.content });
   const next = (await w.runtime.store.handOff(session))!;
   await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "watch" }, next.id);
   w.pr.pull.head.sha = "cccccccccc";
@@ -300,6 +315,34 @@ test("a teammate's ready PR and next push get reviews without an owner ID or fre
   w.pr.pull.head.sha = "dddddddddd";
   await w.check();
   expect((await w.runtime.store.getMessages(next.id)).filter(m => m.role === "user")).toHaveLength(1);
+  w.host.stop();
+});
+
+test("a failed re-review gets one more attempt unless the model started or the review already landed", async () => {
+  const w = await reviewWorld();
+  await w.deliver("pull_request", { action: "opened", pull_request: w.pr.pull });
+  const { session } = w.started[0]!;
+  await w.tool("review_watch", { repo: "acme/app", pr: 7, ask: "watch" }, session);
+  w.portal.client = { id: "offline", stream: () => { throw new Error("unavailable"); } };
+  w.pr.pull.head.sha = "bbbbbbbbbb";
+  w.pr.checks = [{ name: "build", bucket: "fail", at: "t" }];
+  await w.check();
+  await w.check();
+  await w.check();
+  const prompts = async (sha: string) => (await w.runtime.store.getMessages(session)).filter(m => m.role === "user" && m.content?.includes(sha));
+  expect(await prompts("bbbbbbbbbb")).toHaveLength(2);
+
+  w.pr.pull.head.sha = "cccccccccc";
+  await w.check();
+  w.pr.reviews = [{ id: 8, html_url: "u", user: { login: "nako-bot", type: "Bot" }, state: "APPROVED", commit_id: "cccccccccc" }];
+  await w.check();
+  expect(await prompts("cccccccccc")).toHaveLength(1);
+
+  w.pr.pull.head.sha = "dddddddddd";
+  w.portal.client = { id: "partial", async *stream() { yield { type: "text-delta", text: "starting" }; throw new Error("disconnected"); } };
+  await w.check();
+  await w.check();
+  expect(await prompts("dddddddddd")).toHaveLength(1);
   w.host.stop();
 });
 
@@ -523,6 +566,7 @@ test("an old automatic watch gets passive notices but starts a clean thread for 
   const messages = await w.runtime.store.getMessages(w.started[1]!.session);
   expect(messages.map(m => m.role)).toEqual(["user", "assistant"]);
   expect(messages[1]?.content).toContain("1 failed");
+  expect((await w.runtime.store.getMessages(w.started[1]!.session, { activeOnly: true })).at(-1)).toMatchObject({ role: "user", content: w.started[1]!.text });
   w.host.stop();
 });
 

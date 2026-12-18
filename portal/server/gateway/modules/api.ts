@@ -124,6 +124,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   isThread(session: string): Promise<boolean>;
   /** The session continuing a Portal thread after handoffs, including archived reviews. */
   currentThread(session: string): Promise<string | null>;
+  /** The last turn was this delivery and failed before the provider sent any events. */
+  failedToStart(session: string, key: string, includeThreadStart: boolean): Promise<boolean>;
   /**
    * Sends a message into a thread, or the thread it was handed off to. Resolves once the message is
    * saved for delivery, which is retried; each key goes out once. A thread that refuses it for

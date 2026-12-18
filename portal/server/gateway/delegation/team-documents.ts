@@ -6,7 +6,7 @@ import { publicationKey } from "../../../../agent/src/db/sessions.ts";
 import { colToA1 } from "../../../../agent/src/docs/chunking.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
-import { RealGoogleBackend } from "../docs/google.ts";
+import { inaccessibleDriveItem, RealGoogleBackend } from "../docs/google.ts";
 import type { FetchLike } from "../docs/http.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { TurnRequest } from "../runtime.ts";
@@ -16,7 +16,7 @@ import { driveSearch, metadata, type DriveCall, type File, type Target } from ".
 import type { Delegation } from "./types.ts";
 
 const link = /^https:\/\/docs\.google\.com\/(document|spreadsheets)\/(?:u\/\d+\/)?d\/([\w-]{10,180})(?:\/(?:edit|view|preview|copy)?)?(?:[?#][^\s<>|"`]*)?$/;
-const documentUrl = z.string().max(2048).regex(link);
+const documentUrl = z.string().max(2048).regex(link).transform(fileUrl);
 const cell = z.string().regex(/^[A-Z]{1,3}[1-9]\d{0,6}$/);
 const grid = z.strictObject({ sheetId: z.int().nonnegative(), start: cell });
 const read = z.strictObject({ url: documentUrl, forEdit: z.boolean().optional(), grid: grid.extend({ rows: z.int().min(1).max(100), columns: z.int().min(1).max(26) }).optional() });
@@ -42,6 +42,10 @@ function currentMessage(request: TurnRequest) {
   if (inbound?.rawText && inbound.id) return { text: inbound.rawText, message: inbound.id };
 }
 
+function fileUrl(url: string) {
+  return url.split(/[?#]/, 1)[0];
+}
+
 function sharedLinks(text: string) {
   const files = new Map<string, File>();
   // In particular, don't treat a URL in another URL's query or a Slack display label as a link.
@@ -49,7 +53,7 @@ function sharedLinks(text: string) {
   for (const [, raw] of links.matchAll(/(?:^|[\s<(`])(https:\/\/[^\s<>|"`]+)/g)) {
     const value = raw.replace(/[),.]+$/, "");
     const match = link.exec(value);
-    if (match && value.length <= 2048) files.set(value, { id: match[2], service: match[1] === "document" ? "docs" : "sheets" });
+    if (match && value.length <= 2048) files.set(fileUrl(value), { id: match[2], service: match[1] === "document" ? "docs" : "sheets" });
   }
   return files;
 }
@@ -276,7 +280,10 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       await check();
       if (writable) snapshots.set(input.url, { ...snapshot, target: pinned });
       return snapshot.result;
-    } catch {
+    } catch (error) {
+      if (!("change" in input) && inaccessibleDriveItem(error) && await privateChat()) {
+        return { error: "The workspace owner's connected work Google account can't find or access this file. Check the link. If it's correct and sharing is allowed, share just this file with that account as a viewer to allow reading. No API key or Portal permission change is needed." };
+      }
       return { error: "Document unavailable. Check the target, range or edits. Narrow an ambiguous name. Use an unpublished private chat for private files. Verify any uncertain edit before retrying." };
     }
   }

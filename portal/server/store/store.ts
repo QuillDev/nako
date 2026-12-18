@@ -4,7 +4,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
-import { MemberRole, PortalUser } from "../contracts/identity.ts";
+import { MemberRole, PortalUser, SetConnection } from "../contracts/identity.ts";
 import { BadRequestError, squash } from "../errors.ts";
 
 export const LOGIN_TTL = 30 * 24 * 3600;
@@ -147,7 +147,11 @@ export class Store {
     else this.run("UPDATE members SET name=? WHERE profile=? AND status='active'", [name, accountId]);
   }
 
-  invite(name: string, role: z.infer<typeof MemberRole>, existingId?: string) {
+  inviteConnection(accountId: string) {
+    return SetConnection.nullable().parse(this.meta(`invite-connection:${accountId}`));
+  }
+
+  invite(name: string, role: z.infer<typeof MemberRole>, existingId?: string, connection?: z.infer<typeof SetConnection>) {
     return this.transaction(() => {
       const token = this.tokenUrlsafe(32);
       const expires = this.clock() + SETUP_TTL;
@@ -168,6 +172,7 @@ export class Store {
       this.run(`INSERT INTO members (profile, name, role, status, invite_hash, expires_at) VALUES (?, ?, ?, 'invited', ?, ?)`,
         [accountId, label, role, sha256(token), expires]);
       this.setMeta(`invite-name:${accountId}`, label);
+      if (connection) this.setMeta(`invite-connection:${accountId}`, connection);
       return { accountId, token, label };
     });
   }
@@ -180,6 +185,7 @@ export class Store {
     return this.transaction(() => {
       this.run("DELETE FROM logins WHERE credential_id IN (SELECT id FROM member_credentials WHERE profile=?)", [accountId]);
       this.run("DELETE FROM member_credentials WHERE profile=?", [accountId]);
+      this.setMeta(`invite-connection:${accountId}`, null);
       return this.changes("UPDATE members SET status='revoked', invite_hash=NULL, expires_at=NULL WHERE profile=?", [accountId]).changes === 1;
     });
   }
@@ -201,6 +207,7 @@ export class Store {
       const updated = this.changes(`UPDATE members SET status='active', invite_hash=NULL, expires_at=NULL
         WHERE profile=? AND status!='revoked'`, [accountId]);
       if (!updated.changes) throw new BadRequestError("Unknown account");
+      this.setMeta(`invite-connection:${accountId}`, null);
       this.run("INSERT INTO member_credentials (id, cose_key, sign_count, label, created_at, profile) VALUES (?, ?, ?, ?, ?, ?)", [...args, accountId]);
     });
   }

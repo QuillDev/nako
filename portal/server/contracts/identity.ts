@@ -60,15 +60,18 @@ export const DesktopSessionQuery = z.object({ code: text, verifier: text });
 
 export const MemberRole = z.enum(["admin", "user"]);
 export const AccountStatus = z.enum(["active", "invited", "revoked"]);
-export const PortalUser = z.object({ account_id: id, name: text, role: PortalRole, status: AccountStatus });
-export const PortalUsers = z.object({ users: PortalUser.array() });
-export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional() });
 export const InviteLink = z.object({ url: id });
 export const ChangeRole = z.object({ role: MemberRole });
 
 export const ChatPlatform = z.enum(["slack", "discord"]);
 export const SetConnection = z.strictObject({ platform: ChatPlatform, user_id: id });
+export const PortalUser = z.object({
+  account_id: id, name: text, role: PortalRole, status: AccountStatus, invite_connection: SetConnection.optional(),
+});
 export const ChatConnection = SetConnection.extend({ account_id: id });
+export const ChatContact = SetConnection.extend({ name: text });
+export const PortalUsers = z.object({ users: PortalUser.array(), contacts: ChatContact.array().optional(), connections: ChatConnection.array().optional() });
+export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional(), connection: SetConnection.optional() });
 export const ChatConnections = z.strictObject({ connections: ChatConnection.array() });
 export const ClaimConnection = z.strictObject({ code: id });
 

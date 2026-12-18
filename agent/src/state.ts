@@ -24,7 +24,7 @@ export type PortalState = Omit<PortalStateStore, "db">;
 /** The session reads Portal needs; writes stay with the agent. */
 export type SessionReads = Pick<
   SessionStore,
-  "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
+  "kvWithPrefix" | "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
 > & {
   hasExport(session: string, path: string, row?: number): Promise<boolean>;
   legacyUploads(id: string, rootHome: string): Promise<string | null>;
@@ -73,6 +73,7 @@ function sessionReads(store: SessionStore): SessionReads {
       if (!name || name === "default" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) return null;
       return join(rootHome, "profiles", name, "attachments");
     },
+    kvWithPrefix: prefix => store.kvWithPrefix(prefix),
     getKv: (key) => store.getKv(key),
     setKv: (key, value) => store.setKv(key, value),
     getSession: (id) => store.getSession(id),

@@ -227,3 +227,16 @@ test("upgrading moves teammate prompts from the earlier settings into the people
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("upgrading keeps the teammate model under the one setting and drops the earlier three", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nako-preset-"));
+  const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+  try {
+    await runtime.config.set({ slack: { guest_preset: "staff", shared_preset: "channel", shared_preset_include_linked: true } as Record<string, unknown> });
+    await upgrade(runtime, {});
+    expect((await runtime.config.get()).slack).toEqual({ team_preset: "staff" });
+  } finally {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

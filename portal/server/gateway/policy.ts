@@ -102,7 +102,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   return {
     guest: false,
     turnTools,
-    sharedPresetId: slackChannel ? config.slack?.shared_preset : undefined,
+    sharedPresetId: slackChannel ? config.slack?.team_preset : undefined,
     checkAccess: slackChannel ? async () => {
       const row = await runtime.store.getSession(session);
       if (!row || row.hidden || row.ended_at !== null || row.account_id !== request.accountId || row.chat_id !== chatId ||

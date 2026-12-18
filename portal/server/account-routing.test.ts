@@ -659,7 +659,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   const mine = api(member);
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
-    team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
+    team_workspace: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false,

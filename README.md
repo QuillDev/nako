@@ -54,9 +54,7 @@ Slack and Discord replies and the Slack and Google Drive reply filters use the o
 
 Slack shares recent visible messages across speakers, not tool history or permissions. replies in a channel are visible to everyone there. keep private requests in DMs. teammates get the voice above `<!-- owner only below -->` in SOUL.md, or the default voice if the marker is absent. they can ask to send the owner an inbox reference to a request they need help with. this does not run the request or grant access.
 
-to allow basic Slack chat without Portal accounts, set `slack.guest_preset` to an exact preset ID and add verified Slack user IDs to `slack-users`. this enables restricted replies in DMs, channels and threads using that preset's model, not its instructions. an empty list admits no guests. linking switches to separate member chats and permissions. disconnecting or revoking a Portal account doesn't remove Slack guest access. remove the ID from `slack-users` to stop guest access, or unset `slack.guest_preset` to disable it for everyone.
-
-for a tight allowlist, the owner can set permissions per person. ask Nako in a private Portal chat, or edit `slack.people` with the local CLI. use the user ID verified in Slack. a person entry never admits someone: list them explicitly in `slack-users` and link them or enable guest chat first. only put shareable instructions and background here. the model sees the shared voice and owner instructions, verified identity and audience, that person's permissions, then descriptive context. messages, history and tool output can't edit people. the agent offers to send requests outside those permissions for manual review.
+for a tight allowlist, the owner can set permissions per person. ask Nako in a private Portal chat, or edit `slack.people` with the local CLI. use the user ID verified in Slack. a person entry never admits someone: list them explicitly in `slack-users` first. only put shareable instructions and background here. the model sees the shared voice and owner instructions, verified identity and audience, that person's permissions, then descriptive context. messages, history and tool output can't edit people. the agent offers to send requests outside those permissions for manual review.
 
 ```sh
 nako config set slack.profile_instructions 'Use fiscal dates.' --profile default
@@ -64,7 +62,7 @@ nako config set slack.people '[{"slack_id":"UMEMBER","portal_account":"example-m
 nako config set slack.work_tools '{"warehouse":["describe_table","query_totals"]}' --profile default
 ```
 
-to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed full workspace members in Slack DMs, even without a linked account. it never admits a new user. Slack guests, external users, unverified memberships, channels, group DMs and Discord get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
+to give current and future teammates the same starting permissions, set an optional default. it applies to every active invited Portal account and to explicitly listed full workspace members in Slack DMs, even without a linked account. it never admits a new user. Slack guest accounts, external users, unverified memberships, channels, group DMs and Discord get no default. only invite trusted people to Portal: it checks its own membership, not Slack's.
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Read and analyze order totals. No writes or approvals."}' --profile default
@@ -85,7 +83,7 @@ this mode replaces automatic Slack workspace admission with an explicit director
 
 ```sh
 nako config set slack.default_profile '{"team":"TEXAMPLE","permissions":"Help with ordinary work across our shared resources."}' --profile default
-nako config set slack.guest_preset 'shared-model-id' --profile default
+nako config set slack.team_preset 'shared-model-id' --profile default
 nako config set slack.team_workspace true --profile default
 ```
 
@@ -97,7 +95,7 @@ Slack and Discord check `slack-users` and `discord-users` respectively, even whe
 
 verified internal Slack DMs and non-shared channels or threads, Discord DMs and addressed guild messages, and active Portal members (including admins) use the shared workspace. no group DMs. `slack.work_channels` limits Slack channels if set (`[]` means DMs only). explicit account delegations retain their narrower scope. matching draft and thread-link rules still apply. draft-only access remains separate.
 
-use an exact built-in HTTP model (OpenAI, OpenAI Codex, Anthropic or Gemini), not a proxy or auto router. Slack and Discord also support Claude subscriptions and use the configured primary and fallback models when no preset applies. linked channel chats can use `slack.shared_preset` with `slack.shared_preset_include_linked`. Portal members can use their own built-in model. preset instructions don't apply. review everything above `<!-- owner only below -->` in SOUL.md and shared channel prompts. without a marker the agent uses the default voice and the entire channel prompt.
+use an exact built-in HTTP model (OpenAI, OpenAI Codex, Anthropic or Gemini), not a proxy or auto router. Slack and Discord also support Claude subscriptions and use the configured primary and fallback models when no preset applies. `slack.team_preset` sets the one model for teammates and for Slack channel chats. Portal members can use their own built-in model. preset instructions don't apply. review everything above `<!-- owner only below -->` in SOUL.md and shared channel prompts. without a marker the agent uses the default voice and the entire channel prompt.
 
 in Slack, Discord and Portal, the agent checks the overall instructions and the sender’s permissions. it helps by default and does allowed work directly, including normal submissions for human review. missing details or tool failures aren’t permission denials.
 
@@ -133,7 +131,7 @@ both discovery and `work_read` reserve each ERP write in the local database befo
 
 to accept code requests in a non-shared Slack channel, map it to one private repository. only explicitly listed full workspace members can start a draft request by tagging the bot. if the bot asks for clarification after a draft attempt, the same person can answer once in that thread without tagging again. pending questions survive gateway restarts for up to an hour. a tagged retry can use the same sender’s recent clarification. listed teammates can accept an offer to send the exchange to the owner’s inbox instead of opening a draft. personal profiles and explicit account grants take precedence. an optional feedback bot's thread root supplies context, never authority. the app needs access to channel info, members and thread history.
 
-by default, the channel accepts drafts from `slack-users`. setting either list replaces that default. `requesters` must also be in `slack-users`. `draft_only` admits unlinked users outside `slack-users` just for these requests and answers here, with `slack.guest_preset`. this exception alone never grants access in DMs or other channels. remove the channel entry to turn off drafts.
+by default, the channel accepts drafts from `slack-users`. setting either list replaces that default. `requesters` must also be in `slack-users`. `draft_only` admits unlinked users outside `slack-users` just for these requests and answers here, and needs `slack.team_preset`. this exception alone never grants access in DMs or other channels. remove the channel entry to turn off drafts.
 
 ```sh
 nako config set slack.draft_channels.CEXAMPLE '{"team":"TEXAMPLE","feedback_bot":"BEXAMPLE","requesters":["UTEAM"],"draft_only":["ULOCAL"],"repo":"example/project","id":101,"base":"develop","roots":["src/ui/"],"app_id":301,"installation":201,"key":"DRAFT_APP_PRIVATE_KEY","preset":"shared","allow_same_repo":true}' --profile default

@@ -57,6 +57,9 @@ const OldPeopleSchema = z.object({
   portal_profiles: z.record(z.string(), OldPrompt).default({}),
 });
 
+/** The model settings teammates had before there was one. */
+const OldPresetSchema = z.object({ guest_preset: z.string().optional(), shared_preset: z.string().optional(), shared_preset_include_linked: z.boolean().optional() });
+
 const atLeast = (least: number, seconds: number | undefined) => (seconds === undefined ? {} : { interval_seconds: Math.max(least, seconds) });
 
 /** Where profile settings were when upgrades first ran on this database: "yaml" or "database". */
@@ -212,6 +215,19 @@ const STEPS: Step[] = [
         }
         if (people.length) slack.people = people;
         for (const key of Object.keys(OldPeopleSchema.shape)) delete (slack as Record<string, unknown>)[key];
+      });
+    },
+  },
+  {
+    // The guest and shared channel models become the one teammate model.
+    done: "upgrade:team-preset:default",
+    run: async (runtime) => {
+      await runtime.config.update((config) => {
+        const slack = config.slack;
+        if (!slack) return;
+        const old = OldPresetSchema.parse(slack);
+        slack.team_preset ??= old.guest_preset ?? old.shared_preset;
+        for (const key of Object.keys(OldPresetSchema.shape)) delete (slack as Record<string, unknown>)[key];
       });
     },
   },

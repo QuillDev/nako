@@ -214,7 +214,7 @@ async function permissionChat() {
   await runtime.config.update(config => {
     config.modules = { slack: { enabled: true, settings: { my_account: "UOWNER" } } };
     config.slack = {
-      team_workspace: true, guest_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
+      team_workspace: true, team_preset: "staff", default_profile: { team: "T1", permissions: "read docs" },
       people: [{ slack_id: "UKAI", portal_account: linked, permissions: "check stock", context: "warehouse" }],
     };
   });

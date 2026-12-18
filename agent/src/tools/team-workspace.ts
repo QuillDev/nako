@@ -2,7 +2,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { hasMediaLine, TEAM_EXPORT } from "../transcript/media.ts";
 import { z } from "zod";
-import type { TurnRequest } from "../agent/runtime.ts";
+import { platformChat, type TurnRequest } from "../agent/runtime.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 import { runInWorkspace } from "./team-sandbox.ts";
 
@@ -22,7 +22,7 @@ export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer
       writeFileSync(join(dir, match[3]!), bytes, { flag: "wx", mode: 0o600 });
     }
   }
-  return request.session.source === "slack" && files.size ? files : undefined;
+  return platformChat(request.session.source) && files.size ? files : undefined;
 }
 
 export function teamWorkspaceTools(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>): RegisteredTool[] {

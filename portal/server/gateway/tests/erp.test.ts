@@ -27,7 +27,7 @@ async function world() {
   ensureRootDirs(rootHome);
   const state = {
     invoices: [] as unknown[], pending: [] as unknown[], writes: [] as unknown[],
-    submitted: invoice, status: 202, revoked: false, revokeAfterLookup: false, requestedByMe: true,
+    department: false, readOnly: false, submitted: invoice, status: 202, revoked: false, revokeAfterLookup: false, requestedByMe: true,
   };
   const token = `test.${Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 3600 })).toString("base64url")}.app`;
   const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
@@ -45,10 +45,12 @@ async function world() {
     if (pathname === "/payable-invoices") return list(state.invoices);
     if (pathname === "/erp-approvals") {
       if (state.revokeAfterLookup) state.revoked = true;
-      return list(state.pending);
+      const filters = JSON.parse(new URL(req.url).searchParams.get("tableFilters") ?? "[]");
+      const kind = filters.find((filter: { column: string }) => filter.column === "kind");
+      return list(state.department && kind && !kind.values.includes("PAYABLE_INVOICE_DEPARTMENT") ? [] : state.pending);
     }
     if (pathname === `/erp-approvals/${approvalId}`) return Response.json({ success: true, data: {
-      id: approvalId, type: "PAYABLE_INVOICE", status: "PENDING", requestedByMe: state.requestedByMe, requestedByType: "application",
+      id: approvalId, type: state.department ? "PAYABLE_INVOICE_DEPARTMENT" : "PAYABLE_INVOICE", status: "PENDING", requestedByMe: state.requestedByMe, requestedByType: "application",
       invoice: { ...state.submitted, total: 420 }, requestedBy: "private", amount: 420,
     } });
     return new Response(null, { status: 404 });
@@ -62,9 +64,11 @@ async function world() {
     const host = new ModuleHost({
       runtime, modules: [erp], portal: async () => null, notify: async () => {}, post: async () => {}, judge: async () => null,
     });
-    return (grants: string[], application = true) => {
+    return (grants: string[], application = true, teamWorkspace = false) => {
       const sessionId = crypto.randomUUID();
-      const scope = { runtime, requester: "portal:staff", sessionId, grant: { erp: grants }, check: async () => {
+      const scope = { runtime, teamWorkspace, checkWrite: async () => {
+        if (state.readOnly) throw new Error("read only");
+      }, requester: "portal:staff", sessionId, grant: { erp: grants }, check: async () => {
         if (state.revoked) throw new Error("revoked");
       } };
       const registry = new ToolRegistry();
@@ -136,4 +140,20 @@ test("an auth failure never replays a submission and a 202 for someone else's re
   state.requestedByMe = true;
   expect(await run("erp_submit_invoice", another)).toHaveProperty("error");
   expect(state.writes).toHaveLength(3);
+});
+
+test("team submissions require live write access and never duplicate or bypass department review", async () => {
+  const { state, tools } = await world();
+  state.department = true;
+  const submit = (application = true) => tools(["invoice_submit"], application, true)("erp_submit_invoice", input);
+  expect(await submit(false)).toHaveProperty("error");
+  state.pending.push({ title: "Invoice · INV-123" });
+  expect(await submit()).toHaveProperty("error");
+  state.pending.length = 0;
+  state.readOnly = true;
+  expect(await submit()).toHaveProperty("error");
+  expect(state.writes).toEqual([]);
+  state.readOnly = false;
+  expect(await submit()).toMatchObject({ status: "PENDING", approvalId });
+  expect(state.writes).toEqual([{ method: "POST", pathname: "/payable-invoices", body: { ...invoice, requestDepartmentApproval: true } }]);
 });

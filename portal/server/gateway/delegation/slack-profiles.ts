@@ -7,6 +7,7 @@ import { McpConnection, type McpToolInfo } from "../../../../agent/src/mcp/clien
 import { mcpToolName, type ModuleMcpServer, toolAllowed } from "../../../../agent/src/mcp/manager.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { slackSilenceHint } from "../transports/slack-silence.ts";
+import { personFor, personProfile } from "./people.ts";
 import type { Delegation } from "./types.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
@@ -28,34 +29,36 @@ export function assignedSlackProfile(slack: Slack | undefined, sender: string): 
 
 export function slackProfile(config: AppConfig, sender: string, useDefault: boolean) {
   const slack = config.slack;
-  return useDefault ? assignedSlackProfile(slack, sender) ?? slack?.default_profile : slack?.profiles?.[sender];
+  if (useDefault || personFor(config, "slack", sender)) {
+    return personProfile(config, "slack", sender) ?? assignedSlackProfile(slack, sender) ?? slack?.default_profile;
+  }
+  return slack?.profiles?.[sender];
 }
 
 // Keep both the identity binding and the policy in the conversation key. Changing either
 // invalidates in-flight delivery and can't expose the previous conversation's tool results.
-export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string }) {
+export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string }, sender?: string) {
   const slack = config.slack;
   if (!profile || !slack) return "";
   const servers = Object.keys(slack.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
   const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, servers, config.modules?.erp, config.delegation];
+  const person = sender ? personFor(config, "slack", sender) : personFor(config, "portal", profile.portal_account ?? "");
+  if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");
   if (slack.team_workspace && !workspace) policy.push("outside-workspace");
   if (workspace) {
     const { channel } = workspace;
-    policy.push("team", slack.team_skills, slack.team_repos, channel && slack.channel_prompts?.[channel],
+    policy.push("team", slack.team_invoice_submissions, slack.team_skills, slack.team_repos, channel && slack.channel_prompts?.[channel],
       channel && slack.draft_channels?.[channel], channel && slack.thread_links?.filter(rule => rule.channel === channel));
   }
   return ":p" + createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }
 
 export function portalAssignment(config: AppConfig, account: string) {
+  const person = personFor(config, "portal", account);
   const match = Object.entries(config.slack?.profiles ?? {}).find(([, profile]) => profile.portal_account === account);
-  const slack = config.slack;
-  const local = slack?.portal_profiles;
-  if (!match && slack?.team_workspace && slack.default_profile && local && Object.hasOwn(local, account)) {
-    return { owner: "portal", profile: { team: slack.default_profile.team, ...local[account]! } };
-  }
-  return { owner: match?.[0] ?? "default", profile: match?.[1] ?? config.slack?.default_profile };
+  const owner = person?.slack_id ?? match?.[0] ?? (person ? "portal" : "default");
+  return { owner, profile: personProfile(config, "portal", account) ?? match?.[1] ?? config.slack?.default_profile };
 }
 
 // Portal keeps its chat ID and visible transcript. Start fresh model context on any policy change,
@@ -77,9 +80,10 @@ export async function portalProfile(store: SessionStore, config: AppConfig, acco
   return profile;
 }
 
-export function profileInstructions(voice: string, instructions: string | undefined, profile: SlackProfile, sender: string, channel?: string, teamInstructions?: string) {
-  const audience = channel?.startsWith("D") ? "private DM" : "everyone in this channel, including for thread replies";
-  const identity = channel
+export function profileInstructions(voice: string, instructions: string | undefined, profile: SlackProfile, sender: string, channel?: string, teamInstructions?: string,
+  discord?: { channel: string; dm: boolean }) {
+  const audience = discord?.dm || channel?.startsWith("D") ? "private DM" : "everyone in this channel, including for thread replies";
+  const identity = discord ? `Discord: ${sender} (not the owner), conversation ${discord.channel}. Audience: ${audience}.` : channel
     ? `Slack: ${sender} (not the owner), workspace ${profile.team}, conversation ${channel}. Audience: ${audience}.`
     : `Portal: ${sender} (not the owner). This is a direct chat with that member.`;
   return [

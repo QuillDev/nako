@@ -30,6 +30,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
         replyToRequest: reply => transport!.replyToRequest(reply),
         sink: (chatId, replyTo) => transport!.resumeSink(chatId, replyTo),
         directMessage: (id) => transport!.directMessage(id),
+        sendDirectText: (user, text, id, verify) => transport!.sendDirectText(user, text, id, verify),
         dmChannel: (chatId) => chatId.split(":")[0] || null,
         channelName: (channel) => transport!.channelName(channel),
       });

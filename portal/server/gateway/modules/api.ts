@@ -70,6 +70,7 @@ export type ChatConnector = {
   dmChannel?(chatId: string): string | null;
   /** Open the selected user's DM only when actually sending. */
   directMessage?(userId: string): Promise<string>;
+  sendDirectText?(user: string, text: string, id: string, verify: () => Promise<boolean>): Promise<void>;
   /** A channel's display name for the Gateway log. */
   channelName?(channel: string): Promise<string | null>;
   /** A channel's or thread's recent messages straight from the platform, for history from before the Gateway log. */
@@ -148,6 +149,7 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   slackWorkspace?: (config: AppConfig, user: string, identity: string, channel: string) => Promise<boolean>;
   /** A current member's chat generation, never an owner credential. */
   binding(userId: string): Promise<string | null>;
+  requestAdmission?(user: string, name: string): Promise<boolean>;
   /** Only deliver directly to the verified sender, never through the agent or platform log. */
   linkCode(userId: string): Promise<string | null>;
   containsCode(message: unknown): Promise<boolean>;

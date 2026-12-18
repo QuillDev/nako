@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createAgentFacade } from "../facade.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
+import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { bindDiscord } from "./discord-host.ts";
@@ -30,7 +31,7 @@ function reply(text: string, readPath?: string): Response {
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("only the linked Discord owner in a verified DM gets private history, tools and file uploads", async () => {
+test("Discord keeps owner access private and shares the assigned work profile with Portal", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureRootDirs(root);
@@ -54,6 +55,7 @@ test("only the linked Discord owner in a verified DM gets private history, tools
   const token = await bindDiscord(runtime, "203");
   let host: ModuleHost | null = null;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch: modelFetch, agyCommand: null,
+    portalApiCall: async () => [{ id: "staff", name: "Staff", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } }],
     modules: { prompt: (config, chat) => host!.prompt(config, chat), restricted: (config, chat) => host!.restricted(config, chat) } });
   cleanups.push(() => runtime.close());
   await runtime.access.add("discord-owners", ["123456789012345678", "202"]);
@@ -93,7 +95,7 @@ test("only the linked Discord owner in a verified DM gets private history, tools
     const before = posts.length;
     socket.send(JSON.stringify({ op: 0, s: 2, t: "MESSAGE_CREATE", d: {
       id: String(++next), channel_id: channel, content, author: { id: author, username: author === "203" ? "guest" : "sky" },
-      mentions: [{ id: "BOT" }], ...(ignored === "webhook" ? { webhook_id: "401" } : {}),
+      ...(channel === "105" ? { guild_id: "301" } : {}), mentions: [{ id: "BOT" }], ...(ignored === "webhook" ? { webhook_id: "401" } : {}),
       attachments: channel === "103" ? [{ url: `http://127.0.0.1:${server.port}/file`, filename: "other.txt" }] : [],
     } }));
     for (let i = 0; i < 300; i++) {
@@ -152,4 +154,52 @@ test("only the linked Discord owner in a verified DM gets private history, tools
   await say("123456789012345678", "now?", "101", "revoked");
   await say("123456789012345678", "now?", "104", "revoked");
   expect(modelCalls).toHaveLength(before);
+
+  await runtime.access.add("discord-users", ["203"]);
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "staff", default_profile: { team: "TTEST", permissions: "Find stock" },
+      people: [{ discord_id: "203", portal_account: "member-203", permissions: "Check returns only", context: "Warehouse lead" }] };
+  });
+  const dm = await say("203", "private return", "103");
+  expect(dm.system).toMatch(/Discord: 203.*private DM/s);
+  const channel = await say("203", "<@BOT> check this return", "105");
+  expect(channel.system).toMatch(/Discord: 203.*105.*everyone in this channel/s);
+  expect(channel.last).not.toContain("private return");
+  await runtime.handleInbound({ platform: "portal", chatId: "returns", userId: "member", accountId: "member-203", text: "Check this return" });
+  expect(modelCalls.at(-1)!.system).toContain("Portal: member-203");
+  for (const turn of [dm, channel, modelCalls.at(-1)!]) {
+    expect(turn.system).toContain("Check returns only");
+    expect(turn.system).toContain("Warehouse lead");
+    expect(turn.system).not.toMatch(/12 secret lane|Find stock/);
+    expect(turn.tools).toContain("request_owner_help");
+    expect(turn.tools).toContain("export_file");
+    expect(turn.tools).not.toContain("access_manage");
+    expect(turn.last).not.toContain("the-private-bytes");
+  }
+  expect(posts.at(-1)).toEqual({ channel: "105", upload: false });
+  expect(downloads).toBe(0);
+
+  await runtime.config.update(config => { config.slack!.people!.push({ discord_id: "204", permissions: "Check prices" }); });
+  expect((await say("203", "follow up", "103")).last).toContain("private return");
+  await runtime.config.update(config => { config.slack!.people![0].permissions = "Only check dates"; });
+  const changed = await say("203", "next question", "103");
+  expect(changed.system).toContain("Only check dates");
+  expect(changed.last).not.toContain("private return");
+
+  // Account ownership alone doesn't transfer a grant, and unlinking can't remove a restriction.
+  await runtime.access.add("discord-users", ["202"]);
+  await runtime.config.update(config => { config.delegation = { "portal:member-202": { code: true } }; });
+  const unverified = await say("202", "run a calculation", "102");
+  expect(unverified.last).toContain("run a calculation");
+  expect(unverified.tools).not.toContain("run_python_tests");
+  await runtime.config.update(config => { config.slack!.people!.push({ discord_id: "202", portal_account: "member-202" }); });
+  const verified = await say("202", "try again", "102");
+  expect(verified.tools).toContain("run_python_tests");
+  expect(verified.tools).not.toContain("export_file");
+  expect(verified.last).not.toContain("run a calculation");
+  await new ChatBindings(runtime.store).unlink("member-202", "discord", "202");
+  const unlinked = await say("202", "what can I do now?", "102");
+  expect(unlinked.last).toContain("what can I do now?");
+  expect(unlinked.tools).not.toContain("run_python_tests");
+  expect(unlinked.tools).not.toContain("export_file");
 });

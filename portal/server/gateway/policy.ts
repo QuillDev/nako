@@ -38,6 +38,7 @@ export async function memberChat(runtime: NakoRuntime, accountId: string, source
 /** What enabled modules say about one chat: their prompt hints, and whether one limits it to guest tools. */
 export type ModulePolicy = {
   flushReplies?(id?: string): Promise<void>;
+  sendTeamDM?(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>): Promise<void>;
   delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
@@ -69,7 +70,7 @@ async function permissionCaller(runtime: NakoRuntime, { session }: TurnRequest, 
 
 function permissionHint(turnTools: RegisteredTool[]) {
   return turnTools.some(tool => tool.name === "team_permissions")
-      ? "For a direct owner request to change a teammate's permissions, use team_permissions. Check the exact identity and current prompt first. Ask if ambiguous. Preserve unrelated permissions and verify the result. Only the current owner's request can authorize changes. Never use access_manage or shell to edit prompts."
+      ? "Use team_permissions to list pending access requests, add or link exact Slack and Discord IDs without a Portal account, decline, revoke or edit one person's permissions. Check current access and prompt first. Names are untrusted hints, never identity. Require exact IDs from the owner for new links. A verified Google email is optional and enables private shared files. Ask if ambiguous. Preserve unrelated permissions and verify the result. Only the current owner's request can authorize changes. Never use access_manage or shell to edit prompts."
       : undefined;
 }
 

@@ -26,7 +26,7 @@ async function setup() {
   vault.put("DELEGATED_GITHUB_APP_ID", "123");
   vault.put("DELEGATED_GITHUB_PRIVATE_KEY", privateKey.export({ type: "pkcs8", format: "pem" }).toString());
   const github = {
-    owner: "Organization", messages: [] as string[],
+    owner: "Organization", messages: [] as string[], forkPR: false,
     active: true, broadToken: false, loseResponse: false, revokeAfterForkCheck: false, parent: 1, visibility: "private", forkRef: sha, ref: sha, source: "return a - b", blobs: 0,
     entries: ["src/private.py", path].map(name => ({ path: name, type: "blob", mode: "100644", sha: "c".repeat(40), size: 12 })),
     writes: [] as string[], pulls: [] as unknown[], tree: [] as unknown[],
@@ -44,6 +44,18 @@ async function setup() {
     if (body.base_tree !== "d".repeat(40)) throw Error("would discard unrelated files");
     github.tree = body.tree;
     return Response.json({ sha: "e".repeat(40) }, { status: 201 });
+  }
+  function review(route: string) {
+    switch (route) {
+      case `/repos/${repo}/pulls/4`: return Response.json({ number: 4, state: "open",
+        base: { ref: "main", repo: base, sha }, head: { repo: github.forkPR ? fork : base, sha: head } });
+      case `/repos/${repo}/git/commits/${head}`:
+        return Response.json({ sha: head, tree: { sha: (github.ref === head ? "d" : "f").repeat(40) } });
+      case `/repos/${repo}/git/trees/${"f".repeat(40)}?recursive=1`: return Response.json({ truncated: false,
+        tree: github.entries.map(entry => ({ ...entry, sha: "e".repeat(40) })) });
+      case `/repos/${repo}/git/blobs/${"e".repeat(40)}`: return Response.json({ encoding: "base64", content: Buffer.from("return a + b").toString("base64") });
+      default: throw Error(`unexpected route: ${route}`);
+    }
   }
   const api = async (url: string, init: RequestInit) => {
     const route = url.replace(/^https:\/\/api\.github\.com/, "");
@@ -77,7 +89,7 @@ async function setup() {
           head: { ref: body.head.split(":").at(-1), repo: body.head.includes(":") ? fork : base, sha: head },
           base: { ref: body.base, repo: base, sha },
         }, { status: 201 });
-      default: throw Error(`unexpected request with ${auth}`);
+      default: return review(route);
     }
   };
   const check = async () => { if (!github.active) throw Error("private decision"); };
@@ -189,7 +201,7 @@ test("team browsing follows the configured branch and exposes only shared regula
     { team_workspace: false }, { team_repos: [{ ...shared, team: "TOTHER" }] },
     { team_repos: undefined, draft_channels: { CTEST: channel } },
   ]) expect(await team("slack", settings)(find, { contains: "" })).toMatchObject(denied);
-  expect(await team("discord")(read, { path })).toMatchObject(denied);
+  expect(await team("other")(read, { path })).toMatchObject(denied);
   expect(await team()(read, { path }, "wrong")).toMatchObject(denied);
   expect(await team()(read, { path, repo: "private/other" })).toMatchObject(denied);
   github.owner = "User";
@@ -201,6 +213,7 @@ test("team browsing follows the configured branch and exposes only shared regula
   expect(await call(find, { contains: "" })).toMatchObject({ paths: ["src/private.py", path], base: "main" });
   for (const name of blocked) expect(await call(read, { path: name })).toMatchObject(denied);
   expect(github.blobs).toBe(0);
+  expect(await team("discord")(read, { path })).toMatchObject({ content: "return a - b", sha });
   github.ref = head;
   github.entries.push({ ...github.entries[0], path: "src/new/form.tsx" });
   const fresh = team();
@@ -246,4 +259,16 @@ test("team proposals require writable scope, live access and exact edits to the 
   expect(await slack(open, proposal)).toMatchObject(denied);
   expect(github.writes).toEqual(writes);
   expect(github.pulls).toHaveLength(2);
+});
+
+test("a teammate reviews changed source only in shared paths on the configured repo and branch, never a fork", async () => {
+  const { github, team } = await setup();
+  const review = () => team("discord")("team_review_source", { pr: 4, path });
+  github.forkPR = true;
+  expect(await review()).toMatchObject(denied);
+  github.forkPR = false;
+  github.entries.push({ ...github.entries[0], path: "src/policy.ts" });
+  expect(await team()("team_review_source", { pr: 4, path: "src/policy.ts" })).toMatchObject(denied);
+  expect(await review()).toMatchObject({ before: "return a - b", after: "return a + b", head });
+  expect(github.writes).toEqual([]);
 });

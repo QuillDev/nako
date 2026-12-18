@@ -12,6 +12,8 @@ import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
+import { teamDiscordToken } from "../delegation/people.ts";
 import { flushReplies } from "../delegation/requests.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
 import { slackReads } from "../delegation/slack-reads.ts";
@@ -450,7 +452,28 @@ export class ModuleHost {
         return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel, binding?.accountId ?? null);
       } : undefined,
       slackReads: chatPlatform === "slack" ? slackReads(runtime, this) : undefined,
-      binding: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? (await bindings.resolve(chatPlatform, userId))?.token ?? null : null,
+      binding: async user => {
+        if (chatPlatform !== "slack" && chatPlatform !== "discord") return null;
+        const binding = await bindings.resolve(chatPlatform, user);
+        if (chatPlatform === "discord") {
+          const config = await new ConfigStore(runtime.store).get();
+          if (config.slack?.team_workspace && config.slack.default_profile && user !== config.modules?.discord?.settings?.my_account) {
+            if (!(await runtime.access.get("discord-users")).includes(user)) return null;
+            return teamDiscordToken(config, user, binding?.token);
+          }
+        }
+        return binding?.token ?? null;
+      },
+      requestAdmission: chatPlatform === "slack" || chatPlatform === "discord" ? async (user, name) => {
+        const config = await new ConfigStore(runtime.store).get();
+        const saved = config.modules?.[chatPlatform];
+        if (!config.slack?.team_workspace || !config.slack.default_profile || !saved?.enabled || saved.settings?.my_account === user ||
+            (await runtime.access.get(`${chatPlatform}-users`)).includes(user) ||
+            (chatPlatform === "slack" && (await runtime.access.get("slack-blocked")).includes(user))) return false;
+        if (!await requestAdmission(runtime.store, chatPlatform, user, name)) return false;
+        await this.#flushAdmissions(admissionKey(chatPlatform, user));
+        return true;
+      } : undefined,
       containsCode: text => bindings.containsCode(text),
       linkCode: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? bindings.issue(chatPlatform, userId) : null,
       noDocSync: this.#deps.noDocSync,
@@ -599,7 +622,7 @@ export class ModuleHost {
       sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
-      config: () => module.name === "slack" ? new ConfigStore(runtime.store).get() : runtime.config.get(),
+      config: () => module.name === "slack" || module.name === "discord" ? new ConfigStore(runtime.store).get() : runtime.config.get(),
       notify: (text) => this.#deps.notify(text),
       post: async (target, text) => {
         const [platform, ...rest] = target.split(":");
@@ -640,10 +663,29 @@ export class ModuleHost {
     if (this.#active) await flushReplies(this.#deps.runtime, platform => this.#connectors().get(platform)?.connector, id);
   }
 
+  async sendTeamDM(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>) {
+    const connector = this.#running.get(platform)?.connectors.get(platform);
+    const config = await new ConfigStore(this.#deps.runtime.store).get();
+    if (!connector?.sendDirectText || !config.modules?.[platform]?.enabled || !config.slack?.team_workspace ||
+        !config.slack.default_profile || user === config.modules[platform].settings?.my_account) throw new Error("Chat unavailable");
+    await connector.sendDirectText(user, text, id, verify);
+  }
+
+  async #flushAdmissions(key?: string) {
+    const { store } = this.#deps.runtime;
+    const config = await new ConfigStore(store).get();
+    if (!config.slack?.team_workspace || !config.slack.default_profile) return;
+    await flushAdmissions(store, {
+      notify: text => this.#deps.notify(text),
+      send: this.sendTeamDM.bind(this),
+    }, this.#now(), key);
+  }
+
   /** Sends every message still waiting. */
   async flush(): Promise<void> {
     const { store } = this.#deps.runtime;
     await this.flushReplies();
+    await this.#flushAdmissions();
     for (const row of await store.kvWithPrefix(OUTBOX)) await this.#deliver(row.key.slice(OUTBOX.length));
     for (const row of await store.kvWithPrefix(SENT)) if (this.#now() - Number(row.value) > SENT_KEPT_MS) await store.deleteKv(row.key);
   }

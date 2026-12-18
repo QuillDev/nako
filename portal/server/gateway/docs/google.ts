@@ -378,6 +378,23 @@ export class RealGoogleBackend implements GoogleBackend {
     );
   }
 
+  /** Fixed work services only. Never automatically retry a batch after a lost response. */
+  async documentRequest(service: "drive" | "docs" | "sheets", path: string, signal: AbortSignal, body?: object): Promise<unknown> {
+    if (this.#account !== "work") throw Error();
+    const base = service === "drive" ? "www.googleapis.com/drive/v3/files" :
+      service === "docs" ? "docs.googleapis.com/v1/documents" : "sheets.googleapis.com/v4/spreadsheets";
+    const response = await this.#request(`https://${base}/${path}`, { method: body ? "POST" : "GET", body, signal });
+    if (!response.body) throw Error();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.byteLength;
+      if (size > 8 * 1024 * 1024) throw Error();
+      chunks.push(chunk);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  }
+
   /** Event calls retry on the listener's next pass, not inside a stopped long poll. */
   async eventRequest<T>(service: "workspaceevents" | "pubsub", path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
     const res = await this.#request(`https://${service}.googleapis.com/v1/${path}`, { method, body, signal });

@@ -118,8 +118,21 @@ export class ChatBindings {
     });
   }
 
+  async #consistent(accountId: string, platform: Platform, userId: string) {
+    const { slack } = await new ConfigStore(this.#store).get();
+    if (slack?.team_workspace) {
+      const key = platform === "slack" ? "slack_id" : "discord_id";
+      const assigned = slack.people?.find(p => p[key] === userId)?.portal_account ??
+        (platform === "slack" ? slack.profiles?.[userId]?.portal_account : undefined);
+      const linked = slack.people?.find(p => p.portal_account === accountId)?.[key] ??
+        (platform === "slack" ? Object.entries(slack.profiles ?? {}).find(([, p]) => p.portal_account === accountId)?.[0] : undefined);
+      if ((assigned && assigned !== accountId) || (linked && linked !== userId)) return false;
+    }
+    return true;
+  }
+
   async #bind(state: State, accountId: string, platform: Platform, userId: string) {
-    if (!await this.#eligible(platform, userId)) return false;
+    if (!await this.#eligible(platform, userId) || !await this.#consistent(accountId, platform, userId)) return false;
     if (state.links.some(l => l.platform === platform && (l.account_id === accountId || l.user_id === userId))) return false;
     state.codes = state.codes.filter(c => c.platform !== platform || c.user_id !== userId);
     state.links.push({ account_id: accountId, platform, user_id: userId, token: randomBytes(16).toString("hex") });
@@ -167,6 +180,7 @@ export class ChatBindings {
     const { links } = decode(await this.#store.getKv(KEY));
     const link = links.find(l => l.platform === platform && l.user_id === userId);
     if (!link || !await this.#eligible(platform, userId) || !await this.#member(link.account_id)) return null;
+    if (!await this.#consistent(link.account_id, platform, userId)) throw new Error("Conflicting chat identity");
     return { accountId: link.account_id, token: link.token };
   }
 }

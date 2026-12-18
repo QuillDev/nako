@@ -1,3 +1,4 @@
+import { pendingAdmissions } from "../delegation/admissions.ts";
 import { answerRequest, requestInbox } from "../delegation/requests.ts";
 import { afterEach, expect, setSystemTime, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -734,7 +735,41 @@ test("only a verified teammate's own Slack files and live thread reach the turn,
   expect(slack.downloads).toHaveLength(3);
 });
 
-test("a new internal Slack member gets help on first contact and a private owner grant on the next turn", async () => {
+test("only a verified internal Slack teammate can receive a private notice", async () => {
+  const { runtime, slack, live } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
+  });
+  await runtime.access.add("slack-users", ["UEXTERNAL", "UAPP", "UGUEST"]);
+  await runtime.access.add("slack-blocked", ["USTAFF"]);
+  const send = (user: string) => live.sendTeamDM("slack", user, "team note", crypto.randomUUID(), async () => true);
+  for (const user of ["UEXTERNAL", "UAPP", "UGUEST", "USTAFF"]) await expect(send(user)).rejects.toThrow();
+  await expect(live.sendTeamDM("slack", "U456", "revoked", crypto.randomUUID(), async () => false)).rejects.toThrow();
+  await send("U456");
+  expect(slack.posts).toEqual([{ channel: "DU456", text: "team note" }]);
+});
+
+test("only an exact Slack grant starts work, even for a linked sender with an empty user list", async () => {
+  const { runtime, slack, responses } = await team({ guest: true, work: true });
+  await runtime.config.update(config => {
+    config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Check stock." } };
+  });
+  await runtime.access.remove("slack-users", ["U123", "U456", "USTAFF"]);
+  slack.event({ type: "app_mention", user: "USTAFF", channel: "C1", ts: "80.0", text: "<@UBOT> i am <@U123>" });
+  await until(() => slack.posts.length > 0);
+  expect(slack.posts).toEqual([{ channel: "DUSTAFF", text: expect.stringContaining("pending") }]);
+  slack.say("DUSTAFF", "81.0", "try again", undefined, "USTAFF");
+  slack.say("DULOCAL", "82.0", "hello", undefined, "ULOCAL");
+  await until(() => slack.posts.length > 1);
+  slack.say("DU456", "83.0", "!link", undefined, "U456");
+  await until(() => slack.posts.length > 2);
+  expect(slack.posts.slice(1)).toEqual(["DULOCAL", "DU456"].map(channel => ({ channel, text: expect.stringContaining("pending") })));
+  expect((await pendingAdmissions(runtime.store)).map(item => item.user).toSorted()).toEqual(["U456", "ULOCAL", "USTAFF"]);
+  expect(await runtime.access.get("slack-users")).toEqual([]);
+  expect(responses).toEqual([]);
+});
+
+test("a listed Slack member gets help, then uses an updated private owner grant on the next turn", async () => {
   const { runtime, slack, live, responses } = await team({ guest: true, work: true });
   const server = warehouse([], async () => {});
   await runtime.config.update(config => {
@@ -742,6 +777,7 @@ test("a new internal Slack member gets help on first contact and a private owner
     config.slack = { team_workspace: true, guest_preset: "shared", work_tools: { warehouse: ["orders"] },
       default_profile: { team: "TTEST", permissions: "Read team orders." } };
   });
+  await runtime.access.add("slack-users", ["ULOCAL"]);
   slack.say("DULOCAL", "80.0", "warehouse/orders", undefined, "ULOCAL");
   await until(() => slack.posts.length > 0);
   expect(slack.posts).toEqual([{ channel: "DULOCAL", text: "found" }]);
@@ -765,13 +801,12 @@ test("a new internal Slack member gets help on first contact and a private owner
   expect(slack.posts.at(-1)).toEqual({ channel: "C1", thread_ts: "64.0", text: "found" });
   expect(responses.at(-1)).toContain("Use shipment details.");
   expect(responses.at(-1)).not.toContain("request access to stock");
-  expect(await runtime.access.get("slack-users")).not.toContain("ULOCAL");
 });
 
-test("automatic admission never falls back to basic chat for an unverified audience or a blocked member", async () => {
+test("overheard messages, unverified audiences and blocked members never request Slack access or start chat", async () => {
   const { runtime, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
-    config.slack = { team_workspace: true, guest_preset: "shared", work_channels: ["C1"],
+    config.slack = { team_workspace: true, guest_preset: "shared", work_channels: ["C1"], free_response_channels: ["C1"],
       default_profile: { team: "TTEST", permissions: "Help with shipments." } };
   });
   let ts = 60;
@@ -782,9 +817,11 @@ test("automatic admission never falls back to basic chat for an unverified audie
   slack.event({ ...message, channel: "C1", channel_type: "mpim", ts: "71.0" });
   send("ULOCAL", "DU456");
   send("ULOCAL", "C2");
-  slack.say("DULOCAL", "80.0", "hello", undefined, "ULOCAL");
+  slack.say("C1", "72.0", "nako forbidden question", undefined, "ULOCAL");
+  slack.say("C1", "73.0", "forbidden question", "64.0", "ULOCAL");
+  slack.say("DU456", "80.0", "hello", undefined, "U456");
   await until(() => slack.posts.length > 0);
-  expect(slack.posts.map(p => p.channel)).toEqual(["DULOCAL"]);
+  expect(slack.posts.map(p => p.channel)).toEqual(["DU456"]);
   slack.channel.is_shared = true;
   send("ULOCAL", "C1");
   slack.say("DU456", "80.1", "hello", undefined, "U456");
@@ -798,7 +835,8 @@ test("automatic admission never falls back to basic chat for an unverified audie
   send("ULOCAL");
   slack.say("DU456", "82.0", "hello again", undefined, "U456");
   await until(() => slack.posts.length > 3);
-  expect(slack.posts.map(p => p.channel)).toEqual(["DULOCAL", "DU456", "DU456", "DU456"]);
+  expect(slack.posts.map(p => p.channel)).toEqual(["DU456", "DU456", "DU456", "DU456"]);
+  expect(await pendingAdmissions(runtime.store)).toEqual([]);
   expect(responses.some(body => body.includes("forbidden question"))).toBe(false);
 });
 
@@ -828,6 +866,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
     await until(() => slack.posts.length > count && (text.startsWith("!") || turns === next));
     return slack.posts.at(-1)!.text;
   };
+  await runtime.config.update(config => { config.slack!.capabilities = { enabled: true }; });
   expect(await ask("U456", "C1", "64.0")).toBe("found");
   const turn = JSON.parse(responses.at(-1)!);
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
@@ -850,7 +889,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   expect(await ask("USTAFF")).toBe("waiting");
   expect(responses.at(-1)).not.toContain("order-789");
   expect(await ask("U456")).toBe("waiting");
-  expect(responses.at(-1)).not.toMatch(/Use unit counts|Read team orders/);
+  expect(responses.at(-1)).not.toMatch(/Use unit counts|Read team orders|search_published|run_python_tests/);
   slack.channel.is_shared = false;
   await runtime.config.update(config => { config.slack!.work_channels = []; });
   expect(await ask("U456")).toBe("waiting");
@@ -1104,7 +1143,7 @@ test("a linked teammate can find only their own live thread link for an approved
   expect(responses.at(-1)).toContain("Use shipment details.");
   await runtime.config.update(config => { config.slack!.work_channels = []; });
   expect(await ask()).toContain(link);
-  expect(responses.at(-1)).not.toContain("Use shipment details.");
+  expect(responses.at(-1)).toContain("Use shipment details.");
   await runtime.config.update(config => { delete config.slack!.thread_links; });
   expect(await ask()).not.toContain(link);
 });
@@ -1323,11 +1362,12 @@ test("accepting Slack help acknowledges once before the result in the original t
   expect(slack.posts.at(-1)?.text).toBe("Still ready.");
 });
 
-test("one-time workspace help returns to an unlinked teammate, not a revoked chat", async () => {
+test("one-time workspace help returns to a listed, unlinked teammate, not a revoked chat", async () => {
   const { runtime, live, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
     config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
   });
+  await runtime.access.add("slack-users", ["ULOCAL"]);
   writeFileSync(join(runtime.rootHome, "proof.txt"), "print approved. blue ink");
   const accept = async (ts: string, rateLimit = false) => {
     slack.say("DULOCAL", ts, "involve owner: check the poster proof", undefined, "ULOCAL");
@@ -1342,9 +1382,9 @@ test("one-time workspace help returns to an unlinked teammate, not a revoked cha
     { channel: "DULOCAL", text: "✅ accepted, i’m on it" },
     { channel: "DULOCAL", text: "Your poster is ready." },
   ]);
-  expect(await runtime.access.get("slack-users")).not.toContain("ULOCAL");
+  expect(await runtime.access.get("slack-users")).toContain("ULOCAL");
   await accept("17.0", true);
-  await runtime.access.add("slack-blocked", ["ULOCAL"]);
+  await runtime.access.remove("slack-users", ["ULOCAL"]);
   await live.flush();
   expect((await requestInbox(runtime.store)).items[0].delivery).toBe("blocked");
   expect(slack.posts.slice(4)).toEqual([{ channel: "DULOCAL", text: "✅ accepted, i’m on it" }]);

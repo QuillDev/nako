@@ -493,14 +493,14 @@ export class CoreAgent implements CoreFacade {
   // providers differ: no process environment, host tools, owner history or personal MCPs.
   async #teamTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy) {
     const check = policy.checkAccess;
+    const { source } = request.session;
     if (!check || !policy.instructions || !config.slack?.team_workspace ||
-        !["portal", "slack"].includes(request.session.source)) throw new Error("Workspace unavailable");
+        (source !== "portal" && !platformChat(source))) throw new Error("Workspace unavailable");
     await check();
     const model = await this.#completionModel(request, config, policy);
     if (!model.routes.length) return { reply: { text: "This workspace needs a shared model or a connected provider.", outcome: "failure" as const } };
     const skills = teamSkills(config, request.rootHome);
-    const { source } = request.session;
-    const text = source === "slack" ? request.platformMessage?.text ?? "" : request.text;
+    const text = platformChat(source) ? request.platformMessage?.text ?? "" : request.text;
     const named = new Set([...text.matchAll(SKILL_REF)].map(match => match[1]!));
     const systemPrompt = buildSystemPrompt({
       rootHome: request.rootHome, soul: policy.instructions, skills,

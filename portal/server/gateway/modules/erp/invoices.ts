@@ -18,13 +18,14 @@ const summary = z.object({
 const empty = z.object({ data: z.array(z.unknown()).length(0), pageInfo: z.object({ total: z.literal(0), hasNextPage: z.literal(false) }) });
 const receipt = z.object({ data: z.object({ approvalId: z.uuid(), status: z.literal("PENDING") }) });
 const held = z.object({ data: z.object({
-  id: z.uuid(), type: z.literal("PAYABLE_INVOICE"), status: z.literal("PENDING"),
+  id: z.uuid(), type: z.enum(["PAYABLE_INVOICE", "PAYABLE_INVOICE_DEPARTMENT"]), status: z.literal("PENDING"),
   requestedByMe: z.literal(true), requestedByType: z.enum(["application", "agent"]),
   invoice: z.object({ reference, description: text, postedAt: z.iso.datetime(), total: z.int(), items: z.array(item.strip()).max(50) }),
 }) });
 
 export function invoiceTools(scope: Delegation, origin: string, fetch: FetchLike): RegisteredTool[] {
   async function request(path: string, body?: string) {
+    if (body) await scope.checkWrite?.();
     await scope.check();
     const response = await fetch(origin + path, {
       signal: AbortSignal.timeout(15_000),
@@ -62,7 +63,8 @@ export function invoiceTools(scope: Delegation, origin: string, fetch: FetchLike
         const { totalCents, ...invoice } = submission.parse(args);
         const filters = `reference[contains]="${invoice.reference}"`;
         const tableFilters = JSON.stringify([
-          { column: "kind", operator: "equals", values: ["PAYABLE_INVOICE"] },
+          // A team submission must check both the department and finance queues.
+          ...scope.teamWorkspace ? [] : [{ column: "kind", operator: "equals", values: ["PAYABLE_INVOICE"] }],
           { column: "request", operator: "contains", values: [invoice.reference] },
         ]);
         const invoices = await request(`/payable-invoices?${new URLSearchParams({ filters, limit: "1" })}`);
@@ -71,20 +73,23 @@ export function invoiceTools(scope: Delegation, origin: string, fetch: FetchLike
 
         // ERP has no create idempotency key. Reserve across chats and processes before dispatch; never replay an uncertain write.
         const key = `erp:invoice:${invoice.reference.toUpperCase()}`;
-        const intent = { requester: scope.requester, session: scope.sessionId, origin, invoice };
+        await scope.checkWrite?.();
+        const body = scope.teamWorkspace ? { ...invoice, requestDepartmentApproval: true } : invoice;
+        const intent = { requester: scope.requester, session: scope.sessionId, origin, invoice: body };
         const store = scope.runtime.store;
         const claimed = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
           .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
         if (!claimed) return { error: "Already attempted. Check ERP before proceeding." };
 
         // The create route unconditionally holds the ERP app's request. Never accept edits, decisions or caller paths.
-        const { approvalId, status } = receipt.parse(await request("/payable-invoices", JSON.stringify(invoice))).data;
-        const { id, invoice: saved } = held.parse(await request(`/erp-approvals/${approvalId}?entries=false`)).data;
-        if (id !== approvalId || saved.reference !== invoice.reference || saved.total !== totalCents ||
+        const { approvalId, status } = receipt.parse(await request("/payable-invoices", JSON.stringify(body))).data;
+        const { id, type, invoice: saved } = held.parse(await request(`/erp-approvals/${approvalId}?entries=false`)).data;
+        if ((!scope.teamWorkspace && type !== "PAYABLE_INVOICE") || id !== approvalId || saved.reference !== invoice.reference || saved.total !== totalCents ||
             saved.description !== invoice.description || Date.parse(saved.postedAt) !== Date.parse(invoice.postedAt) ||
             JSON.stringify(saved.items) !== JSON.stringify(invoice.items)) throw new Error();
         await store.setKv(key, JSON.stringify({ ...intent, approvalId }));
-        const url = origin === DEFAULT_ERP_API_URL ? `https://erp.fragile.co/approvals/${approvalId}` : `/approvals/${approvalId}`;
+        const path = scope.teamWorkspace ? `/approvals?modal=approval&modalId=${approvalId}` : `/approvals/${approvalId}`;
+        const url = origin === DEFAULT_ERP_API_URL ? `https://erp.fragile.co${path}` : path;
         return { status, approvalId, url, totalCents };
       } catch {
         return { error: "ERP submission unconfirmed. Check ERP; do not retry." };

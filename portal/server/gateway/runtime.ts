@@ -2,7 +2,7 @@
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { prepareTeamUploads } from "../../../agent/src/agent/team-uploads.ts";
-import { audience, portalTeamWorkspace } from "./delegation/policy.ts";
+import { audience, portalTeamWorkspace, verifyDiscordEvent } from "./delegation/policy.ts";
 import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { assertTrustedOrigin, privateSlackReply } from "./task-origin.ts";
@@ -39,7 +39,8 @@ export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };
 
-function verifySlackEvent(message: InboundMessage, team: string) {
+function verifyPlatformEvent(message: InboundMessage, team: string) {
+  if (message.platform === "discord") return verifyDiscordEvent(message, message.chatType === "dm");
   const valid = message.chatType === "dm" ? message.channelType === "im" : ["channel", "group"].includes(message.channelType ?? "");
   if (!valid || message.slackEvent?.team !== team) throw new Error("Missing verified Slack event");
 }
@@ -70,7 +71,7 @@ export class NakoRuntime extends CoreRuntime {
       if (message.platform === "slack" && scope === "owner" && message.chatType !== "dm" &&
           message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");
       if (scope !== "owner") {
-        if (scope.profile) verifySlackEvent(message, scope.profile.team);
+        if (scope.profile) verifyPlatformEvent(message, scope.profile.team);
         await this.#checkRestricted(message, accountId, scope.teamWorkspace);
       }
     }
@@ -98,7 +99,7 @@ export class NakoRuntime extends CoreRuntime {
   }
 
   async #checkUploads(message: InboundMessage, teamWorkspace: boolean) {
-    if (!teamWorkspace) throw new Error("Send text only");
+    if (!teamWorkspace || message.platform === "discord") throw new Error("Send text only");
     if (message.platform === "slack" && !await message.slackEvent?.workspace?.verify()) throw new Error("Chat unavailable");
     await prepareTeamUploads(message.files!);
   }

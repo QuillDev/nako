@@ -123,6 +123,30 @@ test("a teammate can ask by name from either chat without dictating the sender o
   for (const message of inbox) expect(message).toEqual({ platform: "slack", user: "USECOND", text: "From River (slack:UFIRST), asking if the login screen works for order 123456?" });
 });
 
+test("private team messages reach the verified owner on Slack only", async () => {
+  const { runtime, portal, dm, inbox, delivery } = await setup();
+  const text = "dm <@UOWNER>: Ready for pickup?";
+  const args = { recipient: "<@UOWNER>", body: "Ready for pickup?" };
+  expect(await (await portal(text)).call(args)).toHaveProperty("error");
+  await runtime.access.add("slack-admins", ["UOWNER"]);
+  expect(await (await portal("send discord:99: Hi")).call()).toHaveProperty("error");
+  expect(await (await portal("send slack:UOWNER: Please approve")).call()).toHaveProperty("error");
+  const request = "send <@UOWNER> a message on slack saying Ready for pickup?";
+  expect(await (await portal(`do not ${request}`)).call(args)).toHaveProperty("error");
+  const { call } = await portal(request);
+  expect(await call({ ...args, recipient: "Jules" })).toHaveProperty("error");
+  expect(await call({ ...args, body: "pickup?" })).toHaveProperty("error");
+  expect(await call(args)).toEqual({ status: "sent" });
+  expect(await call(args)).toEqual({ status: "sent" });
+  expect(await (await dm("discord", text))(args)).toEqual({ status: "sent" });
+  delivery.blockOnOpen = true;
+  expect(await (await portal(text)).call(args)).toHaveProperty("error");
+  expect(inbox).toEqual([
+    { platform: "slack", user: "UOWNER", text: "From River (slack:UFIRST):\n“Ready for pickup?”" },
+    { platform: "slack", user: "UOWNER", text: "From discord:11:\n“Ready for pickup?”" },
+  ]);
+});
+
 test("direct messages relay across platforms with verified attribution, never transformed mentions or duplicate upstream events", async () => {
   const { dm, inbox } = await setup();
   const note = "send discord:22: All set!";

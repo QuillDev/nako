@@ -539,10 +539,10 @@ export class SlackTransport {
     return z.object({ id: z.string().regex(/^D[A-Z0-9]+$/) }).parse(dm.channel).id;
   }
 
-  async #checkRecipient(user: string) {
+  async #checkRecipient(user: string, ownerRelay: boolean) {
     const config = await this.#host.config?.();
     const slack = config?.modules?.slack;
-    if (!slack?.enabled || user === slack.settings?.my_account ||
+    if (!slack?.enabled || ownerRelay !== (user === slack.settings?.my_account) ||
         config?.slack?.default_profile?.team !== this.#team || (await this.#host.access("slack-blocked")).includes(user)) {
       throw new Error("Slack recipient unavailable");
     }
@@ -572,12 +572,12 @@ export class SlackTransport {
     return match;
   }
 
-  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>) {
-    if (!this.#running || !this.#team || user === this.#options.myAccount || !(await this.#human(user))?.internal) {
+  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay = false) {
+    if (!this.#running || !this.#team || ownerRelay !== (user === this.#options.myAccount) || !(await this.#human(user))?.internal) {
       throw new Error("Slack recipient unavailable");
     }
     const channel = await this.directMessage(user);
-    await this.#checkRecipient(user);
+    await this.#checkRecipient(user, ownerRelay);
     if (!await verify()) throw new Error("Slack recipient unavailable");
     const sent = await this.#call("chat.postMessage", { channel, client_msg_id: id, ...plain(text) }, { read: true });
     if (sent.rateLimited) throw new Error("Slack admission notice rate limited");

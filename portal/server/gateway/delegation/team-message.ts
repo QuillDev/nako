@@ -26,7 +26,9 @@ async function instruction(text: string, { recipient, body }: z.infer<typeof rel
   if (!recipient || !body || !text.endsWith(body)) return;
   const prefix = text.slice(0, -body.length);
   if (!prefix.endsWith(" ") && !prefix.endsWith(":")) return;
-  const request = /^(?:(?:hey|please|can you|could you|would you)[, ]+)*(ask|tell|message|dm|ping|slack|send a message to) (.+)$/i.exec(prefix.trimEnd().replace(/:$/, ""));
+  const command = prefix.trimEnd().replace(/:$/, "").replace(/^(?:(?:hey|please|can you|could you|would you)[, ]+)*/i, "");
+  const request = /^(ask|tell|message|dm|ping|slack|send a message to) (.+)$/i.exec(command) ??
+    /^(send) (.+) a message on slack saying$/i.exec(command);
   if (!request || request[2] !== recipient) return;
   const mention = /^<@([UW][A-Z0-9]+)>$/.exec(recipient);
   const user = mention?.[1] ?? (ids.slack.test(recipient) ? recipient : await lookup?.(recipient));
@@ -76,12 +78,18 @@ function currentCaller(ctx: Delegation, request: TurnRequest, call: ToolContext)
     request.enabledToolsets == null && !request.signal.aborted && !call.signal?.aborted && !request.steering?.size;
 }
 
-async function listed(ctx: Delegation, config: AppConfig, platform: Platform, user: string) {
+function ownerAccount(config: AppConfig, platform: Platform) {
   const module = config.modules?.[platform];
   const owner = module?.settings?.my_account;
-  if (!module?.enabled || typeof owner !== "string" || !ids[platform].test(owner) || owner === user ||
-      !ids[platform].test(user) || user === "USLACKBOT") return false;
+  if (module?.enabled && typeof owner === "string" && ids[platform].test(owner)) return owner;
+}
+
+async function listed(ctx: Delegation, config: AppConfig, platform: Platform, user: string, role: "sender" | "recipient") {
+  const owner = ownerAccount(config, platform);
+  if (!owner || !ids[platform].test(user) || user === "USLACKBOT") return false;
   const { access } = ctx.runtime;
+  if (user === owner && (role !== "recipient" || platform !== "slack" ||
+      !z.array(z.string()).parse(await access.get("slack-admins")).includes(user))) return false;
   if (platform === "slack") {
     if (z.array(z.string()).parse(await access.get("slack-blocked")).includes(user)) return false;
   }
@@ -97,7 +105,7 @@ async function currentHuman(ctx: Delegation, request: TurnRequest, config: AppCo
   if (source === "portal") {
     if (ctx.requester !== `portal:${accountId}`) return false;
   } else {
-    if (!user || (source !== "slack" && source !== "discord") || !await listed(ctx, config, source, user)) return false;
+    if (!user || (source !== "slack" && source !== "discord") || !await listed(ctx, config, source, user, "sender")) return false;
     const binding = await new ChatBindings(store).resolve(source, user);
     if (ctx.requester !== `${binding ? `portal:${binding.accountId} via ` : ""}${source}:${user}`) return false;
   }
@@ -130,7 +138,7 @@ async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, c
   if (sender?.[`${platform}_id`] === user || actor === `${platform}:${user}` || (session.source === platform && event?.bot === user)) return unavailable;
   const from = await attribution(ctx, request, config);
   const text = target.verb === "ask" ? `From ${from}, asking ${body}` : `From ${from}:\n“${body}”`;
-  const allowed = async () => await currentHuman(ctx, request, config, fresh.id) && await listed(ctx, config, platform, user) &&
+  const allowed = async () => await currentHuman(ctx, request, config, fresh.id) && await listed(ctx, config, platform, user, "recipient") &&
     !await new ChatBindings(store).containsCode(body) && ctx.runtime.vault().redact(text) === text && currentCaller(ctx, request, call);
   if (!await allowed()) return unavailable;
   const origin = event ? [actor, event.workspace, session.chat_id!.split(":")[0], event.id] : [actor, session.id, fresh.id];
@@ -141,7 +149,8 @@ async function relay(ctx: Delegation, request: TurnRequest, config: AppConfig, c
   const claim = await store.db.insertInto("kv").values({ key, value: intent })
     .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
   if (!claim) return await store.getKv(key) === `sent:${digest}` ? sent : unavailable;
-  await send(platform, user, text, id, () => allowed().catch(() => false));
+  const ownerRelay = user === ownerAccount(config, platform);
+  await send(platform, user, text, id, () => allowed().catch(() => false), ownerRelay);
   await store.setKv(key, `sent:${digest}`);
   return sent;
 }
@@ -150,7 +159,7 @@ export function teamMessageTools(ctx: Delegation, request: TurnRequest, config: 
   if (!ctx.teamWorkspace || !config.slack?.default_profile || !send || request.session.chat_type !== "dm") return [];
   return [defineTool({
     name: "team_send_message",
-    description: "Send one attributed DM to a listed teammate, never the owner. For ‘ask Jules if the shipment arrived’ use recipient ‘Jules’ and body ‘if the shipment arrived’. Copy both from this private request. Use the full name or Slack mention when given. For exact ‘send slack:U123: Hello’ or ‘send discord:123: Hello’ commands omit both. No links, secrets, approvals or impersonation. Never retry uncertain delivery.",
+    description: "Send one attributed DM to a listed teammate, including the owner on Slack. For ‘send Jules a message on Slack saying hello’ use recipient ‘Jules’ and body ‘hello’. For ‘ask Jules if the shipment arrived’ use recipient ‘Jules’ and body ‘if the shipment arrived’. Copy both from this private request. Use the full name or Slack mention when given. For exact ‘send slack:U123: Hello’ or ‘send discord:123: Hello’ commands omit both. No links, secrets, approvals or impersonation. Never retry uncertain delivery.",
     parameters: relayArgs,
     execute: (args, call) => relay(ctx, request, config, call, send, args, lookup).catch(() => unavailable),
   })];

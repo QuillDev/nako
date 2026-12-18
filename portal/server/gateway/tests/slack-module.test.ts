@@ -95,6 +95,7 @@ function fakeSlack() {
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, srv) {
       const url = new URL(req.url);
+      if (url.pathname === "/users.list") return Response.json({ ok: true, members: [{ id: "U123", name: "sky" }] });
       if (url.pathname === "/users.info") return userInfo(req);
       if (url.pathname === "/conversations.info") {
         const id = (await req.formData()).get("channel");
@@ -347,6 +348,9 @@ function teamReply(last: string, stalled: boolean) {
 }
 
 function teamCall(last: string) {
+  if (last.includes("send sky a message on slack saying testing messaging")) {
+    return { name: "team_send_message", args: { recipient: "sky", body: "testing messaging" } };
+  }
   if (last.includes("list team members")) return { name: "tool_call", args: { calls: [
     { name: "team_permissions", arguments: { action: "list" } },
   ] } };
@@ -881,6 +885,16 @@ test("only a verified teammate's own Slack files reach the turn, and a newly sha
   expect(turns).toBe(3);
   expect(slack.posts).toHaveLength(1);
   expect(slack.downloads).toHaveLength(3);
+});
+
+test("a private request reaches the Slack owner by default but ordinary notices still cannot", async () => {
+  const { slack, live } = await team({ guest: true, work: true });
+  await expect(live.sendTeamDM("slack", "U123", "notice", crypto.randomUUID(), async () => true)).rejects.toThrow();
+  slack.say("DU456", "73.0", "send sky a message on slack saying testing messaging", undefined, "U456");
+  await until(() => slack.posts.some(post => post.channel === "DU456"));
+  expect(slack.posts.filter(post => post.channel === "D9")).toEqual([
+    { channel: "D9", text: "From slack:U456:\n“testing messaging”" },
+  ]);
 });
 
 test("only a verified internal Slack teammate can receive a private notice", async () => {

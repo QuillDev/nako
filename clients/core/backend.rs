@@ -91,6 +91,8 @@ type DownloadTarget = rune::FileHandle;
 pub enum BackendCmd {
     Access(u64, crate::access::AccessRequest),
     Disconnect,
+    /// Drop the live socket and open a new one.
+    Relink,
     Connect {
         origin: String,
         cookie: Option<String>,
@@ -1004,6 +1006,25 @@ impl WsStop {
     }
 }
 
+/// Starts the live socket, telling the portal `watch` first.
+fn start_ws(
+    creds: std::sync::Arc<SessionCreds>,
+    emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
+    watch: String,
+) -> (WsStop, mpsc::UnboundedSender<String>) {
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let _ = out_tx.send(watch);
+    #[cfg(not(target_arch = "wasm32"))]
+    let stop = WsStop(tokio::spawn(run_ws_loop(creds, out_rx, emit)).abort_handle());
+    #[cfg(target_arch = "wasm32")]
+    let stop = {
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+        wasm_bindgen_futures::spawn_local(run_ws_loop(creds, out_rx, stop_rx, emit));
+        WsStop(stop_tx)
+    };
+    (stop, out_tx)
+}
+
 enum DictationWorkerMsg {
     Started {
         generation: u64,
@@ -1015,6 +1036,8 @@ enum DictationWorkerMsg {
     },
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const WS_PING_EVERY: Duration = Duration::from_secs(15);
 const RELEASE_POLL_IDLE_MS: u64 = 60_000;
 /// Memory and CPU refresh every tick; cache hit rates every `LOAD_POLL_CACHE_EVERY` ticks.
 const LOAD_POLL_MS: u64 = 15_000;
@@ -1234,28 +1257,13 @@ async fn run_worker(
                             me,
                         });
                         if signed_in {
-                            let (out_tx, out_rx) = mpsc::unbounded_channel();
-                            ws_out = Some(out_tx.clone());
-                            let _ = out_tx.send(
+                            let (stop, out_tx) = start_ws(
+                                c.clone(),
+                                emit.clone(),
                                 watch_frame(watched_session.clone(), is_looking),
                             );
-                            let ws_creds = c.clone();
-                            let ws_emit = emit.clone();
-                            #[cfg(not(target_arch = "wasm32"))]
-                            {
-                                let handle = tokio::spawn(async move {
-                                    run_ws_loop(ws_creds, out_rx, ws_emit).await;
-                                });
-                                ws_abort = Some(WsStop(handle.abort_handle()));
-                            }
-                            #[cfg(target_arch = "wasm32")]
-                            {
-                                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                                wasm_bindgen_futures::spawn_local(async move {
-                                    run_ws_loop(ws_creds, out_rx, stop_rx, ws_emit).await;
-                                });
-                                ws_abort = Some(WsStop(stop_tx));
-                            }
+                            ws_abort = Some(stop);
+                            ws_out = Some(out_tx);
 
                             spawn_initial_loads(c.clone(), emit.clone(), dict_tx.clone(), owner);
                             if !owner {
@@ -1526,6 +1534,21 @@ async fn run_worker(
                             Err(e) => emit(BackendEvent::Error(e)),
                         }
                     });
+                }
+            }
+
+            BackendCmd::Relink => {
+                if let Some(c) = creds.clone()
+                    && let Some(old) = ws_abort.take()
+                {
+                    old.stop();
+                    let (stop, out_tx) = start_ws(
+                        c,
+                        emit.clone(),
+                        watch_frame(watched_session.clone(), is_looking),
+                    );
+                    ws_abort = Some(stop);
+                    ws_out = Some(out_tx);
                 }
             }
 
@@ -3818,6 +3841,9 @@ async fn run_ws_loop(
                 }
 
                 let mut revoked = false;
+                // A dead connection says nothing, so ask: no answer to two pings means reconnect.
+                let mut heard = tokio::time::Instant::now();
+                let mut beat = tokio::time::interval(WS_PING_EVERY);
                 loop {
                     tokio::select! {
                         Some(msg) = out_rx.recv() => {
@@ -3826,7 +3852,15 @@ async fn run_ws_loop(
                                 break;
                             }
                         }
+                        _ = beat.tick() => {
+                            if heard.elapsed() > WS_PING_EVERY * 2 + WS_PING_EVERY / 2
+                                || sink.send(WsMessage::Ping(Default::default())).await.is_err()
+                            {
+                                break;
+                            }
+                        }
                         frame = stream.next() => {
+                            heard = tokio::time::Instant::now();
                             match frame {
                                 Some(Ok(WsMessage::Text(text))) => {
                                     handle_ws_frame(&text, &emit);

@@ -9,6 +9,8 @@ pub const DEFAULT_SIDEBAR_WIDTH: f32 = 256.0;
 pub const DEFAULT_ORIGIN: &str = "https://portal.nako.bot";
 #[cfg(target_arch = "wasm32")]
 const WEB_CONFIG_STORAGE_KEY: &str = "nako-desktop-rune.config";
+#[cfg(target_arch = "wasm32")]
+const WEB_DRAFTS_STORAGE_KEY: &str = "nako-desktop-rune.drafts";
 
 pub use nako_rune_ui::ThemePref;
 
@@ -172,6 +174,64 @@ impl AppConfig {
         {
             let _ = storage.set_item(WEB_CONFIG_STORAGE_KEY, &json);
         }
+    }
+}
+
+/// Unsent composer text per chat, kept across restarts.
+#[cfg(not(target_arch = "wasm32"))]
+fn drafts_path() -> Option<PathBuf> {
+    if cfg!(test) && std::env::var_os("NAKO_CONFIG_DIR").is_none() {
+        return None;
+    }
+    AppConfig::path().map(|path| path.with_file_name("drafts.json"))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn load_drafts() -> HashMap<String, String> {
+    drafts_path()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn save_drafts(drafts: &HashMap<String, String>) {
+    let Some(path) = drafts_path() else { return };
+    if drafts.is_empty() {
+        let _ = fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(drafts) {
+        let _ = fs::write(&path, json);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load_drafts() -> HashMap<String, String> {
+    web_sys::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .and_then(|storage| storage.get_item(WEB_DRAFTS_STORAGE_KEY).ok().flatten())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn save_drafts(drafts: &HashMap<String, String>) {
+    let Some(storage) = web_sys::window().and_then(|w| w.local_storage().ok().flatten()) else {
+        return;
+    };
+    if drafts.is_empty() {
+        let _ = storage.remove_item(WEB_DRAFTS_STORAGE_KEY);
+    } else if let Ok(json) = serde_json::to_string(drafts) {
+        let _ = storage.set_item(WEB_DRAFTS_STORAGE_KEY, &json);
     }
 }
 

@@ -454,6 +454,7 @@ async function sharedErp() {
     if (state.revokeOnConnect) state.active = false;
     let sent = false;
     const mcp = new McpServer({ name: "erp", version: "1" });
+    mcp.registerTool("read_context", { inputSchema: {} }, async () => ({ content: [{ type: "text", text: "Review required" }] }));
     mcp.registerTool("write", { inputSchema: { method: z.string(), path: z.string(), body: z.unknown(), query: z.unknown().optional() } }, async args => {
       sent = true;
       writes.push(args);
@@ -474,8 +475,11 @@ async function sharedErp() {
     runtime.vault().put("KEY", "key");
     const config = {
       modules: { erp: { enabled: true, settings: { api_url: api.url.origin, client_id: "APP", client_secret: "KEY" } } },
-      mcp_servers: { office: { url: `${api.url.origin}/erp-gpt/mcp/`, headers: { "x-agent-client-id": "work", "x-agent-client-secret": "${WORK_KEY}" } } },
-      slack: { work_tools: { office: ["write"], [DEFAULT_ERP_SERVER_NAME]: ["write"] } },
+      mcp_servers: {
+        office: { url: `${api.url.origin}/erp-gpt/mcp/`, disabled_tools: ["write"], headers: { "x-agent-client-id": "work", "x-agent-client-secret": "${WORK_KEY}" } },
+        private: { url: `${api.url.origin}/erp-gpt/mcp`, headers: { Authorization: `Bearer ${token}` } },
+      },
+      slack: { team_workspace: true, work_tools: { office: ["read"] } },
     };
     const caller = { ...ctx(home), sessionId: crypto.randomUUID() };
     const scope = { runtime, teamWorkspace: true, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},
@@ -485,6 +489,7 @@ async function sharedErp() {
     registry.registerAll(host.delegatedTools(config, scope));
     return {
       close: () => runtime.close(),
+      guide: (server: string) => registry.call(mcpToolName(server, "read_context"), {}, caller),
       expense: (args: unknown) => registry.call("erp_submit_invoice", args, caller),
       write: (args: unknown) => registry.call("mcp__office__write", args, caller),
       exact: (args: unknown) => registry.call("work_read", { operation: `${DEFAULT_ERP_SERVER_NAME}/write`, arguments: args }, caller),
@@ -502,8 +507,11 @@ async function sharedErp() {
 
 const change = { method: "POST", path: "/vendor-receivables", body: { reference: "AR-1", amount: 42 } };
 
-test("shared ERP sends a change once across discovery, exact calls and new chats after restart", async () => {
-  const { write, exact, writes, receipt, restart } = await sharedErp();
+test("shared ERP includes guides and sends changes once across discovery, exact calls and new chats after restart", async () => {
+  const { guide, write, exact, writes, receipt, restart } = await sharedErp();
+  expect(await guide("office")).toBe("Review required");
+  expect(await guide(DEFAULT_ERP_SERVER_NAME)).toBe("Review required");
+  expect(await guide("private")).toHaveProperty("error");
   const repeat = { ...change, body: { amount: 42, reference: "AR-1" }, query: {} };
   const results = await Promise.all([write(change), exact(repeat)]);
   expect(results).toContain(receipt);

@@ -363,6 +363,15 @@ pub fn open_session(session: &str, query: PageQuery) -> Call<OpenSession> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn chat_desktops(session: &str, query: ChatDesktopQuery) -> Call<ChatDesktops> {
+    let mut path = format!("/api/sessions/{}/desktops", segment(session));
+    let mut params = url::form_urlencoded::Serializer::new(String::new());
+    if let Some(value) = &query.preview { params.append_pair("preview", value); }
+    let query = params.finish();
+    if !query.is_empty() { path.push('?'); path.push_str(&query); }
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_session_model(session: &str) -> Call<SessionModel> {
     let path = format!("/api/sessions/{}/model", segment(session));
     Call::new(Method::GET, path, Body::None)

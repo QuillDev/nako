@@ -21,11 +21,11 @@ const MAX_WIDTH: f32 = 480.0;
 const MIN_CHAT_WIDTH: f32 = 480.0;
 
 pub fn fits(s: &AppState, viewport: f32) -> bool {
-    !s.files_open() || viewport >= super::BOTH_SIDEBARS_WIDTH
+    !s.files_open(viewport) || viewport >= super::BOTH_SIDEBARS_WIDTH
 }
 
 fn max_width(s: &AppState, viewport: f32) -> f32 {
-    let dock = if s.files_open() { super::chat_files::DOCK_WIDTH } else { 0.0 };
+    let dock = if s.files_open(viewport) { super::chat_files::DOCK_WIDTH } else { 0.0 };
     (viewport - dock - MIN_CHAT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH)
 }
 
@@ -241,7 +241,7 @@ pub fn view(
         .child(sb.build(k))
 }
 
-fn section_label(label: &str, k: &Kit) -> El {
+pub(super) fn section_label(label: &str, k: &Kit) -> El {
     let mut r = row()
         .key(format!("sb-sec-{label}"))
         .w_full()
@@ -576,7 +576,7 @@ fn status_dot(r: &SessionRow, selected: bool, k: &Kit) -> Option<El> {
     None
 }
 
-fn dot(color: Color) -> El {
+pub(super) fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
 }
 

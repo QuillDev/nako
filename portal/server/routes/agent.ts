@@ -4,7 +4,7 @@ import { ModelOptionsQuery } from "../contracts/models.ts";
 import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageQuery, UsageResetRequest } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { HttpError, httpError, json, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { CreateDesktop, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
+import { ChatDesktopQuery, CreateDesktop, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
 import type { Store } from "../store/store.ts";
 import { fileResponse } from "./static.ts";
 
@@ -158,6 +158,11 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     "GET /api/commands": async (request) => {
       signedIn(request);
       return json(await call("commands"));
+    },
+    "GET /api/sessions/{session}/desktops": async (request, params) => {
+      signedIn(request);
+      const { preview } = readQuery(request, ChatDesktopQuery);
+      return json(await call("chat_desktops", params.session!, preview === "1"));
     },
     "GET /api/desktops": async (request) => {
       signedIn(request);

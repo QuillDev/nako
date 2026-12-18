@@ -311,7 +311,7 @@ fn main_shell(
                     s.add_attachment_handles(handles);
                 })
                 .child(main_col)
-                .children((!phone && s.files_open()).then(|| chat_files::dock(s, k, cx)));
+                .children((!phone && s.files_open(vw)).then(|| chat_files::dock(s, k, cx)));
 
             if s.drop_hover {
                 let overlay = col()
@@ -455,7 +455,7 @@ pub fn page_header_with_back(
     // The traffic lights and toggle stay fixed while the title moves with the chat.
     insets.leading = (insets.leading + TOGGLE_SIZE + 4.0) * (1.0 - sidebar::progress(s, cx));
 
-    if s.files_open() {
+    if s.files_open(cx.window_size().0) {
         // The files panel owns the right edge of the window.
         insets.trailing = 0.0;
     }
@@ -480,7 +480,7 @@ pub fn page_header_with_back(
         bar = bar.trailing(item);
     }
 
-    if let Some(controls) = window_controls(k, !s.files_open() && needs_custom_window_controls()) {
+    if let Some(controls) = window_controls(k, !s.files_open(cx.window_size().0) && needs_custom_window_controls()) {
         bar = bar.trailing(controls);
     }
 

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { CodeWorker, CodeWorkerPool } from "../../../../agent/src/tools/execute_code.ts";
-import type { ContentPart } from "../../../../agent/src/providers/types.ts";
+import type { ContentPart, ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { headTail, which } from "../../../../agent/src/tools/shared.ts";
 
@@ -227,7 +227,7 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string, sessionId: string) => Promise<{ endpoint: string; instance: string } | null>;
+  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string } | null>;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -274,7 +274,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       let session = named;
       let endpoint: string | undefined;
       if (desktop) {
-        const found = await deps.desktopEndpoint?.(desktop, ctx.sessionId);
+        const found = await deps.desktopEndpoint?.(desktop, ctx);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
         // Names and ports can both be reused after deletion. Keep workers only for this allocation.
         endpoint = found.endpoint;

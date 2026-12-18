@@ -1,18 +1,19 @@
 use super::attachment_preview::Thumbnail;
 use super::modal::{MODAL_PADDING, Modal};
+use super::{desktops::primary_action, sidebar};
 use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
 use crate::model::{
-    TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path, is_video_path,
-    previewable_file,
+    DesktopInfo, DesktopState, TranscriptBlock, build_transcript_blocks, chat_filename,
+    is_image_path, is_video_path, previewable_file,
 };
-use crate::state::{ActiveModal, AppState, LightboxItem};
+use crate::state::{ActiveModal, ActiveRoute, AppState, LightboxItem};
 use nako_rune_ui::TextInput;
 use rune::{
     Align, Color, Cursor, Cx, El, ScrollSpec, SurfaceFit, TextEdit, Tx, col, el, icon, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, WindowTitlebar,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SidebarRow, WindowTitlebar,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ pub(crate) struct ChatFiles {
     outputs: Vec<LightboxItem>,
     sources: Vec<LightboxItem>,
     query: TextEdit,
-    folded: [bool; 2],
+    folded: [bool; 3],
     collapsed: HashMap<String, Vec<String>>,
     pub(super) docked: bool,
     pub return_to_grid: bool,
@@ -82,8 +83,25 @@ fn item(session: &str, path: &str, row_id: Option<i64>) -> LightboxItem {
 }
 
 impl AppState {
-    pub(super) fn files_open(&self) -> bool {
-        self.chat_files.docked || matches!(self.modal, ActiveModal::ChatFiles)
+    pub(super) fn chat_desktops(&self) -> &[DesktopInfo] {
+        match &self.route {
+            ActiveRoute::Chat(id) if self.desktops.session.as_ref() == Some(id) => {
+                &self.desktops.rows
+            }
+            _ => &[],
+        }
+    }
+
+    pub(super) fn files_pinned(&self, viewport: f32) -> bool {
+        self.owner()
+            && viewport >= super::BOTH_SIDEBARS_WIDTH
+            && matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat)
+    }
+
+    pub(super) fn files_open(&self, viewport: f32) -> bool {
+        self.files_pinned(viewport)
+            || self.chat_files.docked
+            || matches!(self.modal, ActiveModal::ChatFiles)
     }
 
     pub(super) fn set_files_docked(&mut self, docked: bool, tx: &mut Tx) {
@@ -102,6 +120,8 @@ impl AppState {
             self.lightbox.reset();
             self.modal = ActiveModal::None;
         }
+        self.hide_desktops();
+        self.desktops.error = None;
         self.chat_files = ChatFiles::default();
     }
 
@@ -253,7 +273,7 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
     } else {
         icon(&icons::FOLDER, 18.0).color(k.c.icon_base)
     };
-    let open = s.files_open();
+    let open = s.chat_files.docked || matches!(s.modal, ActiveModal::ChatFiles);
     row()
         .key("chat-files-trigger")
         .expanded(open)
@@ -282,7 +302,7 @@ pub(super) fn trigger(s: &AppState, k: &Kit, phone: bool) -> El {
                 return;
             }
             s.chat_files.query = TextEdit::default();
-            s.chat_files.folded = [false; 2];
+            s.chat_files.folded = [false; 3];
             if phone {
                 s.modal = ActiveModal::ChatFiles;
             } else {
@@ -300,12 +320,14 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         .leading_padding(DOCK_PADDING)
         .trailing_padding(10.0)
         .fill(Color::TRANSPARENT)
+        .leading(icon(&icons::FOLDER, 17.0).color(k.c.icon_base))
         .leading(
             text("Chat files")
                 .font(k.ty.body_medium)
                 .color(k.c.text_base),
-        )
-        .leading(
+        );
+    if !s.files_pinned(cx.window_size().0) {
+        header = header.leading(
             IconButton::new(&icons::CLOSE)
                 .variant(IconButtonVariant::Ghost)
                 .label("Close chat files")
@@ -313,6 +335,7 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
                 .build(k)
                 .key("chat-files-close"),
         );
+    }
     if let Some(controls) = super::window_controls(k, super::needs_custom_window_controls()) {
         header = header.trailing(controls);
     }
@@ -330,9 +353,10 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             content(s, k, cx)
                 .grow(1.0)
                 .min_h(0.0)
-                .px(DOCK_PADDING)
+                .px(8.0)
                 .pb(DOCK_PADDING),
         )
+        .children(preview(s, k, false, false).map(|p| col().px(12.0).pb(12.0).child(p)))
         .on_mount(|s: &mut AppState, tx| {
             // The window widened with the phone sheet still open.
             if matches!(s.modal, ActiveModal::ChatFiles) {
@@ -354,7 +378,7 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let width = if phone {
         vw - 2.0 * MODAL_PADDING
     } else {
-        DOCK_WIDTH - 2.0 * DOCK_PADDING
+        DOCK_WIDTH - 1.0 - 2.0 * DOCK_PADDING
     };
     let edge = ((width - 12.0) / 3.0).floor();
     let height = (edge * if phone { 0.96 } else { 0.90 }).round();
@@ -363,10 +387,43 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let mut results = col()
         .key("chat-files-results")
         .w_full()
-        .gap(12.0)
         .scroll(ScrollSpec::default());
     let mut empty = true;
-    for (idx, (title, items)) in [("Outputs", &files.outputs), ("Sources", &files.sources)]
+    for desk in s
+        .chat_desktops()
+        .iter()
+        .filter(|d| d.name.to_lowercase().contains(&filter))
+    {
+        if empty {
+            results = results.child(rail_heading("desktops", 2, files, k));
+            empty = false;
+        }
+        if files.folded[2] {
+            break;
+        }
+        let status = match desk.state {
+            DesktopState::Running => sidebar::dot(k.c.success.icon),
+            DesktopState::Starting => sidebar::dot(k.c.warning.icon),
+            DesktopState::Stopped => icon(&icons::PLAY, 13.0).color(k.c.icon_faint),
+        };
+        let mut item = SidebarRow::new(&desk.name)
+            .icon(&icons::MONITOR)
+            .selected(s.desktops.active.as_ref() == Some(&desk.name))
+            .height(if phone { 44.0 } else { 32.0 })
+            .trailing(status);
+        if !s.desktops.busy.contains(&desk.name)
+            && let Some(action) = primary_action(s, desk)
+        {
+            item = item.on_select(move |s: &mut AppState, tx| action.run(s, tx));
+        }
+        results = results.child(item.build(k).key(format!("chat-desktop-{}", desk.name)));
+    }
+    if let Some(error) = &s.desktops.error
+        && !s.chat_desktops().is_empty()
+    {
+        results = results.child(text(error).font(k.ty.small).color(k.c.text_muted).wrap());
+    }
+    for (idx, (title, items)) in [("outputs", &files.outputs), ("sources", &files.sources)]
         .into_iter()
         .enumerate()
     {
@@ -377,20 +434,16 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         if visible.is_empty() {
             continue;
         }
-        if !empty {
-            results = results.child(el().h(1.0).w_full().fill(k.c.border_base));
-        }
         empty = false;
-        let open = !files.folded[idx];
-        results = results.child(
-            disclosure(title, open, k)
-                .key(title)
-                .on_press(move |s: &mut AppState| s.chat_files.folded[idx] = open),
-        );
-        if open {
+        results = results.child(rail_heading(title, idx, files, k));
+        if !files.folded[idx] {
             let images = gallery(s, visible.iter().copied());
             for chunk in visible.chunks(3) {
-                let mut line = row().w_full().gap(6.0);
+                let mut line = row()
+                    .w_full()
+                    .gap(6.0)
+                    .px(if phone { 0.0 } else { 8.0 })
+                    .pt(8.0);
                 for file in chunk {
                     line = line.child(tile(s, file, &images, Tile::Grid(edge, height), k));
                 }
@@ -398,16 +451,13 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
             }
         }
     }
-    if empty {
+    if empty && !filter.is_empty() {
         results = results.child(
-            text(if filter.is_empty() {
-                "No files in loaded messages"
-            } else {
-                "No matching files"
-            })
-            .font(k.ty.ui)
-            .color(k.c.text_muted)
-            .wrap(),
+            text("No matches")
+                .px(8.0)
+                .font(k.ty.ui)
+                .color(k.c.text_muted)
+                .wrap(),
         );
     }
     if s.current
@@ -429,12 +479,15 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     }
     let search = TextInput::new("files-query", &files.query)
         .width(None)
+        .plain()
+        .height(if phone { 44.0 } else { 32.0 })
+        .text_style(k.ty.ui)
         .leading_icon(&icons::SEARCH)
-        .label("Find a file")
-        .placeholder("Find a file")
+        .label("Find files or desktops")
+        .placeholder("Find")
         .on_edit(|s: &mut AppState| &mut s.chat_files.query)
         .on_change(|s: &mut AppState, tx| {
-            s.chat_files.folded = [false; 2];
+            s.chat_files.folded = [false; 3];
             tx.scroll_to_y("chat-files-results", 0.0);
         })
         .build(k)
@@ -447,7 +500,143 @@ fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     } else {
         results.grow(1.0).min_h(0.0)
     };
-    col().w_full().gap(14.0).child(search).child(results)
+    col().w_full().gap(4.0).child(search).child(results)
+}
+
+fn rail_heading(label: &str, index: usize, files: &ChatFiles, k: &Kit) -> El {
+    let open = !files.folded[index];
+    sidebar::section_label(label, k)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .expanded(open)
+        .cursor(Cursor::Pointer)
+        .children((!open).then(|| icon(&icons::CHEVRON_RIGHT, 12.0).color(k.c.icon_faint)))
+        .on_press(move |s: &mut AppState| s.chat_files.folded[index] = open)
+}
+
+pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
+    if s.files_open(cx.window_size().0)
+        || s.mobile_drawer_open
+        || !matches!(s.modal, ActiveModal::None)
+    {
+        return None;
+    }
+    let pip = preview(s, k, true, super::is_phone(cx))?;
+    Some(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .items_end()
+            .justify_end()
+            .padding(10.0)
+            .child(pip),
+    )
+}
+
+fn preview(s: &AppState, k: &Kit, floating: bool, phone: bool) -> Option<El> {
+    let active = s.desktops.active.as_ref()?;
+    let desk = s.chat_desktops().iter().find(|d| &d.name == active)?;
+    if !s.current.as_ref()?.running {
+        return None;
+    }
+    let action = primary_action(s, desk)?;
+    let open = action.clone();
+    let mini = s.desktops.minimized;
+    let bar = row()
+        .w_full()
+        .h(if floating { 32.0 } else { 40.0 })
+        .center_y()
+        .pl(4.0)
+        .child(sidebar::dot(if desk.state == DesktopState::Running {
+            k.c.success.icon
+        } else {
+            k.c.warning.icon
+        }))
+        .child(
+            text(active)
+                .pl(8.0)
+                .font(k.ty.text_small)
+                .color(k.c.text_muted)
+                .min_w(0.0)
+                .grow(1.0)
+                .truncate(),
+        )
+        .child(
+            IconButton::new(if mini {
+                &icons::PLUS
+            } else {
+                &icons::WIN_MINIMIZE
+            })
+            .variant(IconButtonVariant::Ghost)
+            .side(28.0)
+            .label(if mini {
+                "Restore preview"
+            } else {
+                "Minimize preview"
+            })
+            .on_press(|s: &mut AppState, tx: &mut Tx| {
+                s.desktops.minimized = !s.desktops.minimized;
+                s.update_desktop_preview(tx);
+            })
+            .build(k)
+            .key("desktop-minimize"),
+        )
+        .child(
+            IconButton::new(&icons::ARROW_UP_RIGHT)
+                .variant(IconButtonVariant::Ghost)
+                .side(28.0)
+                .label("Open interactive desktop")
+                .on_press(move |s: &mut AppState, tx: &mut Tx| open.run(s, tx))
+                .build(k)
+                .key("desktop-open"),
+        );
+    let (width, inset, radius) = if phone {
+        (190.0, 5.0, 8.0)
+    } else {
+        (282.0, 6.0, 9.0)
+    };
+    let (mut panel, image_width, image_radius) = if floating {
+        (
+            col()
+                .w(width)
+                .padding(inset - 1.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_base)
+                .radius(radius + inset),
+            width - 2.0 * inset,
+            radius,
+        )
+    } else {
+        (
+            col()
+                .w_full()
+                .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base),
+            DOCK_WIDTH - 25.0,
+            11.0,
+        )
+    };
+    panel = panel.key("chat-desktop-preview").child(bar);
+    if !mini {
+        let mut screen = el()
+            .size(image_width, image_width * 9.0 / 16.0)
+            .radius(image_radius)
+            .fill(k.c.layer_01)
+            .role("button")
+            .cursor(Cursor::Pointer)
+            .label(format!("Open {}", desk.name))
+            .on_press(move |s: &mut AppState, tx: &mut Tx| action.run(s, tx));
+        if let Some(frame) = s.desktops.previews.get(active) {
+            screen = screen.pixels_fit(frame.pixels(), SurfaceFit::Fit);
+        } else {
+            screen = screen
+                .center()
+                .child(icon(&icons::MONITOR, 20.0).color(k.c.icon_muted));
+        }
+        panel = panel.child(screen);
+    }
+    Some(panel)
 }
 
 fn disclosure(label: &str, open: bool, k: &Kit) -> El {

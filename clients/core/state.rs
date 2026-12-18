@@ -505,6 +505,10 @@ pub struct SettingsState {
 
 #[derive(Default)]
 pub struct DesktopsState {
+    pub session: Option<String>,
+    pub active: Option<String>,
+    pub minimized: bool,
+    decoding: Option<Image>,
     pub rows: Vec<DesktopInfo>,
     pub previews: HashMap<String, Image>,
     pub loaded: bool,
@@ -2920,7 +2924,12 @@ impl AppState {
 
     fn desktops_visible(&self, tx: &Tx) -> bool {
         self.screen == Screen::Main
-            && self.route == ActiveRoute::Desktops
+            && self.owner()
+            && match &self.route {
+                ActiveRoute::Desktops => self.desktops.session.is_none(),
+                ActiveRoute::Chat(id) => self.desktops.session.as_ref() == Some(id),
+                _ => false,
+            }
             && tx.window_visible()
             && self.connected
             && self.running_server_update.is_none()
@@ -2943,6 +2952,9 @@ impl AppState {
             self.desktops.loading = false;
             self.desktops.loaded = false;
             self.desktops.rows.clear();
+            self.desktops.active = None;
+            self.desktops.decoding = None;
+            self.desktops.minimized = false;
             self.desktops.previews.clear();
             self.desktops.load_error = None;
             self.desktops.refresh_at = 0.0;
@@ -2953,24 +2965,99 @@ impl AppState {
         if self.demo_mode {
             return;
         }
+        let session = match &self.route {
+            ActiveRoute::Chat(id) => Some(id),
+            _ => None,
+        };
+        if self.desktops.session.as_ref() != session {
+            let session = session.cloned();
+            self.hide_desktops();
+            self.desktops.session = session;
+            self.desktops.error = None;
+        }
         if !self.desktops_visible(tx) {
             self.hide_desktops();
         } else if !self.desktops.loading && self.desktops.busy.is_empty()
             && tx.clock() >= self.desktops.refresh_at
         {
             self.desktops.loading = true;
-            self.send_cmd(BackendCmd::LoadDesktops(self.desktops.generation));
+            self.send_cmd(BackendCmd::LoadDesktops {
+                generation: self.desktops.generation,
+                session: self.desktops.session.clone(),
+                preview: self.desktop_preview_visible(),
+            });
         }
+    }
+
+    fn chat_running(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|c| c.running && self.desktops.session.as_ref() == Some(&c.session))
+    }
+
+    fn desktop_preview_visible(&self) -> bool {
+        self.chat_running()
+            && !self.desktops.minimized
+            && !self.mobile_drawer_open
+            && matches!(self.modal, ActiveModal::None)
+    }
+
+    pub fn update_desktop_preview(&mut self, tx: &mut Tx) {
+        if self.desktops.loading {
+            self.desktops.generation += 1;
+            self.desktops.loading = false;
+        }
+        self.desktops.refresh_at = 0.0;
+        tx.request_poll();
+    }
+
+    fn reset_turn_preview(&mut self, tx: &mut Tx) {
+        if self.desktops.session.is_none() {
+            return;
+        }
+        self.desktops.active = None;
+        self.desktops.decoding = None;
+        self.desktops.previews.clear();
+        self.desktops.minimized = false;
+        self.update_desktop_preview(tx);
+    }
+
+    pub fn finish_desktop_frame(&mut self) -> bool {
+        let Some(frame) = self.desktops.decoding.take_if(|frame| frame.is_ready()) else {
+            return false;
+        };
+        if let Some(name) = &self.desktops.active
+            && frame.error().is_none()
+        {
+            self.desktops.previews.insert(name.clone(), frame);
+            return true;
+        }
+        false
     }
 
     fn set_desktops(&mut self, mut rows: Vec<DesktopInfo>) {
         use base64::Engine;
         self.desktops.load_error = None;
-        self.desktops.previews = rows.iter_mut().filter_map(|desktop| {
-            let data = desktop.preview.take()?;
-            let jpeg = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            Some((desktop.name.clone(), self.image_cache.load(jpeg)))
-        }).collect();
+        let mut previews: HashMap<_, _> = rows
+            .iter_mut()
+            .filter_map(|desktop| {
+                let data = desktop.preview.take()?;
+                let jpeg = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .ok()?;
+                Some((desktop.name.clone(), self.image_cache.load(jpeg)))
+            })
+            .collect();
+        // Keep the last frame on screen until its replacement is ready.
+        if let Some(name) = &self.desktops.active
+            && let Some(image) = previews.remove(name)
+        {
+            self.desktops.decoding = Some(image);
+            self.finish_desktop_frame();
+        } else {
+            self.desktops.decoding = None;
+            self.desktops.previews = previews;
+        }
         self.desktops.rows = rows;
         self.desktops.loaded = true;
     }
@@ -4100,6 +4187,9 @@ impl AppState {
                     return;
                 }
                 self.loading_session = false;
+                if self.chat_running() != session.running {
+                    self.reset_turn_preview(tx);
+                }
                 if let Some(live) = session.live.clone() {
                     if session.running {
                         self.live = live;
@@ -4329,6 +4419,7 @@ impl AppState {
                     && cur.session == session
                 {
                     cur.running = true;
+                    self.reset_turn_preview(tx);
                     self.live = Live::default();
                     self.clear_live_tool_expansions(&session);
                     self.send_cmd(BackendCmd::LoadProcesses {
@@ -4357,6 +4448,13 @@ impl AppState {
             }
             BackendEvent::LiveToolUpdate { session, tool } => {
                 if self.current.as_ref().is_some_and(|c| c.session == session) {
+                    if self.desktops.session.is_some()
+                        && self.desktops.active.is_none()
+                        && !self.desktops.loading
+                        && matches!(tool.name.as_str(), "desktop" | "browser_exec" | "tool_call")
+                    {
+                        self.update_desktop_preview(tx);
+                    }
                     if !tool.id.is_empty() {
                         if let Some(existing) = self.live.tools.iter_mut().find(|t| t.id == tool.id)
                         {
@@ -4481,8 +4579,12 @@ impl AppState {
                 if let Some(ref mut cur) = self.current
                     && cur.session == session
                 {
+                    let resumed = !cur.running;
                     cur.running = true;
                     cur.queued = Some(queued);
+                    if resumed {
+                        self.reset_turn_preview(tx);
+                    }
                     if let Some(l) = live {
                         self.live = l;
                     }
@@ -4494,6 +4596,7 @@ impl AppState {
                 {
                     cur.running = false;
                     cur.queued = Some(Vec::new());
+                    self.reset_turn_preview(tx);
                     // Keep `self.live` visible until `SessionLoaded` returns the persisted
                     // assistant reply so the reply never flashes away.
                     self.refresh_session(session.clone());
@@ -4950,16 +5053,41 @@ impl AppState {
                 if !self.desktops_visible(tx) || !self.desktops.busy.is_empty() {
                     return;
                 }
-                self.desktops.refresh_at = tx.clock() + 5.0;
-                tx.wake_at(self.desktops.refresh_at);
-                match result {
-                    Ok(rows) => self.set_desktops(rows),
+                let poll = match result {
+                    Ok(data) => {
+                        let active = data.active.filter(|_| self.chat_running());
+                        if active != self.desktops.active {
+                            self.desktops.previews.clear();
+                            self.desktops.minimized = false;
+                        }
+                        self.desktops.active = active;
+                        self.set_desktops(data.rows);
+                        if self.desktops.active.is_some() && self.desktop_preview_visible() {
+                            0.5
+                        } else if self.chat_running() {
+                            2.0
+                        } else if self.desktops.session.is_some() && self.desktops.rows.is_empty() {
+                            self.desktops.refresh_at = f64::INFINITY;
+                            return;
+                        } else {
+                            5.0
+                        }
+                    }
                     Err(error) => {
                         self.desktops.previews.clear();
+                        self.desktops.decoding = None;
+                        self.desktops.active = None;
                         self.desktops.load_error = Some(error);
-                        self.load_modules();
+                        if self.desktops.session.is_none() {
+                            self.load_modules();
+                            5.0
+                        } else {
+                            15.0
+                        }
                     }
-                }
+                };
+                self.desktops.refresh_at = tx.clock() + poll;
+                tx.wake_at(self.desktops.refresh_at);
             }
             BackendEvent::DesktopActionDone { name, action, result } => {
                 self.desktops.busy.remove(&name);

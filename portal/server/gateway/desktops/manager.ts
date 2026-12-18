@@ -3,10 +3,12 @@
  * Its folder holds a Chrome profile and the service's `env` file, including the chat owner
  * and last use so idle desktops and desktops of finished chats can be closed.
  */
+import { createHash } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { run } from "../../../../agent/src/tools/shared.ts";
 
 export type DesktopsConfig = {
@@ -33,7 +35,14 @@ export const desktopLabels = z.object({
   stack: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$/).optional(),
 });
 type DesktopLabels = z.infer<typeof desktopLabels>;
-type OpenOptions = DesktopLabels & { createOnly?: boolean };
+type DesktopUse = Pick<ToolContext, "sessionId" | "chatId" | "accountId" | "platform" | "signal">;
+type OpenOptions = DesktopLabels & { createOnly?: boolean; use?: DesktopUse };
+
+// A turn can outlive a single browser call. Only its most recently used desktop goes live.
+const activeDesktops = new WeakMap<AbortSignal, { name: string; token: string }>();
+function chatKey(platform: string, chat: string) {
+  return createHash("sha256").update(JSON.stringify([platform, chat])).digest("hex");
+}
 
 export type Desktop = {
   name: string;
@@ -339,7 +348,7 @@ export class DesktopManager {
     desktopName(name);
     const d = await this.#locked(() => this.#resolve(name, owner, options));
     await this.#systemctl("start", d.target);
-    this.touch(name);
+    this.touch(name, options.use);
     const ownViewer = Boolean(parseEnv(readFileSync(this.#envPath(name), "utf8")).VIEWER_URL);
     if (this.config.expose_command && !ownViewer) await run(fill(this.config.expose_command, d).split(/\s+/).filter(Boolean), { timeoutMs: 30_000 }).catch(() => null);
     for (let i = 0; i < 60 && !(await reachable(`http://127.0.0.1:${d.cdpPort}/json/version`)); i++) await Bun.sleep(500);
@@ -347,8 +356,36 @@ export class DesktopManager {
   }
 
   /** Marks the desktop as used now, which pushes back its idle stop. */
-  touch(name: string) {
-    if (this.read(name)) this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
+  touch(name: string, use?: DesktopUse) {
+    if (!this.read(name)) return;
+    const token = use?.signal ? crypto.randomUUID() : null;
+    this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)), DESK_USE: token });
+    if (!use || use.accountId !== "default") return;
+    // Lives with the allocation, so deletion and reuse of a name never inherit chat links.
+    const key = chatKey(use.platform ?? "portal", use.chatId ?? use.sessionId);
+    writeFileSync(join(this.#dir(name), `chat-${key}`), "", { mode: 0o600 });
+    if (use.signal && token) activeDesktops.set(use.signal, { name, token });
+  }
+
+  async forChat(platform: string, chat: string, session: string, signal?: AbortSignal, capture = false, chats?: ChatLiveness) {
+    const marker = `chat-${chatKey(platform, chat)}`;
+    const matches: Desktop[] = [];
+    for (const d of this.list()) {
+      if (d.owner === session || existsSync(join(this.#dir(d.name), marker))) matches.push(d);
+      // Older chat-owned desktops predate the marker and can belong to a previous thread.
+      else if (d.owner && (await chats?.live(d.owner))?.id === session) matches.push(d);
+    }
+    const rows = await Promise.all(matches.map(d => this.status(d)));
+    const use = signal && activeDesktops.get(signal);
+    const desk = rows.find(d => d.name === use?.name && d.state !== "stopped");
+    if (!desk || !use || !signal) return { rows, active: null, preview: null };
+
+    // A stop, replacement or another turn taking this desktop invalidates even an in-flight frame.
+    const current = () => !signal.aborted && activeDesktops.get(signal) === use
+      && existsSync(this.#envPath(desk.name)) && parseEnv(readFileSync(this.#envPath(desk.name), "utf8")).DESK_USE === use.token;
+    const preview = capture && desk.state === "running" && current() ? await this.preview(desk.name) : null;
+    const active = current() ? desk.name : null;
+    return { rows, active, preview: active ? preview : null };
   }
 
   setOwner(name: string, owner: string | null) {
@@ -362,6 +399,7 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
     await this.#systemctl("stop", d.target);
+    if (this.read(name)) this.#update(name, { DESK_USE: null });
   }
 
   /** Stops the desktop and deletes its folder, Chrome profile included. */
@@ -381,7 +419,7 @@ export class DesktopManager {
   async preview(name: string): Promise<string | null> {
     const d = this.read(name);
     if (!d) return null;
-    const key = this.#envPath(name);
+    const key = `${this.#envPath(name)}:${d.instance ?? "legacy"}`;
     const pending = previews.get(key);
     if (pending) return pending;
     const frame = capturePreview(d, this.prefix).catch(() => null).finally(() => previews.delete(key));

@@ -853,6 +853,15 @@ export class PortalLink {
         }
       },
       desktops: () => this.#listDesktops(),
+      chat_desktops: async (session: string, preview: boolean) => {
+        const chat = await this.#requireOwnerSession(session);
+        const signal = rt.turnSignal(chat.id);
+        const { rows, active, preview: frame } = await this.#desktop("chat", chat.source, chat.chat_id ?? chat.id, chat.id, signal, preview) as {
+          rows: DesktopStatus[]; active: string | null; preview: string | null;
+        };
+        const live = signal === rt.turnSignal(chat.id) ? active : null;
+        return { rows: await this.#listDesktops(rows, live, frame), active: live };
+      },
       desktop_open: async (name: string, createOnly?: boolean) => {
         const { state, since, viewer, cdp, owner } = await this.#desktop("open", name, Boolean(createOnly)) as DesktopStatus;
         return { name, state, since, viewer, cdp, owner };
@@ -888,15 +897,16 @@ export class PortalLink {
     });
   }
 
-  async #listDesktops() {
-    const rows = await this.#desktop("list") as DesktopStatus[];
+  async #listDesktops(scoped?: DesktopStatus[], active?: string | null, frame?: string | null) {
+    const rows = scoped ?? await this.#desktop("list") as DesktopStatus[];
     const result = [];
     // Limit simultaneous screen captures. A missing screenshot must not hide the desktop controls.
     for (let i = 0; i < rows.length; i += 4) {
       const batch = rows.slice(i, i + 4);
       result.push(...await Promise.all(batch.map(async ({ name, state, since, viewer, cdp, owner, task, stack }) => {
         const live = owner ? await this.#livePortalSession(owner) : null;
-        const preview = state === "running" ? await this.#desktop("preview", name).catch(() => null) : null;
+        const preview = scoped ? (active === name ? frame : null)
+          : state === "running" ? await this.#desktop("preview", name).catch(() => null) : null;
         return { name, state, since, viewer, cdp, owner, owner_chat: live?.source === "portal" ? live.id : null,
           task: task ?? undefined, stack: stack ?? undefined, preview: preview ?? undefined };
       })));

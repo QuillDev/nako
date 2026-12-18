@@ -16,7 +16,6 @@ import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/a
 import { teamDiscordToken } from "../delegation/people.ts";
 import { flushReplies } from "../delegation/requests.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
-import { slackReads } from "../delegation/slack-reads.ts";
 import type { ChatConnector, ChatTarget, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
@@ -451,7 +450,6 @@ export class ModuleHost {
         const binding = await bindings.resolve("slack", user);
         return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel, binding?.accountId ?? null);
       } : undefined,
-      slackReads: chatPlatform === "slack" ? slackReads(runtime, this) : undefined,
       binding: async user => {
         if (chatPlatform !== "slack" && chatPlatform !== "discord") return null;
         const binding = await bindings.resolve(chatPlatform, user);

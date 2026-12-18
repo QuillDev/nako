@@ -1,6 +1,6 @@
 import { pendingAdmissions } from "../delegation/admissions.ts";
 import { answerRequest, requestInbox } from "../delegation/requests.ts";
-import { afterEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ServerWebSocket } from "bun";
@@ -48,8 +48,6 @@ function fakeSlack() {
   const source = { info: {} as Partial<typeof channelInfo>, revokeOnAnswer: false, members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
   const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
-  const buttons: Array<{ action_id: string; value: string }[]> = [];
-  const updates = new Map<string, string>();
   const uploads: string[] = [];
   const shares: unknown[] = [];
   const failures: number[] = [];
@@ -83,7 +81,6 @@ function fakeSlack() {
   async function postMessage(req: Request) {
     const failure = failures.shift();
     if (failure) return new Response(null, { status: failure });
-    buttons.push((await req.clone().json()).blocks?.at(-1)?.elements ?? []);
     const body = await req.json() as { channel: string; text: string; thread_ts?: string };
     posts.push({ channel: body.channel, text: body.text, ...(body.thread_ts ? { thread_ts: body.thread_ts } : {}) });
     return Response.json({ ok: true, ts: `${posts.length}.0` });
@@ -118,12 +115,6 @@ function fakeSlack() {
       if (/^\/(?:files\.|upload$)/.test(url.pathname)) return upload(req, url);
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TTEST", url: "https://example.slack.com/" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
-      if (url.pathname === "/chat.update") {
-        const { ts, text, blocks } = await req.json();
-        buttons[Number(ts) - 1]!.push(...(blocks.at(-1)?.elements ?? []));
-        updates.set(ts, text);
-        return Response.json({ ok: true });
-      }
       if (url.pathname === "/chat.postMessage") return postMessage(req);
       return Response.json({ ok: true });
     },
@@ -142,14 +133,6 @@ function fakeSlack() {
   const say = (channel: string, ts: string, text: string, thread?: string, user = "U123") => {
     event({ type: "message", user, channel, channel_type: channel.startsWith("D") ? "im" : "channel", text, ts, thread_ts: thread });
   };
-  function click(post: number, choice: string, user = "U123", channel = posts[post]!.channel, ts = `${post + 1}.0`) {
-    const action = buttons[post]!.find(b => b.action_id.endsWith(choice));
-    if (!action) throw new Error(`No ${choice} button`);
-    sockets[0]!.send(JSON.stringify({ type: "interactive", envelope_id: `e${++n}`, payload: {
-      type: "block_actions", team: { id: "TTEST" }, user: { id: user }, channel: { id: channel },
-      container: { type: "message", channel_id: channel, message_ts: ts }, actions: [{ ...action, type: "button" }],
-    } }));
-  }
   const downloads: string[] = [];
   const apiUrl = `http://127.0.0.1:${server.port}`;
   const slackFetch = (async (input, init) => {
@@ -160,7 +143,7 @@ function fakeSlack() {
     if (url.pathname.endsWith("redirect.csv") && init?.redirect === "error") return Response.redirect("https://other.invalid/");
     return new Response("x,42");
   }) as typeof fetch;
-  return { uploads, shares, history, source, channel: channelInfo, failures, sockets, event, buttons, updates, click, opened: () => opened, posts, say, downloads, connection: { apiUrl, fetch: slackFetch } };
+  return { uploads, shares, history, source, channel: channelInfo, failures, sockets, event, opened: () => opened, posts, say, downloads, connection: { apiUrl, fetch: slackFetch } };
 }
 
 async function setup() {
@@ -356,7 +339,7 @@ const helpOffer = "that change is blocked. would you like me to ask the owner fo
 function teamReply(last: string, stalled: boolean) {
   if (stalled) return last.includes("blocked") ? helpOffer : "try again?";
   const link = last.match(/https:\/\/slack\.com\/archives\/[^"\\]+/)?.[0];
-  return link ?? (last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : last.includes("Friday") ? "Friday" : last.includes("PAID") ? "paid" : "waiting");
+  return link ?? (last.includes("No draft.") ? "which quantity?" : last.includes("/pull/42") ? "https://github.com/example/shop/pull/42" : last.includes("order-789") ? "found" : "waiting");
 }
 
 function teamCall(last: string) {
@@ -380,7 +363,6 @@ function teamCall(last: string) {
   if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false } };
   if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
-  if (last.includes("INV-42")) return { name: "erp_find_invoice", args: { reference: "INV-42" } };
   return { name: "search_published", args: { query: last.split("[Current message]").at(-1)!.includes("gadgets") ? "gadgets" : "widgets" } };
 }
 
@@ -419,23 +401,17 @@ function modelResponse(id: string, text: string, call?: { name: string; args: un
   return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-async function team(options: { guest?: boolean; api?: string; work?: boolean; github?: (url: string, init: RequestInit) => Promise<Response> } = {}) {
+async function team(options: { guest?: boolean; work?: boolean; github?: (url: string, init: RequestInit) => Promise<Response> } = {}) {
   const { runtime, slack, host } = await setup();
   const live = host();
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  if (options.api) {
-    runtime.vault().put("APP", "test-id");
-    runtime.vault().put("KEY", "test-key");
-  }
   await runtime.access.add("slack-users", ["U123", "U456", "USTAFF"]);
   await runtime.access.add("slack-admins", ["U123", "USTAFF"]);
   await runtime.config.set({
     model: { provider: "anthropic", default: "claude-sonnet-5-5" },
-    slack: { guest_preset: options.guest ? "shared" : undefined,
-      capabilities: { enabled: true, invoice_read: !!options.api, authorities: { invoice_read: "USTAFF" } } },
+    slack: { guest_preset: options.guest ? "shared" : undefined },
     modules: {
       slack: { enabled: true, settings: { my_account: "U123" } },
-      ...(options.api ? { erp: { enabled: true, settings: { api_url: options.api, sync_enabled: false, client_id: "APP", client_secret: "KEY" } } } : {}),
     },
   });
   if (!options.guest) await linkSlack(runtime, "U456");
@@ -471,8 +447,7 @@ async function team(options: { guest?: boolean; api?: string; work?: boolean; gi
   } });
   live.start();
   await until(() => slack.sockets.length === 1);
-  const ask = (ts: string, query = "widgets", thread = "7.0") => slack.say("C1", ts, `<@UBOT> when do ${query} ship?`, thread, "U456");
-  return { runtime, slack, live, host, responses, key, ask, inbox };
+  return { runtime, slack, live, host, responses, inbox };
 }
 
 const created = (data: unknown) => Response.json(data, { status: 201 });
@@ -1042,7 +1017,6 @@ test("team work follows the verified speaker into internal Slack threads and Por
     await until(() => slack.posts.length > count && (text.startsWith("!") || turns === next));
     return slack.posts.at(-1)!.text;
   };
-  await runtime.config.update(config => { config.slack!.capabilities = { enabled: true }; });
   expect(await ask("U456", "C1", "64.0")).toBe("found");
   const turn = JSON.parse(responses.at(-1)!);
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
@@ -1331,172 +1305,6 @@ test("a linked teammate can find only their own live thread link for an approved
   await runtime.config.update(config => { delete config.slack!.thread_links; });
   expect(await ask()).not.toContain(link);
 });
-
-test("listed linked Slack DMs can analyze and search only published copies, not sources or owner history", async () => {
-  const { runtime, slack, responses, key } = await team();
-  slack.say("DU456", "1.0", "widgets?", undefined, "U456");
-  await until(() => slack.posts.length === 1);
-  expect(slack.posts[0]).toEqual({ channel: "DU456", text: "Friday" });
-  expect(responses[0]).toContain("run_python_tests");
-  expect(responses.join("")).not.toMatch(/secretly|sensitive-source-id|terminal|web_search|search_context/);
-  await runtime.store.deleteKv(key);
-  slack.say("DU456", "2.0", "widgets?", undefined, "U456");
-  await until(() => slack.posts.length === 2);
-  expect(slack.posts[1]!.text).toBe("waiting");
-  await runtime.store.setKv(key, JSON.stringify({ title: "schedule", text: "widgets ship Friday" }));
-  await runtime.config.update(config => { config.delegation = { "portal:member-U456": { platforms: { slack: [] } } }; });
-  slack.say("DU456", "3.0", "widgets?", undefined, "U456");
-  await until(() => slack.posts.length === 3);
-  expect(slack.posts[2]!.text).toBe("waiting");
-  expect(JSON.parse(responses.at(-1)!).tools ?? []).toEqual([]);
-  await runtime.config.update(config => { delete config.delegation; });
-  await runtime.access.remove("slack-users", ["U456", "U123", "USTAFF"]);
-  slack.say("DU456", "4.0", "widgets?", undefined, "U456");
-  await until(() => slack.posts.length === 4);
-  expect(slack.posts[3]!.text).toBe("waiting");
-  expect(JSON.parse(responses.at(-1)!).tools ?? []).toEqual([]);
-});
-
-test("only the designated human's button in the right DM resumes the original thread once across a restart", async () => {
-  const { live, slack, host, ask, responses } = await team();
-  ask("8.0");
-  await until(() => slack.posts.length === 2);
-  expect(slack.posts[1]).toMatchObject({ channel: "D9", text: expect.stringMatching(/U456.*widgets.*C1.*7\.0/) });
-  expect(responses.join("")).not.toContain("Friday");
-  live.stop();
-  await until(() => !slack.sockets.length);
-  host().start();
-  await until(() => slack.sockets.length === 1);
-  slack.click(1, "deny", "U456");
-  slack.click(1, "deny", "USTAFF");
-  slack.click(1, "deny", "U123", "DOTHER");
-  slack.click(1, "deny", "U123", "D9", "1.0");
-  slack.click(1, "once");
-  slack.click(1, "once");
-  await until(() => slack.posts.length === 3);
-  expect(slack.posts[2]).toEqual({ channel: "C1", thread_ts: "7.0", text: "Friday" });
-  expect(responses.at(-1)).toContain("when do widgets ship?");
-  expect(responses.at(-1)).not.toMatch(/run_python_tests|Earlier Slack messages|sensitive-source-id/);
-  ask("8.0");
-  await until(() => slack.posts.length === 4);
-  ask("9.0");
-  await until(() => slack.posts.length >= 6);
-  expect(slack.posts.slice(3).map(post => post.channel)).toEqual(["C1", "C1", "D9"]);
-  slack.click(1, "always");
-  slack.click(5, "deny");
-  await until(() => slack.posts.length === 7);
-  expect(slack.posts[6]!.text).toContain("denied");
-  expect(slack.posts.filter(post => post.text === "Friday")).toHaveLength(1);
-}, 10000);
-
-test("always allows the same query in the same thread only, until revoked", async () => {
-  const { runtime, slack, ask } = await team();
-  ask("8.0");
-  await until(() => slack.posts.length === 2);
-  await runtime.config.update(config => { config.mcp_servers = { calendar: { enabled: false } }; });
-  slack.click(1, "always");
-  await until(() => slack.posts.length === 3);
-  await runtime.config.update(config => { config.delegation = { "portal:another": { code: true } }; });
-  ask("9.0");
-  await until(() => slack.posts.length === 5);
-  expect(slack.posts.filter(p => p.text === "Friday")).toHaveLength(2);
-  ask("10.0", "gadgets");
-  await until(() => slack.posts.length === 6);
-  ask("11.0", "widgets", "10.0");
-  await until(() => slack.posts.length === 9);
-  expect(slack.posts.filter(p => p.channel === "D9").map(p => p.text)).toEqual(expect.arrayContaining([
-    expect.stringMatching(/gadgets.*7\.0/), expect.stringMatching(/widgets.*10\.0/),
-  ]));
-  slack.click(1, "revoke");
-  await until(() => !!slack.updates.get("2.0")?.includes("Revoked"));
-  ask("12.0");
-  await until(() => slack.posts.length === 10);
-  ask("13.0", "widgets", "12.0");
-  await until(() => slack.posts.length >= 12);
-  expect(slack.posts.filter(p => p.text === "Friday")).toHaveLength(2);
-  expect(slack.posts[11]!.text).toMatch(/widgets.*12\.0/);
-}, 12000);
-
-test("a model change cancels the read and reports only a failure to the original thread", async () => {
-  const { runtime, slack, ask, responses } = await team();
-  ask("8.0");
-  await until(() => slack.posts.length === 2);
-  await runtime.config.update(config => { config.model!.default = "other-model"; });
-  setSystemTime(Date.now() + 31_000);
-  cleanups.push(() => void setSystemTime());
-  await until(() => slack.posts.length === 3);
-  expect(slack.posts[2]).toEqual({ channel: "C1", thread_ts: "7.0", text: "I couldn't complete the requested read." });
-  expect(responses.join("")).not.toContain("Friday");
-  await runtime.config.update(config => { config.model!.default = "claude-sonnet-5-5"; });
-  slack.click(1, "always");
-  ask("9.0");
-  await until(() => slack.posts.length === 5);
-  expect(slack.posts[4]!.channel).toBe("D9");
-  await runtime.config.update(config => {
-    config.model!.default = "other-model";
-    config.delegation = { "portal:member-U456": { platforms: { slack: [] } } };
-  });
-  slack.click(4, "always");
-  slack.say("C1", "10.0", "<@UBOT> widgets?", "7.0", "USTAFF");
-  await until(() => slack.posts.length >= 7);
-  expect(slack.posts.slice(5).map(p => p.text)).toEqual(["waiting", expect.stringMatching(/USTAFF.*widgets/)]);
-}, 10000);
-
-test("listed guests can analyze, but only a current approval can release published data into their DM", async () => {
-  const { runtime, slack, responses } = await team({ guest: true });
-  const ask = (ts: string) => slack.say("DU456", ts, "widgets?", undefined, "U456");
-  ask("10.0");
-  await until(() => slack.posts.length === 2);
-  expect(slack.posts[1]!.text).toContain("private DM DU456");
-  expect(responses[0]).toContain("run_python_tests");
-  expect(responses.join("")).not.toMatch(/Friday|owner-only|terminal|web_search/);
-  setSystemTime(Date.now() + 86_400_001);
-  cleanups.push(() => void setSystemTime());
-  slack.click(1, "always");
-  ask("11.0");
-  await until(() => slack.posts.length === 4);
-  expect(slack.posts[3]!.channel).toBe("D9");
-  expect(slack.updates.size).toBe(0);
-  await runtime.access.remove("slack-users", ["U456"]);
-  slack.click(3, "once");
-  slack.say("DUSTAFF", "12.0", "widgets?", undefined, "USTAFF");
-  await until(() => slack.posts.length === 5);
-  expect(slack.posts[4]).toEqual({ channel: "DUSTAFF", text: "Friday" });
-  expect(slack.updates.size).toBe(0);
-  expect(slack.posts.filter(p => p.channel === "DU456").map(p => p.text)).toEqual(["waiting", "waiting"]);
-});
-
-test("the invoice delegate, not the owner, unlocks only an exact application-backed summary", async () => {
-  const token = `test.${Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 3600 })).toString("base64url")}.app`;
-  const requests: string[] = [];
-  const api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req) {
-    const url = new URL(req.url);
-    if (url.pathname === "/auth/token/application") return Response.json({ data: { token } });
-    if (req.headers.get("authorization") !== `Bearer ${token}`) return new Response(null, { status: 401 });
-    requests.push(`${req.method} ${url.pathname} ${url.searchParams.get("filters")}`);
-    return Response.json({ success: true, data: [{ reference: "INV-42", status: "PAID", total: 420, notes: "confidential" }] });
-  } });
-  cleanups.push(() => api.stop(true));
-  const { runtime, slack, responses } = await team({ api: api.url.origin });
-  slack.say("DU456", "8.0", "status of INV-42?", undefined, "U456");
-  await until(() => slack.posts.length === 2);
-  expect(slack.posts[1]).toMatchObject({ channel: "DUSTAFF", text: expect.stringContaining("INV-42") });
-  expect(requests).toEqual([]);
-  slack.click(1, "deny", "U123");
-  slack.click(1, "once", "USTAFF");
-  await until(() => slack.posts.length === 3);
-  expect(slack.posts[2]).toEqual({ channel: "DU456", text: "paid" });
-  expect(requests).toEqual(['GET /payable-invoices reference[eq]="INV-42"']);
-  expect(responses.join("")).not.toMatch(/erp_submit_invoice|confidential|test-key|terminal/);
-  slack.say("DU456", "9.0", "status of INV-42?", undefined, "U456");
-  await until(() => slack.posts.length === 5);
-  runtime.vault().put("OTHER", "other-application");
-  await runtime.config.update(config => { config.modules!.erp!.settings!.client_id = "OTHER"; });
-  slack.click(4, "once", "USTAFF");
-  await until(() => slack.posts.length === 6);
-  expect(slack.posts[5]).toEqual({ channel: "DU456", text: "I couldn't complete the requested read." });
-  expect(requests).toHaveLength(1);
-}, 10000);
 
 test("a Slack request opens a private Portal turn with the question instead of posting the reply to Slack", async () => {
   const { runtime, slack, inbox, live, responses } = await team({ work: true });

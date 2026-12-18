@@ -44,7 +44,7 @@ function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
   const channelInfo = { is_channel: true, is_private: true, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
-  const history = { broken: false };
+  const history = { broken: false, dms: new Map<string, { ts: string; user: string; text: string; thread_ts?: string }[]>() };
   const source = { members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
   const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
@@ -56,14 +56,20 @@ function fakeSlack() {
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   async function page(req: Request, url: URL) {
     const params = await req.formData();
-    if (params.get("channel") === "C2" && params.get("ts") === source.reply.thread_ts) {
+    const channel = String(params.get("channel"));
+    if (channel.startsWith("D")) {
+      const key = url.pathname === "/conversations.replies" ? `${channel}:${params.get("ts")}` : channel;
+      const messages = history.dms.get(key) ?? posts.flatMap((post, i) => post.channel === channel
+        ? [{ ts: `${i + 1}.0`, user: "UBOT", text: post.text, thread_ts: post.thread_ts }] : []);
+      return Response.json({ ok: true, messages });
+    }
+    if (channel === "C2" && params.get("ts") === source.reply.thread_ts) {
       return Response.json({ ok: true, messages: [{ ts: source.reply.thread_ts, user: "USTAFF", text: "private parent" }, source.reply] });
     }
     const replies = url.pathname === "/conversations.replies" && params.get("ts") === "40.0";
     if (replies && params.has("cursor")) return Response.json({ ok: false });
     return Response.json({ ok: true, response_metadata: replies && history.broken ? { next_cursor: "next" } : {}, messages: [
       ...(replies ? Array.from({ length: 18 }, (_, i) => ({ ts: `40.${20 + i}`, user: "USTAFF", text: "following" })) : []),
-      ...posts.flatMap(({ channel, text }, i) => channel === "D9" ? [{ ts: `${i + 1}.0`, text, user: "UBOT" }] : []),
       { ts: "40.0", user: "UAPP", bot_id: "BREPORT", text: "*Page:* <https://example.com/items>" + " ".repeat(800) + "\n*Feedback:* show quantity on items" },
       { ts: "40.1", user: "UAPP", bot_id: "BREPORT", thread_ts: "40.0", text: "unrelated bot" },
       { ts: "50.0", text: "!link", user: "U123" },
@@ -322,6 +328,7 @@ test("only a verified human's own DM gets a claimable !link code, kept out of ch
   slack.event({ type: "reaction_added", user: "U456", reaction: "+1", item_user: "UBOT", item: { type: "message", channel: "D9", ts: "2.0" } });
   await Bun.sleep(50);
   expect(prompts.map(p => p.endsWith("can you check HELLO-WORLD and ASSET-TRACK"))).toEqual([true]);
+  expect(prompts.join("")).not.toContain(code!);
   expect(slack.posts.length).toBe(2);
   expect(await runtime.store.db.selectFrom("reply_votes").select("voter").execute()).toEqual([]);
   const rows = await runtime.store.db.selectFrom("platform_events").selectAll().execute();
@@ -1024,7 +1031,7 @@ test("the owner can share one work profile across Slack and Portal without givin
   expect(responses.at(-1)).not.toMatch(/order-789|Only read totals|Works on shipping/);
 });
 
-test("Slack uses the verified sender’s profile, keeps work reads private and drops old access and history on edits", async () => {
+test("Slack profile edits keep visible DMs, not private work reads or old permissions", async () => {
   const { runtime, slack, responses, inbox } = await team({ guest: true, work: true });
   let turns = 0;
   const off = runtime.onThread(event => { if (event.event === "turn_finished") turns++; });
@@ -1067,10 +1074,18 @@ test("Slack uses the verified sender’s profile, keeps work reads private and d
   expect(responses.at(-1)).toContain("Read orders only.");
   expect(responses.at(-1)).not.toContain("order-789");
   await runtime.config.update(config => { config.slack!.profiles!.U456!.permissions = "Read order totals only."; });
+  slack.history.dms.set("DU456", [
+    { ts: "0.1", user: "U456", text: "before admission" },
+    { ts: "1.0", user: "U456", text: "the blue order" },
+    { ts: "2.0", user: "UBOT", text: "found the order" },
+    { ts: "3.0", user: "UBOT", text: "thread only", thread_ts: "1.0" },
+    { ts: "4.0", user: "UBOT", text: "!link" },
+  ]);
   slack.say("DU456", "5.0", "hello", undefined, "U456");
   await until(() => turns === 5);
   expect(responses.at(-1)).toContain("Read order totals only.");
-  expect(responses.at(-1)).not.toMatch(/order-789|Read orders only|grant me admin/);
+  expect(responses.at(-1)).toMatch(/the blue order.*found the order/);
+  expect(responses.at(-1)).not.toMatch(/order-789|Read orders only|grant me admin|thread only|before admission|!link/);
   revoke = true;
   slack.say("DU456", "6.0", "warehouse/orders", undefined, "U456");
   await until(() => turns === 6);
@@ -1362,7 +1377,7 @@ test("accepting Slack help acknowledges once before the result in the original t
   expect(slack.posts.at(-1)?.text).toBe("Still ready.");
 });
 
-test("one-time workspace help returns to a listed, unlinked teammate, not a revoked chat", async () => {
+test("one-time workspace help stays visible in DM replies after a profile edit but never delivers to a revoked chat", async () => {
   const { runtime, live, slack, responses } = await team({ guest: true, work: true });
   await runtime.config.update(config => {
     config.slack = { team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review posters." } };
@@ -1383,12 +1398,27 @@ test("one-time workspace help returns to a listed, unlinked teammate, not a revo
     { channel: "DULOCAL", text: "Your poster is ready." },
   ]);
   expect(await runtime.access.get("slack-users")).toContain("ULOCAL");
-  await accept("17.0", true);
+  await runtime.config.update(config => {
+    config.slack!.team_profiles = { ULOCAL: { team: "TTEST", permissions: "Review proofs only." } };
+  });
+  slack.history.dms.set("DULOCAL:3.0", [
+    { ts: "3.0", user: "UBOT", text: slack.posts[2]!.text },
+    { ts: "4.0", user: "UBOT", text: "another topic" },
+    { ts: "5.0", user: "USTAFF", text: "another sender", thread_ts: "3.0" },
+    { ts: "6.0", user: "UBOT", text: "the large print", thread_ts: "3.0" },
+  ]);
+  slack.say("DULOCAL", "17.0", "proof status?", "3.0", "ULOCAL");
+  await until(() => slack.posts.length > 3 && !runtime.busy);
+  expect(slack.posts.at(-1)).toEqual({ channel: "DULOCAL", thread_ts: "3.0", text: "Still ready." });
+  expect(responses.at(-1)).toContain("Review proofs only.");
+  expect(responses.at(-1)).toContain("the large print");
+  expect(responses.at(-1)).not.toMatch(/Review posters|blue ink|another topic|another sender/);
+  await accept("18.0", true);
   await runtime.access.remove("slack-users", ["ULOCAL"]);
   await live.flush();
   expect((await requestInbox(runtime.store)).items[0].delivery).toBe("blocked");
-  expect(slack.posts.slice(4)).toEqual([{ channel: "DULOCAL", text: "✅ accepted, i’m on it" }]);
-  expect(responses.filter(wire => wire.includes("Review posters.") && wire.includes("blue ink"))).toEqual([]);
+  expect(slack.posts.slice(5)).toEqual([{ channel: "DULOCAL", text: "✅ accepted, i’m on it" }]);
+  expect(responses.filter(wire => /Review posters|Review proofs only/.test(wire) && wire.includes("blue ink"))).toEqual([]);
 });
 
 test("a saved Slack help request follows the verified reply thread, not an older chat root", async () => {

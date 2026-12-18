@@ -106,6 +106,7 @@ function downloadUrl(raw: string, team: string | null, id: string) {
 }
 
 type SlackMessage = z.infer<typeof MessageEventSchema>;
+type HistoryMessage = { ts: string; user: string | null; text: string; thread_ts: string | null };
 
 /** Someone's edit or delete of a message, which Slack sends as a message event with a subtype. */
 const ChangeEventSchema = z.looseObject({
@@ -362,6 +363,7 @@ export class SlackTransport {
   #botId: string | null = null;
   readonly #seen = new Set<string>();
   readonly #names = new Map<string, string>();
+  readonly #dmScopes = new Map<string, string>();
   /** The turn running in each chat, so a message queued into it keeps its reaction until that turn ends. */
   readonly #turns = new Map<string, Promise<unknown>>();
 
@@ -1135,7 +1137,7 @@ export class SlackTransport {
     if (!before) return page.messages;
     if (!threadTs) return page.messages.filter(m => !m.thread_ts || m.thread_ts === m.ts);
     const messages = [...page.messages];
-    // Slack returns replies oldest first. Share one deadline across pages, then fall back to the event log.
+    // Slack returns replies oldest first. Share one deadline across pages.
     while (page.response_metadata?.next_cursor) {
       params.set("cursor", page.response_metadata.next_cursor);
       page = await this.#historyPage(method, params, signal);
@@ -1145,10 +1147,20 @@ export class SlackTransport {
   }
 
   /** A channel's recent top-level messages, or one thread's, straight from Slack, newest first. */
-  async history(channel: string, threadTs?: string | null, limit = 50, before?: string, feedbackBot?: string): Promise<Array<{ ts: string; user: string | null; text: string; thread_ts: string | null }>> {
-    const messages = await this.#historyMessages(channel, threadTs, limit, before);
+  async history(channel: string, threadTs?: string | null, limit = 50, before?: string, feedbackBot?: string) {
+    return this.#history(channel, threadTs, limit, before, { feedbackBot });
+  }
+
+  async #history(channel: string, threadTs: string | null | undefined, limit: number, before: string | undefined,
+    { feedbackBot, dm }: { feedbackBot?: string; dm?: { user: string; ids: Set<string | null> } }): Promise<HistoryMessage[]> {
+    let messages = await this.#historyMessages(channel, threadTs, limit, before);
     const visible = [];
     const admitted = new Map<string, boolean>();
+    if (dm) {
+      admitted.set(dm.user, true);
+      messages = messages.filter(m => (m.user === this.#botUserId || (m.user === dm.user && dm.ids.has(m.ts))) &&
+        (!threadTs || m.ts === threadTs || m.thread_ts === threadTs));
+    }
     for (const m of messages.toSorted((a, b) => Number(b.ts) - Number(a.ts))) {
       if (visible.length >= limit && m.ts !== threadTs) continue;
       if (before && Number(m.ts) >= Number(before)) continue;
@@ -1199,10 +1211,13 @@ export class SlackTransport {
       const original = await this.#host.recentEvents(channel, source);
       messages.push(...await this.#loggedMessages(original.filter(r => r.message_id === source), ts));
     }
-    const lines = messages.toSorted((a, b) => Number(a.ts) - Number(b.ts)).map(m => JSON.stringify({
-      user: m.user, name: m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text: m.text.slice(0, m.ts === thread && feedbackBot ? 4000 : 800),
+    return { recent: this.#formatRecent(messages, feedbackBot ? thread : undefined), root };
+  }
+
+  #formatRecent(messages: HistoryMessage[], longRoot?: string) {
+    return messages.toSorted((a, b) => Number(a.ts) - Number(b.ts)).map(m => JSON.stringify({
+      user: m.user, name: m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text: m.text.slice(0, m.ts === longRoot ? 4000 : 800),
     }).replaceAll("/skill:", "\\/skill:")).join("\n");
-    return { recent: lines, root };
   }
 
   /**
@@ -1495,7 +1510,7 @@ export class SlackTransport {
         chatType: isDm ? "dm" : base === event.channel ? "channel" : "thread",
       },
       await this.#addressed(event),
-      command, feedbackBot,
+      command, team, feedbackBot,
     );
   }
 
@@ -1504,6 +1519,30 @@ export class SlackTransport {
     const page = await this.#historyPage("conversations.history", params, AbortSignal.timeout(1500));
     const root = page.messages.find(m => m.ts === ts && m.bot_id === bot);
     if (root && !await this.#includesLink(root)) return root.text;
+  }
+
+  async #dmContext(event: SlackMessage, message: Inbound, team?: string) {
+    const { channel, thread_ts: thread, ts, user } = event;
+    if (!user || !team || team !== this.#team || !this.#botUserId || !this.#validAudience(event)) return null;
+    if (!message.slackEvent && !await this.#member(user, channel)) return null;
+    // Never replay a pre-admission DM. Use the log only for admitted message IDs,
+    // not text: Slack may have edits and bot replies we never logged.
+    const rows = await this.#host.recentEvents?.(channel, thread) ?? [];
+    const ids = new Set(rows.filter(r => r.kind === "message" && !r.backfilled && r.user_id === user).map(r => r.message_id));
+    const messages = await this.#history(channel, thread, 15, ts, { dm: { user, ids } });
+    return this.#formatRecent(messages, thread);
+  }
+
+  async #context(event: SlackMessage, message: Inbound, team?: string, feedbackBot?: string) {
+    if (event.channel_type !== "im") return this.#channelContext(event, message, feedbackBot);
+    const { channel, thread_ts: thread } = event;
+    // DMs share a chat across threads. Refresh every thread, but only load top-level
+    // history once per scope, including when switching back to an earlier profile.
+    if (this.#dmScopes.get(channel) !== message.chatId) this.#dmScopes.delete(channel);
+    else if (!thread) return { recent: "", verdict: null };
+    const recent = await Promise.race([this.#dmContext(event, message, team).catch(() => null), Bun.sleep(4000).then(() => null)]);
+    if (!thread && recent !== null) this.#dmScopes.set(channel, message.chatId);
+    return { recent, verdict: null };
   }
 
   async #channelContext(event: SlackMessage, message: Inbound, feedbackBot?: string) {
@@ -1525,9 +1564,8 @@ export class SlackTransport {
    * turn or joined it. A DM or a command goes straight through; anything else asks the judge first,
    * and a message it skips is at most saved to the chat. Only an explicit RESPOND gets :eyes:.
    */
-  async #settled(event: SlackMessage, message: Inbound, addressed: boolean, command: boolean, feedbackBot?: string): Promise<void> {
-    const direct = command || event.channel_type === "im";
-    const { recent, verdict } = direct ? { recent: "", verdict: null } : await this.#channelContext(event, message, feedbackBot);
+  async #settled(event: SlackMessage, message: Inbound, addressed: boolean, command: boolean, team?: string, feedbackBot?: string): Promise<void> {
+    const { recent, verdict } = command ? { recent: "", verdict: null } : await this.#context(event, message, team, feedbackBot);
     if (verdict?.respond === false) {
       if (await this.#overheard(event, message)) await this.#host.chats.record(message);
       return;

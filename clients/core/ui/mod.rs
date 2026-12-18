@@ -179,6 +179,10 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
             s.cancel_dictation();
             return true;
         }
+        if let Some(video) = &mut s.chat_files.video && video.speed_open {
+            video.speed_open = false;
+            return true;
+        }
         if matches!(s.popover, ActivePopover::SnoozedActions(_)) {
             s.close_popovers();
             return true;

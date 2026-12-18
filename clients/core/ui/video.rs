@@ -4,7 +4,9 @@ use nako_rune_ui::lightbox::GalleryKind;
 use rune::{
     Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
 };
-use rune_kit::{IconButton, IconButtonVariant, Kit, Slider, WindowTitlebar};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Slider, WindowTitlebar,
+};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +15,7 @@ pub(crate) struct Video {
     reel: Arc<[LightboxItem]>,
     index: usize,
     playback: Playback,
+    pub(super) speed_open: bool,
     last: Option<(PlayerState, f64, Option<f64>)>,
 }
 
@@ -64,6 +67,7 @@ impl AppState {
             file,
             reel,
             playback,
+            speed_open: false,
             last: None,
         });
         self.modal = ActiveModal::Video;
@@ -78,6 +82,12 @@ impl AppState {
                 )),
                 _ => Playback::Unavailable,
             };
+        }
+    }
+
+    fn set_speed_menu(&mut self, open: bool) {
+        if let Some(v) = &mut self.chat_files.video {
+            v.speed_open = open;
         }
     }
 
@@ -132,7 +142,8 @@ pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut V
     let Some(v) = &s.chat_files.video else { return };
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
-    let viewer = panel(k, v, chrome)
+    let mut menus = Vec::new();
+    let viewer = panel(k, v, cx, &mut menus)
         .key("video-viewer")
         .absolute(0., 0.)
         .h_full()
@@ -153,9 +164,11 @@ pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut V
             true
         });
     layer.push(s.lightbox.gallery_arrows(viewer, cx, GalleryKind::Video, v.index, v.reel.len()));
+    layer.extend(menus);
 }
 
-fn panel(k: &Kit, v: &Video, chrome: rune::ChromeInsets) -> El {
+fn panel(k: &Kit, v: &Video, cx: &Cx<AppState>, menus: &mut Vec<El>) -> El {
+    let chrome = cx.chrome_insets();
     let download = v.file.clone();
     let header = WindowTitlebar::from_insets(chrome)
         .key("video-header")
@@ -221,7 +234,22 @@ fn panel(k: &Kit, v: &Video, chrome: rune::ChromeInsets) -> El {
                 toggle(&player);
             }
         });
-    panel.items_center().child(frame).child(controls(p, k))
+    // Web's 2D canvas paints video after overlays. Leave the menu clear of that surface.
+    #[cfg(target_arch = "wasm32")]
+    let frame = if v.speed_open && cx.renderer_kind().is_cpu() {
+        let (width, height) = cx.window_size();
+        let backdrop = col().w_full().grow(1.).min_h(0.).fill(Color::BLACK);
+        if width > height {
+            backdrop.pr(240.).child(frame)
+        } else {
+            let row_height = if k.touch_controls() { 44. } else { 28. };
+            backdrop.pb(SPEEDS.len() as f32 * row_height + 12.).child(frame)
+        }
+    } else {
+        frame
+    };
+    let speed = speed_menu(p, k, v.speed_open, menus);
+    panel.items_center().child(frame).child(controls(p, k, speed))
 }
 
 fn toggle(p: &Player) {
@@ -237,7 +265,46 @@ fn clock(t: f64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
-fn controls(p: &Player, k: &Kit) -> El {
+const SPEEDS: [f32; 7] = [0.5, 0.75, 1., 1.25, 1.5, 1.75, 2.];
+
+fn speed_menu(p: &Player, k: &Kit, open: bool, menus: &mut Vec<El>) -> El {
+    let current = p.rate();
+    let trigger = Button::new(format!("{current}×"))
+        .variant(ButtonVariant::Ghost)
+        .help("Playback speed")
+        .expanded(open)
+        .build(k)
+        .px(4.)
+        .w(48.)
+        .min_h(34.);
+    let mut menu = Menu::new("video-speed")
+        .label("Playback speed")
+        .trigger(trigger)
+        .open(open)
+        .placement(Placement::TopEnd)
+        .min_width(112.)
+        .padding(4.)
+        .check_color(k.c.icon_accent)
+        .on_toggle(move |s: &mut AppState| s.set_speed_menu(!open))
+        .on_close(|s: &mut AppState| s.set_speed_menu(false));
+    if !open {
+        return menu.build_trigger(k);
+    }
+    for rate in SPEEDS {
+        let player = p.clone();
+        menu = menu.item(
+            MenuItem::new(format!("{rate}×"))
+                .checked(rate == current)
+                .on_select(move |s: &mut AppState| {
+                    player.set_rate(rate);
+                    s.set_speed_menu(false);
+                }),
+        );
+    }
+    menu.build(k, menus)
+}
+
+fn controls(p: &Player, k: &Kit, speed: El) -> El {
     let play = p.clone();
     let seek = p.clone();
     let mute = p.clone();
@@ -297,6 +364,7 @@ fn controls(p: &Player, k: &Kit) -> El {
             })
             .build(k),
         )
+        .child(speed)
         .child(
             sound_button
                 .on_press(move |_: &mut AppState, _: &mut Tx| {

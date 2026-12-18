@@ -52,6 +52,12 @@ const EnvelopeSchema = z.looseObject({
 });
 
 const timestamp = z.string().regex(/^\d{1,12}\.\d{1,6}$/);
+
+function permalink(channel: string, id: string, root: string | null) {
+  const [seconds, fraction] = id.split(".");
+  return `https://slack.com/archives/${channel}/p${seconds}${fraction!.padEnd(6, "0")}${root ? `?thread_ts=${root}&cid=${channel}` : ""}`;
+}
+
 const clickSchema = z.object({
   type: z.literal("block_actions"), team: z.object({ id: z.string() }),
   user: z.object({ id: z.string() }), channel: z.object({ id: z.string().regex(/^D[A-Z0-9]+$/) }),
@@ -114,6 +120,11 @@ type SlackTurn = {
   cancelled: boolean;
   done?: Promise<unknown>;
 };
+
+const HistoryMessageSchema = z.looseObject({
+  ts: z.string(), user: z.string().optional(), bot_id: z.string().optional(), text: z.string().default(""), thread_ts: z.string().optional(),
+});
+
 type HistoryMessage = { ts: string; user: string | null; text: string; thread_ts: string | null };
 
 /** Someone's edit or delete of a message, which Slack sends as a message event with a subtype. */
@@ -1147,9 +1158,7 @@ export class SlackTransport {
     if (res.status === 401 || res.status === 403 || (res.ok && data?.ok === false && data.error !== "ratelimited")) throw new SlackDenied(`Slack ${method} failed`);
     const json = z.looseObject({
       ok: z.literal(true), response_metadata: z.object({ next_cursor: z.string().optional() }).optional(),
-      messages: z.array(z.looseObject({
-        ts: z.string(), user: z.string().optional(), bot_id: z.string().optional(), text: z.string().default(""), thread_ts: z.string().optional(),
-      })).default([]),
+      messages: z.array(HistoryMessageSchema).default([]),
     }).safeParse(data);
     if (!json.success) throw new Error(`Slack ${method} failed`);
     return json.data;
@@ -1176,12 +1185,12 @@ export class SlackTransport {
 
   /** A channel's recent top-level messages, or one thread's, straight from Slack, newest first. */
   async history(channel: string, threadTs?: string | null, limit = 50, before?: string, feedbackBot?: string) {
-    return this.#history(channel, threadTs, limit, before, { feedbackBot });
+    const messages = await this.#historyMessages(channel, threadTs, limit, before);
+    return this.#visibleHistory(messages, threadTs, limit, before, { feedbackBot });
   }
 
-  async #history(channel: string, threadTs: string | null | undefined, limit: number, before: string | undefined,
-    { feedbackBot, dm }: { feedbackBot?: string; dm?: { user: string; ids: Set<string | null> } }): Promise<HistoryMessage[]> {
-    let messages = await this.#historyMessages(channel, threadTs, limit, before);
+  async #visibleHistory(messages: z.infer<typeof HistoryMessageSchema>[], threadTs: string | null | undefined, limit: number,
+    before: string | undefined, { feedbackBot, dm }: { feedbackBot?: string; dm?: { user: string; ids: Set<string | null> } }): Promise<HistoryMessage[]> {
     const visible = [];
     const admitted = new Map<string, boolean>();
     if (dm) {
@@ -1431,6 +1440,13 @@ export class SlackTransport {
     return present;
   }
 
+  async #messageAt(channel: string, id: string, root: string | null, signal: AbortSignal) {
+    const page = await this.#historyPage("conversations.replies", new URLSearchParams({ channel, ts: root ?? id,
+      oldest: id, latest: id, inclusive: "true", limit: "2" }), signal);
+    // Slack can also return the parent. Never take it as the hit.
+    return page.messages.find(m => m.ts === id && (m.thread_ts ?? id) === (root ?? id));
+  }
+
   #threadLinks(event: SlackMessage, team: string, slack: AppConfig["slack"]): NonNullable<Inbound["slackEvent"]>["threadLinks"] {
     const { channel, user } = event;
     if (!user || !["channel", "group"].includes(event.channel_type ?? "") || !this.#mentioned(event)) return;
@@ -1449,12 +1465,9 @@ export class SlackTransport {
       const links: string[] = [];
       for (const { message_id: id, thread_id: root } of candidates) {
         if (!id || !timestamp.safeParse(id).success || Number(id) >= Number(event.ts) || (root && !timestamp.safeParse(root).success)) continue;
-        const page = await this.#historyPage("conversations.replies", new URLSearchParams({ channel: source, ts: root ?? id,
-          oldest: id, latest: id, inclusive: "true", limit: "2" }), AbortSignal.timeout(10_000));
-        const match = page.messages.find(m => m.ts === id && m.user === user && (m.thread_ts ?? id) === (root ?? id));
-        if (!match || !humanMessage(match) || await this.#includesLink(match) || !match.text.toLowerCase().includes(query)) continue;
-        const [seconds, fraction] = id.split(".");
-        links.push(`https://slack.com/archives/${source}/p${seconds}${fraction!.padEnd(6, "0")}${root ? `?thread_ts=${root}&cid=${source}` : ""}`);
+        const match = await this.#messageAt(source, id, root, AbortSignal.timeout(10_000));
+        if (!match || match.user !== user || !humanMessage(match) || await this.#includesLink(match) || !match.text.toLowerCase().includes(query)) continue;
+        links.push(permalink(source, id, root));
       }
       if (links.length) released = true;
       return links;
@@ -1467,14 +1480,45 @@ export class SlackTransport {
       (event.type === "app_mention" && !event.channel_type && event.channel.startsWith("C"));
   }
 
-  #teamHistory(event: SlackMessage, workspace: NonNullable<Workspace>) {
-    if (event.channel_type === "im") return;
-    const thread = event.thread_ts;
-    return async () => {
+  async #channelHistory(channel: string, thread: string | undefined, before: string) {
+    const [recent, replies] = await Promise.all([
+      this.#historyMessages(channel, null, 100, before).catch(() => null),
+      thread ? this.#historyMessages(channel, thread, 100, before).catch(() => null) : null,
+    ]);
+    if (!recent && !replies) throw Error("Chat unavailable");
+    const messages = new Map((recent ?? []).map(m => [m.ts, m]));
+    for (const m of replies ?? []) if (m.ts === thread || m.thread_ts === thread) messages.set(m.ts, m);
+    return messages;
+  }
+
+  #teamHistory(event: SlackMessage, workspace: NonNullable<Workspace>): NonNullable<Inbound["slackEvent"]>["teamHistory"] {
+    const { channel, thread_ts: thread, ts: before } = event;
+    if (event.channel_type === "im" || channel.startsWith("D")) return;
+    return async (query, candidates) => {
       if (!await workspace.verify()) throw Error("Chat unavailable");
-      const messages = await this.history(event.channel, thread, 100, event.ts);
-      return messages.filter(m => m.user && m.user !== this.#botUserId &&
-        (!thread || m.ts === thread || m.thread_ts === thread)).map(m => m.text);
+      const messages = await this.#channelHistory(channel, thread, before);
+      // Recorded matches are hints only. Share one deadline and stop on transport errors or throttling.
+      const signal = AbortSignal.timeout(5000);
+      for (const { message_id: id, thread_id: root } of candidates) {
+        if (signal.aborted) break;
+        if (!id || messages.has(id) || !timestamp.safeParse(id).success || Number(id) >= Number(before) ||
+            (root && !timestamp.safeParse(root).success)) continue;
+        try {
+          const match = await this.#messageAt(channel, id, root, signal);
+          if (match) messages.set(id, match);
+        } catch (error) {
+          if (!(error instanceof SlackDenied)) break;
+        }
+      }
+      const matches = [...messages.values()].filter(m => !m.hidden &&
+        (m.subtype === undefined || ["bot_message", "thread_broadcast", "file_share"].includes(String(m.subtype))) &&
+        timestamp.safeParse(m.ts).success && timestamp.optional().safeParse(m.thread_ts).success && m.text.toLowerCase().includes(query));
+      const visible = await this.#visibleHistory(matches, null, 10, before, {});
+      if (!await workspace.verify()) throw Error("Chat unavailable");
+      return visible.map(({ text, ts, thread_ts: root }) => {
+        const start = Math.max(0, text.toLowerCase().indexOf(query) - 200);
+        return { text: text.slice(start, start + 800), link: permalink(channel, ts, root === ts ? null : root) };
+      });
     };
   }
 
@@ -1586,7 +1630,8 @@ export class SlackTransport {
     // not text: Slack may have edits and bot replies we never logged.
     const rows = await this.#host.recentEvents?.(channel, thread) ?? [];
     const ids = new Set(rows.filter(r => r.kind === "message" && !r.backfilled && r.user_id === user).map(r => r.message_id));
-    const messages = await this.#history(channel, thread, 15, ts, { dm: { user, ids } });
+    const recent = await this.#historyMessages(channel, thread, 15, ts);
+    const messages = await this.#visibleHistory(recent, thread, 15, ts, { dm: { user, ids } });
     return this.#formatRecent(messages, thread);
   }
 

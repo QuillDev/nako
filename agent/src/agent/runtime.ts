@@ -214,7 +214,7 @@ export type InboundMessage = {
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean;
     workspace?: { channel: string; user: string; verify: () => Promise<boolean> };
-    teamHistory?: () => Promise<string[]>;
+    teamHistory?: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<{ text: string; link: string }[]>;
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;
       find: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<string[]>;

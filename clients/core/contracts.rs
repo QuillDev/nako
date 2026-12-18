@@ -3443,6 +3443,8 @@ pub struct UsageWindow {
     pub used_percent: f64,
     #[serde(deserialize_with = "required")]
     pub resets_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub scope: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

@@ -29,7 +29,7 @@ export const TurnTimeline = z.object({
   error: text.nullable(), steps: TurnStep.array(),
 });
 
-export const UsageWindow = z.object({ label: text, used_percent: time, resets_at: text.nullable() });
+export const UsageWindow = z.object({ label: text, used_percent: time, resets_at: text.nullable(), scope: text.optional() });
 export const UsageCredits = z.object({ balance: time, in_use: flag });
 export const UsageResetOption = z.object({ id: text, label: text, usable: flag, available: integer, expires_at: text.optional() });
 export const UsageResets = z.object({ account: text, available: integer, usable: flag, options: UsageResetOption.array().optional() });

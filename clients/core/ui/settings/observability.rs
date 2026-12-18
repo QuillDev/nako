@@ -1,7 +1,9 @@
 use crate::backend::{BackendCmd, Setting};
 use crate::icons;
 use crate::model::{format_datetime, format_duration_ms};
+use crate::contracts::UsageWindow;
 use crate::state::{AppState, Feedback};
+use crate::theme::group_color;
 use crate::ui::skeleton;
 use nako_rune_ui::{TextInput, dropdown};
 use rune::{Color, El, col, el, icon, row, text};
@@ -293,6 +295,54 @@ fn format_reset_time(raw: &str) -> Option<String> {
     Some(local.format("%a, %b %-d, %-I:%M %p").to_string())
 }
 
+/// How far through its window a limit is, from its reset time: where even use would put the bar.
+fn usage_pace(win: &UsageWindow) -> Option<f32> {
+    let low = win.label.to_ascii_lowercase();
+    let period = if low.contains("week") || low.contains("7d") {
+        chrono::Duration::days(7)
+    } else if low.contains("session") || low.contains("5h") {
+        chrono::Duration::hours(5)
+    } else {
+        return None;
+    };
+    let reset = chrono::DateTime::parse_from_rfc3339(win.resets_at.as_deref()?).ok()?;
+    let left = reset.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    if left <= chrono::Duration::zero() || left > period {
+        return None;
+    }
+    Some(1.0 - left.num_seconds() as f32 / period.num_seconds() as f32)
+}
+
+/// One limit: its name, a bar with a pacing line, and how much is used.
+fn usage_row(win: &UsageWindow, label: &str, ink: Color, fill: Option<Color>, label_w: f32, bare: bool, k: &Kit) -> El {
+    let pct = win.used_percent.clamp(0.0, 100.0);
+    let mut bar = Progress::new(Some((pct / 100.0) as f32));
+    if let Some(fill) = fill {
+        bar = bar.color(fill);
+    }
+    let mut track = row().w_full().h(14.0).center_y().child(el().grow(1.0).min_w(0.0).child(bar.build(k)));
+    if let Some(pace) = usage_pace(win) {
+        track = track.child(
+            row().absolute(0.0, 0.0).w_full().h_full()
+                .child(el().w_frac(pace).h_full())
+                .child(el().w(2.0).h_full().radius(1.0).fill(k.c.text_base.alpha(0.85))),
+        );
+    }
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(text(label).font(k.ty.ui).color(ink).w(label_w))
+        .child(el().grow(1.0).min_w(0.0).child(track))
+        .child(
+            row().w(72.0).justify_end().child(
+                text(if bare { format!("{pct:.0}%") } else { format!("{pct:.0}% used") })
+                    .font(k.ty.text_small)
+                    .color(if pct >= 100.0 { k.c.danger.fg } else { k.c.text_base }),
+            ),
+        )
+}
+
 /// Settings > Usage: flat hairline-separated provider sections with real ProviderMarks & Progress bars.
 pub fn usage_page(s: &AppState, k: &Kit) -> El {
     if let Some(error) = &s.settings.usage_error {
@@ -360,36 +410,18 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                 );
             }
 
-            for win in &acct.windows {
-                let pct = win.used_percent.clamp(0.0, 100.0);
-                let frac = (pct / 100.0) as f32;
+            let scoped: Vec<_> = acct.windows.iter().filter(|w| w.scope.is_some()).collect();
+            for win in acct.windows.iter().filter(|w| w.scope.is_none()) {
                 let short_lbl = if agy { &win.label } else { usage_period_label(&win.label) };
-                let mut wcol = col().w_full().gap(4.0).child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(12.0)
-                        .child(
-                            text(short_lbl)
-                                .font(k.ty.ui)
-                                .color(k.c.text_base)
-                                .w(if agy { 104.0 } else { 56.0 }),
-                        )
-                        .child(
-                            el().grow(1.0)
-                                .min_w(0.0)
-                                .child(Progress::new(Some(frac)).build(k)),
-                        )
-                        .child(
-                            text(format!("{pct:.0}% used"))
-                                .font(k.ty.text_small)
-                                .color(if pct >= 100.0 {
-                                    k.c.danger.fg
-                                } else {
-                                    k.c.text_base
-                                }),
-                        ),
-                );
+                let twin = short_lbl == "Weekly" && !scoped.is_empty();
+                let label_w = if agy { 104.0 } else { 56.0 };
+                let mut wcol = col().w_full().gap(4.0).child(usage_row(win, short_lbl, k.c.text_base, None, label_w, twin, k));
+                if twin {
+                    for extra in &scoped {
+                        let name = extra.scope.as_deref().unwrap_or_default();
+                        wcol = wcol.child(usage_row(extra, name, k.c.text_muted, Some(group_color("purple")), label_w, true, k));
+                    }
+                }
                 if (agy || short_lbl == "Weekly")
                     && let Some(ref raw) = win.resets_at
                     && let Some(formatted) = format_reset_time(raw)

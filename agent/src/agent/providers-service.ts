@@ -40,6 +40,12 @@ function updateDotEnv(envPath: string, key: string, value: string | null): void 
   renameSync(tmp, envPath);
 }
 
+/** "claude-fable-5-2" or "Fable" -> "Fable". */
+function modelName(scope: string) {
+  const name = scope.replace(/^claude-/i, "").replace(/[-\s]*\d.*$/, "");
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
 type UsageAccount = { label: string; windows: UsageWindow[]; note: string | null };
 
 export class ProvidersService {
@@ -63,9 +69,10 @@ export class ProvidersService {
     if (claude.length) sections.push({
       provider: "claude-subscription", label: "Claude subscription",
       load: () => Promise.all(claude.map(async credential => {
-        // A model-scoped cap (Fable's own week) never says whether the account itself is out.
-        const windows = (await ctx.registry.claude.pool.windows(credential)).filter(window => !window.scope)
-          .map(({ label, used_percent, resets_at }) => ({ label, used_percent, resets_at }));
+        // A model-scoped cap (Fable's own week) is shown under the account's own limits, never as one of them.
+        const all = await ctx.registry.claude.pool.windows(credential);
+        const windows = [...all.filter(window => !window.scope), ...all.filter(window => window.scope)]
+          .map(({ label, used_percent, resets_at, scope }) => Object.assign({ label, used_percent, resets_at }, scope && { scope: modelName(scope) }));
         const dir = dirname(credential.source);
         const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
         const login = claudeResetLogin(credential, ctx.config, ctx.env);

@@ -528,6 +528,8 @@ pub struct DesktopsState {
 
 #[derive(Default)]
 pub struct RequestsState {
+    pub history_open: bool,
+    pub history_details: HashSet<String>,
     pub pending: i64,
     pub items: Option<Vec<contracts::OwnerRequest>>,
     pub full_asks: HashSet<String>,
@@ -2151,6 +2153,8 @@ impl AppState {
 
     pub fn open_requests(&mut self, tx: &mut Tx) {
         if !self.owner() { return; }
+        self.requests.history_open = false;
+        self.requests.history_details.clear();
         self.open_page(ActiveRoute::Requests, "Requests", tx);
         self.refresh_requests();
     }
@@ -5231,6 +5235,7 @@ impl AppState {
                         self.requests.error = None;
                         let pending = |id: &String| inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired);
                         self.requests.full_asks.retain(pending);
+                        self.requests.history_details.retain(|id| inbox.items.iter().any(|r| r.id == *id));
                         self.requests.responding.retain(pending);
                         self.requests.drafts.retain(|id, _| pending(id));
                         self.requests.items = Some(inbox.items);

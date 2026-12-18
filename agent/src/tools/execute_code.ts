@@ -170,6 +170,7 @@ type WorkerMessage =
   | { type: "tool"; id: number; name: string; arguments: Record<string, unknown> }
   | { type: "done"; id: number; stdout: string; error: string | null };
 
+type ExecOptions = { timeoutMs: number; maxToolCalls: number; signal?: AbortSignal };
 export type ExecOutcome = { stdout: string; stderr: string; error: string | null; tool_calls: number; timed_out?: boolean };
 
 /** A long-lived Python or Bun process that runs code and calls back into host tools over JSON lines. */
@@ -181,6 +182,7 @@ export class CodeWorker {
   #listener: ((msg: WorkerMessage) => void) | null = null;
   #alive = true;
   #execSeq = 0;
+  #queue = Promise.resolve();
 
   constructor(options: {
     language: WorkerLanguage;
@@ -221,8 +223,9 @@ export class CodeWorker {
   }
 
   async #watchExit(): Promise<void> {
-    await this.#proc.exited;
+    const code = await this.#proc.exited;
     this.#alive = false;
+    this.#listener?.({ type: "done", id: this.#execSeq, stdout: "", error: `Worker exited with code ${code}` });
   }
 
   async #readStderr(): Promise<void> {
@@ -249,7 +252,15 @@ export class CodeWorker {
     this.#alive = false;
   }
 
-  async exec(code: string, options: { timeoutMs: number; maxToolCalls: number }): Promise<ExecOutcome> {
+  exec(code: string, options: ExecOptions): Promise<ExecOutcome> {
+    // Each snippet owns the worker's input and listener until it finishes, including tool round trips.
+    const result = this.#queue.then(() => this.#run(code, options));
+    this.#queue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  #run(code: string, options: ExecOptions): Promise<ExecOutcome> {
+    options.signal?.throwIfAborted();
     if (!this.#alive) throw new Error("worker has exited");
     const id = ++this.#execSeq;
     const stderrStart = this.#stderr.length;
@@ -264,10 +275,6 @@ export class CodeWorker {
         this.kill();
         finish({ stdout: "", error: `Timed out after ${options.timeoutMs / 1000}s; the worker was restarted and its state is gone`, timed_out: true });
       }, options.timeoutMs);
-      void (async () => {
-        const codeNum = await this.#proc.exited;
-        if (this.#listener) finish({ stdout: "", error: `Worker exited with code ${codeNum}` });
-      })();
       this.#listener = (msg) => {
         if (msg.type === "done" && msg.id === id) {
           finish({ stdout: msg.stdout, error: msg.error });
@@ -367,7 +374,7 @@ export function createExecuteCodeTools(deps: {
           });
           pool.set(key, worker);
         }
-        const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls });
+        const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls, signal: ctx.signal });
         return { ...outcome, stdout: headTail(outcome.stdout, 50_000).text };
       },
     }),

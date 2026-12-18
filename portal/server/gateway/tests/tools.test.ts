@@ -363,28 +363,42 @@ describe("skills, sessions, todo, cron", () => {
 });
 
 describe("execute_code", () => {
-  test("python and bun workers call registered tools, keep state, and stop at the call budget", async () => {
+  test("overlapping python and bun calls on each worker share state but keep separate replies and tool budgets", async () => {
     const { registry, ctx, work } = setup();
     let counter = 0;
     registry.register(defineTool({ name: "bump", description: "count", parameters: z.object({ by: z.number().default(1) }), execute: async ({ by }) => ({ value: (counter += by) }) }));
     writeFileSync(join(work, "data.txt"), "alpha\nbeta\n");
     const run = async (args: Any) => (await registry.call("execute_code", args, ctx)) as Any;
 
-    const first = await run({ code: "from nako_tools import read_file, bump\nr = read_file(path='data.txt')\nprint(r['content'])\nb = bump(5)" });
+    const [first, budget] = await Promise.all([
+      run({ timeout_s: 2, code: "from nako_tools import read_file, bump\nr = read_file(path='data.txt')\nprint(r['content'])\nb = bump(5)" }),
+      run({ timeout_s: 2, code: "print(b['value'] * 2)\nres = [bump() for _ in range(55)]\nprint(sum(1 for r in res if 'error' in r))" }),
+    ]);
     expect(first).toMatchObject({ stdout: "1|alpha\n2|beta\n", error: null, tool_calls: 2 });
-    expect((await run({ code: "print(b['value'] * 2)" })).stdout).toBe("10\n");
-
-    const budget = await run({ code: "from nako_tools import bump\nres = [bump() for _ in range(55)]\nprint(sum(1 for r in res if 'error' in r))" });
-    expect(budget.stdout).toBe("5\n");
+    expect(budget).toMatchObject({ stdout: "10\n5\n", error: null, tool_calls: 55 });
     expect(counter).toBe(55);
 
     const broken = await run({ code: "raise ValueError('nope')" });
     expect(broken.error).toContain("ValueError: nope");
 
-    const js = await run({ language: "bun", code: "state.hits = await tools.bump({ by: 100 }); console.log(state.hits.value)" });
+    const [js, next] = await Promise.all([
+      run({ language: "bun", timeout_s: 2, code: "state.hits = await tools.bump({ by: 100 }); console.log(state.hits.value)" }),
+      run({ language: "bun", timeout_s: 2, code: "console.log(state.hits.value + 1)" }),
+    ]);
     expect(js).toMatchObject({ stdout: "155\n", error: null, tool_calls: 1 });
-    expect((await run({ language: "bun", code: "console.log(state.hits.value + 1)" })).stdout).toBe("156\n");
+    expect(next).toMatchObject({ stdout: "156\n", error: null, tool_calls: 0 });
   }, 30_000);
+
+  test("worker exit fails pending calls without replaying them in the next worker", async () => {
+    const { call, work } = setup();
+    const run = (code: string) => call("execute_code", { code, timeout_s: 2 });
+    await run("x = 1");
+    const [active, queued] = await Promise.all([run("import os; os._exit(7)"), run("open('marker', 'w').close()")]);
+    expect(active.error).toContain("exited with code 7");
+    expect(queued.error).toContain("exited");
+    expect(await run("print('x' in globals())")).toMatchObject({ stdout: "False\n", error: null });
+    expect(existsSync(join(work, "marker"))).toBe(false);
+  });
 });
 
 describe("deferred tools", () => {

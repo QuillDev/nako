@@ -49,6 +49,14 @@ const OldDocsSchema = z.object({
   alert_target: z.string().optional(),
 }).catch({});
 
+/** Where a teammate's prompt was kept before the people list. */
+const OldPrompt = z.object({ team: z.string().optional(), portal_account: z.string().optional(), permissions: z.string(), context: z.string().optional() });
+const OldPeopleSchema = z.object({
+  profiles: z.record(z.string(), OldPrompt).default({}),
+  team_profiles: z.record(z.string(), OldPrompt).default({}),
+  portal_profiles: z.record(z.string(), OldPrompt).default({}),
+});
+
 const atLeast = (least: number, seconds: number | undefined) => (seconds === undefined ? {} : { interval_seconds: Math.max(least, seconds) });
 
 /** Where profile settings were when upgrades first ran on this database: "yaml" or "database". */
@@ -180,6 +188,31 @@ const STEPS: Step[] = [
         if (name === "default" || marked.some(row => row.profile_name === name) || await runtime.store.getKv(`portal:role:${name}`) !== null) continue;
         migrateVault(home, runtime.rootHome, name);
       }
+    },
+  },
+  {
+    // Teammate prompts move from the three earlier settings into the people list.
+    done: "upgrade:people:default",
+    run: async (runtime) => {
+      await runtime.config.update((config) => {
+        const slack = config.slack;
+        if (!slack) return;
+        // Without a default there is no workspace to compare, so every earlier prompt moves.
+        const team = slack.default_profile?.team;
+        const old = OldPeopleSchema.parse(slack);
+        const people = [...slack.people ?? []];
+        const known = (key: "slack_id" | "portal_account", id: string) => people.some(person => person[key] === id);
+        for (const [slack_id, prompt] of Object.entries({ ...old.team_profiles, ...old.profiles })) {
+          if ((team && prompt.team !== team) || known("slack_id", slack_id) || slack_id === config.modules?.slack?.settings?.my_account) continue;
+          const { portal_account, permissions, context } = prompt;
+          people.push({ slack_id, permissions, context, portal_account: portal_account && !known("portal_account", portal_account) ? portal_account : undefined });
+        }
+        for (const [portal_account, { permissions, context }] of Object.entries(old.portal_profiles)) {
+          if (!known("portal_account", portal_account)) people.push({ portal_account, permissions, context });
+        }
+        if (people.length) slack.people = people;
+        for (const key of Object.keys(OldPeopleSchema.shape)) delete (slack as Record<string, unknown>)[key];
+      });
     },
   },
 ];

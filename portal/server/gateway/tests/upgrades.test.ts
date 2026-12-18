@@ -195,3 +195,35 @@ test("upgrading merges only the owner's vaults once without replacing secrets or
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("upgrading moves teammate prompts from the earlier settings into the people list once, keeping people already listed", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nako-people-"));
+  const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+  try {
+    const earlier = {
+      profiles: { ULEAD: { team: "T1", portal_account: "lead", permissions: "approve orders", context: "runs the floor" } },
+      team_profiles: { UPACK: { team: "T1", permissions: "pack orders" }, UKEPT: { team: "T1", permissions: "stale" }, UELSE: { team: "T2", permissions: "other workspace" } },
+      portal_profiles: { solo: { permissions: "read receipts" }, lead: { permissions: "stale" } },
+    };
+    await runtime.config.set({
+      modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } },
+      slack: { team_workspace: true, default_profile: { team: "T1", permissions: "read docs" },
+        people: [{ slack_id: "UKEPT", permissions: "count stock" }], ...earlier },
+    });
+    await upgrade(runtime, {});
+    const slack = (await runtime.config.get()).slack as Record<string, unknown>;
+    expect(slack.people).toEqual([
+      { slack_id: "UKEPT", permissions: "count stock" },
+      { slack_id: "UPACK", permissions: "pack orders" },
+      { slack_id: "ULEAD", portal_account: "lead", permissions: "approve orders", context: "runs the floor" },
+      { portal_account: "solo", permissions: "read receipts" },
+    ]);
+    for (const key of Object.keys(earlier)) expect(slack[key]).toBeUndefined();
+    await runtime.config.update(saved => { saved.slack!.people = []; });
+    await upgrade(runtime, {});
+    expect((await runtime.config.get()).slack!.people).toEqual([]);
+  } finally {
+    await runtime.close();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

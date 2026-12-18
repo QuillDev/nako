@@ -10,31 +10,12 @@ export function personFor(config: AppConfig, source: string, id: string): Person
   if (!slack?.team_workspace || !slack.default_profile || !id) return;
   const key = source === "slack" ? "slack_id" : source === "discord" ? "discord_id" : source === "portal" ? "portal_account" : null;
   if (!key || id === "default" || id === config.modules?.[source]?.settings?.my_account) return;
-  const person = slack.people?.find(p => p[key] === id);
-  if (person) return person;
-  return legacyPerson(slack, source, id);
-}
-
-function legacyPerson(slack: NonNullable<AppConfig["slack"]>, source: string, id: string): Person | undefined {
-  const sender = source === "slack" ? id : source === "portal"
-    ? Object.entries(slack.profiles ?? {}).find(([, p]) => p.portal_account === id)?.[0] : undefined;
-  if (sender) {
-    const profile = slack.profiles?.[sender] ?? slack.team_profiles?.[sender];
-    if (!profile || profile.team !== slack.default_profile?.team) return;
-    return { slack_id: sender, permissions: profile.permissions, context: slack.profiles?.[sender]?.context,
-      portal_account: slack.profiles?.[sender]?.portal_account };
-  }
-  if (source === "portal" && Object.hasOwn(slack.portal_profiles ?? {}, id)) {
-    return { portal_account: id, ...slack.portal_profiles![id] };
-  }
+  return slack.people?.find(p => p[key] === id);
 }
 
 export function personProfile(config: AppConfig, source: string, id: string): SlackProfile | undefined {
   const slack = config.slack;
   if (!slack?.team_workspace || !slack.default_profile) return;
-  const legacy = source === "slack" ? slack.profiles?.[id] : source === "portal"
-    ? Object.values(slack.profiles ?? {}).find(p => p.portal_account === id) : undefined;
-  if (legacy) return legacy;
   const person = personFor(config, source, id);
   if (!person) return slack.default_profile;
   return { team: slack.default_profile.team, permissions: person.permissions ?? slack.default_profile.permissions,

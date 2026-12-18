@@ -13,7 +13,7 @@ import { personFor, personProfile, workSources } from "./people.ts";
 import type { Delegation } from "./types.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
-export type SlackProfile = NonNullable<Slack["profiles"]>[string];
+export type SlackProfile = NonNullable<Slack["default_profile"]> & { context?: string; portal_account?: string };
 export type WorkServers = (config: AppConfig) => ModuleMcpServer[];
 
 export function draftRequester(target: NonNullable<Slack["draft_channels"]>[string], sender: string, draftOnly: boolean) {
@@ -24,17 +24,9 @@ export function draftRequester(target: NonNullable<Slack["draft_channels"]>[stri
 // Discovery hints for the private owner tool, never an admission list.
 export const slackContactPrefix = (team: string) => `slack:team-contact:${team}:`;
 
-export function assignedSlackProfile(slack: Slack | undefined, sender: string): SlackProfile | undefined {
-  const personal = slack?.team_workspace && slack.team_profiles?.[sender];
-  return slack?.profiles?.[sender] ?? (personal && personal.team === slack.default_profile?.team ? personal : undefined);
-}
-
 export function slackProfile(config: AppConfig, sender: string, useDefault: boolean) {
   const slack = config.slack;
-  if (useDefault || personFor(config, "slack", sender)) {
-    return personProfile(config, "slack", sender) ?? assignedSlackProfile(slack, sender) ?? slack?.default_profile;
-  }
-  return slack?.profiles?.[sender];
+  if (useDefault || personFor(config, "slack", sender)) return personProfile(config, "slack", sender) ?? slack?.default_profile;
 }
 
 // Keep both the identity binding and the policy in the conversation key. Changing either
@@ -59,9 +51,8 @@ export function profileScope(config: AppConfig, profile: SlackProfile | undefine
 
 export function portalAssignment(config: AppConfig, account: string) {
   const person = personFor(config, "portal", account);
-  const match = Object.entries(config.slack?.profiles ?? {}).find(([, profile]) => profile.portal_account === account);
-  const owner = person?.slack_id ?? match?.[0] ?? (person ? "portal" : "default");
-  return { owner, profile: personProfile(config, "portal", account) ?? match?.[1] ?? config.slack?.default_profile };
+  const owner = person?.slack_id ?? (person ? "portal" : "default");
+  return { owner, profile: personProfile(config, "portal", account) ?? config.slack?.default_profile };
 }
 
 // Portal keeps its chat ID and visible transcript. Start fresh model context on any policy change,

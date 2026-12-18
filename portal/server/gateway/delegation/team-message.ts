@@ -62,9 +62,7 @@ async function listed(ctx: Delegation, config: AppConfig, platform: Platform, us
       !ids[platform].test(user) || user === "USLACKBOT") return false;
   const { access } = ctx.runtime;
   if (platform === "slack") {
-    const slack = config.slack!;
-    if ([slack.profiles?.[user], slack.team_profiles?.[user]].some(p => p && p.team !== slack.default_profile!.team) ||
-        z.array(z.string()).parse(await access.get("slack-blocked")).includes(user)) return false;
+    if (z.array(z.string()).parse(await access.get("slack-blocked")).includes(user)) return false;
   }
   return z.array(z.string()).parse(await access.get(`${platform}-users`)).includes(user);
 }

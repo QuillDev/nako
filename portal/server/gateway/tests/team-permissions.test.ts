@@ -75,11 +75,11 @@ test("one prompt across two new chat IDs and a later Portal account; unlink sepa
   expect(await ask({ action: "show", ...portal })).toMatchObject({ ...slack, google_email, effective: "read docs" });
 });
 
-test("linking preserves legacy assignments, rejects conflicting prompts and never readmits an unmentioned identity", async () => {
+test("linking preserves existing assignments, rejects conflicting prompts and never readmits an unmentioned identity", async () => {
   const { ask, runtime } = await ownerChat();
   await runtime.access.add("slack-users", [slack.slack_id]);
   await runtime.config.update(config => {
-    config.slack!.profiles = { USTOCK: { team: "T1", context: "stockroom", permissions: "inspect inventory", ...portal } };
+    config.slack!.people = [{ ...slack, context: "stockroom", permissions: "inspect inventory", ...portal }];
   });
   await ask({ action: "create", ...discord, permissions: "check shipments" });
   const before = await runtime.config.get();

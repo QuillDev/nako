@@ -15,7 +15,7 @@ import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, workTools, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
-import { personProfile, teamDiscordToken } from "./people.ts";
+import { personFor, personProfile, teamDiscordToken } from "./people.ts";
 import { teamDocumentTools } from "./team-documents.ts";
 import { takeDriveReply, type DriveReply } from "./team-drive-dm.ts";
 import { teamMessageTools } from "./team-message.ts";
@@ -62,7 +62,7 @@ export async function audience(store: SessionStore, config: AppConfig, source: s
 async function draftAudience(store: SessionStore, config: AppConfig, source: string, scope: ChatAudience["scope"],
   sender: string, chat: string, allowed: string[], event?: TurnRequest["slackEvent"]): Promise<ChatAudience | null> {
   if (source !== "slack" || scope !== "team" || allowed.includes(sender) || !config.slack?.guest_preset ||
-      sender === config.modules?.slack?.settings?.my_account || config.slack.profiles?.[sender]) return null;
+      sender === config.modules?.slack?.settings?.my_account || personFor(config, "slack", sender)) return null;
   const target = draftTarget(config, chat, event);
   if (!target || !draftRequester(target, sender, true) || await new ChatBindings(store).resolve(source, sender)) return null;
   return { scope, accountId: null, guest: true, draftOnly: true };

@@ -90,10 +90,12 @@ describe.if(ready)("desktops", () => {
   test("a recurring task keeps its desktop and stack across runs, even after the first chat is gone", async () => {
     const labels = { task: "Weekly reports", stack: "shop-pr-42" };
     const turn = new AbortController();
-    const first = () => manager.forChat("portal", "first", "after-handoff", turn.signal);
+    const first = () => manager.forChat("portal", "first", "after-handoff");
     expect(await desktop("first", "reports", "open", labels, turn.signal)).toMatchObject({ state: "running", owner: null, ...labels });
+    // The chat keeps watching the desktop it used after its turn ends; other chats never see it.
+    turn.abort();
     expect((await first()).active).toBe("reports");
-    expect((await manager.forChat("portal", "first", "first", new AbortController().signal)).active).toBeNull();
+    expect(await manager.forChat("portal", "other", "other")).toEqual({ rows: [], active: null, preview: null });
     expect(await desktop("first", "reports", "release")).toHaveProperty("error");
     expect(await desktop("first", "reports", "stop")).toEqual({ stopped: "reports" });
     expect(await first()).toMatchObject({ active: null, rows: [{ name: "reports", state: "stopped" }] });

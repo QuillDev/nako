@@ -855,12 +855,10 @@ export class PortalLink {
       desktops: () => this.#listDesktops(),
       chat_desktops: async (session: string, preview: boolean) => {
         const chat = await this.#requireOwnerSession(session);
-        const signal = rt.turnSignal(chat.id);
-        const { rows, active, preview: frame } = await this.#desktop("chat", chat.source, chat.chat_id ?? chat.id, chat.id, signal, preview) as {
+        const { rows, active, preview: frame } = await this.#desktop("chat", chat.source, chat.chat_id ?? chat.id, chat.id, preview) as {
           rows: DesktopStatus[]; active: string | null; preview: string | null;
         };
-        const live = signal === rt.turnSignal(chat.id) ? active : null;
-        return { rows: await this.#listDesktops(rows, live, frame), active: live };
+        return { rows: await this.#listDesktops(rows, active, frame), active };
       },
       desktop_open: async (name: string, createOnly?: boolean) => {
         const { state, since, viewer, cdp, owner } = await this.#desktop("open", name, Boolean(createOnly)) as DesktopStatus;

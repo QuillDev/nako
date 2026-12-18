@@ -433,11 +433,6 @@ export class CoreRuntime {
     return this.store.findByChatId(platform, chatId, accountId);
   }
 
-  /** The same signal tools receive, unique to this turn even when a session is reused. */
-  turnSignal(session: string): AbortSignal | undefined {
-    return this.#turns.get(session)?.controller.signal;
-  }
-
   /** Every running turn, with the tools it is running now. */
   turns(): { session: string; tools: string[] }[] {
     return [...this.#turns].map(([session, entry]) => ({

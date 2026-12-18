@@ -557,6 +557,19 @@ test("shared ERP includes guides and sends changes once across discovery, exact 
   expect(writes).toEqual([expect.objectContaining(change), another]);
 });
 
+test("shared ERP returns saved records for direct creates and updates without replaying them", async () => {
+  const { write, exact, state, writes } = await sharedErp();
+  const id = crypto.randomUUID();
+  const create = { method: "POST", path: "/erp-dashboards", body: { name: "Stock" } };
+  const update = { method: "PUT", path: `/erp-dashboards/${id}`, body: { name: "Inventory" } };
+  state.receipt = JSON.stringify({ status: 201, body: { success: true, data: { id, ...create.body } } });
+  expect(await write(create)).toBe(state.receipt);
+  expect(await exact(create)).toHaveProperty("error");
+  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: { id, ...update.body } } });
+  expect(await exact(update)).toBe(state.receipt);
+  expect(writes).toEqual([create, update]);
+});
+
 test("shared ERP never repeats an interrupted write or treats a missing receipt as success", async () => {
   const { exact, state, writes, restart } = await sharedErp();
   const uncertain = { error: expect.stringMatching(/uncertain.*do not retry/i) };

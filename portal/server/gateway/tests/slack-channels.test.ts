@@ -266,7 +266,7 @@ test("a joint tag keeps both addressees, gets eyes before history, bypasses the 
     expect(world.eyes).toEqual(["100.1"]);
     expect(world.judged).toEqual([]);
     expect(world.calls[0]!.said).toContain("final total 42");
-    expect(world.calls[0]!.said).toEndWith(request.text);
+    expect(world.calls[0]!.said).toEndWith(`${request.text}\n</coworker_request>`);
   } finally { await world.stop(); }
 });
 
@@ -520,7 +520,8 @@ test("bots never reach the judge or get replies, even if explicitly allowed or c
     await until(() => world.posts.length > 0);
     await Bun.sleep(100);
     expect(world.judged).toEqual(["control"]);
-    expect(world.calls.map(c => c.said.split("\n").at(-1))).toEqual(["control"]);
+    expect(world.calls).toHaveLength(1);
+    expect(world.calls[0]!.said).toEndWith("\ncontrol\n</coworker_request>");
     expect(world.posts.map(p => p.text)).toEqual(["heard 1"]);
   } finally { await world.stop(); }
 });

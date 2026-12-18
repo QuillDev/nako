@@ -144,7 +144,10 @@ async function followingContext(store: SessionStore, session: string, after: num
 
 async function visibleWindow(store: SessionStore, session: SessionRow, window: TranscriptRow[], hasBefore: boolean, hasAfter: boolean) {
   const first = window[0]?.id, last = window.at(-1)?.id;
-  const projected = projectThread(window, new Map(), false);
+  // Match live member delivery: tool names, not arguments, preambles or private reasoning.
+  const member = session.account_id !== "default";
+  const projected = projectThread(member ? window.filter(row => !row.tool_calls) : window, new Map(), false);
+  if (member) for (const message of projected) delete message.reasoning;
   const context = first && hasBefore ? await promptContext(store, session.id, first, projected) : [];
   const following = last && hasAfter
     ? await followingContext(store, session.id, last + 1, [...context, ...projected]) : [];
@@ -205,7 +208,7 @@ async function ownPage(store: SessionStore, session: SessionRow, batch: { rows: 
   const moreBefore = forward ? await store.hasRowsBefore(session.id, first) : batch.more;
   const [from, selected] = forward ? [0, eligible] : page(eligible);
   const messages = selected as Record<string, unknown>[];
-  await fillTools(store, session.id, messages);
+  if (session.account_id === "default") await fillTools(store, session.id, messages);
   return {
     title: await store.displayTitle(session), source: session.source,
     cursor: from ? Number(messages[0]!.row_id) : moreBefore || continues ? first : 0,

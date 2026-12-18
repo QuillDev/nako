@@ -204,7 +204,7 @@ export class TerminalManager {
   }
 
   canResume(ctx: ToolContext): boolean {
-    return Boolean(this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
+    return Boolean(!ctx.coworkerAccess && this.#onExit && ctx.chatId && ["portal", "slack", "discord"].includes(ctx.platform ?? ""));
   }
 
   private armNotice(entry: BackgroundProcess, ctx: ToolContext): void {
@@ -333,8 +333,8 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       if (!background && chat && polling && timeout > 30) {
         return { error: "Polling loop not started. Run it with background=true, tell the user it started, and end the turn." };
       }
-      if (background || (chat && standaloneWatch(command))) {
-        const tellChat = notify ?? chat;
+      if (background || (chat && standaloneWatch(command)) || (ctx.coworkerAccess && timeout > FOREGROUND_LIMIT_S)) {
+        const tellChat = !ctx.coworkerAccess && (notify ?? chat);
         const entry = manager.startBackground(ctx, command, { workdir, pty, notify: tellChat });
         return { ...describe(entry), notify: tellChat, note: tellChat ? "Job started. Tell the user now; this chat will hear when it exits." : "Job started. Tell the user now; exit notifications are off." };
       }

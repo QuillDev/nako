@@ -33,6 +33,7 @@ function memberReader(ctx: ToolContext, session: SessionRow | null, role: string
 async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: AccessStore): Promise<ContextReader> {
   const session = await sessions.getSession(ctx.sessionId);
   if (session && session.account_id !== ctx.accountId) return denied;
+  if (ctx.coworkerAccess && session?.source === ctx.platform) return { all: true, portal: "owner" };
   const role = await sessions.getKv(`portal:role:${ctx.accountId}`);
   if (ctx.accountId !== "default" || role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) {
     return memberReader(ctx, session, role === "admin" && await teamWorkspaceEnabled(sessions) ? "user" : role);

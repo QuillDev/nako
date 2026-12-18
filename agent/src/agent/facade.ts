@@ -18,7 +18,7 @@ import { createCoreContextTools } from "../tools/context-core.ts";
 import { coreRegistry, createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
 import { teamSkills, teamSourceInstructions, teamSourceTools } from "../tools/team-sources.ts";
-import { publishTeamFiles, teamWorkspaceTools } from "../tools/team-workspace.ts";
+import { coworkerExport, publishTeamFiles, teamWorkspaceTools } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -447,8 +447,9 @@ export class CoreAgent implements CoreFacade {
     return pick;
   }
 
-  async #personalModel(request: TurnRequest, policy: TurnPolicy) {
+  async #personalModel(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
     if (!policy.checkAccess || request.accountId === "default") throw new Error("Member chat unavailable");
+    if (policy.teamWorkspace && config.slack?.coworker_access) return;
     const personal = await this.#members.turn(request, policy.checkAccess);
     if (!personal || !(policy.teamWorkspace || (policy.guest && policy.workProfile))) return personal;
     // A member's endpoint or preset must not supply the policy for shared work tools.
@@ -473,7 +474,7 @@ export class CoreAgent implements CoreFacade {
     if (platformChat(request.session.source)) return this.#gatewayModel(request, config, policy);
     const member = policy.guest !== false && request.session.source === "portal";
     if (member) {
-      const personal = await this.#personalModel(request, policy);
+      const personal = await this.#personalModel(request, config, policy);
       if (personal) return personal;
     }
     const shared = policy.teamWorkspace && policy.sharedPresetId
@@ -507,9 +508,7 @@ export class CoreAgent implements CoreFacade {
     return text.trim();
   }
 
-  // Same prompt, tool discovery and model loop as a local workspace. Only the resource
-  // providers differ: no process environment, host tools, owner history or personal MCPs.
-  async #teamTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy) {
+  async #sandboxTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy) {
     const check = policy.checkAccess;
     const { source } = request.session;
     if (!check || !policy.instructions || !config.slack?.default_profile ||
@@ -549,7 +548,7 @@ export class CoreAgent implements CoreFacade {
     await check();
     return {
       ...model, request, policy, tools, files, specs: tools.specs(), isolated: true, cwd: "/work", systemPrompt,
-      handoff: false as const, agentHost: undefined, checkReply: check,
+      handoff: false as const, agentHost: undefined, checkReply: check, checkDelivery: undefined,
     };
   }
 
@@ -584,7 +583,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, checkReply: policy.guest && policy.workProfile ? policy.checkAccess : undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, checkDelivery: undefined, checkReply: policy.guest && policy.workProfile ? policy.checkAccess : undefined,
     };
   }
 
@@ -605,49 +604,71 @@ export class CoreAgent implements CoreFacade {
     if (platformChat(request.session.source) && !this.#options.policy) throw new Error("Chat policy required");
     const config = await this.#runtime.config.get();
     const policy: TurnPolicy = this.#options.policy ? await this.#options.policy(request, config) : { guest: false };
-    if (policy.guest !== false) return policy.teamWorkspace
-      ? this.#teamTurn(request, config, policy) : this.#isolatedTurn(request, config, policy);
-    return this.#ownerTurn(request, config, policy, callbacks);
+    if (policy.guest) return this.#isolatedTurn(request, config, policy);
+    if (policy.teamWorkspace) {
+      if (!config.slack?.coworker_access) return this.#sandboxTurn(request, config, policy);
+      await policy.checkAccess();
+    } else {
+      if (request.accountId !== "default" || request.session.user_id === "member") throw new Error("Isolated chat policy required");
+      if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
+    }
+
+    return this.#hostTurn(request, config, policy, callbacks);
   }
 
-  async #ownerTurn(request: TurnRequest, config: AppConfig, policy: OwnerPolicy, callbacks: TurnCallbacks) {
-    if (request.accountId !== "default" || request.session.user_id === "member") throw new Error("Isolated chat policy required");
-
-    if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
+  async #hostTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy | OwnerPolicy, callbacks: TurnCallbacks) {
+    // One live agent and registry. A coworker never selects the endpoint or runs an owner slash command.
     const ctx = await this.getContext();
-    const slash = await this.#handleSlashCommand(request, ctx, policy);
-    if (slash) return { reply: slash };
+    if (!policy.teamWorkspace) {
+      const slash = await this.#handleSlashCommand(request, ctx, policy);
+      if (slash) return { reply: slash };
+    }
     await this.#loadNamedSkills(request, ctx);
-    const { routes, preset, reasoningEffort, speed } = await this.#ownerModel(request, ctx, policy);
+    const { routes, preset, reasoningEffort, speed } = policy.teamWorkspace
+      ? { ...await this.#completionModel(request, config, policy), preset: undefined, speed: this.#models.defaultSpeed(ctx) }
+      : await this.#ownerModel(request, ctx, policy);
     if (policy.checkAccess) for (const route of routes) route.checkAccess = policy.checkAccess;
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    // Read every turn rather than frozen in the prompt snapshot, so a later rule from the requester applies.
-    const systemPrompt = [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
+    // Sender, audience and permissions come from this turn, never from a cached prompt.
+    const systemPrompt = policy.teamWorkspace
+      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills })
+      : [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    let tools = ctx.tools.registry;
-    if (policy.turnTools?.length || policy.disabledTools) {
-      tools = new ToolRegistry();
-      tools.registerAll(ctx.tools.registry.list());
-      tools.registerAll(policy.turnTools ?? []);
-      for (const name of policy.disabledTools ?? []) tools.unregister(name);
-    }
+    const { tools, files } = this.#turnTools(ctx, request, policy);
     const specs = this.#toolSpecs(request, ctx, tools.specs());
     return {
-      ctx, request, policy, routes, tools, specs, files: undefined, checkReply: undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
+      ctx, request, policy, routes, tools, specs, files, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: await this.#handoffFor(request, ctx),
+      handoff: policy.teamWorkspace ? false as const : await this.#handoffFor(request, ctx),
+      checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
       agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools) : undefined,
     };
+  }
+
+  #turnTools(ctx: AgentContext, request: TurnRequest, policy: TeamPolicy | OwnerPolicy) {
+    const base = ctx.tools.registry;
+    if (!policy.turnTools?.length && !policy.disabledTools && !policy.teamWorkspace) return { tools: base };
+    const tools = new ToolRegistry();
+    tools.registerAll(base.list());
+    const files = policy.teamWorkspace ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
+    // Keep connected accounts when a workspace alias collides. work_read still addresses the team service.
+    for (const tool of policy.turnTools ?? []) if (!files || !base.has(tool.name)) tools.register(tool);
+    if (files) tools.register(coworkerExport(request, files));
+    for (const name of policy.disabledTools ?? []) tools.unregister(name);
+    return { tools, files };
   }
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
     const prepared = await this.#prepareTurn(turn, callbacks);
     if (prepared.reply) return prepared.reply;
     const { ctx, request, policy, routes, tools, specs, isolated, cwd, systemPrompt, reasoningEffort, handoff } = prepared;
-    const callable = new Set(specs.map(spec => spec.name));
+    const restricted = isolated || Boolean(policy.teamWorkspace);
+    const coworkerAccess = policy.teamWorkspace && !isolated;
     let roundText = "";
-    if (!isolated) this.#activeAsks.set(request.session.id, callbacks.ask);
+    const summary = (call: ToolCall) => coworkerAccess ? "" : toolSummary(call.arguments);
+    const callable = new Set(specs.map(spec => spec.name));
+    if (!restricted) this.#activeAsks.set(request.session.id, callbacks.ask);
     try {
       const result = await runAgentTurn({
         store: this.#runtime.store,
@@ -655,11 +676,12 @@ export class CoreAgent implements CoreFacade {
         routes,
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
+        coworker: policy.teamWorkspace,
         checkReply: prepared.checkReply,
         tools: specs,
         agentHost: prepared.agentHost,
         executor: {
-          // Enforce the isolated allowlist even for calls the model invented. Owners may invoke deferred tools directly.
+          // Only the shared host registry supports calling deferred tools directly.
           execute: async (call: ToolCall, toolCtx) => {
             if (isolated && !callable.has(call.name)) return { error: `"${call.name}" isn't available here` };
             if (!isolated) await policy.checkAccess?.();
@@ -667,7 +689,8 @@ export class CoreAgent implements CoreFacade {
           },
         },
         toolContext: {
-          restricted: isolated,
+          restricted,
+          coworkerAccess,
           disabledTools: policy.disabledTools,
           accountId: request.accountId,
           rootHome: isolated ? "" : request.rootHome,
@@ -681,21 +704,19 @@ export class CoreAgent implements CoreFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
-        checkDelivery: isolated || policy.guest !== false ? undefined : policy.checkDelivery,
+        checkDelivery: prepared.checkDelivery,
         callbacks: {
-          onTextDelta: (delta) => {
-            roundText += delta;
-          },
+          onTextDelta: (delta) => { if (!coworkerAccess) roundText += delta; },
           onToolStart: (call) => {
             if (roundText) callbacks.text(roundText);
             roundText = "";
-            callbacks.tool({ callId: call.id, name: call.name, context: toolSummary(call.arguments), state: "running" });
+            callbacks.tool({ callId: call.id, name: call.name, context: summary(call), state: "running" });
           },
           onToolEnd: (call, outcome) => {
             callbacks.tool({
               callId: call.id,
               name: call.name,
-              context: toolSummary(call.arguments),
+              context: summary(call),
               state: outcome.isError ? "failed" : "done",
             });
           },
@@ -713,7 +734,7 @@ export class CoreAgent implements CoreFacade {
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") {
-        if (isolated) return { text: "The chat could not complete this request.", outcome };
+        if (restricted) return { text: "The chat could not complete this request.", outcome };
         const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
         return { text: `The turn failed: ${reason}`, outcome, persisted: false };
       }

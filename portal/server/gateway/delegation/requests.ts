@@ -227,6 +227,7 @@ async function deliver(runtime: NakoRuntime, lookup: (platform: string) => ChatC
 export async function flushReplies(runtime: NakoRuntime, lookup: (platform: string) => ChatConnector | undefined, id?: string) {
   const { store } = runtime;
   if (!id) {
+    await store.db.deleteFrom("kv").where("key", ">=", "help-offer:").where("key", "<", `help-offer:${Date.now()}:`).execute();
     const stale = Date.now() / 1000 - 120;
     await store.db.updateTable("owner_requests").set({ delivery: "compose" }).where("delivery", "=", "composing").where("attempt", "<", stale).execute();
     await finishNotice(store).where("delivery", "=", "notifying").where("attempt", "<", stale).execute();

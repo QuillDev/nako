@@ -548,7 +548,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   let beforeWork: string | undefined;
   let name = "request_owner_help";
-  let args: Record<string, string> = {};
+  let args: Record<string, string | boolean> = { offered: false };
   let result = "";
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, onSendMessage: async () => ({ ok: true }), fetch: async (_, init) => {
     const { messages, tools } = JSON.parse(String(init?.body));
@@ -593,7 +593,7 @@ test("only fresh owner instructions can answer requests through the agent, with 
   expect(JSON.stringify((await api(member)(`sessions/${chat}`)).messages)).toContain("Owner response: Declined.");
 
   name = "request_owner_help";
-  args = {};
+  args = { offered: false };
   const prints = await ask(api(member), "Can we sell posters?");
   const shirts = await ask(api(member), "Add more shirt sizes.");
   name = "owner_requests";
@@ -636,7 +636,7 @@ function uploadHelp(messages: unknown[], tools: { name: string }[] = []) {
   if (last.includes("This thread is being handed off")) return helpModel("Continue the report.");
   if (!tools.length && input.includes("earlier private conversation") && last.includes("total 42") && last.includes("proof.csv")) return helpModel("Your report is attached.");
   if (tools.some(t => t.name === "return_result")) {
-    if (input.includes("earlier private conversation") || tools.some(t => t.name === "send_message")) return helpModel("wrong scope");
+    if (/earlier private conversation|unrelated\.csv/.test(input) || tools.some(t => t.name === "send_message")) return helpModel("wrong scope");
     if (!input.includes("Continue the report.")) return helpModel("", { name: "thread_handoff", args: {} });
     if (!input.includes("review these files")) return helpModel("missing request");
     const file = input.match(/\/[^"\\ ]+\/attachments\/[^"\\ ]+-numbers.csv/)?.[0];
@@ -646,7 +646,9 @@ function uploadHelp(messages: unknown[], tools: { name: string }[] = []) {
     });
     return helpModel("private owner notes");
   }
-  if (last.includes("review these files")) return helpModel("", { name: "request_owner_help", args: {} });
+  if (last.includes("review these files")) return helpModel("", { name: "prepare_owner_help", args: {} });
+  if (last.includes("tool_result") && last.includes("prepared")) return helpModel("Send the request and files to the owner?");
+  if (last.includes("yes, go for it")) return helpModel("", { name: "request_owner_help", args: { offered: true } });
   return helpModel("ok");
 }
 
@@ -657,7 +659,7 @@ test("accepted help carries uploads through handoff and returns a download only 
   const mine = api(member);
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model }, slack: {
-    team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Review uploads." },
+    team_workspace: true, guest_preset: "shared", default_profile: { team: "TTEST", permissions: "Use owner help for upload reviews." },
   } });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
   runtime.facade = createAgentFacade(runtime, { connectMcp: false,
@@ -676,9 +678,17 @@ test("accepted help carries uploads through handoff and returns a download only 
   form.append("file", new Blob([png]), "photo.png");
   await mine(`sessions/${session}/messages`, form);
   await until(() => !runtime.busy);
+  expect(await owner("owner-requests/count")).toEqual({ pending: 0 });
+  form.set("text", "yes, go for it");
+  form.set("file", new Blob(["unrelated"]), "unrelated.csv");
+  await mine(`sessions/${session}/messages`, form);
+  await until(() => !runtime.busy);
+  const inbox = RequestInbox.parse(await owner("owner-requests"));
+  expect(inbox.items.map(item => item.ask)).toEqual(["review these files"]);
+  const [item] = inbox.items;
+  expect(await owner(`owner-requests/${item.id}/conversation`)).toEqual({ lines: ["Requester: review these files"] });
   await compress(runtime, String(session));
   const live = (await runtime.store.handOff(String(session)))!;
-  const [item] = RequestInbox.parse(await owner("owner-requests")).items;
   await owner(`owner-requests/${item.id}`, { decision: "accept", text: "" });
   await until(() => !runtime.busy);
   const messages = JSON.stringify((await mine(`sessions/${live.id}`)).messages);

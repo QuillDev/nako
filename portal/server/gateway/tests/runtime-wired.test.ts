@@ -345,12 +345,17 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   await say("repeat that");
   expect(relays).toHaveLength(1);
   expect((await requestInbox(runtime.store)).pending).toBe(0);
-  calls.push({ name: "request_owner_help", args: {} }, { name: "request_owner_help", args: {} });
-  await say("Can I check returns?");
+  calls.push({ name: "prepare_owner_help", args: {} });
+  await say("Review this private return.");
+  calls.push({ name: "request_owner_help", args: {} });
+  await say("Instead, ask the owner about checking returns.");
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
+  calls.push({ name: "request_owner_help", args: { offered: false } }, { name: "request_owner_help", args: { offered: false } });
+  await say("Ask the owner: Can I check returns?");
   const inbox = await requestInbox(runtime.store);
   expect(inbox.pending).toBe(1);
-  expect(inbox.items[0].ask).toBe("Can I check returns?");
-  expect((await conversation(runtime.store, inbox.items[0].id)).lines).toEqual(["Requester: Can I check returns?"]);
+  expect(inbox.items[0].ask).toBe("Ask the owner: Can I check returns?");
+  expect((await conversation(runtime.store, inbox.items[0].id)).lines).toEqual(["Requester: Ask the owner: Can I check returns?"]);
   calls.push({ name: "tool_call", args: { calls: [{ name: "team_permissions", arguments: {
     action: "set", portal_account: "work", permissions: "Only discuss returns.",
   } }] } });
@@ -1088,7 +1093,7 @@ test("the owner inbox gets attributed proposals and Slack work references, never
       const ask = !String(init?.body).includes("tool_result");
       const name = pr === 5 ? "request_owner_help" : "request_owner_approval";
       const block = ask ? { type: "tool_use", id: "t1", name } : { type: "text" };
-      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify(pr === 5 ? {} : { action }) } : { type: "text_delta", text: "done" };
+      const delta = ask ? { type: "input_json_delta", partial_json: JSON.stringify(pr === 5 ? { offered: false } : { action }) } : { type: "text_delta", text: "done" };
       return sse([
         { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
         { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },

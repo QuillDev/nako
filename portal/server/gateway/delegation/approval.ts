@@ -3,7 +3,7 @@ import { z } from "zod";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import type { TurnRequest } from "../runtime.ts";
-import { snapshot } from "./request-source.ts";
+import { type Origin, readOrigin, snapshot } from "./request-source.ts";
 import type { Delegation } from "./types.ts";
 
 // Identifiers only: no commands, instructions, links or Markdown in the owner's inbox.
@@ -62,13 +62,78 @@ export async function importHelp(store: SessionStore) {
   }
 }
 
-async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action, context?: string) {
+const offerSchema = z.object({
+  ask: z.string(), origin: z.string(), inputs: z.string().optional(),
+});
+type Offer = z.infer<typeof offerSchema> & { message: number };
+
+function files(request: TurnRequest) {
+  if (request.inputs?.length) return JSON.stringify(request.inputs.map(file => ({
+    name: file.filename, data: Buffer.from(file.data).toString("base64"),
+  })));
+}
+
+function offerKey(ctx: Delegation, request: TurnRequest, row: TurnRequest["history"][number]) {
+  const { session, platformMessage } = request;
+  const scope = [ctx.requester, session.id, session.chat_id, session.account_id, session.source, row.id,
+    platformMessage?.bot, platformMessage?.workspace];
+  return `help-offer:${Math.floor(row.timestamp * 1000) + day}:` + createHash("sha256").update(JSON.stringify(scope)).digest("hex");
+}
+
+// Slack DMs can share a session across threads. An offer posted at the top level can start its own thread.
+async function sameSlackThread(store: SessionStore, session: string, origin: Origin, thread: string | null) {
+  if (origin.thread === thread) return true;
+  const source = origin.external?.id;
+  if (!source || (origin.thread && origin.thread !== source)) return false;
+  if (thread === source || !thread) return true;
+  const posted = await store.db.selectFrom("platform_events").select("id").where("platform", "=", "slack")
+    .where("channel", "=", origin.chat.split(":")[0]).where("session_id", "=", session)
+    .where("kind", "=", "decision").where("detail", "=", "replied").where("target_id", "=", source)
+    .where("message_id", "=", thread).where("thread_id", "is", null).executeTakeFirst();
+  return !!posted;
+}
+
+// Only keep the offered message for the sender's next reply. No chat text selects a message or file.
+export async function takeHelpOffer(ctx: Delegation, request: TurnRequest) {
+  if (!request.freshHuman) return;
+  const prior = request.history.slice(0, -1).findLast(row => row.role === "user" && row.sender_type === "user");
+  if (!prior || prior.sender_id !== request.requesterId || prior.session_id !== ctx.sessionId || prior.timestamp * 1000 + day <= Date.now()) return;
+  const { store } = ctx.runtime;
+  const saved = await store.db.deleteFrom("kv").where("key", "=", offerKey(ctx, request, prior)).returning("value").executeTakeFirst();
+  if (!saved) return;
+  const offer = offerSchema.parse(JSON.parse(saved.value));
+  const origin = readOrigin(offer.origin);
+  if (origin.message !== prior.id || origin.user !== request.requesterId) return;
+  if (origin.source === "slack" && !await sameSlackThread(store, ctx.sessionId, origin, request.replyThread ?? null)) return;
+  if (origin.source === "portal" && (origin.profile !== await store.getKv(`portal:work-scope:${ctx.sessionId}`) ||
+      origin.generation !== await store.getKv(`portal:credential-generation:${origin.account}`))) return;
+  return { ...offer, message: prior.id };
+}
+
+function currentMessage(ctx: Delegation, request: TurnRequest) {
+  const last = request.history.at(-1);
+  if (last?.role === "user" && last.sender_type === "user" && last.sender_id === request.requesterId &&
+      last.session_id === ctx.sessionId && request.session.id === ctx.sessionId && request.session.user_id === request.requesterId) return last;
+}
+
+async function prepareHelp(ctx: Delegation, request: TurnRequest, message: number) {
+  await ctx.check();
+  const current = currentMessage(ctx, request);
+  if (!request.freshHuman || current?.id !== message) return { error: "No current request. Nothing sent." };
+  const { store } = ctx.runtime;
+  const row = await snapshot(store, request.session, ctx.requester, message, null, request, { currentOnly: true });
+  if (!row) return { error: "Request unavailable. Nothing sent." };
+  const offer = { ask: row.ask, origin: row.origin, inputs: files(request) };
+  await store.setKv(offerKey(ctx, request, current), JSON.stringify(offer));
+  return { status: "prepared", next: "Nothing sent. Ask whether to send this request and any uploads to the owner, then wait." };
+}
+
+async function requestApproval(ctx: Delegation, request: TurnRequest, action: Action, { context, offer }: { context?: string; offer?: Offer } = {}) {
   await ctx.check();
   const { requester, runtime: { store } } = ctx;
-  const last = request.history.at(-1);
-  if (!last || last.role !== "user" || last.sender_type !== "user" || last.sender_id !== request.requesterId ||
-      last.session_id !== ctx.sessionId || request.session.id !== ctx.sessionId || request.session.user_id !== request.requesterId ||
-      ("message" in action && last.id !== action.message)) return unconfirmed();
+  const last = currentMessage(ctx, request);
+  if (!last || ("message" in action && last.id !== action.message)) return unconfirmed();
+  if (offer && "message" in action) action = { ...action, message: offer.message };
   const ask = proposal(action);
   const key = receiptKey(requester, action);
   const previous = await store.getKv(key);
@@ -79,6 +144,10 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
   }
   const row = await snapshot(store, request.session, requester, last.id, ask, request, { context, currentOnly: ctx.teamWorkspace });
   if (!row) return unconfirmed();
+  if (offer) {
+    row.origin = offer.origin;
+    row.ask = offer.ask;
+  }
   await (ctx.checkWrite ?? ctx.check)();
   const id = randomUUID();
   const created = Date.now();
@@ -90,9 +159,9 @@ async function requestApproval(ctx: Delegation, request: TurnRequest, action: Ac
         : oc.column("key").doUpdateSet({ value }).where("kv.value", "=", previous))
       .returning("key").executeTakeFirst();
     if (!claim) return unconfirmed();
-    if (!ask && ctx.teamWorkspace && request.inputs?.length) {
-      const files = request.inputs.map(file => ({ name: file.filename, data: Buffer.from(file.data).toString("base64") }));
-      await db.insertInto("kv").values({ key: `request-inputs:${id}`, value: JSON.stringify(files) }).execute();
+    const inputs = !ask && ctx.teamWorkspace && (offer ? offer.inputs : files(request));
+    if (inputs) {
+      await db.insertInto("kv").values({ key: `request-inputs:${id}`, value: inputs }).execute();
     }
     await db.insertInto("owner_requests").values({ ...row, id, created: created / 1000, expires: ask ? (created + day) / 1000 : null }).execute();
     return ask ? { status: "requested", expires } : { status: "requested" };
@@ -103,33 +172,39 @@ const requesterPattern = /^(?:portal:[A-Za-z0-9_-]{1,128} via )?(?:portal|slack|
 
 export async function draftHelp(ctx: Delegation, request: TurnRequest, message: number, context: string) {
   if (!requesterPattern.test(ctx.requester) || !identifier.safeParse(ctx.sessionId).success) return "i couldn’t verify the request.";
-  const result = await requestApproval(ctx, request, { kind: "review_slack_request", session: ctx.sessionId, message }, context).catch(unconfirmed);
+  const result = await requestApproval(ctx, request, { kind: "review_slack_request", session: ctx.sessionId, message }, { context }).catch(unconfirmed);
   return "status" in result ? "sent the request to the owner’s inbox with a link to this thread." : "i couldn’t confirm the owner got the request.";
 }
 
-export function approvalTools(ctx: Delegation, request: TurnRequest, message?: number): RegisteredTool[] {
+export function approvalTools(ctx: Delegation, request: TurnRequest, message?: number, offer?: Offer): RegisteredTool[] {
   const { requester } = ctx;
   const { source } = request.session;
   if (!requesterPattern.test(requester)) return [];
   const tools = [defineTool({
     name: "request_owner_approval",
-    description: "Ask the owner to review one exact action and complete it manually. Never approves or executes. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",
+    description: "Only after the sender consents to sending this exact merge, deploy, production change or payment for manual review. Submit once, text only. Never approves or executes. Not for authorized work or normal review queues. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",
     parameters: z.strictObject({ action: actionSchema }),
     execute: async ({ action }, caller) => {
       if (!ctx.sessionId || caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
       return requestApproval(ctx, request, action).catch(unconfirmed);
     },
   })];
-  if (message && identifier.safeParse(ctx.sessionId).success) tools.push(defineTool({
-    name: "request_owner_help",
-    description: ctx.teamWorkspace
-      ? "Send the current request and its uploads for owner help when permission blocks the work. Don't share private files unrelated to the request. Do not wait for a second message. This grants no access. Use request_owner_approval for exact merges, deploys, production changes or spend instead."
-      : "When instructed to involve the owner for work you cannot do here, send a reference to this request to their inbox. No action or permission is granted. Not for merges, deploys, production changes or spend.",
+  if (!message || !identifier.safeParse(ctx.sessionId).success) return tools;
+  if (ctx.teamWorkspace) tools.push(defineTool({
+    name: "prepare_owner_help",
+    description: "Before offering owner help for a permission block, privately save this message and its uploads for the next reply. Sends nothing. Not for exact action proposals, missing information or tool errors.",
     parameters: z.strictObject({}),
-    execute: async (_, caller) => {
+    execute: async (_, caller) => caller.sessionId === ctx.sessionId ? prepareHelp(ctx, request, message) : { error: "Session mismatch" },
+  }));
+  tools.push(defineTool({
+    name: "request_owner_help",
+    description: "Only after the sender agrees to involve the owner, send one permission-blocked request. No access or approval is granted. Use request_owner_approval for exact merges, deploys, production changes or spend instead.",
+    parameters: z.strictObject({ offered: z.boolean().describe("True for acceptance of a prepared help offer. False for a new complete request the sender explicitly asks to send.") }),
+    execute: async ({ offered }, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
+      if (offered && !offer) return { error: "No matching help offer. Ask the sender to restate the request with any relevant uploads. Do not forward the reply." };
       const kind = source === "portal" ? "review_portal_request" : source === "discord" ? "review_discord_request" : "review_slack_request";
-      return requestApproval(ctx, request, { kind, session: ctx.sessionId, message }).catch(unconfirmed);
+      return requestApproval(ctx, request, { kind, session: ctx.sessionId, message }, { offer: offered ? offer : undefined }).catch(unconfirmed);
     },
   }));
   return tools;

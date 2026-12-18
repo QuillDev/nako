@@ -8,6 +8,7 @@ import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { approvalTools } from "../delegation/approval.ts";
 import type { Delegation } from "../delegation/types.ts";
 import { NakoRuntime } from "../runtime.ts";
+import { conversation } from "../delegation/request-source.ts";
 import { answerRequest, requestInbox } from "../delegation/requests.ts";
 
 const merge = { kind: "merge", repo: "example/app", pr: 17, base: "main", sha: "a".repeat(40) };
@@ -71,6 +72,7 @@ test("accepting an exact payment proposal stays manual and sends no receipt", as
   await runtime.store.setKv("portal:role:artist", "user");
   await request(spend);
   const [payment] = await inbox();
+  expect(await conversation(runtime.store, payment.id)).toEqual({ lines: [] });
   await answerRequest(runtime, undefined, payment.id, { decision: "accept", text: "" });
   expect(await runtime.store.listSessions({ source: "portal" })).toHaveLength(0);
   const [thread] = await runtime.store.listSessions({ accountId: "artist" });

@@ -211,6 +211,14 @@ export type CompactionResult = {
   usage?: UsageStats;
 };
 
+// Keep the untrusted context and the actual owner instruction together across a handoff.
+export function requestInput(rows: MessageRow[], index: number) {
+  const row = rows[index]!;
+  if (row.sender_type === "agent") return row.sender_id === "accepted-help" || row.sender_id === "request-context";
+  const prior = rows[index - 1];
+  return prior?.sender_type === "agent" && prior.sender_id === "request-context" && row.sender_type === "user" && row.sender_id === "owner";
+}
+
 // Preserve the approved input and the latest returned findings and answer verbatim.
 function helpContext(conversation: MessageRow[]) {
   const preserve = new Set<number>();
@@ -220,8 +228,7 @@ function helpContext(conversation: MessageRow[]) {
     const reply = conversation[result + 1];
     if (reply?.role === "assistant" && !reply.tool_calls) preserve.add(reply.id);
   }
-  const request = conversation.find(row => row.sender_type === "agent" && row.sender_id === "accepted-help");
-  if (request) preserve.add(request.id);
+  for (const [index, row] of conversation.entries()) if (requestInput(conversation, index)) preserve.add(row.id);
   return preserve;
 }
 

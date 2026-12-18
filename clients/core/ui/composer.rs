@@ -446,15 +446,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
             });
         }
     }
-    let editor = TextArea::new("composer-input", &s.composer)
+    let editor = editor("composer-input", &s.composer, placeholder, "Message composer")
         .pills(style, move |id| swatches.get(id).cloned())
-        .width(None)
-        .placeholder(placeholder)
-        .label("Message composer")
-        .plain()
-        .auto_grow(2, 8)
-        .max_height(180.0)
-        .scroll_bar(true)
         .on_edit(|s: &mut AppState| &mut s.composer)
         .on_paste_files(|s: &mut AppState, files| {
             if s.can_paste_attachment() {
@@ -519,34 +512,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     }
 
     let send_enabled = has_text && !offline && !s.needs_model();
-    let send_btn = el()
-        .key("send-btn")
-        .role("button")
-        .label("Send message")
-        .focusable(send_enabled)
-        .size(30.0, 30.0)
-        .radius(15.0)
-        .center()
-        .fill(if send_enabled {
-            k.c.bg_accent
-        } else {
-            k.c.layer_02
-        })
-        .hover_fill(if send_enabled {
-            k.c.bg_accent.alpha(0.88)
-        } else {
-            k.c.layer_02
-        })
-        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
-            if send_enabled || offline {
-                s.send_composer(tx);
-            }
-        })
-        .child(icon(&icons::ARROW_UP, 15.0).color(if send_enabled {
-            k.c.submit_icon
-        } else {
-            k.c.icon_faint
-        }));
+    let send_btn = send_button(k, "send-btn", "Send message", send_enabled, move |s, tx| {
+        if send_enabled || offline {
+            s.send_composer(tx);
+        }
+    });
 
     if s.dictation_enabled() {
         match s.dictation.phase {
@@ -685,52 +655,22 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         right_btns = right_btns.child(send_btn);
     }
 
-    let controls_row = row()
-        .key("composer-controls")
-        .w_full()
-        .center_y()
-        .gap(6.0)
-        .pl(4.0)
-        .pr(1.0)
-        .pt(4.0)
-        .pb(1.0)
-        .child(left_controls)
-        .child(el().grow(1.0))
-        .child(right_btns);
-
     let set_composer_rect = super::composer_rect_writer();
     let group_top =
         super::group_dock::top_section(s, cx.is_reduced_motion() || cx.system_reduced_motion(), k);
-    let mut pill = col()
-        .key("composer-pill")
-        .w_full()
-        .max_w(780.0)
-        .radius(22.0)
-        .clip_rounded(22.0)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_strong)
-        .on_layout_any(move |rect, tx| {
-            set_composer_rect(rect);
-            tx.live_only();
-        });
-    if let Some(top) = group_top {
-        pill = pill.child(top);
-    }
-    pill = pill.child(
-        col()
-            .key("composer-body")
-            .w_full()
-            .padding(6.0)
-            .child(attach_slot)
-            .child(
-                el().key("composer-editor-wrap")
-                    .w_full()
-                    .px(4.0)
-                    .pb(2.0)
-                    .child(editor),
-            )
-            .child(controls_row),
-    );
+    let pill = pill(
+        k,
+        "composer",
+        editor,
+        group_top,
+        Some(attach_slot),
+        Some(left_controls),
+        right_btns,
+    )
+    .on_layout_any(move |rect, tx| {
+        set_composer_rect(rect);
+        tx.live_only();
+    });
 
     col()
         .key("composer-dock")
@@ -742,6 +682,103 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .pt(12.0)
         .pb(pad_b)
         .child(pill)
+}
+
+pub(super) fn editor<'a>(
+    key: impl Into<String>,
+    draft: &'a TextEdit,
+    placeholder: impl Into<String>,
+    label: &str,
+) -> TextArea<'a, AppState> {
+    TextArea::new(key, draft)
+        .width(None)
+        .placeholder(placeholder)
+        .label(label)
+        .plain()
+        .auto_grow(2, 8)
+        .max_height(180.0)
+        .scroll_bar(true)
+}
+
+pub(super) fn send_button(
+    k: &Kit,
+    key: impl Into<String>,
+    label: &'static str,
+    send_enabled: bool,
+    submit: impl Fn(&mut AppState, &mut Tx) + 'static,
+) -> El {
+    el()
+        .key(key.into())
+        .role("button")
+        .label(label)
+        .focusable(send_enabled)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if send_enabled {
+            k.c.bg_accent
+        } else {
+            k.c.layer_02
+        })
+        .hover_fill(if send_enabled {
+            k.c.bg_accent.alpha(0.88)
+        } else {
+            k.c.layer_02
+        })
+        .on_press(submit)
+        .child(icon(&icons::ARROW_UP, 15.0).color(if send_enabled {
+            k.c.submit_icon
+        } else {
+            k.c.icon_faint
+        }))
+}
+
+pub(super) fn pill(
+    k: &Kit,
+    key: &str,
+    editor: El,
+    group_top: Option<El>,
+    attach_slot: Option<El>,
+    left_controls: Option<El>,
+    right_btns: El,
+) -> El {
+    let controls_row = row()
+        .key(format!("{key}-controls"))
+        .w_full()
+        .center_y()
+        .gap(6.0)
+        .pl(4.0)
+        .pr(1.0)
+        .pt(4.0)
+        .pb(1.0)
+        .children(left_controls)
+        .child(el().grow(1.0))
+        .child(right_btns);
+
+    col()
+        .key(format!("{key}-pill"))
+        .w_full()
+        .max_w(780.0)
+        .radius(22.0)
+        .clip_rounded(22.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .children(group_top)
+        .child(
+            col()
+                .key(format!("{key}-body"))
+                .w_full()
+                .padding(6.0)
+                .children(attach_slot)
+                .child(
+                    el().key(format!("{key}-editor-wrap"))
+                        .w_full()
+                        .px(4.0)
+                        .pb(2.0)
+                        .child(editor),
+                )
+                .child(controls_row),
+        )
 }
 
 fn secret_dock_view(

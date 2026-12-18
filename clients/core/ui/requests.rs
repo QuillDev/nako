@@ -2,14 +2,13 @@ use crate::contracts::{OwnerRequest, RequestDecision};
 use crate::icons;
 use crate::model::format_datetime;
 use crate::state::AppState;
-use crate::ui::{is_phone, page_header};
-use nako_rune_ui::TextInput;
-use rune::{Cx, El, ScrollSpec, TextEdit, Tx, col, row, text};
+use crate::ui::{composer, is_phone, page_header};
+use rune::{Cx, Edge, El, ScrollSpec, TextEdit, Transition, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar,
 };
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, width: f32) -> El {
     let refresh = IconButton::new(&icons::REFRESH)
         .variant(IconButtonVariant::Ghost)
         .label("Refresh requests")
@@ -17,20 +16,22 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
         .build(k);
     let top = page_header("requests-header", "Requests", s, k, cx, vec![refresh]);
     let phone = is_phone(cx);
+    let pad = if phone { 18.0 } else { 32.0 };
+    let list_width = width.min(780.0) - 2.0 * pad;
     let mut list = col()
         .w_full()
         .max_w(780.0)
-        .px(if phone { 18.0 } else { 32.0 })
-        .pb(32.0 + cx.safe_area()[2]);
+        .px(pad)
+        .pb(32.0 + cx.safe_area()[2].max(cx.keyboard_inset()));
     if let Some(error) = &s.requests.error {
         list = list.child(note(error, k).pt(16.0));
     }
     if let Some(items) = &s.requests.items {
         if s.requests.pending == 0 {
-            list = list.child(note("No requests awaiting a response.", k).py(20.0));
+            list = list.child(note("No pending requests.", k).py(20.0));
         }
         for item in items.iter().filter(|i| i.decision.is_none() && !i.expired) {
-            list = list.child(request(s, item, k, phone));
+            list = list.child(request(s, item, k, phone, list_width));
         }
         let mut history: Vec<_> = items
             .iter()
@@ -46,7 +47,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
                     .pt(24.0),
             );
             for item in history {
-                list = list.child(request(s, item, k, phone));
+                list = list.child(request(s, item, k, phone, list_width));
             }
         }
     } else if s.requests.error.is_none() {
@@ -80,7 +81,7 @@ fn note(value: &str, k: &Kit) -> El {
     text(value).font(k.ty.small).color(k.c.text_muted).wrap()
 }
 
-fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
+fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) -> El {
     let id = item.id.clone();
     let link = item.link.clone();
     let expanded = s.requests.expanded.as_ref() == Some(&id);
@@ -133,27 +134,113 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         .py(20.0)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(header);
+    let pending = item.decision.is_none() && !item.expired;
+    let side = if phone { 34.0 } else { 30.0 };
+    let gap = if phone { 14.0 } else { 18.0 };
+    let mut content = col().min_w(0.0).gap(12.0);
+    if pending {
+        content = content
+            .grow(1.0)
+            .pt(((side - k.ty.body.line_height) / 2.0).max(0.0));
+    }
     let show_ask =
         !expanded || item.expires.is_some() || s.requests.lines.as_ref().is_none_or(Vec::is_empty);
     if show_ask {
-        body = body.child(text(&item.ask).font(k.ty.body).color(k.c.text_base).wrap());
+        let ask = text(&item.ask)
+            .font(k.ty.body)
+            .color(k.c.text_base)
+            .w_full();
+        let long = pending
+            && (item.ask.contains(['\n', '\r'])
+                || rune::text::measure(&item.ask, &[], k.ty.body, None).0 > width - side - gap);
+        if long {
+            let id = item.id.clone();
+            let full = s.requests.full_asks.contains(&id);
+            let more = Button::new(if full { "Show less" } else { "Show more" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(if phone {
+                    ControlSize::Large
+                } else {
+                    ControlSize::Small
+                })
+                .expanded(full)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    tx.animated();
+                    if !s.requests.full_asks.remove(&id) {
+                        s.requests.full_asks.insert(id.clone());
+                    }
+                })
+                .build(k)
+                .px(0.0)
+                .self_start();
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(if full { ask.wrap() } else { ask.max_lines(1) })
+                    .child(more),
+            );
+        } else {
+            content = content.child(ask.wrap());
+        }
     }
     if expanded {
         match &s.requests.lines {
-            None => body = body.child(note("Loading…", k)),
-            Some(lines) if lines.is_empty() => body = body.child(note("Thread unavailable.", k)),
+            None => content = content.child(note("Loading…", k)),
+            Some(lines) if lines.is_empty() => {
+                content = content.child(note("Thread unavailable.", k))
+            }
             Some(lines) => {
                 for line in lines {
-                    body = body.child(text(line).font(k.ty.body).color(k.c.text_base).wrap());
+                    content = content.child(text(line).font(k.ty.body).color(k.c.text_base).wrap());
                 }
             }
         }
+    }
+    if pending {
+        let id = item.id.clone();
+        let open = s.requests.responding.contains(&id);
+        let arrow = if open {
+            &icons::CHEVRON_UP
+        } else {
+            &icons::CHEVRON_DOWN
+        };
+        let respond = IconButton::from_el(icon(arrow, 20.0).color(k.c.text_base))
+            .variant(IconButtonVariant::Ghost)
+            .side(side)
+            .label(if open {
+                "Close composer"
+            } else {
+                "Respond privately"
+            })
+            .expanded(open)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                tx.animated();
+                if !s.requests.responding.remove(&id) {
+                    s.requests.responding.insert(id.clone());
+                    tx.focus_when_shown(&format!("instruction-{id}-input"), false);
+                }
+            })
+            .build(k)
+            .key(format!("respond-{}", item.id))
+            .radius(side / 2.0)
+            .fill(k.c.layer_02);
+        body = body.child(
+            row()
+                .w_full()
+                .items_start()
+                .gap(gap)
+                .child(content)
+                .child(respond),
+        );
+    } else {
+        body = body.child(content.w_full());
     }
     if let Some(until) = item.expires {
         let verb = if item.expired { "Expired" } else { "Expires" };
         body = body.child(note(
             &format!(
-                "{verb} {}. Verify and act manually. Accepting grants no permission.",
+                "{verb} {}. Verify and act manually.",
                 format_datetime(until)
             ),
             k,
@@ -163,7 +250,7 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         let label = match decision {
             RequestDecision::Accept => "Accepted",
             RequestDecision::Decline => "Declined",
-            RequestDecision::Reply if item.delivery.as_deref() == Some("private") => "Private chat",
+            RequestDecision::Reply if item.delivery.as_deref() != Some("sent") => "Private chat",
             RequestDecision::Reply => "Replied",
         };
         let delivery = match item.delivery.as_deref() {
@@ -177,74 +264,34 @@ fn request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         if let Some(value) = &item.response {
             body = body.child(note(value, k));
         }
-    } else if !item.expired {
-        body = body.child(actions(
-            s,
-            item,
-            k,
-            if phone {
-                ControlSize::Large
-            } else {
-                ControlSize::Regular
-            },
-        ));
+    } else if pending && s.requests.responding.contains(&item.id) {
+        body = body.child(instruction(s, &item.id, k).transition(Transition::reveal(Edge::Top)));
     }
     body
 }
 
-fn actions(s: &AppState, item: &OwnerRequest, k: &Kit, size: ControlSize) -> El {
-    let id = item.id.clone();
-    let editing = s.requests.replying.as_ref() == Some(&id);
-    let mut controls = col().w_full().gap(10.0);
-    if editing {
-        let submit = id.clone();
-        controls = controls.child(
-            TextInput::new("request-reply", &s.requests.draft)
-                .label("New private chat")
-                .placeholder("Message Nako privately")
-                .width(None)
-                .on_edit(|s: &mut AppState| &mut s.requests.draft)
-                .on_submit(move |s: &mut AppState, _| {
-                    s.answer_owner_request(submit.clone(), RequestDecision::Reply)
-                })
-                .build(k),
-        );
-    }
-    let mut buttons = row().center_y().gap(8.0);
-    for (decision, label, variant) in if editing {
-        vec![(RequestDecision::Reply, "Start chat", ButtonVariant::Submit)]
-    } else {
-        vec![
-            (RequestDecision::Accept, "Accept", ButtonVariant::Submit),
-            (RequestDecision::Decline, "Decline", ButtonVariant::Neutral),
-        ]
-    } {
-        let target = id.clone();
-        buttons = buttons.child(
-            Button::new(label)
-                .variant(variant)
-                .control_size(size)
-                .disabled(
-                    s.requests.sending || (editing && s.requests.draft.text.trim().is_empty()),
-                )
-                .on_press(move |s: &mut AppState| s.answer_owner_request(target.clone(), decision))
-                .build(k),
-        );
-    }
-    controls.child(
-        buttons.child(
-            Button::new(if editing { "Cancel" } else { "Reply privately" })
-                .variant(ButtonVariant::Ghost)
-                .control_size(size)
-                .disabled(s.requests.sending)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.requests.draft = TextEdit::default();
-                    s.requests.replying = (!editing).then(|| id.clone());
-                    if !editing {
-                        tx.focus_when_shown("request-reply", false);
-                    }
-                })
-                .build(k),
-        ),
+fn instruction(s: &AppState, id: &str, k: &Kit) -> El {
+    let key = format!("instruction-{id}");
+    let empty = TextEdit::default();
+    let draft = s.requests.drafts.get(id).unwrap_or(&empty);
+    let edit = id.to_owned();
+    let send = id.to_owned();
+    let submit = move |s: &mut AppState, _: &mut Tx| s.instruct_request(send.clone());
+    let editor = composer::editor(
+        format!("{key}-input"),
+        draft,
+        "Tell nako what to do",
+        "Private instruction to Nako",
     )
+    .on_edit(move |s| s.requests.drafts.entry(edit.clone()).or_default())
+    .on_submit(submit.clone())
+    .build(k);
+    let button = composer::send_button(
+        k,
+        format!("{key}-send"),
+        "Send to Nako privately",
+        !s.requests.sending && !draft.text.trim().is_empty(),
+        submit,
+    );
+    composer::pill(k, &key, editor, None, None, None, button)
 }

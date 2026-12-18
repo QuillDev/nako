@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, ContentPart, LiveSteer, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, requestInput, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
 export interface ToolExecutor {
@@ -430,7 +430,7 @@ class TurnRunner {
     const lastReply = conversation.findLastIndex(row => row.role === "assistant");
     // A tool round counts as a reply, but the private worker still needs the approved input, including images.
     const pending = conversation.filter((row, index) => row.role === "user" && row.content?.trim() &&
-      ((row.sender_type === "agent" && row.sender_id === "accepted-help") ||
+      (requestInput(conversation, index) ||
         (index > lastReply && !HANDOFF_COMMAND.test(row.content.trim()))));
     const instruction = HANDOFF_PROMPT(reason);
     let output: RoundOutput;

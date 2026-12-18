@@ -208,3 +208,32 @@ export async function conversation(store: SessionStore, id: string) {
     return line ? [`${m.role === "assistant" ? "Assistant" : "Requester"}: ${line}`] : [];
   }) };
 }
+
+// A DM session can span multiple threads. Anchor earlier turns to the saved event,
+// not the confirmation, the latest message, or a link supplied in chat text.
+export async function instructionContext(store: SessionStore, id: string, session: string, route: Origin) {
+  if (route.source === "portal") return (await conversation(store, id)).lines.slice(-8);
+  if (!route.external?.id || (route.source === "discord" && !route.chat.includes(":dm:"))) return [];
+  const channel = route.chat.split(":")[0]!;
+  const messages = store.db.selectFrom("platform_events as m")
+    .where("m.profile", "=", "default").where("m.platform", "=", route.source).where("m.channel", "=", channel)
+    .where("m.kind", "=", "message").where("m.user_id", "=", route.user).where("m.backfilled", "=", 0);
+  const anchor = await messages.select(["m.id", "m.at"]).where("m.message_id", "=", route.external.id).executeTakeFirst();
+  if (!anchor) return [];
+  const turns = await messages.innerJoin("platform_events as d", join => join.onRef("d.target_id", "=", "m.message_id")
+    .onRef("d.channel", "=", "m.channel").onRef("d.platform", "=", "m.platform").onRef("d.profile", "=", "m.profile")
+    .on("d.kind", "=", "decision").on("d.session_id", "=", session).on("d.detail", "=", "replied"))
+    .leftJoin("platform_events as a", join => join.onRef("a.message_id", "=", "d.message_id")
+      .onRef("a.channel", "=", "m.channel").onRef("a.platform", "=", "m.platform").onRef("a.profile", "=", "m.profile")
+      .on("a.kind", "=", "sent").on("a.backfilled", "=", 0).on("a.id", "<", anchor.id))
+    .where(eb => route.thread ? eb.or([eb("m.thread_id", "=", route.thread), eb("m.message_id", "=", route.thread)]) : eb("m.thread_id", "is", null))
+    .where("m.id", "<", anchor.id).where("m.at", ">=", anchor.at - 3600).where("m.at", "<=", anchor.at)
+    .where(eb => eb.not(eb.exists(eb.selectFrom("platform_events as e").select("e.id").whereRef("e.channel", "=", "m.channel")
+      .whereRef("e.platform", "=", "m.platform").whereRef("e.profile", "=", "m.profile").where("e.kind", "in", ["edited", "deleted"])
+      .where(q => q.or([q("e.message_id", "=", q.ref("m.message_id")), q("e.message_id", "=", q.ref("a.message_id"))])))))
+    .select(["m.text", "a.text as reply"]).orderBy("m.id", "desc").limit(4).execute();
+  return turns.toReversed().flatMap(({ text, reply }) => {
+    const ask = body(route.source, text), answer = body(route.source, reply);
+    return [ask && `Requester: ${ask}`, answer && `Assistant: ${answer}`].filter(Boolean);
+  });
+}

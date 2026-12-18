@@ -269,10 +269,13 @@ fn main_shell(
         clear_composer_rect();
     }
 
+    let width = sidebar::width(s, vw);
+    let progress = if phone { 0.0 } else { sidebar::progress(s, cx) };
+    let visible = (width * progress).round();
     let right_pane = match s.route {
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
-        ActiveRoute::Requests => requests::view(s, k, cx),
+        ActiveRoute::Requests => requests::view(s, k, cx, vw - visible),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
@@ -354,9 +357,6 @@ fn main_shell(
 
     if !phone {
         drawer::reset_drawer();
-        let width = sidebar::width(s, vw);
-        let progress = sidebar::progress(s, cx);
-        let visible = (width * progress).round();
         let mut split = row().key("main-shell").w_full().h_full().min_h(0.0);
         if visible > 0.0 {
             let panel = sidebar::view(s, k, cx, layer, false, width);

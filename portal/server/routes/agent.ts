@@ -4,7 +4,7 @@ import { ModelOptionsQuery } from "../contracts/models.ts";
 import { ErrorsQuery, GatewayContextQuery, GatewayLogQuery, GatewayMessageQuery, TimingsQuery, UsageQuery, UsageResetRequest } from "../contracts/operations.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
 import { HttpError, httpError, json, readBody, readJson, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
-import { ChatDesktopQuery, CreateDesktop, DesktopRequest, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
+import { ChatDesktopQuery, CreateDesktop, DesktopRequest, DesktopStream, DocAssetQuery, DocItemQuery, DocsSearchQuery } from "../contracts/workspace.ts";
 import type { Store } from "../store/store.ts";
 import { fileResponse } from "./static.ts";
 
@@ -177,6 +177,31 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
     "POST /api/desktops/{name}/view": async (request, params) => {
       signedIn(request);
       return json(await call("desktop_view", params.name!, await readBody(request, DesktopRequest, "Invalid desktop request")));
+    },
+    "POST /api/desktops/{name}/video": async (request, params) => {
+      signedIn(request);
+      const { ticket } = await readBody(request, DesktopStream);
+      const next = async () => {
+        const result = await call("desktop_view", params.name!, { action: "video", ticket });
+        signedIn(request);
+        if (!isRecord(result) || typeof result.video !== "string") throw new BadRequestError("Desktop video unavailable");
+        const packet = Buffer.from(result.video, "base64");
+        const record = Buffer.allocUnsafe(4 + packet.length);
+        record.writeUInt32LE(packet.length);
+        packet.copy(record, 4);
+        return record;
+      };
+      const first = await next();
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(first); },
+        async pull(controller) {
+          try {
+            controller.enqueue(await next());
+          } catch (error) {
+            controller.error(error);
+          }
+        },
+      }), { headers: { "Content-Type": "application/octet-stream", "X-Accel-Buffering": "no", "Cache-Control": "no-store" } });
     },
     "POST /api/desktops/{name}/start": async (request, params) => desktopAction(request, "desktop_open", params.name!),
     "POST /api/desktops/{name}/stop": async (request, params) => desktopAction(request, "desktop_stop", params.name!),

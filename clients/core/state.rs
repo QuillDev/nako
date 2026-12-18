@@ -5077,6 +5077,7 @@ impl AppState {
                 self.settings.mcp_testing.remove(&name);
                 self.settings.mcp_tests.insert(name, result);
             }
+            BackendEvent::DesktopVideoReady(id, pixels) => self.viewer_ready(id, pixels),
             BackendEvent::DesktopReply(id, name, result) => {
                 self.receive_viewer(id, name, result, tx)
             }

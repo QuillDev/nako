@@ -635,6 +635,8 @@ pub struct DesktopLinkRequest {
 pub struct DesktopReply {
     pub ticket: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub stream: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub jpeg: Option<String>,
@@ -687,6 +689,11 @@ impl DesktopState {
             Self::Stopped => "stopped",
         }
     }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct DesktopStream {
+    pub ticket: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

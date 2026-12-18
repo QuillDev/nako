@@ -11,6 +11,7 @@ export const SearchQuery = z.object({ q: text.optional() });
 export const SearchHit = z.object({ id: text, title: text, snippet: text, archived: flag, snoozed_until: time.nullable(), at: time });
 
 export const DesktopState = z.enum(["running", "starting", "stopped"]);
+export const DesktopStream = z.object({ ticket: text });
 export const CreateDesktop = z.object({ name: text });
 export const OpenedDesktop = z.object({
   name: text, state: DesktopState, since: time.nullable(), viewer: text, cdp: text, owner: text.nullable(),
@@ -74,6 +75,7 @@ export const endpoints = {
   "GET /api/desktops": { name: "list_desktops", response: DesktopInfo.array() },
   "POST /api/desktops": { name: "create_desktop", body: CreateDesktop, response: OpenedDesktop },
   "POST /api/desktops/{name}/view": { name: "view_desktop", body: DesktopRequest, response: DesktopReply },
+  "POST /api/desktops/{name}/video": { name: "desktop_video", body: DesktopStream, response: "stream" },
   "POST /api/desktops/{name}/start": { name: "start_desktop", response: OpenedDesktop },
   "POST /api/desktops/{name}/stop": { name: "stop_desktop", response: z.null() },
   "POST /api/desktops/{name}/purge": { name: "purge_desktop", response: z.null() },

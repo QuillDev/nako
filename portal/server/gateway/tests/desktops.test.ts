@@ -22,8 +22,22 @@ if (ready) {
     for (const port of [process.env.CDP_PORT, process.env.VIEWER_PORT]) {
       Bun.serve({
         hostname: "127.0.0.1", port: Number(port),
-        fetch: (request, server) => server.upgrade(request) ? undefined : new Response("ok"),
-        websocket: { message: (socket, text) => { if (text === "acquire") socket.send(JSON.stringify({ type: "control-state", state: "active" })); } },
+        fetch: (request, server) => server.upgrade(request, { data: new URL(request.url).pathname }) ? undefined : new Response("ok"),
+        websocket: {
+          open(socket) {
+            if (socket.data !== "/stream") return;
+            socket.send(JSON.stringify({ type: "video-config", codec: "avc1.42E034", version: 2 }));
+            for (const flag of [0, 1, 0]) {
+              const frame = Buffer.alloc(45);
+              frame.set([2, 1, flag]);
+              frame.set([0, 0, 0, 1, flag ? 101 : 65], 40);
+              socket.send(frame);
+            }
+          },
+          message(socket, text) {
+            if (text === "acquire") socket.send(JSON.stringify({ type: "control-state", state: "active" }));
+          },
+        },
       });
     }
   `);
@@ -119,9 +133,15 @@ describe.if(ready)("desktops", () => {
     expect(await viewDesktop(manager, "shared", click)).toEqual({ ticket });
     await expect(viewDesktop(manager, "work", click)).rejects.toThrow("expired");
 
+    const video = { action: "video", ticket };
+    await expect(viewDesktop(manager, "work", video)).rejects.toThrow("expired");
+    const next = async () => Buffer.from((await viewDesktop(manager, "shared", video)).video!, "base64");
+    expect(await next()).toEqual(Buffer.from([0, 0, 0, 1, 101]));
+    expect(await next()).toEqual(Buffer.from([0, 0, 0, 1, 65]));
     await manager.purge("shared");
     const second = await manager.open("shared", null);
     expect(second.instance).not.toBe(first.instance);
+    await expect(next()).rejects.toThrow();
     await expect(viewDesktop(manager, "shared", click)).rejects.toThrow();
     await expect(viewDesktop(manager, "shared", { action: "open", instance: first.instance })).rejects.toThrow("changed");
     await manager.purge("shared");

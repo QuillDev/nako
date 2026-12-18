@@ -1,3 +1,4 @@
+mod desktop_video;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
 use crate::{api, contracts};
@@ -403,6 +404,12 @@ pub enum BackendCmd {
         args: Vec<String>,
         token: Option<String>,
     },
+    StreamDesktop {
+        name: String,
+        id: std::sync::Arc<()>,
+        ticket: String,
+        stop: tokio::sync::oneshot::Receiver<()>,
+    },
     ViewDesktop { name: String, id: std::sync::Arc<()>, request: contracts::DesktopRequest },
     LoadDesktops { generation: u64, session: Option<String>, preview: bool },
     DesktopAction {
@@ -714,6 +721,7 @@ pub enum BackendEvent {
         name: String,
         result: McpTestResult,
     },
+    DesktopVideoReady(std::sync::Arc<()>, rune::Pixels),
     DesktopReply(
         std::sync::Arc<()>,
         String,
@@ -3070,6 +3078,22 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::StreamDesktop { name, id, ticket, stop } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let play = desktop_video::play(&c, &name, ticket, |pixels| {
+                            emit(BackendEvent::DesktopVideoReady(id.clone(), pixels));
+                        });
+                        // Dropping the viewer drops the sender and stops the HTTP stream.
+                        if let futures_util::future::Either::Right((Err(error), _)) =
+                            futures_util::future::select(stop, std::pin::pin!(play)).await
+                        {
+                            emit(BackendEvent::DesktopReply(id.clone(), name.clone(), Err(error)));
+                        }
+                    });
+                }
+            }
             BackendCmd::ViewDesktop { name, id, request } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();

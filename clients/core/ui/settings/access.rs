@@ -1,7 +1,8 @@
 use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
-    AccountStatus, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser, SetConnection,
+    AccountStatus, ChatContact, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser,
+    SetConnection,
 };
 use crate::icons;
 use crate::state::{ActiveModal, AppState};
@@ -13,7 +14,9 @@ use crate::ui::{
 };
 use nako_rune_ui::{TextInput, dropdown};
 use rune::{Cx, El, col, el, icon, row, text};
-use rune_kit::{Button, ButtonVariant, ComboboxOption, ControlSize, CopyButton, Kit};
+use rune_kit::{
+    Button, ButtonVariant, ComboboxOption, ControlSize, CopyButton, Kit, SegmentedControl,
+};
 
 fn note(label: &str, k: &Kit) -> El {
     text(label)
@@ -151,6 +154,30 @@ fn connection_rows(s: &AppState, account_id: &str, k: &Kit) -> El {
     list
 }
 
+fn person_row(key: String, title: &str, subtitle: &str, status: &str, phone: bool, k: &Kit) -> El {
+    let initial = title
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    row()
+        .key(key)
+        .w_full()
+        .h(if phone { 70.0 } else { 66.0 })
+        .center_y()
+        .gap(12.0)
+        .child(
+            el().size(34.0, 34.0)
+                .radius(17.0)
+                .center()
+                .fill(k.c.layer_03)
+                .child(text(initial).font(k.ty.ui).color(k.c.text_base)),
+        )
+        .child(two_lines(title, subtitle, k))
+        .child(text(status).font(k.ty.ui).color(k.c.text_muted))
+}
+
 pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let mut header = row().w_full().center_y();
     if !phone {
@@ -181,31 +208,31 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             (true, _) => format!("{name} (you)"),
             _ => name.to_owned(),
         };
-        let initial = title
-            .chars()
-            .next()
-            .unwrap_or('?')
-            .to_uppercase()
-            .to_string();
-        let mut item = row()
-            .key(format!("user-{}", user.account_id))
-            .w_full()
-            .h(if phone { 70.0 } else { 66.0 })
-            .center_y()
-            .gap(12.0)
-            .child(
-                el().size(34.0, 34.0)
-                    .radius(17.0)
-                    .center()
-                    .fill(k.c.layer_03)
-                    .child(text(initial).font(k.ty.ui).color(k.c.text_base)),
-            )
-            .child(two_lines(&title, user.status.as_str(), k))
-            .child(
-                text(role_label(user.role))
-                    .font(k.ty.ui)
-                    .color(k.c.text_muted),
-            );
+        let mut subtitle = user.status.as_str().to_owned();
+        if let Some(intent) = &user.invite_connection {
+            subtitle.push_str(" · ");
+            subtitle.push_str(platform_name(intent.platform));
+        }
+        for link in data
+            .connections
+            .iter()
+            .flatten()
+            .filter(|c| c.account_id == user.account_id)
+        {
+            if subtitle == "active" {
+                subtitle = "Portal".into();
+            }
+            subtitle.push_str(" · ");
+            subtitle.push_str(platform_name(link.platform));
+        }
+        let mut item = person_row(
+            format!("user-{}", user.account_id),
+            &title,
+            &subtitle,
+            role_label(user.role),
+            phone,
+            k,
+        );
         if idx > 0 {
             item = item.border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base);
         }
@@ -222,7 +249,90 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
         };
         list = list.child(item);
     }
+    for contact in data.contacts.iter().flatten() {
+        let platform = platform_name(contact.platform);
+        let item = person_row(
+            format!("contact-{platform}-{}", contact.user_id),
+            &contact.name,
+            platform,
+            "Not linked",
+            phone,
+            k,
+        );
+        let contact = contact.clone();
+        list = list.child(
+            item.border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+                .role("button")
+                .focusable(true)
+                .hover_fill(k.c.hover)
+                .label(format!("Manage {platform} account {}", contact.name))
+                .on_press(move |s: &mut AppState| s.edit_contact(contact.clone()))
+                .child(icon(&icons::CHEVRON_RIGHT, 15.0).color(k.c.icon_muted)),
+        );
+    }
     list
+}
+
+fn contact_form(
+    s: &AppState,
+    contact: &ChatContact,
+    invite: bool,
+    target: Option<&str>,
+    role: MemberRole,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let platform = platform_name(contact.platform);
+    let tabs = SegmentedControl::new(&["Link existing", "Invite new"], Some(invite as usize))
+        .label("Portal access")
+        .on_pick(|s: &mut AppState, i, _| {
+            if let ActiveModal::Access(AccessDialog::Contact { invite, .. }) = &mut s.modal {
+                *invite = i == 1;
+                s.access.role_picker = Default::default();
+                s.access.error = None;
+            }
+        })
+        .build(k);
+    let body = col()
+        .w_full()
+        .gap(14.0)
+        .child(row().w_full().child(two_lines(
+            &contact.name,
+            &format!("{platform} · {}", contact.user_id),
+            k,
+        )))
+        .child(tabs);
+    if invite {
+        return body.child(user_form(s, None, role, k, layer));
+    }
+    let options: Vec<_> = s
+        .link_targets(contact.platform)
+        .map(|u| ComboboxOption::new(&u.account_id, &u.name))
+        .collect();
+    if options.is_empty() {
+        return body.child(note(
+            &format!("No Portal users available to link to {platform}."),
+            k,
+        ));
+    }
+    let picker = dropdown(
+        k,
+        "portal-target",
+        "Portal account",
+        target,
+        &s.access.role_picker,
+        &options,
+        |s: &mut AppState| &mut s.access.role_picker,
+    )
+    .configure(|menu| {
+        menu.on_choose(|s: &mut AppState, id, _| {
+            if let ActiveModal::Access(AccessDialog::Contact { target, .. }) = &mut s.modal {
+                *target = Some(id.to_owned());
+            }
+        })
+    })
+    .build(k, layer);
+    body.child(setting_row("Portal account", k, picker))
 }
 
 fn user_form(
@@ -266,7 +376,10 @@ fn user_form(
     )
     .configure(|menu| {
         menu.on_choose(|s: &mut AppState, id, _| {
-            if let ActiveModal::Access(AccessDialog::User { role, .. }) = &mut s.modal {
+            if let ActiveModal::Access(
+                AccessDialog::User { role, .. } | AccessDialog::Contact { role, .. },
+            ) = &mut s.modal
+            {
                 *role = if id == "admin" {
                     MemberRole::Admin
                 } else {
@@ -286,6 +399,16 @@ fn user_form(
     if user.status == AccountStatus::Revoked {
         body = body.child(note(
             "Only invite the same person again. They’ll regain access to their chat history.",
+            k,
+        ));
+    }
+    if let Some(intent) = &user.invite_connection {
+        body = body.child(note(
+            &format!(
+                "Links {} · {} on signup.",
+                platform_name(intent.platform),
+                intent.user_id
+            ),
             k,
         ));
     }
@@ -348,7 +471,30 @@ fn submit(s: &mut AppState) {
                 name,
                 role,
                 account_id,
+                connection: None,
             })
+        }
+        AccessDialog::Contact {
+            contact,
+            invite,
+            target,
+            role,
+        } => {
+            let connection = SetConnection {
+                platform: contact.platform,
+                user_id: contact.user_id,
+            };
+            if invite {
+                AccessRequest::Invite(InviteUser {
+                    name: s.access.invite_name.text.trim().to_owned(),
+                    role,
+                    account_id: None,
+                    connection: Some(connection),
+                })
+            } else {
+                let Some(id) = target else { return };
+                AccessRequest::Connect(id, connection)
+            }
         }
         AccessDialog::Revoke(user) => AccessRequest::Revoke(user.account_id),
         AccessDialog::InviteLink { .. } => return,
@@ -447,6 +593,23 @@ pub fn dialog(
                 user_form(s, user.as_ref(), *role, k, &mut menus),
             )
         }
+        AccessDialog::Contact {
+            contact,
+            invite,
+            target,
+            role,
+        } => (
+            match contact.platform {
+                ChatPlatform::Slack => "Slack account",
+                ChatPlatform::Discord => "Discord account",
+            },
+            if *invite {
+                "Create invite link"
+            } else {
+                "Link accounts"
+            },
+            contact_form(s, contact, *invite, target.as_deref(), *role, k, &mut menus),
+        ),
         AccessDialog::Revoke(user) => (
             "Revoke access?",
             "Revoke",
@@ -478,7 +641,12 @@ pub fn dialog(
             ..
         }
     );
-    let footer = if phone && !linking && !matches!(dialog, AccessDialog::User { .. }) {
+    let footer = if phone
+        && !linking
+        && !matches!(
+            dialog,
+            AccessDialog::User { .. } | AccessDialog::Contact { .. }
+        ) {
         slide_to_confirm(
             "access-confirm",
             &format!("Slide to {}", action.to_lowercase()),
@@ -500,13 +668,25 @@ pub fn dialog(
                     .build(k),
             );
         }
-        let missing_name = matches!(dialog, AccessDialog::User { user: None, .. })
-            && s.access.invite_name.text.trim().is_empty();
+        let missing_target = matches!(
+            dialog,
+            AccessDialog::Contact {
+                invite: false,
+                target: None,
+                ..
+            }
+        );
+        let missing_name = matches!(
+            dialog,
+            AccessDialog::User { user: None, .. } | AccessDialog::Contact { invite: true, .. }
+        ) && s.access.invite_name.text.trim().is_empty();
         let action = Button::new(action)
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Large)
             .disabled(
-                busy || missing_name || (linking && s.access.external_id.text.trim().is_empty()),
+                busy || missing_target
+                    || missing_name
+                    || (linking && s.access.external_id.text.trim().is_empty()),
             )
             .on_press(submit)
             .build(kit);

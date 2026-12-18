@@ -3,6 +3,7 @@ import { rm } from "node:fs/promises";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import type { SessionRow } from "../../../agent/src/state.ts";
 import { ChangeRole, ClaimConnection, InviteUser, SetConnection } from "../contracts/identity.ts";
+import { admissionContacts } from "../gateway/delegation/admissions.ts";
 import { BadRequestError } from "../errors.ts";
 import { cookies, httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool, StateHandle } from "../state-db.ts";
@@ -90,12 +91,28 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
     return editConnection(request, params.account_id, (bindings, id) => bindings.unlink(id, platform, user_id));
   };
 
+  async function directory({ sessions, bindings }: StateHandle) {
+    const admissions = await admissionContacts(sessions);
+    const { contacts, connections } = await bindings.directory(admissions.contacts);
+    const invited = new Set<string>();
+    const users = store.accounts().map(user => {
+      const intent = user.status === "invited" && store.inviteConnection(user.account_id);
+      if (!intent) return user;
+      invited.add(`${intent.platform}:${intent.user_id}`);
+      return { ...user, invite_connection: intent };
+    });
+    return { users, connections, contacts: contacts.filter(c => !invited.has(`${c.platform}:${c.user_id}`)) };
+  }
+
   return {
-    "GET /api/users": () => json({ users: store.accounts() }),
+    "GET /api/users": async () => json(await directory(await db.get())),
     "POST /api/users/invite": async request => {
-      const { name, role, account_id } = await readBody(request, InviteUser);
-      return edit(async ({ sessions }) => {
-        const { accountId, token, label } = store.invite(name, role, account_id);
+      const { name, role, account_id, connection } = await readBody(request, InviteUser);
+      return edit(async state => {
+        if (connection && (account_id || !(await directory(state)).contacts.some(c =>
+          c.platform === connection.platform && c.user_id === connection.user_id))) throw httpError(400, "Choose an unlinked contact");
+        const { sessions } = state;
+        const { accountId, token, label } = store.invite(name, role, account_id, connection);
         await sessions.setKv(`portal:name:${accountId}`, label);
         await sessions.setKv(`portal:role:${accountId}`, role);
         return json({ url: `${origin.origin}/#setup=${token}` });

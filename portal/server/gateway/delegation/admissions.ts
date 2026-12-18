@@ -22,11 +22,20 @@ async function replace(store: SessionStore, key: string, previous: string, entry
   return result.numUpdatedRows === 1n;
 }
 
-export async function pendingAdmissions(store: SessionStore): Promise<Admission[]> {
-  return (await store.kvWithPrefix(prefix)).flatMap(({ value }) => {
+export async function admissionContacts(store: Pick<SessionStore, "kvWithPrefix">) {
+  const contacts: Admission[] = [];
+  const pending: Admission[] = [];
+  for (const { value } of await store.kvWithPrefix(prefix)) {
     const { platform, user, name, status }: Entry = JSON.parse(value);
-    return status === "pending" ? [{ platform, user, name }] : [];
-  });
+    const contact = { platform, user, name };
+    if (status === "pending") pending.push(contact);
+    if (status !== "decline") contacts.push(contact);
+  }
+  return { contacts, pending };
+}
+
+export async function pendingAdmissions(store: SessionStore) {
+  return (await admissionContacts(store)).pending;
 }
 
 // Keep the request and its outbox together. Never store or replay the triggering message.
@@ -49,8 +58,11 @@ export async function resolveAdmission(store: SessionStore, platform: Platform, 
   const key = admissionKey(platform, user);
   const row = store.db.selectFrom("kv").select("value").where("key", "=", key);
   const previous = (await (store.kind === "postgres" ? row.forUpdate() : row).executeTakeFirst())?.value;
-  if (!previous || JSON.parse(previous).status !== "pending") return false;
-  return replace(store, key, previous, { platform, user, name: "", status: decision, dm: randomUUID(), attempts: 0 });
+  if (!previous) return false;
+  const entry: Entry = JSON.parse(previous);
+  if (entry.status !== "pending") return false;
+  return replace(store, key, previous, { platform, user, name: decision === "accept" ? entry.name : "",
+    status: decision, dm: randomUUID(), attempts: 0 });
 }
 
 const notice = {

@@ -5,6 +5,7 @@ import { DesktopLinkRequest, DesktopSessionQuery, RegisterFinish, RegisterOption
 import { BadRequestError } from "../errors.ts";
 import { CHALLENGE_TTL, type Ceremonies } from "../login.ts";
 import { cookies, httpError, json, readBody, requireLogin, setCookie, type Handler, type Origin } from "../reply.ts";
+import type { StateDbPool } from "../state-db.ts";
 import { LOGIN_TTL, type Store } from "../store/store.ts";
 import { b64url, unb64url } from "../webauthn.ts";
 
@@ -14,7 +15,7 @@ const LABEL_MAX = 60;
 const HANDOFF_TTL = 120;
 const PKCE_CHALLENGE = /^[A-Za-z0-9_-]{43}$/;
 
-export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonies): Record<string, Handler> {
+export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonies, db?: StateDbPool): Record<string, Handler> {
   const secure = origin.scheme === "https";
   const cookie = secure ? "__Host-portal" : "portal";
   const origins = new Set([origin.origin]);
@@ -64,16 +65,26 @@ export function signupRoutes(store: Store, origin: Origin, ceremonies: Ceremonie
         rpId: origin.hostname,
       });
       const label = Array.from(body.label || "passkey").slice(0, LABEL_MAX).join("");
-      const token = store.transaction(() => {
+      const { token, connection } = store.transaction(() => {
         const { accountId } = registration;
         if ("setup" in registration) {
           if (!store.useSetupLink(registration.setup, accountId)) throw httpError(403, "This setup link is invalid or used up.");
         } else if (login(request) !== registration.login || !store.login(registration.login)) {
           throw httpError(403);
         }
+        const connection = "setup" in registration ? store.inviteConnection(accountId) : null;
         store.addCredential(registered.credentialId, registered.coseKey, registered.signCount, label, accountId);
-        return store.startLogin(registered.credentialId);
+        return { token: store.startLogin(registered.credentialId), connection };
       });
+      // Passkey registration is final. A competing link must never be displaced or prevent sign-in.
+      if (connection && db) {
+        try {
+          const { bindings } = await db.get();
+          await bindings.assign(registration.accountId, connection.platform, connection.user_id);
+        } catch (error) {
+          console.warn("Could not link invited account", error);
+        }
+      }
       const response = json({ ok: true });
       setCookie(response, cookie, token, { maxAge: LOGIN_TTL, secure });
       return response;

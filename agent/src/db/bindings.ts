@@ -24,6 +24,10 @@ const stateSchema = jsonText.pipe(z.object({
 type State = z.infer<typeof stateSchema>;
 type Platform = z.infer<typeof identity>["platform"];
 
+function validUser(platform: Platform, user: string) {
+  return platform === "slack" ? /^[UW][A-Z0-9]+$/.test(user) && user !== "USLACKBOT" : platform === "discord" && /^\d{1,20}$/.test(user);
+}
+
 function decode(raw: string | null): State {
   return raw === null ? { revision: 0, links: [], codes: [], redacted: [], failures: [] } : stateSchema.parse(raw);
 }
@@ -51,10 +55,7 @@ export class ChatBindings {
   }
 
   async #eligible(platform: Platform, userId: string) {
-    if (typeof userId !== "string") return false;
-    if (platform === "slack") {
-      if (!/^[UW][A-Z0-9]+$/.test(userId) || userId === "USLACKBOT") return false;
-    } else if (platform !== "discord" || !/^\d{1,20}$/.test(userId)) return false;
+    if (typeof userId !== "string" || !validUser(platform, userId)) return false;
     const module = (await new ConfigStore(this.#store).get()).modules?.[platform];
     return module?.enabled === true && module.settings?.my_account !== userId;
   }
@@ -163,6 +164,32 @@ export class ChatBindings {
       state.links = state.links.filter(l => l.account_id !== accountId);
       state.failures = state.failures.filter(f => f.account_id !== accountId);
     });
+  }
+
+  // Only participants in actual conversations, not everyone in the platform event cache.
+  async directory(admissions: { platform: Platform; user: string; name: string }[]) {
+    const config = await new ConfigStore(this.#store).get();
+    const contacts = new Map<string, { platform: Platform; user_id: string; name: string }>();
+    function remember(platform: string, user: string | null, label: string | null) {
+      if ((platform !== "slack" && platform !== "discord") || !user || user === config.modules?.[platform]?.settings?.my_account) return;
+      if (!validUser(platform, user)) return;
+      const key = `${platform}:${user}`;
+      const name = label?.trim().slice(0, 100) || contacts.get(key)?.name || user;
+      contacts.set(key, { platform, user_id: user, name });
+    }
+    for (const { platform, user, name } of admissions) remember(platform, user, name);
+    const senders = await this.#store.db.selectFrom("sessions as s").innerJoin("messages as m", "m.session_id", "s.id")
+      .select(["s.source", "s.user_id", "s.display_name", "m.sender_id", "s.started_at"]).distinct()
+      .where("s.source", "in", ["slack", "discord"]).where("m.role", "=", "user")
+      .where(eb => eb.or([eb("m.sender_type", "=", "user"), eb.and([eb("m.sender_type", "is", null), eb("s.chat_type", "=", "dm")])]))
+      .orderBy("s.started_at").execute();
+    for (const row of senders) {
+      const id = row.sender_id ?? row.user_id;
+      remember(row.source, id, id === row.user_id ? row.display_name : null);
+    }
+    const connections = await this.list();
+    for (const link of connections) contacts.delete(`${link.platform}:${link.user_id}`);
+    return { connections, contacts: [...contacts.values()].toSorted((a, b) => a.name.localeCompare(b.name) || a.user_id.localeCompare(b.user_id)) };
   }
 
   async list(accountId?: string) {

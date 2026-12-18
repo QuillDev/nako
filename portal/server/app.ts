@@ -191,7 +191,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
 
   const routes: Record<string, Handler> = {
     ...authLoginRoutes(store, config.origin, clock, ceremonies),
-    ...signupRoutes(store, origin, ceremonies),
+    ...signupRoutes(store, origin, ceremonies, stateDb),
     ...accountRoutes(store, origin, {
       hub: api,
       data: config.data,

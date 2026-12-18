@@ -52,6 +52,27 @@ async function ownerChat() {
   return { runtime, ask };
 }
 
+test("a private owner can link and unlink a Portal account without granting chat access or merging prompts", async () => {
+  const { ask, runtime } = await ownerChat();
+  const links = new ChatBindings(runtime.store);
+  await requestAdmission(runtime.store, "discord", discord.discord_id, "Robin");
+  const ids = { ...discord, ...portal };
+  const link = { action: "connect", ...ids };
+  await ask(link, { text: "link Robin" });
+  await ask(link, { trigger: "resume" });
+  expect(await links.list()).toEqual([]);
+  const before = await runtime.config.get();
+  await ask(link, { text: `connect ${discord.discord_id} to Portal stock` });
+  const connected = [{ account_id: portal.portal_account, platform: "discord" as const, user_id: discord.discord_id }];
+  expect(await links.list()).toEqual(connected);
+  expect((await ask({ action: "list" })).connections).toEqual(connected);
+  expect(await runtime.access.get("discord-users")).toEqual([]);
+  expect((await ask({ action: "list" })).pending).toHaveLength(1);
+  await ask({ action: "disconnect", ...ids });
+  expect(await links.list()).toEqual([]);
+  expect(await runtime.config.get()).toEqual(before);
+});
+
 test("one prompt across two new chat IDs and a later Portal account; unlink separates future edits and verified email", async () => {
   const { ask, runtime } = await ownerChat();
   const google_email = "stock@example.test";
@@ -137,7 +158,9 @@ test("same-name requests stay separate and each sender receives the owner's deci
   expect(pending).toContainEqual({ platform: "discord", user: discord.discord_id, name: "Robin" });
   await ask({ action: "create", ...slack }, { text: "approve Slack USTOCK." });
   await ask({ action: "decline", ...discord }, { text: `decline Discord ${discord.discord_id}` });
-  expect((await ask({ action: "list" })).pending).toEqual([]);
+  expect(await ask({ action: "list" })).toMatchObject({ pending: [], contacts: [
+    { platform: "slack", user_id: slack.slack_id, name: "Robin" },
+  ] });
   expect(await runtime.access.get("slack-users")).toContain(slack.slack_id);
   expect(await runtime.access.get("discord-users")).not.toContain(discord.discord_id);
   const messages = new Map<string, string>();

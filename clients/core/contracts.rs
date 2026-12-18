@@ -273,6 +273,15 @@ pub struct ChatConnections {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ChatContact {
+    pub platform: ChatPlatform,
+    #[serde(deserialize_with = "nonempty")]
+    pub user_id: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ChatDesktopQuery {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub preview: Option<String>,
@@ -1633,6 +1642,8 @@ pub struct InviteUser {
     pub role: MemberRole,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
     pub account_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub connection: Option<SetConnection>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
@@ -2412,11 +2423,17 @@ pub struct PortalUser {
     pub name: String,
     pub role: PortalRole,
     pub status: AccountStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub invite_connection: Option<SetConnection>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PortalUsers {
     pub users: Vec<PortalUser>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub contacts: Option<Vec<ChatContact>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub connections: Option<Vec<ChatConnection>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

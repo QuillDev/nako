@@ -399,6 +399,33 @@ test("promoting a member keeps chats separate and re-inviting restores history w
   expect((await request(bob, "/api/sessions")).status).toBe(401);
 });
 
+test("the owner can link a returning chat sender without merging namesakes or inviting them", async () => {
+  const { owner, api, invite, runtime, request, store } = await memberPortal();
+  await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true } } });
+  const member = await invite("River");
+  const id = (await api(member)("me")).account_id;
+  for (const [source, userId] of [["slack", "UOWNER"], ["slack", "URIVER"], ["discord", "123"], ["slack", "URIVER"]] as const) {
+    const session = await runtime.store.createSession({ source, userId, displayName: "River", chatType: "dm" });
+    await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: "hi", sender: { type: "user", id: userId } });
+  }
+  const slack = { platform: "slack", user_id: "URIVER" };
+  const discord = { platform: "discord", user_id: "123", name: "River" };
+  const before = await owner("users");
+  expect(before.users).toHaveLength(2);
+  expect(before.contacts).toHaveLength(2);
+  expect(before.contacts).toContainEqual({ ...slack, name: "River" });
+  await owner(`users/${id}/connect`, slack);
+  expect(await owner("users")).toMatchObject({ contacts: [discord], connections: [{ ...slack, account_id: id }] });
+  await owner(`users/${id}/disconnect`, slack);
+  expect((await owner("users")).contacts).toEqual(before.contacts);
+  expect((await request(member, "/api/users")).status).toBe(403);
+  const { url } = await owner("users/invite", { name: "Other River", role: "user", connection: slack });
+  const invited = store.setupAccountId(String(url).split("#setup=")[1]!);
+  expect(await owner("users")).toMatchObject({ contacts: [discord], connections: [] });
+  await owner(`users/${invited}/revoke`, {});
+  expect((await owner("users")).contacts).toEqual(before.contacts);
+});
+
 test("members manage only their own connections; only the owner can assign active members and revoking drops their links", async () => {
   const { request, api, owner, invite, cookie, store, runtime } = await memberPortal();
   await new ConfigStore(runtime.store).set({ modules: { slack: { enabled: true }, discord: { enabled: true } } });

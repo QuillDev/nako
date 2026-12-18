@@ -1,8 +1,8 @@
 use crate::api;
 use crate::backend::{BackendCmd, SessionCreds};
 use crate::contracts::{
-    AccountStatus, ChangeRole, ChatConnection, ChatPlatform, ClaimConnection, InviteUser,
-    MemberRole, PortalRole, PortalUser, PortalUsers, SetConnection,
+    AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
+    InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, SetConnection,
 };
 use crate::state::{ActiveModal, AppState, SettingsPage};
 use rune::TextEdit;
@@ -106,6 +106,12 @@ pub enum AccessDialog {
         user: Option<PortalUser>,
         role: MemberRole,
     },
+    Contact {
+        contact: ChatContact,
+        invite: bool,
+        target: Option<String>,
+        role: MemberRole,
+    },
     InviteLink {
         url: String,
         copied: bool,
@@ -158,8 +164,44 @@ impl AppState {
         }
     }
 
+    fn directory_has_connections(&self) -> bool {
+        self.access
+            .users
+            .as_ref()
+            .is_some_and(|u| u.connections.is_some())
+    }
+
+    pub fn link_targets(&self, platform: ChatPlatform) -> impl Iterator<Item = &PortalUser> {
+        self.access
+            .users
+            .iter()
+            .flat_map(|data| &data.users)
+            .filter(move |u| {
+                u.active_member()
+                    && !self
+                        .access
+                        .connections
+                        .iter()
+                        .flatten()
+                        .any(|c| c.account_id == u.account_id && c.platform == platform)
+            })
+    }
+
+    pub fn edit_contact(&mut self, contact: ChatContact) {
+        let invite = self.link_targets(contact.platform).next().is_none();
+        self.access.invite_name = TextEdit::new(&contact.name);
+        self.access.role_picker = Default::default();
+        self.access.error = None;
+        self.modal = ActiveModal::Access(AccessDialog::Contact {
+            contact,
+            invite,
+            target: None,
+            role: MemberRole::User,
+        });
+    }
+
     pub fn edit_user(&mut self, user: Option<&PortalUser>) {
-        if user.is_some_and(PortalUser::active_member) {
+        if user.is_some_and(PortalUser::active_member) && !self.directory_has_connections() {
             self.load_connections();
         }
         self.access.invite_name = Default::default();
@@ -200,13 +242,22 @@ impl AppState {
             ConnectionChanged => {
                 if matches!(
                     self.modal,
-                    ActiveModal::Access(AccessDialog::Connection { .. })
+                    ActiveModal::Access(
+                        AccessDialog::Connection { .. } | AccessDialog::Contact { .. }
+                    )
                 ) {
                     self.close_modal();
                 }
-                self.load_connections();
+                if self.owner() && self.directory_has_connections() {
+                    self.request_access(AccessRequest::Users);
+                } else {
+                    self.load_connections();
+                }
             }
-            Users(users) => self.access.users = Some(users),
+            Users(users) => {
+                self.access.connections = users.connections.clone();
+                self.access.users = Some(users);
+            }
             Invitation(url) => {
                 self.modal = ActiveModal::Access(AccessDialog::InviteLink { url, copied: false });
                 self.request_access(AccessRequest::Users);

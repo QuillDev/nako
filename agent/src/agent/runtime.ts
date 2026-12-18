@@ -226,7 +226,7 @@ export type InboundMessage = {
       noProposal?: boolean;
     };
   };
-  platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string; rawText?: string };
+  platformMessage?: { id: string; workspace: string | null; bot: string | null; text: string; rawText?: string; replyTo?: string };
   /** What sent it when that wasn't a person typing: a background process ending. */
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */

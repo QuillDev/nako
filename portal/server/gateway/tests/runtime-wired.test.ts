@@ -332,14 +332,13 @@ test("a teammate can use shared skills and search in Portal without inheriting t
   expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("sk-ant-test-key");
   const offered = () => JSON.parse(wire).tools.map((tool: { name: string }) => tool.name);
-  expect(offered()).not.toContain("team_edit_document");
+  expect(offered()).toContain("team_search_drive");
   await say("review https://docs.google.com/spreadsheets/d/exampleWorkSheet/edit");
   expect(offered()).toContain("team_read_document");
   expect(offered()).toContain("team_edit_document");
   const relay = "send slack:URELAY: Please check the shipment";
   calls.push({ name: "team_send_message", args: {} });
   await say(relay);
-  expect(offered()).not.toContain("team_read_document");
   expect(relays).toEqual([expect.stringMatching(/^slack:URELAY .*portal:work.*Please check the shipment/s)]);
   calls.push({ name: "team_send_message", args: {} });
   await say("repeat that");

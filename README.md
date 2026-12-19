@@ -162,6 +162,8 @@ In Settings → Modules, enable Desktops, then Skydive. Open a headless Waydesk 
 
 In Direct, choose Call to share the desktop and talk to Skydive through your device. Wait for Mic live, then speak or interrupt without pressing Send. You can still type. Mute keeps replies audible. Hang up stops sharing. The Linux client needs `pacat`; the host uses private audio pipes, not its own microphone or speakers. It needs `/usr/bin/mkfifo`, `/usr/bin/cat`, an executable temporary directory and FFmpeg with the `flite` filter. Skydive currently sends text replies, which the host reads aloud locally in English. Use headphones to avoid echo.
 
+For a hands-free Nako call, enable local dictation in Settings → Models and wait for the model to be ready. Choose Nako → Call. The host transcribes speech locally rather than sending audio to Skydive. At each pause, the comment judge (or your chat model) sees the transcript and decides whether to wait for more. Finished thoughts go to the private chat. Speak or type corrections while Nako works. Replies are text only. Mute discards pending speech; Hang up also stops sharing.
+
 Direct sends instructions to Skydive. Nako starts a private Portal chat using your configured model, skills and context search. That model receives desktop snapshots and the chat retains them in history. It can give Skydive instructions but has no shell or other desktop controls. Use Stop Skydive before taking over or switching modes. Closing the viewer, losing its control lease or disabling either module ends sharing. A Freefall confirmation stops the connection for manual takeover.
 
 ## contributing

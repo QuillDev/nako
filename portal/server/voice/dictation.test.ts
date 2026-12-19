@@ -211,8 +211,11 @@ describe("Hex dictation routes", () => {
     }
   });
 
-  test("members and the owner get separate transcripts when they finish together, but only the owner controls dictation", async () => {
-    const { store, app, req, as } = setup(true);
+  test("members, the owner and local calls get separate transcripts when they finish together, but only the owner controls dictation", async () => {
+    const { dir, store, app, req, as } = setup(true);
+    const token = crypto.randomUUID();
+    writeFileSync(join(dir, "local-token"), token);
+    const local = app.serveLocal(0);
     try {
       const { accountId } = store.invite("Alex", "user");
       const key = Buffer.from("member");
@@ -231,16 +234,24 @@ describe("Hex dictation routes", () => {
       expect(update.status).toBe(403);
 
       const ownerWav = Buffer.from(makeWav(320));
-      const [mine, theirs] = await Promise.all([
+      const callWav = Buffer.from(makeWav(640));
+      const call = (key: string) => fetch(new URL("/dictation/transcribe", local.url), {
+        method: "POST", headers: { Authorization: `Bearer ${key}` }, body: JSON.stringify({ wav: callWav.toString("base64") }),
+      });
+      expect((await call("invalid")).status).toBe(401);
+      const [mine, theirs, speech] = await Promise.all([
         req("POST", "/api/dictation/transcribe", ownerWav, "audio/wav"),
         dictate(),
+        call(token),
       ]);
+      expect(await speech.json()).toMatchObject({ transcript: `heard parakeet_unified_en/en (${callWav.length}B)` });
       expect(await mine.json()).toMatchObject({ transcript: `heard parakeet_unified_en/en (${ownerWav.length}B)` });
       expect(await theirs.json()).toMatchObject({ transcript: `heard parakeet_unified_en/en (${wav.length}B)` });
 
       await req("POST", "/api/dictation", JSON.stringify({ enabled: false }), "application/json");
       expect((await dictate()).status).toBe(400);
     } finally {
+      local.stop(true);
       await app.dictation.close();
       app.close();
       store.close();

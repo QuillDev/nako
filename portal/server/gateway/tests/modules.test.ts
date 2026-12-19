@@ -28,7 +28,7 @@ import type { NakoModule } from "../modules/api.ts";
 const SECRET = "hook-secret";
 
 /** A host over real storage, and a Portal that keeps what it's sent as messages. */
-async function world(modules: NakoModule[]) {
+async function world(modules: NakoModule[], speech?: { lines: string[]; judge: ModuleContext["judge"] }) {
   const rootHome = mkdtempSync(join(tmpdir(), "nako-modules-"));
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
@@ -39,6 +39,7 @@ async function world(modules: NakoModule[]) {
   const inbox: string[] = [];
   const started: Array<{ session: string; title: string; text: string }> = [];
   const call = async (_method: string, path: string, body: unknown) => {
+    if (path === "/dictation/transcribe") return { transcript: speech?.lines.shift(), durationMs: 900 };
     if (portal.down) throw new Error("portal is down");
     const { text, title } = body as { text: string; title?: string };
     let session = /^\/sessions\/(.+)\/messages$/.exec(path)?.[1];
@@ -61,7 +62,7 @@ async function world(modules: NakoModule[]) {
   };
   const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async (target, content, options) => {
     await link.post(target.slice("portal:".length), content, options);
-  }, judge: async () => null, now: () => clock.now });
+  }, judge: speech?.judge ?? (async () => null), now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
   const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));
@@ -594,7 +595,7 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
   w.host.stop();
 });
 
-test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
+async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
   const module = createSkydive(({ desk }, _prefix, _ended, voice) => {
     sent.push(`share ${desk.name}`);
@@ -605,7 +606,7 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
   });
-  const { host, runtime, rootHome, tools, thread } = await world([desktops, module]);
+  const { host, runtime, rootHome, tools, thread } = await world([desktops, module], speech);
   const seat = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch: (req, server) => server.upgrade(req) ? undefined : new Response("ok"),
@@ -622,6 +623,16 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     writeFileSync(join(dir, "env"), `KIND=wayland\nVIEWER_PORT=${seat.port}\nDESK_ID=${instance}\n`);
     return viewDesktop(manager, name, { action: "open", instance });
   }
+  async function close() {
+    host.stop();
+    seat.stop(true);
+    await runtime.close();
+  }
+  return { host, runtime, open, manager, sent, tools, rootHome, thread, close };
+}
+
+test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, thread, close } = await skydiveWorld();
   try {
     expect((await host.view()).find(m => m.name === "skydive")?.enabled).toBe(false);
     await expect(host.set("skydive", { enabled: true })).rejects.toThrow("Desktops first");
@@ -678,8 +689,70 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     expect(sent.slice(-3)).toEqual(["share studio", "Pick mint", "stop"]);
     await expect(input(direct)).rejects.toThrow("expired");
   } finally {
-    host.stop();
-    seat.stop(true);
-    await runtime.close();
+    await close();
+  }
+});
+
+test("Nako calls hold unfinished speech, steer a running task and discard late decisions after hangup", async () => {
+  const pause = Promise.withResolvers<void>();
+  const deciding = Promise.withResolvers<void>();
+  const verdict = Promise.withResolvers<void>();
+  const { host, runtime, open, manager, sent, close } = await skydiveWorld({
+    lines: ["Click the", "coral button", "Mint instead", "Click again"],
+    judge: async ({ text }) => {
+      if (text === "Click the") pause.resolve();
+      if (text === "Click again") {
+        deciding.resolve();
+        await verdict.promise;
+      }
+      return { respond: text !== "Click the", reason: "" };
+    },
+  });
+  const task = Promise.withResolvers<void>();
+  const correction = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const heard: string[] = [];
+  runtime.facade.runTurn = async ({ text, steering }) => {
+    heard.push(text);
+    steering!.live = async item => {
+      heard.push(item.content);
+      correction.resolve();
+      return true;
+    };
+    task.resolve();
+    await finish.promise;
+    return { outcome: "success", text: "Done" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    async function speak() {
+      for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    }
+    await input({ kind: "guided_call" });
+    await speak();
+    await pause.promise;
+    await speak();
+    await task.promise;
+    expect(heard).toEqual(["Click the coral button"]);
+    await speak();
+    await correction.promise;
+    const finished = Promise.withResolvers<void>();
+    runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
+    finish.resolve();
+    await finished.promise;
+    await speak();
+    await deciding.promise;
+    await input({ kind: "stop" });
+    verdict.resolve();
+    await Bun.sleep(0);
+    await runtime.drain(1000);
+    expect(heard).toEqual(["Click the coral button", "Mint instead"]);
+    expect(sent).toEqual(["share studio", "stop"]);
+  } finally {
+    finish.resolve();
+    await close();
   }
 });

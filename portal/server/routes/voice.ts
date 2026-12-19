@@ -6,24 +6,41 @@ import { fileReply } from "../file-reply.ts";
 import { DictationQuery, DictationUpdate, VoiceActive, VoiceProviderPut, VoiceSpeed } from "../contracts/voice.ts";
 import { httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
-import { Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
+import { type Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
 
 const MAX_PENDING_CLIPS = 8;
 const WAV_TYPES = new Set(["audio/wav", "audio/wave", "audio/x-wav"]);
+
+export function transcriptionQueue(stt: Dictation) {
+  // Calls and dictation share one embedded Hex process. Bound the audio waiting in memory.
+  let pending = Promise.resolve();
+  let clips = 0;
+  return async (bytes: Uint8Array, check: () => void) => {
+    if (clips >= MAX_PENDING_CLIPS) throw httpError(429, "Dictation is busy. Try again in a moment.");
+    clips++;
+    const result = pending.then(() => {
+      check();
+      return stt.transcribe(bytes);
+    });
+    pending = result.then(() => {}, () => {});
+    try {
+      return await result;
+    } finally {
+      clips--;
+    }
+  };
+}
 
 export function voiceRoutes(
   store: Store,
   origin: Origin,
   data: string,
   link: Pick<AgentLink, "call" | "online">,
-  dictation?: Dictation,
+  stt: Dictation,
+  transcribe: ReturnType<typeof transcriptionQueue>,
 ): Record<string, Handler> {
   const voice = new Voice(store, join(data, "voice"));
-  const stt = dictation ?? new Dictation(store);
-  // Embedded Hex accepts one clip at a time. Bound the audio waiting in memory.
-  let pending = Promise.resolve();
-  let clips = 0;
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   const settings: Handler = async (request) => {
@@ -91,19 +108,10 @@ export function voiceRoutes(
       if (lengthHeader && Number(lengthHeader) > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
       const bytes = new Uint8Array(await request.arrayBuffer());
       if (bytes.byteLength > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
-      if (clips >= MAX_PENDING_CLIPS) throw httpError(429, "Dictation is busy. Try again in a moment.");
-      clips++;
-      const result = pending.then(() => {
+      return json(await transcribe(bytes, () => {
         request.signal.throwIfAborted();
         signedIn(request);
-        return stt.transcribe(bytes);
-      });
-      pending = result.then(() => {}, () => {});
-      try {
-        return json(await result);
-      } finally {
-        clips--;
-      }
+      }));
     },
   };
 }

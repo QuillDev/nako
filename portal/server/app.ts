@@ -41,7 +41,7 @@ import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./ro
 import { signupRoutes } from "./routes/signup.ts";
 import { staticRoutes } from "./routes/static.ts";
 import { authorizeRoutes, ownerChat, userRoutes } from "./routes/users.ts";
-import { voiceRoutes } from "./routes/voice.ts";
+import { transcriptionQueue, voiceRoutes } from "./routes/voice.ts";
 import { Sockets, loginRoutes as wsLoginRoutes, socketRoutes } from "./routes/ws.ts";
 import { StateDbPool } from "./state-db.ts";
 import type { Store } from "./store/store.ts";
@@ -188,6 +188,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   };
   const ceremonies = new Ceremonies(clock);
   const dictation = new Dictation(store, { command: config.hexCommand });
+  const transcribe = transcriptionQueue(dictation);
 
   const routes: Record<string, Handler> = {
     ...authLoginRoutes(store, config.origin, clock, ceremonies),
@@ -200,7 +201,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...userRoutes(store, origin, stateDb, sockets, activeHome),
     ...workRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
-    ...voiceRoutes(store, origin, config.data, agent, dictation),
+    ...voiceRoutes(store, origin, config.data, agent, dictation, transcribe),
     ...agentRoutes(store, origin, agent.call),
     ...mcpRoutes(store, origin, api),
     ...providersRoutes(store, origin, api),
@@ -243,7 +244,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     const token = readFileSync(join(config.data, "local-token"), "utf8").trim();
     let server: Server<GatewaySocket> | undefined;
     const gateway: Handler = (request) => link.handle(request, server!) as Response;
-    const app = localApp(token, { stateDb, hub: api, groups, chatRefs, gateway, location, wake, accounts: () => store.accounts() });
+    const app = localApp(token, { stateDb, hub: api, groups, chatRefs, gateway, location, wake, transcribe, accounts: () => store.accounts() });
     server = Bun.serve<GatewaySocket>({
       hostname: "127.0.0.1",
       port,

@@ -12,6 +12,7 @@ export const SkydiveCommand = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("direct"), text: z.string() }),
   z.object({ kind: z.literal("nako"), text: z.string() }),
   z.object({ kind: z.literal("call") }),
+  z.object({ kind: z.literal("guided_call") }),
   z.object({ kind: z.literal("audio"), pcm: z.string().optional(), text: z.string().optional() }),
   z.object({ kind: z.literal("stop") }),
 ]);

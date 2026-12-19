@@ -3126,6 +3126,8 @@ pub enum SkydiveCommand {
     },
     #[serde(rename = "call")]
     Call,
+    #[serde(rename = "guided_call")]
+    GuidedCall,
     #[serde(rename = "audio")]
     Audio {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

@@ -500,8 +500,19 @@ export class ModuleHost {
         return { bot: (id) => this.#deps.runtime.gatewayView.knowBot(platform, id) };
       },
       inbound: (inbound, sink) => this.#deps.runtime.handleInbound(inbound, sink),
+      transcribe: async wav => {
+        const result = await this.#deps.portal("POST", "/dictation/transcribe", { wav: Buffer.from(wav).toString("base64") });
+        return z.object({ transcript: z.string() }).parse(result).transcript;
+      },
       chats: {
-        accept: (inbound, sink) => runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {}),
+        accept: async (inbound, sink, options) => {
+          const turn = await runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {});
+          const { delivery, sessionId, id, timestamp } = turn.accepted;
+          if (options?.steer && inbound.platform === "portal" && delivery === "queued" && sessionId) {
+            await runtime.sendNow(sessionId, id, timestamp);
+          }
+          return turn;
+        },
         record: (inbound) => this.#deps.runtime.recordInbound(inbound),
         find: (platform, chatId) => this.#deps.runtime.findChat(platform, chatId),
         ensure: (platform, chatId, options) => this.#deps.runtime.ensureChat(platform, chatId, options),

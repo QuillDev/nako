@@ -3124,6 +3124,15 @@ pub enum SkydiveCommand {
     Nako {
         text: String,
     },
+    #[serde(rename = "call")]
+    Call,
+    #[serde(rename = "audio")]
+    Audio {
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pcm: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        text: Option<String>,
+    },
     #[serde(rename = "stop")]
     Stop,
 }
@@ -3132,6 +3141,8 @@ pub enum SkydiveCommand {
 pub struct SkydiveStatus {
     pub active: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub audio: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

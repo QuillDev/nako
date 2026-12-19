@@ -11,9 +11,11 @@ export const DesktopInput = z.discriminatedUnion("kind", [
 export const SkydiveCommand = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("direct"), text: z.string() }),
   z.object({ kind: z.literal("nako"), text: z.string() }),
+  z.object({ kind: z.literal("call") }),
+  z.object({ kind: z.literal("audio"), pcm: z.string().optional(), text: z.string().optional() }),
   z.object({ kind: z.literal("stop") }),
 ]);
-export const SkydiveStatus = z.object({ active: z.boolean(), message: z.string() });
+export const SkydiveStatus = z.object({ active: z.boolean(), message: z.string(), audio: z.string().optional() });
 export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open"), instance: z.string() }),
   z.object({ action: z.literal("frame"), ticket: z.string(), previous: z.string() }),

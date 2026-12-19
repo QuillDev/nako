@@ -9,6 +9,21 @@ class Session {
   stopped = false;
   constructor(readonly lease: DesktopLease, readonly ctx: ModuleContext, readonly nako: boolean, readonly client: ReturnType<typeof freefall>) {}
 
+  submit(text: string) {
+    if (!this.nako) return this.client.send(text);
+    if (this.busy) throw new Error("Wait for Nako to finish.");
+    void this.ask(text);
+  }
+
+  exchange(pcm?: string, text?: string) {
+    // At most 350ms of 48kHz mono PCM16 per exchange.
+    if (pcm !== undefined && (pcm.length > 44800 || pcm.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(pcm) || Buffer.byteLength(pcm, "base64") % 2)) {
+      throw new Error("Invalid Skydive audio.");
+    }
+    if (text !== undefined) this.client.send(instruction(text));
+    return this.client.audio?.(pcm);
+  }
+
   async ask(text: string) {
     const chat = { platform: "portal", chatId: this.chatId, userId: "owner", title: `Skydive: ${this.lease.desk.name}` };
     this.busy = true;
@@ -61,41 +76,54 @@ export function createSkydive(connect = freefall) {
         session.stop();
       }
       function release(this: AbortSignal) { stop(this); }
+      function start(lease: DesktopLease, nako: boolean, voice: boolean) {
+        const { signal } = lease;
+        const client = connect(lease, manager.prefix, message => {
+          stop(signal);
+          errors.set(signal, message);
+        }, voice);
+        const session = new Session(lease, ctx, nako, client);
+        sessions.set(signal, session);
+        signal.addEventListener("abort", release);
+        if (nako) agents.set(session.chatId, session);
+        return session;
+      }
+      function status(signal: AbortSignal) {
+        const session = sessions.get(signal);
+        return { active: !!session, message: errors.get(signal) ?? session?.status() ?? "" };
+      }
       const remove = registerSkydive(manager, (lease, command) => {
         const { signal, desk } = lease;
         if (!eligible(desk) || signal.aborted) {
           stop(signal);
           return;
         }
+        if (!command) return status(signal);
         let session = sessions.get(signal);
-        if (command?.kind === "stop") {
-          stop(signal);
-          session = undefined;
-        } else if (command) {
-          try {
-            const text = instruction(command.text);
-            const nako = command.kind === "nako";
-            if (session && session.nako !== nako) throw new Error("Stop Skydive before changing modes.");
-            if (!session) {
-              const client = connect(lease, manager.prefix, message => {
-                stop(signal);
-                errors.set(signal, message);
-              });
-              session = new Session(lease, ctx, nako, client);
-              sessions.set(signal, session);
-              signal.addEventListener("abort", release);
-              if (nako) agents.set(session.chatId, session);
+        try {
+          if (command.kind === "stop") {
+            stop(signal);
+            return status(signal);
+          } else if (command.kind === "audio") {
+            // Neither late speech nor text typed during a call may start sharing.
+            if (session?.client.audio) {
+              const audio = session.exchange(command.pcm, command.text);
+              return { active: true, message: session.status(), audio };
             }
+          } else {
+            const voice = command.kind === "call";
+            const nako = command.kind === "nako";
+            const text = voice ? undefined : instruction(command.text);
+            if (session && (voice || session.nako !== nako)) throw new Error("Stop Skydive before switching modes or calling.");
+            session ??= start(lease, nako, voice);
             errors.delete(signal);
-            if (nako) {
-              if (session.busy) return { active: true, message: "Wait for Nako to finish." };
-              void session.ask(text);
-            } else session.client.send(text);
-          } catch (error) {
-            errors.set(signal, error instanceof Error && !("code" in error) ? error.message : "Check Freefall and the desktop display.");
+            if (text) session.submit(text);
           }
+        } catch (error) {
+          if (command.kind === "audio") stop(signal);
+          errors.set(signal, error instanceof Error && !("code" in error) ? error.message : "Check Freefall and the desktop display.");
         }
-        return { active: !!session, message: errors.get(signal) ?? (session?.status() ?? "") };
+        return status(signal);
       });
       return { stop() { remove(); for (const signal of sessions.keys()) stop(signal); } };
     },

@@ -13,6 +13,7 @@ mod dictation;
 mod icons;
 mod links;
 mod model;
+mod skydive_audio;
 mod state;
 use nako_rune_ui::theme;
 mod ui;

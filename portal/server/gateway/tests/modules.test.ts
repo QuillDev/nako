@@ -596,9 +596,14 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 
 test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
   const sent: string[] = [];
-  const module = createSkydive(({ desk }) => {
+  const module = createSkydive(({ desk }, _prefix, _ended, voice) => {
     sent.push(`share ${desk.name}`);
-    return { send: text => { sent.push(text); }, stop: () => { sent.push("stop"); }, status: () => "sharing" };
+    return {
+      send: text => { sent.push(text); },
+      stop: () => { sent.push("stop"); },
+      status: () => "sharing",
+      audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
+    };
   });
   const { host, runtime, rootHome, tools, thread } = await world([desktops, module]);
   const seat = Bun.serve({
@@ -632,11 +637,21 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     for (const text of ["  ", " /allow", "Y", "a".repeat(4001)]) {
       expect((await input({ kind: "direct", text })).skydive?.active).toBe(false);
     }
+    const speech = { kind: "audio", pcm: "AwQ=" };
+    expect((await input(speech)).skydive?.active).toBe(false);
     expect(sent).toEqual([]);
     expect((await input(direct)).skydive?.active).toBe(true);
+    expect((await input(speech)).skydive?.audio).toBeUndefined();
     await input({ kind: "direct", text: "Click\n/allow" });
     await input({ kind: "stop" });
     expect(sent).toEqual(["share studio", "Pick mint", "Click /allow", "stop"]);
+
+    await input({ kind: "call" });
+    expect((await input(speech)).skydive?.audio).toBe("AQI=");
+    expect((await input({ kind: "audio", text: "Pick lilac" })).skydive?.audio).toBe("AQI=");
+    await input({ kind: "stop" });
+    expect((await input({ ...speech, text: "Pick coral" })).skydive?.active).toBe(false);
+    expect(sent.slice(4)).toEqual(["share studio", "AwQ=", "Pick lilac", "stop"]);
 
     const turn = Promise.withResolvers<string>();
     runtime.facade.runTurn = async request => {
@@ -644,6 +659,7 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
       return { outcome: "success", text: "ready" };
     };
     await input({ kind: "nako", text: "Choose another sky" });
+    expect((await input(speech)).skydive?.audio).toBeUndefined();
     const sessionId = await turn.promise;
     const chatId = (await runtime.store.getSession(sessionId))!.chat_id!;
     const control = (await tools()).find(t => t.name === "skydive_control")!;

@@ -73,7 +73,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Nako uses the microphone for voice dictation.</string>
+	<string>Nako uses the microphone for voice dictation and Skydive calls.</string>
 	<key>NSSupportsAutomaticGraphicsSwitching</key>
 	<true/>
 </dict>

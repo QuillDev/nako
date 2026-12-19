@@ -14,11 +14,10 @@ class SlackDenied extends Error {}
 // Slack rejects a JSON body on these with invalid_arguments; they only read form fields.
 const FORM_METHODS = new Set(["files.getUploadURLExternal", "files.info", "conversations.members", "conversations.info", "users.list"]);
 export const SLACK_LIMIT = 3900;
-const REQUESTER_SUFFIX = /:(?:owner(?:-channel)?|(?:self|guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+)$/;
+const REQUESTER_SUFFIX = /:(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+)$/;
 
-function requester(identity: string, dm: boolean, id: string, channel: boolean) {
-  if (identity === "self" && dm) return `:owner:${id}`;
-  if (identity === "self" && channel) return `:owner-channel:${id}`;
+function requester(identity: string, dm: boolean, id: string) {
+  if (identity === "self") return `:${dm ? "owner" : "owner-channel"}:${id}`;
   return `:${identity}:${dm ? "dm" : "team"}:${id}`;
 }
 
@@ -837,7 +836,7 @@ export class SlackTransport {
   }
 
   async #draftChannel(event: SlackMessage, sender: string) {
-    if (this.#mentioned(event) || await this.#pendingQuestion(event, requester("draft", false, sender, true))) return event.channel;
+    if (this.#mentioned(event) || await this.#pendingQuestion(event, requester("draft", false, sender))) return event.channel;
   }
 
   async #guestIdentity(slack: AppConfig["slack"], sender: string, channel?: string) {
@@ -904,7 +903,7 @@ export class SlackTransport {
   }
 
   async #suffix(identity: string, dm: boolean, sender: string, channel: boolean, internal?: boolean, workspace?: Workspace) {
-    if (identity === "self") return requester(identity, dm, sender, channel);
+    if (identity === "self") return requester(identity, dm, sender);
     const config = await this.#host.config?.();
     if (!config) return;
     const listed = (await this.#host.access("slack-users")).includes(sender);
@@ -912,7 +911,7 @@ export class SlackTransport {
     if (eligible && internal === undefined && !workspace) internal = (await this.#human(sender))?.internal;
     const profile = slackProfile(config, sender, !!workspace || (eligible && internal === true));
     if (profile && (profile.team !== this.#team || (!dm && !channel) || !listed)) return;
-    return requester(identity + profileScope(config, profile, workspace, sender), dm, sender, channel);
+    return requester(identity + profileScope(config, profile, workspace, sender), dm, sender);
   }
 
   async #current(chatId: string, linkedTurn?: string) {
@@ -928,14 +927,13 @@ export class SlackTransport {
     if (!/^[CDG][A-Z0-9]+(?::\d+(?:\.\d+)?)?$/.test(base)) return false;
     const identity = await this.#identity(sender, base.split(":")[0]);
     if (!identity) return false;
-    const channel = !dm && (identity !== "self" || match[0].startsWith(":owner-channel:"));
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
     // Older requests included a per-turn key when the message linked to another thread.
     if (workspace && linkedTurn) workspace.linkedTurn = linkedTurn;
     // A teammate only talks in a verified workspace chat.
     if (!workspace && identity !== "self" && identity !== "draft") return false;
     if (!await this.#allowed(sender, identity)) return false;
-    return match[0] === await this.#suffix(identity, dm, sender, channel, internal, workspace) && { workspace };
+    return match[0] === await this.#suffix(identity, dm, sender, !dm, internal, workspace) && { workspace };
   }
 
   /** Use the DM Slack opens for this exact human. Never pass a link secret through post(), even on error. */
@@ -1241,8 +1239,9 @@ export class SlackTransport {
   /** Who is speaking and where, verified by Slack rather than claimed in the message text. */
   async #origin(event: SlackMessage, name: string | null): Promise<string> {
     const sender = `<@${event.user}>`;
+    const place = event.channel_type === "mpim" ? "group DM" : "channel";
     const where = event.channel_type === "im" ? `DM ${event.channel}`
-      : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in channel ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response)" : ""}`;
+      : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in ${place} ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response)" : ""}`;
     const owner = event.user === this.#options.myAccount;
     return `[Slack: from ${sender}${owner ? ", the owner" : ""}${name ? ` (${name})` : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
@@ -1257,7 +1256,9 @@ export class SlackTransport {
     if (event.type !== "message" && event.type !== "app_mention") return;
     const isDm = event.channel_type === "im";
     if (!/^[CDG][A-Z0-9]+$/.test(event.channel) || isDm !== event.channel.startsWith("D")) return;
-    if (!this.#firstTime(`${event.channel}:${event.ts}`)) return;
+    const key = `${event.channel}:${event.ts}`;
+    const owner = userId === this.#options.myAccount;
+    if (!owner && !this.#firstTime(key)) return;
     if (await this.#includesLink(event)) {
       if (isDm && !(await this.#host.access("slack-blocked")).includes(userId)) await this.#link(event, userId, team);
       return;
@@ -1266,15 +1267,16 @@ export class SlackTransport {
     const sender = await this.#admitted(userId, event, team);
     if (!sender) return;
     // Either Socket Mode delivery can arrive first. Only infer a channel from Slack itself.
-    if (event.channel_type === undefined && await this.#inferChannel(event, team, sender)) {
-      event.channel_type = "channel";
-    }
+    if (event.channel_type === undefined) event.channel_type = await this.#inferChannel(event, team, sender).catch(() => undefined);
+    if (owner && (!["im", "channel", "group", "mpim"].includes(event.channel_type ?? "") || !this.#firstTime(key))) return;
     await this.#route(event, userId, sender.identity, sender.internal, team);
   }
 
-  async #inferChannel(event: SlackMessage, team: string | undefined, sender: { internal: boolean }) {
-    return team && team === this.#team && sender.internal && this.#mentioned(event) && this.#validAudience(event) &&
-      await this.#internalChannel(event).catch(() => false);
+  async #inferChannel(event: SlackMessage, team: string | undefined, sender: { identity: string; internal: boolean }) {
+    if (!team || team !== this.#team || !sender.internal || !this.#mentioned(event) || !this.#validAudience(event, sender.identity === "self")) return;
+    const type = await this.#channelType(event.channel);
+    if (!type || (type === "mpim" && sender.identity !== "self")) return;
+    if (await this.#member(event.user!, event.channel)) return type;
   }
 
   async #pendingQuestion(event: SlackMessage, suffix: string) {
@@ -1337,12 +1339,17 @@ export class SlackTransport {
   }
 
   async #verifiedChannel(channel: string, privateOnly = false) {
+    return await this.#channelType(channel, privateOnly) === "channel";
+  }
+
+  async #channelType(channel: string, privateOnly = false) {
     const info = await this.#call("conversations.info", { channel }, { read: true });
     const verified = z.object({ id: z.literal(channel), is_member: z.literal(true), is_shared: z.literal(false),
-      is_ext_shared: z.literal(false), is_mpim: z.literal(false), is_im: z.literal(false),
+      is_ext_shared: z.literal(false), is_mpim: z.boolean(), is_im: z.literal(false),
       is_channel: z.boolean().optional(), is_group: z.boolean().optional(), is_private: z.boolean() }).safeParse(info.channel);
-    return verified.success && (verified.data.is_channel === true || verified.data.is_group === true) &&
-      (!privateOnly || verified.data.is_private);
+    if (!verified.success || (privateOnly && !verified.data.is_private)) return;
+    if (verified.data.is_mpim) return "mpim";
+    if (verified.data.is_channel || verified.data.is_group) return "channel";
   }
 
   async #internalChannel({ channel, user }: SlackMessage) {
@@ -1395,10 +1402,10 @@ export class SlackTransport {
     } };
   }
 
-  #validAudience(event: SlackMessage) {
+  #validAudience(event: SlackMessage, owner = false) {
     if (!timestamp.safeParse(event.ts).success || !timestamp.optional().safeParse(event.thread_ts).success) return false;
     return ["im", "channel", "group"].includes(event.channel_type ?? "") ||
-      (event.type === "app_mention" && !event.channel_type && event.channel.startsWith("C"));
+      (event.type === "app_mention" && !event.channel_type && (owner || event.channel.startsWith("C")));
   }
 
   async #readEvent(event: SlackMessage, team: string | undefined, length: number, suffix: string, internal: boolean, workspace?: Workspace) {

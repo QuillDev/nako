@@ -565,7 +565,13 @@ test("the teammate model covers the owner in channels and teammates everywhere, 
     expect(linked.instructions).not.toContain("OWNER-ONLY");
     expect(world.judgeModels).toEqual([]);
     expect((await send("UALEX", "DUALEX", "im")).model).toBe("gpt-5.5");
-    expect((await send("UOWNER", "GCHAT", "mpim")).tools).not.toContain("secret_share");
+    for (const channel of ["GCHAT", "CCHAT"]) {
+      const group = await send("UOWNER", channel, "mpim");
+      expect(group.tools).toEqual(expect.arrayContaining(["terminal", "search_context", "skill_view"]));
+      expect(group.tools).not.toContain("secret_share");
+      expect(group.model).toBe("gpt-5.5");
+      expect(group.said).toContain(`group DM ${channel}`);
+    }
   } finally { await world.stop(); }
 });
 

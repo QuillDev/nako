@@ -57,6 +57,7 @@ async function trusted(store: SessionStore, turn: TurnRequest, message: number) 
 }
 
 async function inThread(runtime: NakoRuntime, turn: TurnRequest, id: string) {
+  if (turn.session.source !== "slack" || (turn.channelType !== "channel" && turn.channelType !== "group")) return false;
   const row = await runtime.store.db.selectFrom("owner_requests").select("origin").where("id", "=", id).executeTakeFirstOrThrow();
   const route = readOrigin(row.origin);
   return route.source === "slack" && route.chat.split(":")[0] === turn.session.chat_id?.split(":")[0] &&

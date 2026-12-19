@@ -298,6 +298,7 @@ pub struct DictationUiState {
     pending: Option<PendingDictation>,
     pub elapsed_secs: u32,
     pub level: f32,
+    pub level_falling: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -4930,7 +4931,10 @@ impl AppState {
             } => {
                 if self.dictation.phase == DictationPhase::Recording {
                     self.dictation.elapsed_secs = elapsed_secs;
-                    self.dictation.level = level;
+                    if level != self.dictation.level {
+                        self.dictation.level_falling = level < self.dictation.level;
+                        self.dictation.level = level;
+                    }
                 }
             }
             BackendEvent::DictationTranscribing => {

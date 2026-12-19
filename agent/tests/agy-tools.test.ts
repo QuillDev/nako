@@ -7,6 +7,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { type AgyToolTurn, serveAgyTools } from "../src/providers/agy-mcp.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
 import { listMemberAgyModels, memberAgyAccount, memberAgyClient, removeMemberAgy } from "../src/providers/member-agy.ts";
+import { memberAgyUsage } from "../src/providers/usage.ts";
 import { ProviderSignIns } from "../src/providers/signin.ts";
 import type { AgentToolHost, StreamEvent } from "../src/providers/types.ts";
 
@@ -211,6 +212,7 @@ else if (cmd === "login" && process.argv.includes("--no-browser")) {
   await Bun.write(account, (await Bun.stdin.text()).trim());
 } else if (cmd === "login") console.log("Signed in as " + await account.text() + "@example.test");
 else if (cmd === "models") console.log("test\\t" + await account.text());
+else if (cmd === "usage" && await account.text() === "personal") console.log(JSON.stringify({ groups: [{ buckets: [{ window: "5h", remaining_fraction: 0.75 }] }] }));
 else if (cmd === "agents") console.log("nako");
 else if (cmd === "acp") {
   const emit = frame => console.log(JSON.stringify(frame));
@@ -241,6 +243,7 @@ else if (cmd === "acp") {
     expect(memberAgyAccount(home)?.email).toBe("personal@example.test");
     expect(memberAgyAccount(join(root, "other"))).toBeNull();
     expect(await listMemberAgyModels(home, fake)).toEqual([{ id: "test", name: "personal" }]);
+    expect(await memberAgyUsage(home, fake)).toMatchObject({ label: "personal@example.test", windows: [{ used_percent: 25 }] });
     expect(await send()).toBe("personal");
     writeFileSync(version, "1.0.0");
     await expect(send()).rejects.toThrow(/requires agy/);

@@ -1152,6 +1152,7 @@ impl AppState {
         crate::config::save_drafts(&HashMap::new());
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
+        fresh.settings.usage_generation = self.settings.usage_generation + 1;
         fresh.requests.seq = self.requests.seq + 1;
         fresh.requests.conversation_seq = self.requests.conversation_seq + 1;
         fresh.backend = self.backend.take();
@@ -2408,6 +2409,9 @@ impl AppState {
                 if self.settings.usage_resetting.is_none() {
                     self.settings.usage_generation += 1;
                     self.settings.usage_error = None;
+                    if !self.owner() && !manual {
+                        self.settings.usage = None;
+                    }
                     self.send_cmd(BackendCmd::LoadUsage {
                         generation: self.settings.usage_generation,
                         provider: None,
@@ -4959,9 +4963,7 @@ impl AppState {
                         self.confirm(message, tx);
                         self.send_cmd(BackendCmd::LoadProviders);
                         self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
-                        if self.owner() {
-                            self.reload_usage();
-                        }
+                        self.reload_usage();
                     }
                     Ok(AccountSigninState::Error { error }) | Err(error) => self.account_signin_failed(error),
                     Ok(AccountSigninState::Pending) => step.schedule_poll(tx),

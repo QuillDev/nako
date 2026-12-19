@@ -6,12 +6,13 @@ import { accountSettings, claudeInfo } from "../providers/accounts.ts";
 import type { UsageWindow } from "../providers/claude-pool.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
 import { type CustomProvider, prepareCustomProvider, customSlug, providerSecret } from "../providers/custom.ts";
+import type { MemberContext } from "../providers/member.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
 import { agyAccount } from "../providers/signin.ts";
-import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
+import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, memberAgyUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
-import type { AgentFacadeOptions, ContextAccess } from "./agent-context.ts";
+import type { AgentContext, AgentFacadeOptions, ContextAccess } from "./agent-context.ts";
 
 /** ElevenLabs reads replies aloud; its key lives in the vault, where the portal's voice reads it. */
 const ELEVENLABS = {
@@ -61,9 +62,11 @@ export class ProvidersService {
   }
 
   /** List configured sections without probing them, read one section, or serve the full page to older clients. */
-  async usage(requested?: string) {
-    const ctx = await this.#access.getContext();
-    const { fetch: fetchImpl = fetch, baseUrls } = this.#options;
+  async usage(ctx: AgentContext | MemberContext, requested?: string) {
+    const isOwner = "claudeResets" in ctx;
+    const owner = isOwner ? ctx : undefined;
+    const fetchImpl = isOwner ? this.#options.fetch ?? fetch : ctx.fetch;
+    const baseUrls = owner && this.#options.baseUrls;
     const sections: { provider: string; label: string; load: () => Promise<UsageAccount[]> }[] = [];
     const claude = ctx.auth.claudeCredentials();
     if (claude.length) sections.push({
@@ -75,8 +78,8 @@ export class ProvidersService {
           .map(({ label, used_percent, resets_at, scope }) => Object.assign({ label, used_percent, resets_at }, scope && { scope: modelName(scope) }));
         const dir = dirname(credential.source);
         const label = credential.source.startsWith("env:") ? "Claude" : claudeInfo(dir, basename(dir)).account.label;
-        const login = claudeResetLogin(credential, ctx.config, ctx.env);
-        const resets = login ? await ctx.claudeResets.availability(login) : undefined;
+        const login = owner && claudeResetLogin(credential, owner.config, owner.env);
+        const resets = owner && login ? await owner.claudeResets.availability(login) : undefined;
         return Object.assign({ label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" }, resets && { resets });
       })),
     });
@@ -85,18 +88,20 @@ export class ProvidersService {
       load: async () => {
         const credential = await ctx.auth.resolve("openai-codex");
         const account = await codexUsage(credential, fetchImpl, baseUrls?.["openai-codex"]);
-        return [{ label: "", ...account, note: account.windows.length || account.credits ? null : "Usage could not be read from ChatGPT" }];
+        const { windows, credits } = account;
+        return [{ label: "", ...(owner ? account : { windows, credits }), note: windows.length || credits ? null : "Usage could not be read from ChatGPT" }];
       },
     });
     const agy = ctx.auth.peek("antigravity");
     if (agy?.kind === "cli") sections.push({
-      provider: "antigravity", label: "Antigravity", load: async () => [await agyUsage(agy.command)],
+      provider: "antigravity", label: "Antigravity",
+      load: async () => [await (owner ? agyUsage(agy.command) : memberAgyUsage(ctx.auth.rootHome, agy.command))],
     });
     const routerKey = ctx.auth.peek("openrouter");
     if (routerKey) sections.push({
       provider: "openrouter", label: "OpenRouter", load: async () => [await openRouterUsage(routerKey, fetchImpl, baseUrls?.openrouter)],
     });
-    const voiceKey = this.#runtime.vault().get(ELEVENLABS.env_var);
+    const voiceKey = owner && this.#runtime.vault().get(ELEVENLABS.env_var);
     if (voiceKey) sections.push({
       provider: "elevenlabs", label: "ElevenLabs", load: async () => [await elevenLabsUsage(voiceKey, fetchImpl, baseUrls?.elevenlabs)],
     });

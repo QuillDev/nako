@@ -163,7 +163,7 @@ function openaiReply() {
   return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("a personal subscription and preset serve only the signed-in member's chats", async () => {
+test("only the signed-in member can see personal usage and use their subscription and preset", async () => {
   const { request, api, owner, invite, runtime, defaultThread } = await memberPortal();
   const alice = await invite("Alice");
   const bob = await invite("Bob");
@@ -177,6 +177,10 @@ test("a personal subscription and preset serve only the signed-in member's chats
   writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "owner-only" } } } }));
   await runtime.config.set({ model: { provider: pick.provider, default: pick.model } });
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (url, init) => {
+    if (String(url).endsWith("/usage")) {
+      const personal = new Headers(init?.headers).get("authorization") === "Bearer alice-only";
+      return Response.json({ rate_limit: { primary_window: { used_percent: personal ? 37 : 81 } }, rate_limit_reset_credits: { available_count: 1 } });
+    }
     if (!String(url).endsWith("/responses")) return Response.json({ models: ["gpt-5.4", pick.model].map(slug => ({ slug, display_name: slug, visibility: "list" })) });
     sent.push({ auth: new Headers(init?.headers).get("authorization"), body: String(init?.body) });
     if (revoke) await runtime.config.update(config => { delete config.slack!.default_profile; });
@@ -205,6 +209,12 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   expect(await accounts(bob)).toEqual([]);
   const [login] = await accounts(alice);
   expect(login?.signed_in).toBe(true);
+  expect(await api(alice)("usage?provider=list")).toMatchObject({ providers: [{ provider: pick.provider, accounts: [] }] });
+  const limits = await api(alice)(`usage?provider=${pick.provider}`);
+  expect(limits).toMatchObject({ providers: [{ accounts: [{ windows: [{ used_percent: 37 }] }] }] });
+  expect(limits).not.toHaveProperty("providers.0.accounts.0.resets");
+  expect(await api(bob)(`usage?provider=${pick.provider}&account_id=${aliceId}`)).toEqual({ providers: [] });
+  expect((await request(alice, "/api/usage/reset", { provider: pick.provider })).status).toBe(403);
   expect((await request(bob, `/api/${path}/${login!.id}/remove`, {})).ok).toBe(false);
   expect((await request(bob, "/api/model", pick)).ok).toBe(false);
   expect(await api(alice)("model/refresh", {})).toMatchObject({ providers: [{ provider: pick.provider }] });
@@ -251,6 +261,7 @@ echo '{"tokens":{"access_token":"alice-only","refresh_token":"refresh"}}' > "$CO
   await owner(`users/${aliceId}/revoke`, {});
   const restored = await invite("Alice", aliceId);
   expect(await accounts(restored)).toEqual([]);
+  expect(await api(restored)("usage")).toEqual({ providers: [] });
   expect(await api(restored)("model")).toMatchObject({ provider: "", model: "", providers: [] });
   expect((await request(alice, "/api/providers")).status).toBe(401);
 });
@@ -367,7 +378,7 @@ test("promoting a member keeps chats separate and re-inviting restores history w
   await owner(`users/${bobId}/role`, { role: "admin" });
   expect(await api(bob)("me")).toMatchObject({ role: "admin" });
   expect(await api(bob)("sessions")).toMatchObject([{ id: privateChat }]);
-  for (const path of ["gateway/log", "usage", "users", "secrets", "file"]) {
+  for (const path of ["gateway/log", "users", "secrets", "file"]) {
     expect((await request(bob, `/api/${path}`)).status, path).toBe(403);
   }
   expect((await request(bob, `/api/sessions/${aliceChat}/title`, { title: "changed" })).status).toBe(404);

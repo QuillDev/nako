@@ -58,10 +58,22 @@ export class MemberModels {
     saveMemberCustom(home, old, next, api_key);
   }
 
-  async #load(accountId: string, refresh = false, provider?: string) {
+  async #context(accountId: string) {
     const home = await this.#home(accountId);
     const ctx = memberContext(home, this.fetchImpl, this.#contexts.get(accountId));
     this.#contexts.set(accountId, ctx);
+    return { ctx, home };
+  }
+
+  async usage(accountId: string, read: (ctx: MemberContext) => Promise<unknown[]>) {
+    const { ctx, home } = await this.#context(accountId);
+    const result = await read(ctx);
+    if (await this.#home(accountId) !== home || !ctx.current()) throw new Error("Member providers changed");
+    return result;
+  }
+
+  async #load(accountId: string, refresh = false, provider?: string) {
+    const { ctx, home } = await this.#context(accountId);
     const connected = memberProviders(home, ctx).filter(p => p.connected);
     const requested = provider === undefined ? connected : connected.filter(p => p.slug === provider);
     const providers = await Promise.all(requested.map(async ({ slug, label }) => {

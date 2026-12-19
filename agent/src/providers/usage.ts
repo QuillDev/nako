@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { memberAgyProcess, withMemberAgy } from "./member-agy.ts";
 import { agyAccount } from "./signin.ts";
 import type { Credential } from "./auth.ts";
 import type { FetchLike } from "./http.ts";
@@ -177,9 +178,9 @@ function parseAgyWindows(text: string): UsageWindow[] {
   }
 }
 
-async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number) {
+async function runAgy(command: string, args: string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv = process.env) {
   const proc = Bun.spawn([command, ...args], {
-    cwd, env: { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    cwd, env: { ...env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" }, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     timeout: timeoutMs, killSignal: "SIGKILL",
   });
   const stderr = new Response(proc.stderr).text();
@@ -204,6 +205,17 @@ async function runAgy(command: string, args: string[], cwd: string, timeoutMs: n
   }
 }
 
+async function readAgyUsage(command: string, args: string[], cwd: string, member: boolean) {
+  const env = member ? memberAgyProcess(cwd).env : process.env;
+  const [{ windows, signedOut }, account] = await Promise.all([runAgy(command, args, cwd, 8_000, env), agyAccount(command, member ? cwd : undefined)]);
+  if (signedOut) return { label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." };
+  return { label: account?.email ?? "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
+}
+
+export function memberAgyUsage(home: string, command: string) {
+  return withMemberAgy(home, command, dir => readAgyUsage(command, ["usage", "--json"], dir, true));
+}
+
 /** The dedicated quota command never opens an interactive login on a signed-out machine. */
 export async function agyUsage(command: string) {
   const cwd = mkdtempSync(join(tmpdir(), "nako-agy-usage-"));
@@ -213,9 +225,7 @@ export async function agyUsage(command: string) {
     if (!version || !Bun.semver.satisfies(version, ">=1.1.11")) throw new Error("Unsupported agy version");
     const args = Bun.semver.satisfies(version, ">=1.5.22") ? ["usage", "--json"]
       : ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"];
-    const [{ windows, signedOut }, account] = await Promise.all([runAgy(command, args, cwd, 8_000), agyAccount(command)]);
-    if (signedOut) return { label: "", windows: [], note: "Signed out. Go to Settings > Providers > Add > Antigravity to reconnect." };
-    return { label: account?.email ?? "", windows, note: windows.length ? null : "Usage could not be read from Antigravity" };
+    return await readAgyUsage(command, args, cwd, false);
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }

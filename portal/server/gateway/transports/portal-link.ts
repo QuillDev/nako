@@ -743,6 +743,10 @@ export class PortalLink {
         const rows = await rt.store.listSessions({ source: "portal", accountId, archived, limit: 300 });
         return this.#listRows(rows.filter(memberThread));
       },
+      member_usage: (accountId: string, provider?: string) => personal(accountId, () => {
+        if (!rt.facade.memberUsage) throw new BadRequestError("Usage unavailable");
+        return rt.facade.memberUsage(accountId, provider);
+      }),
       member_providers: (accountId: string) => personal(accountId, memberProviders),
       member_set_provider_key: (accountId: string, slug: string, value: string) =>
         personal(accountId, home => setMemberKey(home, slug, value)),

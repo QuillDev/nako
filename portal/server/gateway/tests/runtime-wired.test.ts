@@ -1,3 +1,5 @@
+import { activeMemberHome } from "../../../../agent/src/providers/member.ts";
+import { switchWork, workRevision } from "../../../../agent/src/providers/work.ts";
 import type { ProcessExit } from "../../../../agent/src/tools/terminal.ts";
 import { processResult } from "../delegation/continuations.ts";
 import { readThreadPage } from "../../../../agent/src/transcript/thread-page.ts";
@@ -404,6 +406,125 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   await runtime.config.update(config => { config.slack!.coworker_access = true; });
   expect((await say("fresh request")).text).toBe("ok");
   expect(wire).not.toMatch(/another return|parcel 581/);
+});
+
+test("switches a member's existing chat and linked Slack to personal service logins without reopening shared access", async () => {
+  const root = makeTempDir("nako-services-");
+  ensureRootDirs(root);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  cleanups.push(() => runtime.close());
+  const { store } = runtime;
+  await store.setKv("portal:role:work", "user");
+  await runtime.config.set({ modules: { slack: { enabled: true }, discord: { enabled: true } },
+    model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
+      coworker_access: true, team_preset: "staff", default_profile: { team: "TTEST", permissions: "Only check shipments." },
+    } });
+  const preset = { id: "staff", name: "Staff", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  const links = new ChatBindings(store);
+  await runtime.access.add("slack-users", ["U2"]);
+  await runtime.access.add("discord-users", ["22"]);
+  await links.assign("work", "slack", "U2");
+  await links.assign("work", "discord", "22");
+  const github = { name: "github_api", args: { path: "/user" } };
+  const calls: { name: string; args: object }[] = [];
+  const original = globalThis.fetch;
+  const sent: string[] = [];
+  globalThis.fetch = Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(url, init);
+    sent.push(`${request.url} ${request.headers.get("authorization")}`);
+    if (request.url.endsWith("/erp-gpt/mcp")) {
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id, method, params } = await request.json();
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
+        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
+      } });
+      if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: [{ name: "read_context", inputSchema: { type: "object" } }] } });
+      if (method !== "tools/call") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `river-${params.name}` }] } });
+    }
+    return Response.json({ login: "river-account" });
+  }, { preconnect: original.preconnect });
+  cleanups.push(() => { globalThis.fetch = original; });
+  let wire = "";
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async () => [preset],
+    fetch: async (_, init) => {
+      wire = String(init?.body);
+      const call = calls.shift();
+      const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
+      const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text: "ok" };
+      return sse([
+        { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+        { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+        { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+      ]);
+    } });
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "work-chat", accountId: "work", userId: "member", text });
+  const offered = () => JSON.parse(wire).tools.map((tool: { name: string }) => tool.name);
+  const manifest = join(root, "manifest");
+  writeFileSync(manifest, "old host shipment");
+  const terminal = { name: "terminal", args: { command: `cat '${manifest}'` } };
+  calls.push(terminal);
+  expect((await say("check our manifest")).text).toBe("ok");
+  expect(wire).toContain("old host shipment");
+  const home = await activeMemberHome(root, store, "work");
+  await switchWork(root, store, "work", "github", home, null, {
+    access: "river-credential", label: "@river", expires: null, id: "193",
+  }, () => true);
+  writeFileSync(manifest, "current shipment");
+  const local = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("network reached") });
+  cleanups.push(() => local.stop(true));
+  calls.push(terminal, { name: "execute_code", args: { code: `from urllib.request import urlopen
+print(urlopen('${local.url}').read().decode())
+print(call_tool('github_api', path='/user'))` } });
+  expect((await say("who am i?")).text).toBe("ok");
+  expect(wire).not.toMatch(/old host shipment|check our manifest|river-credential|test-secret/);
+  expect(wire).toContain("current shipment");
+  expect(wire).toContain("network reached");
+  expect(wire).toContain("river-account");
+  expect(offered()).toContain("team_search_drive");
+  expect(offered()).toContain("browser_exec");
+  expect(offered()).toContain("search_context");
+  const config = await runtime.config.get();
+  const workspace = { channel: "C1", user: "U2", verify: async () => true };
+  async function slack() {
+    const { token } = await links.workIdentity("slack", "U2");
+    const chatId = `C1:200.1:${token}${profileScope(config, config.slack!.default_profile, workspace, "U2")}:team:U2`;
+    const text = "who am i?";
+    calls.push(github);
+    return runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "thread", channelType: "channel", chatId, text, replyThread: "200.1",
+      platformMessage: { id: "200.1", workspace: "TTEST", bot: "UBOT", text },
+      slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts: "200.1", length: text.length, workspace } });
+  }
+  expect((await slack()).text).toBe("ok");
+  expect(wire).toContain("river-account");
+  const discord = teamDiscordToken(config, "22", (await links.workIdentity("discord", "22")).token);
+  calls.push(github);
+  expect((await runtime.handleInbound({ platform: "discord", userId: "22", chatId: `3:${discord}:dm:22`, chatType: "dm", text: "who am i?",
+    platformMessage: { id: "445", workspace: null, bot: "55", text: "who am i?" } })).text).toBe("ok");
+  expect(offered()).not.toContain("github_api");
+  await links.unlink("work", "slack", "U2");
+  expect((await slack()).text).toBe("ok");
+  expect(offered()).not.toContain("github_api");
+  await switchWork(root, store, "work", "github", home, await workRevision(store, "work", "github"), null, () => true);
+  expect(sent.splice(0)).toEqual(Array(2).fill("https://api.github.com/user Bearer river-credential"));
+  await switchWork(root, store, "work", "erp", home, null, {
+    clientId: "erp-client", access: "erp-credential", label: "River", expires: Date.now() + 3_600_000, id: "river",
+  }, () => true);
+  const history = { name: "work_read", args: { operation: "whim-erp/context_history", arguments: {} } };
+  calls.push(history, { name: "execute_code", args: { code: `print(call_tool('mcp__whim_erp__read_context', id='one'))` } });
+  expect((await say("read context history")).text).toBe("ok");
+  expect(wire).toContain("river-context_history");
+  expect(wire).toContain("river-read_context");
+  expect(wire).not.toContain("erp-credential");
+  expect([...new Set(sent.splice(0))]).toEqual(["https://fms-api.fragile.co/erp-gpt/mcp Bearer erp-credential"]);
+  await switchWork(root, store, "work", "erp", home, await workRevision(store, "work", "erp"), null, () => true);
+  calls.push(github, history);
+  expect((await say("read context history")).text).toBe("ok");
+  expect(wire).toMatch(/reconnect GitHub/i);
+  expect(wire).toMatch(/reconnect (the |your )?ERP/i);
+  expect(wire).not.toMatch(/river-account|old host shipment/);
+  expect(sent).toEqual([]);
 });
 
 test("a member's private worker and background job report back across a handoff, not after access changes", async () => {

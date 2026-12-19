@@ -61,6 +61,21 @@ export function bashPath(
 
 export type RunResult = { stdout: string; stderr: string; exitCode: number };
 
+// Login changes can come from a different process. Keep checking while a
+// coworker's host command is alive, including after a background turn ends.
+export function watchJob(check: (() => Promise<void>) | undefined, stop: () => void, done: Promise<unknown>) {
+  if (!check) return;
+  let active = true;
+  const tick = async () => {
+    try { await check(); }
+    catch { if (active) stop(); return; }
+    if (active) timer = setTimeout(tick, 500);
+  };
+  let timer = setTimeout(tick, 500);
+  const clear = () => { active = false; clearTimeout(timer); };
+  void done.then(clear, clear);
+}
+
 export async function run(
   argv: string[],
   options?: { cwd?: string; stdin?: string; timeoutMs?: number; env?: Record<string, string | undefined> },

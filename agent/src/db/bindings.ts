@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
+import { workAccounts, workScope } from "./work.ts";
 import { ConfigStore } from "./config.ts";
 import type { SessionStore } from "./sessions.ts";
 
@@ -17,6 +18,7 @@ const jsonText = z.string().transform((raw, ctx): unknown => {
 const stateSchema = jsonText.pipe(z.object({
   revision: z.int(),
   links: identity.extend({ account_id: z.string(), token: z.string().regex(/^[0-9a-f]{32}$/) }).array(),
+  former: identity.extend({ account_id: z.string() }).array().default([]),
   codes: identity.extend({ hash: z.string(), issued: z.number() }).array(),
   redacted: z.array(z.string()).default([]),
   failures: z.object({ account_id: z.string(), at: z.number() }).array(),
@@ -29,7 +31,7 @@ function validUser(platform: Platform, user: string) {
 }
 
 function decode(raw: string | null): State {
-  return raw === null ? { revision: 0, links: [], codes: [], redacted: [], failures: [] } : stateSchema.parse(raw);
+  return raw === null ? { revision: 0, links: [], former: [], codes: [], redacted: [], failures: [] } : stateSchema.parse(raw);
 }
 
 function codeGroup() {
@@ -135,12 +137,12 @@ export class ChatBindings {
     return true;
   }
 
-  async claim(accountId: string, code: string): Promise<boolean> {
+  async claim(accountId: string, code: string, platform?: Platform): Promise<boolean> {
     const hash = digest(code);
     return this.#edit(async (state, now) => {
       if (!await this.#member(accountId) || state.failures.filter(f => f.account_id === accountId).length >= 5) return false;
       const entry = state.codes.find(c => c.hash === hash);
-      if (entry && await this.#bind(state, accountId, entry.platform, entry.user_id)) return true;
+      if (entry && (!platform || entry.platform === platform) && await this.#bind(state, accountId, entry.platform, entry.user_id)) return true;
       state.failures.push({ account_id: accountId, at: now });
       return false;
     });
@@ -150,18 +152,26 @@ export class ChatBindings {
     return this.#edit(async state => await this.#member(accountId) && this.#bind(state, accountId, platform, userId));
   }
 
+  // Keep a reference, never credentials. Unlinking a chat must not restore a shared service login.
+  #forget(state: State, index: number) {
+    const { platform, user_id, account_id } = state.links.splice(index, 1)[0]!;
+    if (!state.former.some(row => row.platform === platform && row.user_id === user_id && row.account_id === account_id)) {
+      state.former.push({ platform, user_id, account_id });
+    }
+  }
+
   async unlink(accountId: string, platform: Platform, userId: string): Promise<boolean> {
     return this.#edit(state => {
       const index = state.links.findIndex(l => l.account_id === accountId && l.platform === platform && l.user_id === userId);
       if (index < 0) return false;
-      state.links.splice(index, 1);
+      this.#forget(state, index);
       return true;
     });
   }
 
   async clear(accountId: string): Promise<void> {
     await this.#edit(state => {
-      state.links = state.links.filter(l => l.account_id !== accountId);
+      for (let i = state.links.length - 1; i >= 0; i--) if (state.links[i]!.account_id === accountId) this.#forget(state, i);
       state.failures = state.failures.filter(f => f.account_id !== accountId);
     });
   }
@@ -214,10 +224,34 @@ export class ChatBindings {
   }
 
   async resolve(platform: Platform, userId: string) {
-    const { links } = decode(await this.#store.getKv(KEY));
+    return this.#resolve(decode(await this.#store.getKv(KEY)), platform, userId);
+  }
+
+  async #resolve({ links }: State, platform: Platform, userId: string) {
     const link = links.find(l => l.platform === platform && l.user_id === userId);
     if (!link || !await this.#eligible(platform, userId) || !await this.#member(link.account_id)) return null;
     if (!await this.#consistent(link.account_id, platform, userId)) throw new Error("Conflicting chat identity");
     return { accountId: link.account_id, token: link.token };
+  }
+
+  async workIdentity(platform: Platform, userId: string) {
+    const state = decode(await this.#store.getKv(KEY));
+    const link = await this.#resolve(state, platform, userId);
+    const accountId = link?.accountId ?? null;
+    const accounts = accountId && platform === "slack" ? await workAccounts(this.#store, accountId) : { github: null, erp: null };
+    // A previous link, an owner assignment, or Discord can prevent fallback, never grant access.
+    const assigned = (await new ConfigStore(this.#store).get()).slack?.people?.find(person =>
+      (platform === "slack" ? person.slack_id : person.discord_id) === userId)?.portal_account;
+    const previous = new Set([assigned, ...[...state.links, ...state.former]
+      .filter(row => row.platform === platform && row.user_id === userId).map(row => row.account_id)]);
+    for (const id of previous) {
+      if (!id || (platform === "slack" && id === accountId)) continue;
+      const prior = await workAccounts(this.#store, id);
+      if (prior.github) accounts.github ??= "blocked";
+      if (prior.erp) accounts.erp ??= "blocked";
+    }
+    const scope = workScope(accounts);
+    const token = scope ? createHash("sha256").update(`${link?.token ?? "guest"}:${scope}`).digest("hex").slice(0, 32) : link?.token;
+    return { accountId, token, accounts };
   }
 }

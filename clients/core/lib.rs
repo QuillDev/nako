@@ -106,6 +106,7 @@ pub fn start() {
         poll: Some(|s, now, tx| {
             s.poll_desktops(tx);
             s.poll_account_signin(now);
+            s.poll_services(now);
             let feedback_changed = s.poll_feedback(now);
             let video_changed = s.poll_video(tx);
             let sidebar_changed = s.poll_sidebar(now, tx);
@@ -168,6 +169,7 @@ pub fn start() {
         if visible {
             // The socket may have died while the app was hidden, with nothing to say so.
             s.relink();
+            s.load_services();
         } else {
             s.hide_desktops();
             s.hide_video();

@@ -186,6 +186,8 @@ export class ToolRegistry {
    * invalid input and execution failures come back as `{ error }` for the model to read.
    */
   async call(name: string, args: unknown, ctx: ToolContext): Promise<unknown> {
+    // Includes nested calls from tool_call and persistent code workers.
+    try { await ctx.checkAccess?.(); } catch { return { error: "Chat unavailable" }; }
     if (ctx.disabledTools?.has(name)) return { error: `Unknown tool "${name}"` };
     const registered = this.#tools.get(name);
     const tool = registered?.loadMetadata ? await this.#resolve(registered) : registered;

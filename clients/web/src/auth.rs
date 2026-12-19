@@ -11,6 +11,43 @@ use web_sys::{
     AuthenticatorAssertionResponse, AuthenticatorAttestationResponse, PublicKeyCredential,
 };
 
+pub enum ServiceReturn {
+    Connected,
+    Failed,
+    Launch(String),
+}
+
+/// Keep a pending launch only in memory while the user signs in with a passkey.
+pub fn take_service_return() -> Option<ServiceReturn> {
+    let location = web_sys::window()?.location();
+    let result = match location.search().ok()?.as_str() {
+        "?services=connected" => ServiceReturn::Connected,
+        "?services=failed" => ServiceReturn::Failed,
+        "?services=login" => service_launch(&page_hash()).unwrap_or(ServiceReturn::Failed),
+        _ => return None,
+    };
+    replace_page_hash("/");
+    Some(result)
+}
+
+fn service_launch(hash: &str) -> Option<ServiceReturn> {
+    let (service, id) = hash.strip_prefix("#service_launch=")?.split_once(':')?;
+    if service != "erp"
+        || id.len() != 36
+        || !id.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+    {
+        return None;
+    }
+    let callback = crate::api::service_callback();
+    Some(ServiceReturn::Launch(format!(
+        "{}?launch={id}",
+        callback.path()
+    )))
+}
+
 /// The page's `#...` part as it was when the app started.
 pub fn page_hash() -> String {
     web_sys::window()

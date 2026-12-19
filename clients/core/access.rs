@@ -1,16 +1,17 @@
 use crate::api;
-use crate::backend::{BackendCmd, SessionCreds};
+use crate::backend::{BackendCmd, SessionCreds, Setting};
 use crate::contracts::{
     AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
-    InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, SetConnection,
+    GithubToken, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, SelectService,
+    ServiceApplication, SetConnection, WorkAccount, WorkService, WorkStatus,
 };
-use crate::state::{ActiveModal, AppState, SettingsPage};
-use rune::TextEdit;
+use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
+use rune::{TextEdit, Tx};
 use rune_kit::ComboboxState;
 
-pub struct LinkCode(String);
+pub struct Sensitive<T>(T);
 
-impl std::fmt::Debug for LinkCode {
+impl<T> std::fmt::Debug for Sensitive<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("[redacted]")
     }
@@ -19,7 +20,11 @@ impl std::fmt::Debug for LinkCode {
 #[derive(Debug)]
 pub enum AccessRequest {
     Connections,
-    Claim(LinkCode),
+    Claim(Sensitive<String>),
+    StartService(WorkService),
+    ConnectGithub(Sensitive<GithubToken>),
+    ConnectApplication(Sensitive<ServiceApplication>),
+    DisconnectService(WorkService),
     Connect(String, SetConnection),
     Disconnect(Option<String>, SetConnection),
     Users,
@@ -32,9 +37,21 @@ pub enum AccessRequest {
 pub enum AccessResult {
     Connections(Vec<ChatConnection>),
     ConnectionChanged,
+    Browser(WorkService, Sensitive<String>),
+    ServiceChanged,
     Users(PortalUsers),
     Invitation(String),
     Changed,
+}
+
+fn safe_error(message: &'static str) -> impl FnOnce(String) -> String {
+    move |error| {
+        if error == "401" {
+            error
+        } else {
+            message.into()
+        }
+    }
 }
 
 impl AccessRequest {
@@ -42,18 +59,40 @@ impl AccessRequest {
         use AccessResult::*;
         Ok(match self {
             Self::Connections => Connections(c.call(api::list_connections()).await?.connections),
-            Self::Claim(LinkCode(code)) => {
+            Self::Claim(Sensitive(code)) => {
                 c.call(api::claim_connection(ClaimConnection { code }))
                     .await
-                    .map_err(|e| {
-                        if e == "401" {
-                            e
-                        } else {
-                            "Couldn’t link this account. Check the code or request a new one."
-                                .into()
-                        }
-                    })?;
+                    .map_err(safe_error(
+                        "Couldn’t link this account. Check the code or request a new one.",
+                    ))?;
                 ConnectionChanged
+            }
+            Self::StartService(service) => {
+                let login = c
+                    .call(api::start_service(SelectService { service }))
+                    .await
+                    .map_err(safe_error("Couldn’t start sign-in. Try again."))?;
+                Browser(service, Sensitive(login.url))
+            }
+            Self::ConnectGithub(Sensitive(body)) => {
+                c.call(api::connect_github(body)).await.map_err(safe_error(
+                    "Couldn’t verify this token. Paste a valid fine-grained token from GitHub.",
+                ))?;
+                ServiceChanged
+            }
+            Self::ConnectApplication(Sensitive(body)) => {
+                c.call(api::connect_application(body))
+                    .await
+                    .map_err(safe_error(
+                        "Couldn’t connect the application. Check the credentials and try again.",
+                    ))?;
+                ServiceChanged
+            }
+            Self::DisconnectService(service) => {
+                c.call(api::disconnect_service(SelectService { service }))
+                    .await
+                    .map_err(safe_error("Couldn’t disconnect this account. Try again."))?;
+                ServiceChanged
             }
             Self::Connect(id, body) => {
                 c.call(api::connect_user(&id, body)).await?;
@@ -82,9 +121,23 @@ impl AccessRequest {
     }
 }
 
+struct PendingLogin {
+    service: WorkService,
+    poll_at: f64,
+    expires: f64,
+}
+
 #[derive(Default)]
 pub struct AccessState {
+    pub services: Option<Vec<WorkAccount>>,
+    pub service_error: Option<String>,
+    service_generation: u64,
+    pending: Option<PendingLogin>,
+    pub github_token: TextEdit,
+    pub client_id: TextEdit,
+    pub client_secret: TextEdit,
     pub connections: Option<Vec<ChatConnection>>,
+    pub connections_failed: bool,
     pub link_code: TextEdit,
     pub external_id: TextEdit,
     pub users: Option<PortalUsers>,
@@ -98,6 +151,10 @@ pub struct AccessState {
 
 #[derive(Clone, Debug)]
 pub enum AccessDialog {
+    Slack,
+    Github,
+    Application,
+    DisconnectService(WorkService),
     Connection {
         back: Option<(PortalUser, MemberRole)>,
         platform: ChatPlatform,
@@ -118,6 +175,40 @@ pub enum AccessDialog {
         copied: bool,
     },
     Revoke(PortalUser),
+}
+
+impl AccessState {
+    pub fn invalidate(&mut self, previous: &Self) {
+        self.generation = previous.generation + 1;
+        self.service_generation = previous.service_generation + 1;
+    }
+
+    pub fn clear_inputs(&mut self) {
+        self.link_code = TextEdit::default();
+        self.github_token = TextEdit::default();
+        self.client_id = TextEdit::default();
+        self.client_secret = TextEdit::default();
+    }
+
+    pub fn claim(&mut self) -> AccessRequest {
+        let code = std::mem::take(&mut self.link_code);
+        AccessRequest::Claim(Sensitive(code.text.trim().to_owned()))
+    }
+
+    pub fn github(&mut self) -> AccessRequest {
+        let token = std::mem::take(&mut self.github_token);
+        AccessRequest::ConnectGithub(Sensitive(GithubToken {
+            token: token.text.trim().to_owned(),
+        }))
+    }
+
+    pub fn application(&mut self) -> AccessRequest {
+        let secret = std::mem::take(&mut self.client_secret);
+        AccessRequest::ConnectApplication(Sensitive(ServiceApplication {
+            client_id: self.client_id.text.trim().to_owned(),
+            client_secret: secret.text.trim().to_owned(),
+        }))
+    }
 }
 
 impl PortalUser {
@@ -153,15 +244,116 @@ impl AppState {
 
     pub fn load_connections(&mut self) {
         self.access.connections = None;
+        self.access.connections_failed = false;
         self.request_access(AccessRequest::Connections);
     }
 
-    pub fn claim_connection(&mut self) {
-        let code = self.access.link_code.text.trim();
-        if !self.access.busy && self.access.connections.is_some() && !code.is_empty() {
-            let request = AccessRequest::Claim(LinkCode(code.to_owned()));
-            self.access.link_code = TextEdit::default();
-            self.request_access(request);
+    pub fn load_services(&mut self) {
+        if self.route == ActiveRoute::Settings(SettingsPage::Connections)
+            && self.settings_allowed(SettingsPage::Connections)
+        {
+            self.access.service_generation += 1;
+            self.send_cmd(BackendCmd::LoadServices(self.access.service_generation));
+        }
+    }
+
+    pub fn services_loaded(
+        &mut self,
+        generation: u64,
+        result: Result<Vec<WorkAccount>, String>,
+        tx: &mut Tx,
+    ) {
+        if generation != self.access.service_generation {
+            return;
+        }
+        match result {
+            Ok(rows) => {
+                if let Some(login) = &self.access.pending
+                    && rows
+                        .iter()
+                        .any(|r| r.service == login.service && r.status == WorkStatus::Connected)
+                {
+                    self.setting_result(Setting::Service(login.service.as_str()), Ok(()), tx);
+                    self.access.pending = None;
+                }
+                self.access.services = Some(rows);
+                self.access.service_error = None;
+            }
+            Err(error) => self.access.service_error = Some(error),
+        }
+        if let Some(login) = &mut self.access.pending {
+            login.poll_at = tx.clock() + 2.0;
+            tx.wake_at(login.poll_at);
+        }
+    }
+
+    pub fn poll_services(&mut self, now: f64) {
+        let Some(login) = &mut self.access.pending else {
+            return;
+        };
+        if self.route != ActiveRoute::Settings(SettingsPage::Connections) || now >= login.expires {
+            self.access.pending = None;
+        } else if now >= login.poll_at {
+            login.poll_at = f64::INFINITY;
+            self.load_services();
+        }
+    }
+
+    fn open_service(&mut self, service: WorkService, url: &str, tx: &mut Tx) {
+        if self.route != ActiveRoute::Settings(SettingsPage::Connections) {
+            return;
+        }
+        let failed = |s: &mut AppState| {
+            s.access.pending = None;
+            s.access.error = Some("Couldn’t open the sign-in page. Try again.".into());
+        };
+        let generation = self.access.generation;
+        let same_portal = url::Url::parse(url).is_ok_and(|target| {
+            matches!(target.scheme(), "http" | "https")
+                && url::Url::parse(&self.origin_str())
+                    .is_ok_and(|origin| origin.origin() == target.origin())
+        });
+        if !same_portal
+            || tx
+                .open_url_same_tab_redacted_then(url, move |s: &mut AppState, result, _| {
+                    if result.is_err() && s.access.generation == generation {
+                        failed(s);
+                    }
+                })
+                .is_err()
+        {
+            failed(self);
+            return;
+        }
+        let poll_at = tx.clock() + 2.0;
+        self.access.pending = Some(PendingLogin {
+            service,
+            poll_at,
+            expires: tx.clock() + 600.0,
+        });
+        tx.wake_at(poll_at);
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn finish_service_return(&mut self, result: crate::web_auth::ServiceReturn, tx: &mut Tx) {
+        use crate::web_auth::ServiceReturn;
+        if !self.settings_allowed(SettingsPage::Connections) {
+            self.banner_error = Some("Sign in with the account you started with.".into());
+            return;
+        }
+        let failed = match result {
+            ServiceReturn::Launch(path) => {
+                if tx.open_url_same_tab_redacted(&path).is_ok() {
+                    return;
+                }
+                true
+            }
+            ServiceReturn::Connected => false,
+            ServiceReturn::Failed => true,
+        };
+        self.open_settings(SettingsPage::Connections, tx);
+        if failed {
+            self.settings.page_error = Some("Couldn’t connect the account. Try again.".into());
         }
     }
 
@@ -221,11 +413,16 @@ impl AppState {
     pub fn request_access(&mut self, request: AccessRequest) {
         self.access.generation += 1;
         self.access.error = None;
-        self.access.busy = !matches!(request, AccessRequest::Connections);
+        self.access.busy = !matches!(request, AccessRequest::Connections) || !self.owner();
         self.send_cmd(BackendCmd::Access(self.access.generation, request));
     }
 
-    pub fn access_result(&mut self, generation: u64, result: Result<AccessResult, String>) {
+    pub fn access_result(
+        &mut self,
+        generation: u64,
+        result: Result<AccessResult, String>,
+        tx: &mut Tx,
+    ) {
         use AccessResult::*;
         if generation != self.access.generation {
             return;
@@ -234,17 +431,40 @@ impl AppState {
         let result = match result {
             Ok(value) => value,
             Err(err) => {
-                self.access.error = Some(err);
+                if !self.owner()
+                    && self.access.connections.is_none()
+                    && !self.access.connections_failed
+                {
+                    self.access.connections_failed = true;
+                } else {
+                    self.access.error = Some(err);
+                }
                 return;
             }
         };
         match result {
+            Browser(service, Sensitive(url)) => self.open_service(service, &url, tx),
+            ServiceChanged => {
+                if matches!(
+                    self.modal,
+                    ActiveModal::Access(
+                        AccessDialog::DisconnectService(_)
+                            | AccessDialog::Github
+                            | AccessDialog::Application
+                    )
+                ) {
+                    self.close_modal();
+                }
+                self.load_services();
+            }
             Connections(rows) => self.access.connections = Some(rows),
             ConnectionChanged => {
                 if matches!(
                     self.modal,
                     ActiveModal::Access(
-                        AccessDialog::Connection { .. } | AccessDialog::Contact { .. }
+                        AccessDialog::Connection { .. }
+                            | AccessDialog::Contact { .. }
+                            | AccessDialog::Slack
                     )
                 ) {
                     self.close_modal();

@@ -4,7 +4,8 @@ import type { Subprocess } from "bun";
 import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
 import { defineTool, type RegisteredTool, type ToolRegistry } from "./registry.ts";
-import { headTail, scratchDir } from "./shared.ts";
+import { headTail, scratchDir, watchJob } from "./shared.ts";
+import { redactLogin, workEnvironment } from "./work-env.ts";
 
 export type WorkerLanguage = "python" | "bun";
 export type ToolHandler = (name: string, args: Record<string, unknown>) => Promise<unknown>;
@@ -176,6 +177,7 @@ export type ExecOutcome = { stdout: string; stderr: string; error: string | null
 /** A long-lived Python or Bun process that runs code and calls back into host tools over JSON lines. */
 export class CodeWorker {
   readonly language: WorkerLanguage;
+  readonly fingerprint: string;
   readonly #handler?: ToolHandler;
   readonly #proc: Subprocess<"pipe", "pipe", "pipe">;
   #stderr = "";
@@ -191,9 +193,11 @@ export class CodeWorker {
     handler?: ToolHandler;
     params?: Record<string, string[]>;
     globals?: string[];
-    env?: Record<string, string>;
+    env?: NodeJS.ProcessEnv;
+    fingerprint?: string;
   }) {
     this.language = options.language;
+    this.fingerprint = options.fingerprint ?? "";
     this.#handler = options.handler;
     const dir = join(scratchDir(options.rootHome), "workers");
     mkdirSync(dir, { recursive: true });
@@ -202,7 +206,7 @@ export class CodeWorker {
     const argv = options.language === "python" ? ["python3", "-u", "-P", script] : [process.execPath, script];
     this.#proc = Bun.spawn(argv, {
       cwd: options.cwd,
-      env: { ...process.env, ...options.env, PYTHONUNBUFFERED: "1" },
+      env: { ...(options.env ?? process.env), PYTHONUNBUFFERED: "1" },
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -320,8 +324,12 @@ function paramOrder(registry: ToolRegistry): Record<string, string[]> {
 export class CodeWorkerPool {
   readonly #workers = new Map<string, CodeWorker>();
 
-  get(key: string): CodeWorker | undefined {
+  get(key: string, fingerprint = ""): CodeWorker | undefined {
     const w = this.#workers.get(key);
+    if (w && w.fingerprint !== fingerprint) {
+      this.reset(key);
+      return;
+    }
     return w?.alive ? w : undefined;
   }
 
@@ -360,26 +368,31 @@ export function createExecuteCodeTools(deps: {
         timeout_s: z.number().int().min(1).max(300).default(300),
       }),
       execute: async ({ code, language, reset, timeout_s }, ctx: ToolContext) => {
-        const key = `${ctx.sessionId}:${language}`;
+        const registry = ctx.registry ?? deps.registry;
+        const { env, secrets, fingerprint } = await workEnvironment(ctx);
+        const key = `${ctx.sessionId}:${language}:${ctx.work?.scope ?? ""}`;
         if (reset) pool.reset(key);
-        let worker = pool.get(key);
+        let worker = pool.get(key, fingerprint);
         if (!worker) {
           worker = new CodeWorker({
             language,
             rootHome: deps.rootHome,
             cwd: ctx.cwd,
-            params: paramOrder(deps.registry),
+            env, fingerprint, params: paramOrder(registry),
           });
           pool.set(key, worker);
         }
         // A persistent interpreter can serve several messages. Reply to the one that started this work.
-        const outcome = await worker.exec(code, {
+        const pending = worker.exec(code, {
           timeoutMs: timeout_s * 1000, maxToolCalls, signal: ctx.signal,
           handler: (name, args) => name === "execute_code"
             ? Promise.resolve({ error: "execute_code cannot call itself" })
-            : deps.registry.call(name, args, ctx),
+            : registry.call(name, args, ctx),
         });
-        return { ...outcome, stdout: headTail(outcome.stdout, 50_000).text };
+        watchJob(ctx.checkJob, () => worker.kill(), pending);
+        const outcome = await pending;
+        return { ...outcome, stdout: headTail(redactLogin(outcome.stdout, secrets), 50_000).text,
+          stderr: redactLogin(outcome.stderr, secrets), error: outcome.error && redactLogin(outcome.error, secrets) };
       },
     }),
   ];

@@ -36,7 +36,7 @@ import { miscRoutes } from "./routes/misc.ts";
 import { ownerRoutes, restartPanel } from "./routes/owner.ts";
 import { providersRoutes } from "./routes/providers.ts";
 import { secretsRoutes } from "./routes/secrets.ts";
-import { servicesRoutes } from "./routes/services.ts";
+import { servicesRoutes, workRoutes } from "./routes/services.ts";
 import { ShownFiles, fileRoutes, sessionWriteRoutes, sessionsRoutes } from "./routes/sessions.ts";
 import { signupRoutes } from "./routes/signup.ts";
 import { staticRoutes } from "./routes/static.ts";
@@ -198,6 +198,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       stateDb,
     }),
     ...userRoutes(store, origin, stateDb, sockets, activeHome),
+    ...workRoutes(store, origin, stateDb, activeHome),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation),
     ...agentRoutes(store, origin, agent.call),

@@ -159,6 +159,14 @@ export function sessionAccount(accountId = "default", table = "sessions") {
     : sql<boolean>`${account} = ${accountId} AND ${source} = 'portal' AND ${user} = 'member'`;
 }
 
+// Dive guides stay addressable from the viewer, but are not user-facing threads.
+function listedSession(table = "sessions") {
+  const hidden = sql.ref(`${table}.hidden`);
+  const source = sql.ref(`${table}.source`);
+  const chat = sql.ref(`${table}.chat_id`);
+  return sql<boolean>`${hidden} = 0 AND (${source} <> 'portal' OR coalesce(${chat}, '') NOT LIKE 'skydive-%')`;
+}
+
 export type TranscriptRow = Pick<MessageRow, "id" | "role" | "content" | "tool_calls" | "tool_call_id" | "tool_name" | "display_kind" | "finish_reason" | "reasoning" | "timestamp" | "sender_type" | "sender_id">;
 const transcriptFields = ["id", "role", "tool_calls", "tool_call_id", "tool_name", "display_kind", "finish_reason", "reasoning", "timestamp", "sender_type", "sender_id"] as const;
 
@@ -362,7 +370,7 @@ export class SessionStore {
       .selectFrom("sessions")
       .selectAll()
       .where("ended_at", "is", null)
-      .where("hidden", "=", 0);
+      .where(listedSession());
 
     if (options?.source) {
       q = q.where("source", "=", options.source);
@@ -890,7 +898,7 @@ export class SessionStore {
           JOIN messages m ON m.id = f.rowid
           JOIN sessions s ON s.id = m.session_id
           WHERE messages_fts MATCH ${ftsQuery}
-            AND s.hidden = 0
+            AND ${listedSession("s")}
             AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
@@ -910,7 +918,7 @@ export class SessionStore {
           FROM messages m
           JOIN sessions s ON s.id = m.session_id
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
-            AND s.hidden = 0
+            AND ${listedSession("s")}
             AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}

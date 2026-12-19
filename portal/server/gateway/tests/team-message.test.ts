@@ -145,7 +145,36 @@ test("a teammate can ask by name from either chat without dictating the sender o
   expect(await direct.call(args)).toEqual({ status: "sent" });
   expect(await (await dm("slack", request))(args)).toEqual({ status: "sent" });
   expect(inbox).toHaveLength(2);
-  for (const message of inbox) expect(message).toEqual({ platform: "slack", user: "USECOND", text: "From River (slack:UFIRST), asking if the login screen works for order 123456?" });
+  for (const message of inbox) expect(message).toEqual({ platform: "slack", user: "USECOND", text: "Hey Jules, River asked if the login screen works for order 123456?\n(slack:UFIRST)" });
+});
+
+test("a handoff inside a private task delivers only the requested action once, attributed to the verified sender", async () => {
+  const { runtime, dm, inbox } = await setup();
+  runtime.facade.restrictedReply = async () => "ALLOW";
+  const call = await dm("slack", "Update the private draft. Have Jules verify the revised allocation. Tell me when ready. Do not submit until approved.");
+  const args = { recipient: "Jules", body: "verify the revised allocation" };
+  for (const body of ["verify", "verify the first allocation", "verify the revised allocation. Tell me when ready."]) {
+    expect(await call({ ...args, body })).toHaveProperty("error");
+  }
+  expect(await call({ ...args, recipient: "<@UOWNER>" })).toHaveProperty("error");
+  expect(inbox).toEqual([]);
+  expect(await call(args)).toEqual({ status: "sent" });
+  expect(await call({ ...args, body: `${args.body}.` })).toEqual({ status: "sent" });
+  expect(inbox).toEqual([{ platform: "slack", user: "USECOND", text: "Hey Jules, River asked you to verify the revised allocation.\n(slack:UFIRST)" }]);
+});
+
+test("a teammate mention or unconfirmed handoff is not permission to send", async () => {
+  const { runtime, portal, inbox } = await setup();
+  const args = { recipient: "Jules", body: "to check the draft" };
+  runtime.facade.restrictedReply = async () => "ALLOW";
+  for (const text of ["I expect Jules to check the draft.", "Don't ask Jules to check the draft.", "Example: “Ask Jules to check the draft.”"]) {
+    expect(await (await portal(text)).call(args)).toHaveProperty("error");
+  }
+  runtime.facade.restrictedReply = async () => "DENY";
+  for (const text of ["If ready, do this. Ask Jules to check the draft.", "Ask Jules to check the draft. Actually, cancel that."]) {
+    expect(await (await portal(text)).call(args)).toHaveProperty("error");
+  }
+  expect(inbox).toEqual([]);
 });
 
 test("a teammate must clearly request sharing one current image with the exact recipient and caption", async () => {

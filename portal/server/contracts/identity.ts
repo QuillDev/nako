@@ -73,9 +73,26 @@ export const ChatContact = SetConnection.extend({ name: text });
 export const PortalUsers = z.object({ users: PortalUser.array(), contacts: ChatContact.array().optional(), connections: ChatConnection.array().optional() });
 export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional(), connection: SetConnection.optional() });
 export const ChatConnections = z.strictObject({ connections: ChatConnection.array() });
-export const ClaimConnection = z.strictObject({ code: id });
+export const ClaimConnection = z.strictObject({ code: id }).meta({ sensitive: true });
+
+export const WorkService = z.enum(["github", "erp"]);
+export const WorkStatus = z.enum(["shared", "connected", "reconnect"]);
+export const WorkAccount = z.object({
+  service: WorkService, status: WorkStatus, label: text.optional(), application: z.boolean().optional(),
+});
+export const WorkServices = z.object({ services: WorkAccount.array() });
+export const SelectService = z.strictObject({ service: WorkService });
+export const ServiceLogin = z.object({ url: id }).meta({ sensitive: true });
+export const GithubToken = z.strictObject({ token: id }).meta({ sensitive: true });
+export const ServiceApplication = z.strictObject({ client_id: id, client_secret: id }).meta({ sensitive: true });
 
 export const endpoints = {
+  "GET /api/me/services": { name: "list_services", response: WorkServices },
+  "POST /api/me/services/start": { name: "start_service", body: SelectService, response: ServiceLogin },
+  "POST /api/me/services/github": { name: "connect_github", body: GithubToken, response: Acknowledged },
+  "POST /api/me/services/application": { name: "connect_application", body: ServiceApplication, response: Acknowledged },
+  "POST /api/me/services/disconnect": { name: "disconnect_service", body: SelectService, response: Acknowledged },
+  "GET /api/me/services/callback/erp": { name: "service_callback", response: "redirect" },
   "GET /api/users": { name: "list_users", response: PortalUsers },
   "POST /api/users/invite": { name: "invite_user", body: InviteUser, response: InviteLink },
   "POST /api/users/{account_id}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },

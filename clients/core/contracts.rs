@@ -346,7 +346,7 @@ impl ChatStatus {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ClaimConnection {
     #[serde(deserialize_with = "nonempty")]
@@ -1299,6 +1299,13 @@ pub struct GatewayRestart {
     pub threads: std::collections::HashMap<String, RestartWork>,
     pub online: bool,
     pub work: Vec<RestartWork>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GithubToken {
+    #[serde(deserialize_with = "nonempty")]
+    pub token: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2898,6 +2905,12 @@ pub struct SecretWrite {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SelectService {
+    pub service: WorkService,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SendMessage {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -2930,6 +2943,21 @@ pub struct ServerReleaseState {
     pub error: Option<String>,
     #[serde(deserialize_with = "required")]
     pub changes: Option<Vec<String>>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceApplication {
+    #[serde(deserialize_with = "nonempty")]
+    pub client_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub client_secret: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct ServiceLogin {
+    #[serde(deserialize_with = "nonempty")]
+    pub url: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -3548,3 +3576,55 @@ pub struct Watch {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct WordTiming(pub String, pub f64, pub f64);
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct WorkAccount {
+    pub service: WorkService,
+    pub status: WorkStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub application: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum WorkService {
+    #[serde(rename = "github")]
+    Github,
+    #[serde(rename = "erp")]
+    Erp,
+}
+
+impl WorkService {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Erp => "erp",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct WorkServices {
+    pub services: Vec<WorkAccount>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum WorkStatus {
+    #[serde(rename = "shared")]
+    Shared,
+    #[serde(rename = "connected")]
+    Connected,
+    #[serde(rename = "reconnect")]
+    Reconnect,
+}
+
+impl WorkStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Shared => "shared",
+            Self::Connected => "connected",
+            Self::Reconnect => "reconnect",
+        }
+    }
+}

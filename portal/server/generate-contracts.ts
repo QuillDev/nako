@@ -129,7 +129,7 @@ function literal(object: z.ZodObject, key: string): string {
 
 function declaration([name, schema]: typeof contracts[number]) {
   checkShape(schema);
-  const derives = ["Clone", "Debug", "Deserialize", "Serialize", "PartialEq"];
+  const derives = ["Clone", ...schema.meta()?.sensitive ? [] : ["Debug"], "Deserialize", "Serialize", "PartialEq"];
   if (schema instanceof z.ZodTuple && !schema.def.rest) {
     const items = schema.def.items.map(item => `pub ${rustType(item)}`);
     return `#[derive(${derives.join(", ")})]\npub struct ${name}(${items.join(", ")});`;

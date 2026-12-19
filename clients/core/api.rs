@@ -234,6 +234,16 @@ pub fn list_connections() -> Call<ChatConnections> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_services() -> Call<WorkServices> {
+    let path = "/api/me/services".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
+pub fn service_callback() -> Call<Raw> {
+    let path = "/api/me/services/callback/erp".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_model() -> Call<DefaultModel> {
     let path = "/api/model".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -607,6 +617,26 @@ pub fn disconnect_self(body: SetConnection) -> Call<Acknowledged> {
 
 pub fn set_owner_name(body: SetOwnerName) -> Call<OwnerName> {
     let path = "/api/me/name".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn connect_application(body: ServiceApplication) -> Call<Acknowledged> {
+    let path = "/api/me/services/application".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn disconnect_service(body: SelectService) -> Call<Acknowledged> {
+    let path = "/api/me/services/disconnect".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn connect_github(body: GithubToken) -> Call<Acknowledged> {
+    let path = "/api/me/services/github".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn start_service(body: SelectService) -> Call<ServiceLogin> {
+    let path = "/api/me/services/start".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

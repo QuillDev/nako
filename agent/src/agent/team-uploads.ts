@@ -1,6 +1,8 @@
+import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { MAX_IMAGE_BASE64_BYTES, sniffImageType } from "../tools/vision.ts";
+import type { SessionRow } from "../db/schemas.ts";
 import type { InboundFile } from "./runtime.ts";
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -35,7 +37,18 @@ export async function prepareTeamUploads(files: InboundFile[]) {
   }
 }
 
-/** One turn, including steers. Only explicitly requested owner help can keep the initiating uploads beyond the turn. */
+// A handoff changes the session ID but not the member or the Portal chat.
+export function teamUploadRoot(home: string, session: SessionRow) {
+  if (session.source !== "portal") {
+    if (!/^[a-zA-Z0-9_-]{1,120}$/.test(session.id)) throw new Error("Invalid chat");
+    return resolve(home, "team-uploads", session.id);
+  }
+  if (!session.chat_id) throw new Error("Invalid chat");
+  const key = createHash("sha256").update(JSON.stringify([session.account_id, session.chat_id])).digest("hex");
+  return resolve(home, "team-uploads", key);
+}
+
+/** Only this turn's files count toward limits or qualify for sharing. */
 export class TeamUploads {
   readonly paths: string[] = [];
   // Keep originals for non-image uploads on the initiating message only, never later steers.
@@ -46,15 +59,13 @@ export class TeamUploads {
   readonly #dirs = new Set<string>();
   #bytes = 0;
 
-  constructor(readonly home: string, readonly session: string) {}
+  constructor(readonly root: string) {}
 
   save(text: string, files: InboundFile[]) {
     const bytes = checkSize(files, this.#dirs.size, this.#bytes);
     const images = [];
     const content = [text];
     const paths: string[] = [];
-    if (files.length && !/^[a-zA-Z0-9_-]{1,120}$/.test(this.session)) throw new Error("Invalid chat");
-    const root = resolve(this.home, "team-uploads", this.session);
     try {
       for (const file of files) {
         const base64 = prepared.get(file);
@@ -63,8 +74,8 @@ export class TeamUploads {
         const name = file.filename.trim().replace(/[^a-zA-Z0-9_. -]/g, "_").replace(/^[.-]/, "_").slice(0, 120).trimEnd();
         if (this.#initial && !base64) this.inputs.push({ filename: name, data: file.data });
         const id = crypto.randomUUID();
-        const dir = resolve(root, id);
-        mkdirSync(root, { recursive: true, mode: 0o700 });
+        const dir = resolve(this.root, id);
+        mkdirSync(this.root, { recursive: true, mode: 0o700 });
         mkdirSync(dir, { mode: 0o700 });
         const path = resolve(dir, name);
         paths.push(path);
@@ -88,7 +99,7 @@ export class TeamUploads {
       try { rmSync(dir, { recursive: true, force: true }); } catch { console.warn("Failed to remove temporary upload"); }
     }
     if (this.#dirs.size) {
-      try { rmdirSync(resolve(this.home, "team-uploads", this.session)); } catch { /* Another turn may be using this session. */ }
+      try { rmdirSync(this.root); } catch { /* Another turn may be using this session. */ }
     }
   }
 }

@@ -12,7 +12,9 @@ import type { TurnRequest } from "../runtime.ts";
 import { originSchema, privateContent } from "./request-source.ts";
 import { cellValue, checkCell, entered, protection, type Editor } from "./sheet-cells.ts";
 import { accessFields, requesterAccess, driveId, driveLink, driveName, driveSearch, metadata, type DriveCall, type File, type Target } from "./team-drive.ts";
-import { driveFileTool, driveWrite } from "./drive-files.ts";
+import { sharingTool } from "./drive-sharing.ts";
+import { personFor } from "./people.ts";
+import { driveFileTool, driveWrite, type FileTools } from "./drive-files.ts";
 import type { Delegation } from "./types.ts";
 
 const link = /^https:\/\/docs\.google\.com\/(document|spreadsheets)\/(?:u\/\d+\/)?d\/([\w-]{10,180})(?:\/(?:edit|view|preview|copy)?)?(?:[?#][^\s<>|"`]*)?$/;
@@ -181,12 +183,13 @@ async function document(api: RealGoogleBackend, id: string, signal: AbortSignal,
 }
 
 const workbook = z.object({ spreadsheetId: z.string(), sheets: z.array(z.object({
-  properties: z.object({ sheetId: z.int(), title: z.string(), hidden: z.boolean().optional(), sheetType: z.string() }),
+  properties: z.object({ sheetId: z.int(), title: z.string(), hidden: z.boolean().optional(), sheetType: z.string(),
+    gridProperties: z.object({ rowCount: z.int().positive(), columnCount: z.int().positive() }).optional() }),
   protectedRanges: z.array(protection).optional(),
 })) });
 const values = z.object({ values: z.array(z.array(z.union([z.string(), z.number(), z.boolean()]))).optional() });
 async function visibleSheets(api: RealGoogleBackend, id: string, signal: AbortSignal) {
-  const fields = "spreadsheetId,sheets(properties(sheetId,title,hidden,sheetType),protectedRanges(range,namedRangeId,tableId,warningOnly,unprotectedRanges,requestingUserCanEdit,editors(users)))";
+  const fields = "spreadsheetId,sheets(properties(sheetId,title,hidden,sheetType,gridProperties(rowCount,columnCount)),protectedRanges(range,namedRangeId,tableId,warningOnly,unprotectedRanges,requestingUserCanEdit,editors(users)))";
   const book = workbook.parse(await api.documentRequest("sheets", `${id}?fields=${fields}`, signal));
   if (book.spreadsheetId !== id) throw Error();
   return book.sheets.filter(s => !s.properties.hidden && s.properties.sheetType === "GRID");
@@ -196,7 +199,24 @@ function editorFor(live: Awaited<ReturnType<typeof metadata>>, email?: string) {
   if (email && live.requesterCanEdit) return { email, owner: !!live.owner };
 }
 
-async function sheet(api: RealGoogleBackend, id: string, signal: AbortSignal, { grid: area, formulas }: z.infer<typeof read>, original?: Editor): Promise<Snapshot> {
+class OutsideGrid extends Error {}
+
+function documentError(error: unknown, editing: boolean) {
+  if (error instanceof OutsideGrid) return { error: "Outside the grid. To add data, read with forEdit starting at the first new column or row, without gaps." };
+  if (editing) return { error: "Edit not confirmed. Find the file again and read back this range before proceeding. Check protections and the last forEdit range. Never resend an uncertain write or assume a permissions issue." };
+  return { error: "Document unavailable. Check the target and range. Narrow an ambiguous name." };
+}
+
+// Never ask Google for a range starting outside the grid. A forEdit read can
+// stage adjacent empty cells; only a subsequent checked write allocates them.
+function gridGrowth(sheetId: number, size: { rowCount: number; columnCount: number }, endRow: number, endColumn: number) {
+  const requests = [];
+  if (endRow > size.rowCount) requests.push({ appendDimension: { sheetId, dimension: "ROWS", length: endRow - size.rowCount } });
+  if (endColumn > size.columnCount) requests.push({ appendDimension: { sheetId, dimension: "COLUMNS", length: endColumn - size.columnCount } });
+  return requests;
+}
+
+async function sheet(api: RealGoogleBackend, id: string, signal: AbortSignal, { grid: area, formulas, forEdit }: z.infer<typeof read>, original?: Editor): Promise<Snapshot> {
   const sheets = await visibleSheets(api, id, signal);
   if (!area) return { result: { sheets: sheets.map(s => s.properties) }, batch() { throw Error(); } };
   const { sheetId, start, rows, columns } = area;
@@ -206,14 +226,21 @@ async function sheet(api: RealGoogleBackend, id: string, signal: AbortSignal, { 
   const column = Array.from(letters).reduce((sum, c) => sum * 26 + c.charCodeAt(0) - 64, 0);
   const row = Number(start.slice(letters.length));
   const range = `'${target.properties.title.replaceAll("'", "''")}'!${start}:${colToA1(column + columns - 1)}${row + rows - 1}`;
-  const data = values.parse(await api.documentRequest("sheets", `${id}/values/${encodeURIComponent(range)}?valueRenderOption=${formulas ? "FORMULA" : "FORMATTED_VALUE"}`, signal));
+  const size = target.properties.gridProperties;
+  if (!size) throw Error();
+  const outside = row > size.rowCount || column > size.columnCount;
+  if (outside && (!forEdit || row > size.rowCount + 1 || column > size.columnCount + 1)) throw new OutsideGrid();
+  const data = outside ? { values: [] } : values.parse(await api.documentRequest("sheets", `${id}/values/${encodeURIComponent(range)}?valueRenderOption=${formulas ? "FORMULA" : "FORMATTED_VALUE"}`, signal));
   return { result: { range, values: data.values ?? [] }, batch(change, { sheets: live, editor } = { sheets, editor: original }) {
     const gridTab = live.find(t => t.properties.sheetId === sheetId);
     if (!gridTab || gridTab.properties.title !== target.properties.title || !("values" in change) || change.sheetId !== sheetId || change.start !== start) throw Error();
+    const now = gridTab.properties.gridProperties;
+    if (now?.rowCount !== size.rowCount || now.columnCount !== size.columnCount) throw Error();
     const width = change.values[0].length;
     if (change.values.length > rows || width > columns || change.values.some(r => r.length !== width)) throw Error();
     const titles = new Set(live.map(t => t.properties.title));
-    return { requests: [{ updateCells: {
+    const growth = gridGrowth(sheetId, size, row - 1 + change.values.length, column - 1 + width);
+    return { requests: [...growth, { updateCells: {
       start: { sheetId, rowIndex: row - 1, columnIndex: column - 1 }, fields: "userEnteredValue",
       rows: change.values.map((r, y) => ({ values: r.map((v, x) => {
         checkCell(gridTab.protectedRanges ?? [], sheetId, row - 1 + y, column - 1 + x, editor);
@@ -346,8 +373,8 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
         const tabs = "sheetId" in change ? await visibleSheets(api, file.id, signal) : undefined;
         const live = await verify(connection, seen.target, true);
         if (tabs) seen.batch(change, { sheets: tabs, editor: editorFor(live, email) });
-        const receipt = await dispatch(ctx, api, file, signal, message, live.version, change, batch);
         snapshots.delete(input.url);
+        const receipt = await dispatch(ctx, api, file, signal, message, live.version, change, batch);
         if (target.version) {
           // A successful update advances the Drive version. Pin the next read, not the search result.
           const refreshed = await metadata(connection, { file, name: target.name });
@@ -360,7 +387,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       const live = await metadata(connection, target, email);
       const writable = !!input.forEdit && live.writable && !target.ambiguous;
       const pinned = { ...target, version: live.version, name: live.name };
-      const snapshot = file.service === "docs" ? await document(api, file.id, signal, writable) : await sheet(api, file.id, signal, input, editorFor(live, email));
+      const snapshot = file.service === "docs" ? await document(api, file.id, signal, writable) : await sheet(api, file.id, signal, { ...input, forEdit: writable }, editorFor(live, email));
       await verify(connection, pinned, false);
       await safeResult(snapshot.result);
       await check();
@@ -370,7 +397,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       if (!("change" in input) && inaccessibleDriveItem(error) && (source === "portal" || session.chat_type === "dm")) {
         return { error: "The workspace owner's connected work Google account can't find or access this file. Check the link. If it's correct and sharing is allowed, share just this file with that account as a viewer to allow reading. No API key or Portal permission change is needed." };
       }
-      return { error: "Document unavailable. Check the target, range or edits. Narrow an ambiguous name. Verify any uncertain edit before retrying." };
+      return documentError(error, "change" in input);
     }
   }
   const tools: RegisteredTool[] = [defineTool({ name: "team_read_document", parameters: read,
@@ -420,7 +447,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
   }));
   tools.push(defineTool({
     name: "team_edit_document", parameters: edit,
-    description: "Only on the current human's explicit edit request, after a forEdit read. Use the same URL. Append text or replace one unique literal snippet in a Doc tab. Set a rectangle at the last Sheet read's top left. Use literals or explicit {formula:\"=SUM(A1:A5)\"} for requested calculations with built-in math, finance, dates, conditionals and lookups on visible grids. No imports, custom functions or permission changes. Protected cells require both editors.",
+    description: "Only on the current human's explicit edit request, after a forEdit read. Use the same URL. Append text or replace one unique literal snippet in a Doc tab. Set a rectangle at the last Sheet read's top left. Adjacent rows and columns expand in place in the same write. Read back to verify. Use literals or explicit {formula:\"=SUM(A1:A5)\"} for requested calculations with built-in math, finance, dates, conditionals and lookups on visible grids. No imports, custom functions or permission changes. Protected cells require both editors.",
     execute: (input, call) => run(call, input),
   }));
   if (!request.continuation) {
@@ -428,10 +455,15 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       const plain = bytes.toString("utf8");
       if (privateContent.test(plain) || ctx.runtime.vault().redact(plain) !== plain || await bindings.containsCode(plain)) throw Error();
     }
-    tools.push(driveFileTool({
-      ctx, request, message, links: humanLinks(current.text), drive, connect, authorize, safe: safeResult, safeBytes,
+    const fileTools: FileTools = {
+      ctx, request, message, links: [...humanLinks(current.text)], drive, connect, authorize, safe: safeResult, safeBytes,
       checkDoc: async ({ api, signal }, id) => safeResult((await document(api, id, signal, true)).result),
-    }));
+    };
+    tools.push(driveFileTool(fileTools));
+    const person = personFor(config, source, source === "portal" ? session.account_id : user);
+    if (ctx.employeeEmail && person?.permissions) {
+      tools.push(sharingTool(fileTools, config, person.permissions, current.text));
+    }
   }
   return tools;
 }

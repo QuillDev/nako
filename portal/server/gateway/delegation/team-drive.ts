@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { DOC_MIME, FOLDER_MIME, type RealGoogleBackend, SHEET_MIME } from "../docs/google.ts";
 
-const fields = "id,name,mimeType,version,trashed,parents,inheritedPermissionsDisabled,capabilities(canCopy,canModifyContent,canListChildren,canAddChildren,canDownload,canRename),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext)";
+const fields = "id,name,mimeType,version,trashed,parents,inheritedPermissionsDisabled,capabilities(canShare,canCopy,canModifyContent,canListChildren,canAddChildren,canDownload,canRename),copyRequiresWriterPermission,downloadRestrictions(effectiveDownloadRestrictionWithContext)";
 const shortcut = "application/vnd.google-apps.shortcut";
 export const driveId = z.string().regex(/^[\w-]{10,180}$/);
 export const driveName = z.string().min(1).max(512).regex(/^[^\p{Cc}\p{Cf}]+$/u);
@@ -9,7 +9,7 @@ const entry = z.object({
   id: driveId, name: driveName,
   mimeType: z.string(), trashed: z.literal(false), version: z.string().min(1),
   parents: z.array(driveId).optional(), inheritedPermissionsDisabled: z.boolean().optional(),
-  capabilities: z.object({ canModifyContent: z.boolean(), canCopy: z.boolean().optional(), canRename: z.boolean().optional(),
+  capabilities: z.object({ canShare: z.boolean().optional(), canModifyContent: z.boolean(), canCopy: z.boolean().optional(), canRename: z.boolean().optional(),
     canListChildren: z.boolean().optional(), canAddChildren: z.boolean().optional(), canDownload: z.boolean().optional() }),
   downloadRestrictions: z.object({ effectiveDownloadRestrictionWithContext: z.object({
     restrictedForWriters: z.boolean().optional(), restrictedForReaders: z.boolean().optional(),
@@ -114,8 +114,7 @@ export function driveSearch(safe: Safe, email?: string, sheetsOnly = false) {
     pages.set(more, { id, token: page.nextPageToken });
     return { files: children, cursor: more };
   }
-  async function resolve(call: DriveCall, id: string, linked: boolean) {
-    const pinned = linked || confirmed.has(id);
+  async function resolve(call: DriveCall, id: string, pinned: boolean) {
     const target = pinned ? undefined : selected.get(id);
     if (!pinned && (!target || (await lookup(call, target.query, safe)).unique?.id !== id)) throw Error();
     const live = match(await call.api.documentRequest("drive", `${id}?supportsAllDrives=true&fields=${fields}`, call.signal));

@@ -1,3 +1,4 @@
+import type { WorkServers } from "../delegation/slack-profiles.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
@@ -75,4 +76,25 @@ export function slackHost(runtime: NakoRuntime): SlackHost {
 /** The prompt policy the gateway gives the agent, with only the Slack module, for tests that read what a Slack turn is told. */
 export function slackPolicy(runtime: NakoRuntime): ModulePolicy {
   return new ModuleHost({ runtime, modules: [slack], portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
+}
+
+export function directoryServer(directory: Record<string, unknown>): WorkServers {
+  return () => [{
+    name: "whim-erp", config: { url: "https://work.example.org/erp-gpt/mcp" },
+    writeFetch: () => async () => { throw Error(); },
+    async fetch(url, init) {
+      const request = new Request(url, init);
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id: rpcId, method, params } = await request.json();
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpcId, result: {
+        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
+      } });
+      if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpcId, result: { tools: [] } });
+      if (method !== "tools/call") return new Response(null, { status: 202 });
+      const data = params.name === "read" ? directory[params.arguments.path] : undefined;
+      const pageInfo = Array.isArray(data) ? { total: data.length, hasNextPage: false } : undefined;
+      const text = JSON.stringify({ status: 200, body: { success: true, data, pageInfo } });
+      return Response.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text }] } });
+    },
+  }];
 }

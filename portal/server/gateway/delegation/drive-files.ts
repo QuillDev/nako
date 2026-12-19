@@ -23,7 +23,7 @@ type Drive = ReturnType<typeof driveSearch>;
 type Item = Awaited<ReturnType<Drive["resolve"]>>;
 type Safe = (data: object) => Promise<void>;
 
-function linkId(value: string) {
+export function linkId(value: string) {
   const path = /^https:\/\/(?:drive\.google\.com\/(?:drive\/(?:u\/\d+\/)?folders|file\/d)|docs\.google\.com\/(?:document|spreadsheets|presentation)\/(?:u\/\d+\/)?d)\/([\w-]{10,180})(?:\/(?:edit|view|preview|copy)?)?(?:[?#][^\s<>|"`]*)?$/;
   const open = /^https:\/\/drive\.google\.com\/open\?id=([\w-]{10,180})(?:[&#][^\s<>|"`]*)?$/;
   return (path.exec(value) ?? open.exec(value))?.[1];
@@ -31,20 +31,25 @@ function linkId(value: string) {
 
 // Preserve the creation key across upgrades. A lost response keeps the durable
 // intent (including the upload digest), never permission to send it again.
-export async function driveWrite(ctx: Delegation, message: string | number, kind: "create" | "rename" | "copy" | "upload", body: object,
-  expected: { id?: string; name: string; mimeType: string; parent?: string }, send: () => Promise<unknown>) {
+export async function driveIntent<T>(ctx: Delegation, message: string | number, kind: string, body: object,
+  receipt: z.ZodType<T>, send: () => Promise<unknown>) {
   const { requester, sessionId, runtime: { store } } = ctx;
   const event = ctx.eventId ?? [requester, sessionId, message];
   const key = `team-drive-${kind}:${createHash("sha256").update(JSON.stringify([event, body])).digest("hex")}`;
   const intent = { requester, sessionId, message, body, at: Date.now() };
   const claim = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
     .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
-  const receipt = z.object({ id: expected.id ? z.literal(expected.id) : driveId, name: z.literal(expected.name), mimeType: z.literal(expected.mimeType),
-    ...(expected.parent && { parents: z.tuple([z.literal(expected.parent)]) }) });
   if (!claim) return receipt.parse(JSON.parse(await store.getKv(key) ?? "null"));
   const result = receipt.parse(await send());
   await store.setKv(key, JSON.stringify(result));
   return result;
+}
+
+export function driveWrite(ctx: Delegation, message: string | number, kind: "create" | "rename" | "copy" | "upload", body: object,
+  expected: { id?: string; name: string; mimeType: string; parent?: string }, send: () => Promise<unknown>) {
+  const receipt = z.object({ id: expected.id ? z.literal(expected.id) : driveId, name: z.literal(expected.name), mimeType: z.literal(expected.mimeType),
+    ...(expected.parent && { parents: z.tuple([z.literal(expected.parent)]) }) });
+  return driveIntent(ctx, message, kind, body, receipt, send);
 }
 
 function attachment(request: TurnRequest, filename: string) {
@@ -73,7 +78,7 @@ const transferable = z.object({ spreadsheetId: driveId, sheets: z.array(z.object
   properties: z.object({ hidden: z.literal(false).optional(), sheetType: z.literal("GRID") }), protectedRanges: z.array(z.never()).optional(),
   data: z.array(z.object({ rowMetadata: dimensions.optional(), columnMetadata: dimensions.optional() })).optional(),
 })).min(1) });
-async function exportFormat(call: DriveCall, file: Item, checkDoc: (call: DriveCall, id: string) => Promise<void>) {
+export async function exportFormat(call: DriveCall, file: Item, checkDoc: (call: DriveCall, id: string) => Promise<void>) {
   if (file.viewerLimit || file.inheritedPermissionsDisabled || !file.capabilities.canDownload) throw Error();
   if (file.service === "sheets") {
     const fields = "spreadsheetId,sheets(properties(hidden,sheetType),protectedRanges(protectedRangeId),data(rowMetadata(hiddenByUser,hiddenByFilter),columnMetadata(hiddenByUser,hiddenByFilter)))";
@@ -88,13 +93,14 @@ async function exportFormat(call: DriveCall, file: Item, checkDoc: (call: DriveC
   if (file.mimeType.startsWith("application/vnd.google-apps.")) throw Error();
 }
 
-async function recheck(file: Item, resolve: () => Promise<Item>) {
+export async function recheck(file: Item, resolve: () => Promise<Item>) {
   const live = await resolve();
   if (live.version !== file.version || live.mimeType !== file.mimeType || live.name !== file.name || live.inheritedPermissionsDisabled ||
       live.viewerLimit || !live.capabilities.canDownload || live.parents?.[0] !== file.parents?.[0]) throw Error();
+  return live;
 }
 
-type FileTools = {
+export type FileTools = {
   ctx: Delegation; request: TurnRequest; message: string | number; links: Iterable<string>; drive: Drive;
   connect: (call: ToolContext) => Promise<DriveCall>; authorize: () => Promise<void>; safe: Safe;
   safeBytes: (bytes: Buffer) => Promise<void>; checkDoc: (call: DriveCall, id: string) => Promise<void>;
@@ -123,7 +129,7 @@ export function driveFileTool({ ctx, request, message, links, drive, connect, au
     await safe(input);
     const call = await connect(tool);
     const { api, signal } = call;
-    const resolve = () => drive.resolve(call, id, known.has(id));
+    const resolve = () => drive.resolve(call, id, known.has(id) || drive.confirmed.has(id));
     const file = await resolve();
     const { kind } = input;
     if (kind === "list") {

@@ -7,7 +7,9 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { publishTeamFiles, stageFile } from "../../../../agent/src/tools/team-workspace.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { teamDocumentTools } from "../delegation/team-documents.ts";
-import { teamDiscordToken } from "../delegation/people.ts";
+import { createAgentFacade } from "../facade.ts";
+import { directoryServer } from "./slack-host.ts";
+import { personProfile, teamDiscordToken } from "../delegation/people.ts";
 import { profileScope } from "../delegation/slack-profiles.ts";
 import { turnPolicy } from "../policy.ts";
 import { NakoRuntime, type TurnRequest } from "../runtime.ts";
@@ -20,6 +22,46 @@ const direct = { type: "user", emailAddress: email, role: "writer" };
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => { while (cleanup.length) await cleanup.pop()?.(); });
 
+type GridState = { size: { rowCount: number; columnCount: number }; extra: Map<string, unknown>; revision: string; loseReply: boolean };
+
+function sheetRange({ size, extra }: GridState, range: string) {
+  const [, first, start, last, end] = /^([A-Z])(\d+):([A-Z])(\d+)$/.exec(range)!;
+  const column = first.charCodeAt(0) - 64;
+  if (column > size.columnCount || Number(start) > size.rowCount) return new Response("outside grid", { status: 400 });
+  const values = [];
+  for (let y = Number(start); y <= Math.min(Number(end), size.rowCount); y++) {
+    const row = [];
+    for (let x = column; x <= Math.min(last.charCodeAt(0) - 64, size.columnCount); x++) row.push(extra.get(`${String.fromCharCode(64 + x)}${y}`));
+    values.push(row);
+  }
+  return Response.json({ values });
+}
+
+function updateSheet(state: GridState, requests: Array<{ appendDimension?: { sheetId: number; dimension: string; length: number };
+  updateCells?: { start: { sheetId: number; rowIndex: number; columnIndex: number };
+    rows: { values: { userEnteredValue: { stringValue?: string; numberValue?: number; formulaValue?: string } }[] }[] } }>,
+  setCell: (value: { stringValue?: string; formulaValue?: string }) => void) {
+  const size = { ...state.size };
+  for (const { appendDimension, updateCells } of requests) {
+    if (appendDimension?.sheetId === 4) size[appendDimension.dimension === "ROWS" ? "rowCount" : "columnCount"] += appendDimension.length;
+    if (!updateCells) continue;
+    const { start, rows } = updateCells;
+    if (start.sheetId !== 4 || start.rowIndex + rows.length > size.rowCount || start.columnIndex + rows[0].values.length > size.columnCount) {
+      return new Response("outside grid", { status: 400 });
+    }
+    if (start.rowIndex === 1 && start.columnIndex === 1) setCell(rows[0].values[0].userEnteredValue);
+    else {
+      rows.forEach((row, y) => row.values.forEach(({ userEnteredValue: cell }, x) => {
+        state.extra.set(`${String.fromCharCode(65 + start.columnIndex + x)}${start.rowIndex + y + 1}`, cell.stringValue ?? cell.numberValue);
+      }));
+      state.revision = String(Number(state.revision) + 1);
+    }
+  }
+  state.size = size;
+  if (state.loseReply) throw Error("reply lost");
+  return Response.json({ spreadsheetId: "shared_cells" });
+}
+
 async function setup() {
   const rootHome = mkdtempSync(join(tmpdir(), "team-docs-"));
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
@@ -30,7 +72,8 @@ async function setup() {
   const config = AppConfigSchema.parse({ slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Edit documents" },
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
-    hidden: true, missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
+    size: { rowCount: 607, columnCount: 7 }, extra: new Map<string, unknown>(),
+    canShare: true, hidden: true, missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
     uploads: [] as { name: string; parents: string[]; mimeType: string; bytes: Buffer<ArrayBuffer> }[], copies: [] as object[],
     created: [] as object[], protections: [] as object[], formula: "", verified: undefined as string | undefined,
     catalog: [{ id: "shared_notes", name: "Shipping notes west" }], readerLimit: false, writerLimit: false, trashed: false, incomplete: false,
@@ -50,7 +93,7 @@ async function setup() {
       downloadRestrictions: { effectiveDownloadRestrictionWithContext: { restrictedForWriters: state.writerLimit, restrictedForReaders: state.readerLimit } },
       name: state.catalog.find(f => f.id === id)?.name ?? "Week's plan", permissions: state.permissions,
       mimeType: id === "shared_report" ? "text/csv" : `application/vnd.google-apps.${id === "shared_cells" ? "spreadsheet" : id === "shared_folder" ? "folder" : "document"}`,
-      version: state.revision, trashed: state.trashed, capabilities: { canRename: state.canEdit, canAddChildren: state.canEdit, canListChildren: true, canDownload: true, canCopy: id !== "shared_folder", canModifyContent: state.canEdit } };
+      version: state.revision, trashed: state.trashed, capabilities: { canShare: state.canShare, canRename: state.canEdit, canAddChildren: state.canEdit, canListChildren: true, canDownload: true, canCopy: id !== "shared_folder", canModifyContent: state.canEdit } };
   }
   function drive(route: string, params: URLSearchParams, method: string | undefined, body: { name: string; mimeType: string }) {
     if (route === "www.googleapis.com/drive/v3/files") {
@@ -103,6 +146,15 @@ async function setup() {
       return Response.json({ ...file, id: "shared_report" });
     }
     const body = JSON.parse(String(init.body ?? "{}"));
+    if (route === "www.googleapis.com/drive/v3/about") return Response.json({ user: { emailAddress: "work@example.org" } });
+    if (/^www\.googleapis\.com\/drive\/v3\/files\/[\w-]+\/permissions$/.test(route)) {
+      if (init.method !== "POST") return Response.json({ permissions: state.permissions });
+      state.writes++;
+      if (state.loseReply) throw Error("uncertain grant");
+      const grant = { id: "123", ...body };
+      state.permissions.push(grant);
+      return Response.json(grant);
+    }
     if (route === "www.googleapis.com/drive/v3/files/shared_notes/copy" && init.method === "POST" && searchParams.get("ignoreDefaultVisibility") === "true") {
       state.copies.push({ ...body, text: state.text });
       if (state.loseReply) throw Error("lost reply");
@@ -117,6 +169,8 @@ async function setup() {
     if (auth !== "Bearer work" || init.redirect !== "error") throw Error();
     const route = hostname + decodeURIComponent(pathname);
     if (hostname === "www.googleapis.com") return fileRequest(route, searchParams, init);
+    const range = route.split("sheets.googleapis.com/v4/spreadsheets/shared_cells/values/'Week''s plan'!")[1];
+    if (range && range !== "B2:B2") return sheetRange(state, range);
     const body = JSON.parse(String(init.body ?? "{}"));
     if (init.method === "POST") state.writes++;
     switch (route) {
@@ -135,16 +189,12 @@ async function setup() {
       }
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells":
         return Response.json({ spreadsheetId: "shared_cells", sheets: [
-          { properties: { sheetId: 4, sheetType: "GRID", title: "Week's plan" }, protectedRanges: state.protected ? [{ protectedRangeId: 1 }] : state.protections },
+          { properties: { sheetId: 4, sheetType: "GRID", title: "Week's plan", gridProperties: state.size }, protectedRanges: state.protected ? [{ protectedRangeId: 1 }] : state.protections },
           { properties: { sheetId: 5, sheetType: "GRID", title: "Hidden", hidden: state.hidden } },
         ] });
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells/values/'Week''s plan'!B2:B2":
         return Response.json({ values: [[render(searchParams)]] });
-      case "sheets.googleapis.com/v4/spreadsheets/shared_cells:batchUpdate": {
-        const { start, rows } = body.requests[0].updateCells;
-        if (start.sheetId === 4 && start.rowIndex === 1 && start.columnIndex === 1) setCell(rows[0].values[0].userEnteredValue);
-        return Response.json({ spreadsheetId: "shared_cells" });
-      }
+      case "sheets.googleapis.com/v4/spreadsheets/shared_cells:batchUpdate": return updateSheet(state, body.requests, setCell);
       default: throw Error("unexpected Google endpoint");
     }
   }
@@ -186,7 +236,7 @@ test("quoted context, nested URLs and resumed turns cannot access work or person
   expect(await slack.read(doc)).toMatchObject(denied);
   expect(await slack.read(sheet.replace("shared_cells", "other_file"))).toMatchObject(denied);
   expect(state.files.size).toBe(0);
-  expect(await slack.read(sheet)).toEqual({ sheets: [{ sheetId: 4, sheetType: "GRID", title: "Week's plan" }] });
+  expect(await slack.read(sheet)).toEqual({ sheets: [{ sheetId: 4, sheetType: "GRID", title: "Week's plan", gridProperties: { rowCount: 607, columnCount: 7 } }] });
   expect([...state.files]).toEqual(["shared_cells"]);
 });
 
@@ -303,19 +353,32 @@ function audience(slack: boolean, shared: boolean) {
   return { chatType: shared ? slack ? "thread" : "channel" : "dm", channelType: slack ? shared ? "channel" : "im" : undefined };
 }
 
-async function setupWorkspace() {
+async function setupWorkspace(sharing?: { permissions?: string; directory: Record<string, unknown> }) {
   const { runtime, google, state, work } = await setup();
   const original = globalThis.fetch;
   globalThis.fetch = Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => google(String(url), init), { preconnect: original.preconnect });
   cleanup.push(async () => { globalThis.fetch = original; });
   const config = await runtime.config.set({
-    slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with shipping" } },
+    model: { provider: "openai", default: "gpt-5.4" },
+    slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: sharing ? allowSharing : "Help with shipping" },
+      people: sharing && [{ slack_id: "USTAFF", permissions: sharing.permissions, context: allowSharing }] },
     modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } }, discord: { enabled: true, settings: { my_account: "99" } } },
   });
   await runtime.access.add("slack-users", ["USTAFF"]);
   await runtime.access.add("discord-users", ["121"]);
   await runtime.store.setKv("portal:role:staff", "user");
   const inbox: string[] = [];
+  const servers = sharing && directoryServer(sharing.directory);
+  if (sharing) {
+    writeFileSync(join(runtime.rootHome, ".env"), "OPENAI_API_KEY=sk-test\n");
+    runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      const prompt = body.input.at(-1).content[0].text;
+      const delta = [allowSharing, "Help with shipping. " + allowSharing].includes(prompt) ? "ALLOW" : "DENY";
+      return new Response(`data: ${JSON.stringify({ type: "response.output_text.delta", delta })}\n\ndata: {"type":"response.completed","response":{}}\n\n`,
+        { headers: { "content-type": "text/event-stream" } });
+    } });
+  }
   let seq = 200;
   async function ask(platform: "portal" | "slack" | "discord", shared = false, said = "find shipping notes", reply?: string, id = String(++seq), files?: { filename: string; data: Uint8Array }[]) {
     const slack = platform === "slack";
@@ -327,7 +390,7 @@ async function setupWorkspace() {
     runtime.facade.runTurn = async request => { turn = request; return { outcome: "success", text: "" }; };
     await runtime.handleInbound(platform === "portal" ? { platform, userId: "member", accountId: "staff", chatId: "work", text: said } : {
       platform, userId: user, files, ...audience(slack, shared),
-      chatId: slack ? `${channel}${shared ? ":111.01" : ""}:guest${profileScope(config, config.slack!.default_profile, workspace, user)}:${scope}:${user}`
+      chatId: slack ? `${channel}${shared ? ":111.01" : ""}:guest${profileScope(config, personProfile(config, "slack", user), workspace, user)}:${scope}:${user}`
         : `${shared ? "222" : "333"}:${teamDiscordToken(config, user)}:${scope}:${user}`,
       text: slack ? `[Slack: from <@USTAFF>]\n${said}` : said,
       replyThread: slack ? reply : id,
@@ -342,7 +405,7 @@ async function setupWorkspace() {
         if (state.loseReply) throw Error(`lost reply: ${text}`);
         return { channel: slack ? "DCHAT" : "333", id: String(443 + inbox.length) };
       },
-    });
+    }, undefined, servers);
     if (!policy.teamWorkspace) throw Error("Missing workspace");
     const registry = new ToolRegistry();
     registry.registerAll(policy.turnTools);
@@ -352,6 +415,7 @@ async function setupWorkspace() {
     const stage = stageFile(turn, outputs);
     return {
       turn, policy, registry, call, outputs,
+      share: (args: object) => registry.call("team_share_drive", args, call),
       drive: (action: object) => registry.call("team_drive_file", { action }, { ...call, stageFile: stage }),
       search: (query = "shipping notes") => registry.call("team_search_drive", { query }, call),
       read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
@@ -364,6 +428,98 @@ async function setupWorkspace() {
 
 const found = "https://docs.google.com/document/d/shared_notes/edit";
 const match = { name: "Shipping notes west", url: found };
+
+const allowSharing = "May share work Drive files with internal employees.";
+const recipient = "jules@example.org";
+const grant = { url: doc, recipient, role: "viewer" };
+async function sharingWorkspace(permissions?: string) {
+  const user = { email: recipient, name: "Jules Lee" };
+  const worker = { id: crypto.randomUUID(), fullName: user.name, ripplingId: "r1", status: "ACTIVE", deletedAt: null };
+  const alias = { workerId: worker.id, value: recipient, source: "RIPPLING", deletedAt: null, removedAt: null as string | null };
+  const users = [user];
+  const directory = { "/erp-users": users, "/workers": [worker], [`/workers/${worker.id}`]: { ...worker, aliases: [alias] } };
+  const world = await setupWorkspace({ permissions, directory });
+  world.work();
+  return { ...world, users, worker, alias, request: (role = "viewer", who = recipient, url = doc) =>
+    world.ask("slack", false, `share ${url} with ${who} as ${role}`) };
+}
+
+test("individual sharing grants one employee the requested file role without a sender Google login", async () => {
+  for (const [role, googleRole] of [["viewer", "reader"], ["commenter", "commenter"], ["editor", "writer"]]) {
+    const { request, state } = await sharingWorkspace("Help with shipping. " + allowSharing);
+    const who = role === "viewer" ? "Jules Lee" : recipient;
+    state.hidden = false;
+    const url = role === "editor" ? sheet : doc;
+    const chat = await request(role, who, role === "commenter" ? "Shipping notes west" : url);
+    if (role === "commenter") await chat.search("Shipping notes west");
+    const input = { url, recipient: who, role };
+    expect(await chat.share(input)).toMatchObject({ shared: true, role });
+    await chat.share(input);
+    expect(state.permissions).toEqual([direct, { id: "123", type: "user", emailAddress: recipient, role: googleRole }]);
+    expect(state.writes).toBe(1);
+  }
+});
+
+test("individual sharing cannot come from defaults, context, a denial, another grant or a revoked prompt", async () => {
+  for (const permissions of [undefined, "May edit Sheets.", "Never share work Drive files with internal employees.", allowSharing]) {
+    const { request, state, runtime } = await sharingWorkspace(permissions);
+    const chat = await request();
+    if (permissions === allowSharing) await runtime.config.update(c => { c.slack!.people = []; });
+    expect(await chat.share(grant)).toMatchObject(denied);
+    expect(state.permissions).toEqual([direct]);
+    expect(state.writes).toBe(0);
+  }
+});
+
+test("individual sharing rejects unverified recipients, substituted roles, protected files and existing access", async () => {
+  const { request, state, worker, alias, users, ask } = await sharingWorkspace(allowSharing);
+  const chat = await request();
+  expect(await chat.share({ ...grant, role: "editor" })).toMatchObject(denied);
+  expect(await chat.share({ ...grant, role: "owner" })).toMatchObject(denied);
+  expect(await chat.share({ ...grant, type: "anyone" })).toMatchObject(denied);
+  alias.removedAt = "2026-01-01";
+  expect(await chat.share(grant)).toMatchObject(denied);
+  alias.removedAt = null;
+  worker.status = "INACTIVE";
+  expect(await chat.share(grant)).toMatchObject(denied);
+  worker.status = "ACTIVE";
+  users.push(users[0]);
+  expect(await chat.share(grant)).toMatchObject(denied);
+  users.pop();
+  state.canShare = false;
+  expect(await chat.share(grant)).toMatchObject(denied);
+  state.canShare = true;
+  const unrelated = await ask("slack", false, `share the team forecast with ${recipient} as viewer`);
+  await unrelated.search("shipping notes");
+  expect(await unrelated.share(grant)).toMatchObject(denied);
+  const similar = await request("viewer", recipient, "Shipping notes western");
+  await similar.search("Shipping notes west");
+  expect(await similar.share(grant)).toMatchObject(denied);
+  const folder = "https://drive.google.com/drive/folders/shared_folder";
+  expect(await (await request("viewer", recipient, folder)).share({ ...grant, url: folder })).toMatchObject(denied);
+  const external = "jules@elsewhere.example";
+  users[0].email = alias.value = external;
+  expect(await (await request("viewer", external)).share({ ...grant, recipient: external })).toMatchObject(denied);
+  users[0].email = alias.value = recipient;
+  state.hidden = false;
+  state.protected = true;
+  expect(await (await request("viewer", recipient, sheet)).share({ ...grant, url: sheet })).toMatchObject(denied);
+  state.protected = false;
+  state.permissions = [{ ...direct, emailAddress: recipient }];
+  expect(await (await request()).share(grant)).toMatchObject(denied);
+  expect(state.writes).toBe(0);
+});
+
+test("individual sharing never resends an uncertain grant", async () => {
+  const { request, state } = await sharingWorkspace(allowSharing);
+  const chat = await request();
+  state.loseReply = true;
+  expect(await chat.share(grant)).toMatchObject(denied);
+  state.loseReply = false;
+  expect(await chat.share(grant)).toMatchObject(denied);
+  expect(state.writes).toBe(1);
+  expect(state.permissions).toEqual([direct]);
+});
 
 test("a private retry after sharing can read the same sheet without link parameters, not a different file", async () => {
   const { ask, work, state } = await setupWorkspace();
@@ -500,6 +656,56 @@ test("viewer-only copy limits permit work by a writer, never a writer-restricted
   state.writerLimit = false;
   expect(await dm.edit(doc)).toEqual({ edited: true });
   expect(state.text).toBe("notes!\n");
+});
+
+test("Slack adds adjacent columns and a row in place on a full sheet and can verify after a lost reply", async () => {
+  const { ask, work, state } = await setupWorkspace();
+  work();
+  state.formula = "=SUM(A2:A5)";
+  state.catalog = [{ id: "shared_cells", name: "Weekly report" }];
+  const chat = await ask("slack", true, "add the change date and signed days to your weekly report and add the last row");
+  const url = sheet.split("#")[0];
+  expect(await chat.search("Weekly report")).toMatchObject({ files: [{ url }] });
+  const grid = { sheetId: 4, start: "H1", rows: 2, columns: 2 };
+  const values = [["Change date", "Signed days"], ["2026-02-04", -12]];
+  expect(await chat.read(url, grid, true)).toMatchObject({ values: [] });
+  expect(await chat.edit(url, { sheetId: 4, start: "H1", values })).toEqual({ edited: true });
+  expect(await chat.read(url, grid)).toMatchObject({ values });
+  const row = { sheetId: 4, start: "A608", rows: 1, columns: 1 };
+  expect(await chat.read(url, row, true)).toMatchObject({ values: [] });
+  state.loseReply = true;
+  const change = { sheetId: 4, start: row.start, values: [["last"]] };
+  expect(await chat.edit(url, change)).toMatchObject(denied);
+  state.loseReply = false;
+  await chat.search("Weekly report");
+  expect(await chat.read(url, row, true)).toMatchObject({ values: [["last"]] });
+  expect(await chat.edit(url, change)).toMatchObject(denied);
+  expect(state.size).toEqual({ rowCount: 608, columnCount: 9 });
+  expect(state.formula).toBe("=SUM(A2:A5)");
+  expect(state.writes).toBe(2);
+});
+
+test("Slack can extend a partially filled read but cannot grow a protected, stale or distant grid", async () => {
+  const { ask, work, state } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", true, `add days to ${sheet}`);
+  const grid = { sheetId: 4, start: "A1", rows: 1, columns: 8 };
+  const labels = ["Date", "Merchant", "Direction", "Count", "Old", "New", "Week"];
+  labels.forEach((label, i) => state.extra.set(`${String.fromCharCode(65 + i)}1`, label));
+  const change = { sheetId: 4, start: "A1", values: [[...labels, "Days"]] };
+  expect(await chat.read(sheet, { ...grid, start: "Z1" }, true)).toMatchObject(denied);
+  expect(await chat.read(sheet, grid, true)).toMatchObject({ values: [labels] });
+  state.protections = [{ range: { sheetId: 4, startColumnIndex: 6 } }];
+  expect(await chat.edit(sheet, change)).toMatchObject(denied);
+  state.protections = [];
+  state.size.columnCount++;
+  expect(await chat.edit(sheet, change)).toMatchObject(denied);
+  expect(state.writes).toBe(0);
+  state.size.columnCount--;
+  await chat.read(sheet, grid, true);
+  expect(await chat.edit(sheet, change)).toEqual({ edited: true });
+  expect(await chat.read(sheet, grid)).toMatchObject({ values: change.values });
+  expect(state.size).toEqual({ rowCount: 607, columnCount: 8 });
 });
 
 const b2 = { sheetId: 4, start: "B2", rows: 1, columns: 1 };

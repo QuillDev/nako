@@ -146,8 +146,15 @@ pub fn encode_wav_i16(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     buf
 }
 
+// Give softer speech more bar height without moving the -50 dBFS noise floor or -10 dBFS peak.
+fn meter_level(mean_square: f64) -> f32 {
+    let db = 10.0 * mean_square.log10();
+    let level = ((db + 50.0) / 40.0).clamp(0.0, 1.0);
+    level.sqrt() as f32
+}
+
 #[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows")),
+    not(any(target_arch = "wasm32", target_os = "macos", target_os = "windows")),
     allow(dead_code)
 )]
 pub fn rms_level_f32(samples: &[f32]) -> f32 {
@@ -155,8 +162,7 @@ pub fn rms_level_f32(samples: &[f32]) -> f32 {
         return 0.0;
     }
     let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-    let rms = (sum / samples.len() as f64).sqrt() as f32;
-    (rms * 4.5).clamp(0.0, 1.0)
+    meter_level(sum / samples.len() as f64)
 }
 
 #[cfg_attr(
@@ -174,8 +180,7 @@ pub fn rms_level_i16(samples: &[i16]) -> f32 {
             norm * norm
         })
         .sum();
-    let rms = (sum / samples.len() as f64).sqrt() as f32;
-    (rms * 4.5).clamp(0.0, 1.0)
+    meter_level(sum / samples.len() as f64)
 }
 
 // ── Native macOS / Windows recorder (cpal) ───────────────────────────────────
@@ -971,7 +976,7 @@ mod platform {
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-    use super::{TARGET_SAMPLE_RATE, encode_wav_pcm16};
+    use super::{TARGET_SAMPLE_RATE, encode_wav_pcm16, rms_level_f32};
     use std::cell::RefCell;
     use std::rc::Rc;
     use std::sync::Arc;
@@ -1103,20 +1108,12 @@ mod platform {
             }
 
             let started_ms = js_sys::Date::now();
-            let mut sample_buf = vec![128u8; 256];
+            let mut sample_buf = [0.0; 256];
             let tick_cb = Closure::wrap(Box::new(move || {
                 let elapsed = ((js_sys::Date::now() - started_ms).max(0.0) / 1000.0) as u32;
                 let level = if let Some(ref analyser) = analyser_opt {
-                    analyser.get_byte_time_domain_data(&mut sample_buf);
-                    let sum: f64 = sample_buf
-                        .iter()
-                        .map(|&v| {
-                            let norm = (v as f64 - 128.0) / 128.0;
-                            norm * norm
-                        })
-                        .sum();
-                    let rms = (sum / sample_buf.len() as f64).sqrt() as f32;
-                    (rms * 4.5).clamp(0.0, 1.0)
+                    analyser.get_float_time_domain_data(&mut sample_buf);
+                    rms_level_f32(&sample_buf)
                 } else {
                     0.0
                 };

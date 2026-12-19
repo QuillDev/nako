@@ -7,7 +7,7 @@ use crate::state::{ATTACHMENT_THUMB_PT, ActivePopover, ActiveRoute, AppState, Di
 use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use nako_rune_ui::{TextArea, TextInput};
 use rune::{
-    Color, Cx, El, FileDialogOptions, Key, KeyEvent, SurfaceFit, TextEdit, TextStyle, Tx, col, el,
+    Color, Cx, El, FileDialogOptions, Key, KeyEvent, Spring, SurfaceFit, TextEdit, TextStyle, Tx, col, el,
     icon, row,
     text,
 };
@@ -665,10 +665,16 @@ fn recording_controls(s: &AppState, k: &Kit) -> El {
         .on_press(|s: &mut AppState| s.cancel_dictation())
         .build(k);
     let level = s.dictation.level.clamp(0.0, 1.0);
-    let mut wave = row().center_y().h(18.0).gap(2.0).min_w(0.0).shrink().clip_soft(0.0);
-    for weight in [2., 5., 3., 9., 15., 7., 12., 4., 2., 3., 7., 11., 16., 9., 4., 8., 3., 2.] {
+    let motion = Spring::new(if s.dictation.level_falling { 0.30 } else { 0.10 }, 0.0);
+    let mut wave = row().center_y().h(30.0).gap(2.0).min_w(0.0).shrink().clip_soft(0.0);
+    for weight in [4., 9., 5., 16., 26., 12., 21., 7., 4., 5., 12., 19., 28., 16., 7., 14., 5., 4.] {
         let height = 2.0 + (level * weight).round();
-        wave = wave.child(el().size(2.0, height).radius(1.0).fill(k.c.text_muted));
+        wave = wave.child(
+            el().w(2.0)
+                .animated_height(height, motion)
+                .radius(1.0)
+                .fill(k.c.text_muted),
+        );
     }
     row()
         .min_w(0.0)

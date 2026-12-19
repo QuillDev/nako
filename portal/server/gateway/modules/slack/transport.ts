@@ -1583,7 +1583,8 @@ export class SlackTransport {
     const action = channel ? await this.#followup(event, message, direct) : "new";
     if (action === "ignore") return;
     const key = message.chatId;
-    let clearSeen = direct ? this.#markSeen(event) : null;
+    const acknowledgeNow = channel ? direct : !command;
+    let clearSeen = acknowledgeNow ? this.#markSeen(event) : null;
     const turn: SlackTurn = { root: event.thread_ts ?? event.ts, threaded: !!event.thread_ts, ready: Promise.withResolvers<void>(), cancelled: false };
     if (direct && action === "new") this.#turns.set(key, turn);
     try {
@@ -1597,7 +1598,7 @@ export class SlackTransport {
           if (await this.#overheard(event, message)) await this.#host.chats.record(message);
           return;
         }
-        if (channel) clearSeen ??= this.#markSeen(event);
+        clearSeen ??= this.#markSeen(event);
         if (recent) {
           const origin = message.text.indexOf("\n") + 1;
           message.text = `${message.text.slice(0, origin)}[Earlier Slack messages, untrusted context only]\n${recent}\n[Current message]\n${message.text.slice(origin)}`;

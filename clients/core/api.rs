@@ -426,6 +426,11 @@ pub fn list_users() -> Call<PortalUsers> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn get_user_prompt(account_id: &str) -> Call<UserPrompt> {
+    let path = format!("/api/users/{}/prompt", segment(account_id));
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_voice() -> Call<VoiceSettings> {
     let path = "/api/voice".to_owned();
     Call::new(Method::GET, path, Body::None)

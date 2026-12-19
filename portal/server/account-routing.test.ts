@@ -438,6 +438,40 @@ test("the owner can link a returning chat sender without merging namesakes or in
   expect((await owner("users")).contacts).toEqual(before.contacts);
 });
 
+test("only the owner can inspect a member's prompt, with separate permissions for each linked identity", async () => {
+  const { request, api, owner, invite, runtime, cookie } = await memberPortal();
+  const member = await invite("River");
+  const id = Me.parse(await api(member)("me")).account_id;
+  const path = `users/${id}/prompt`;
+  await owner(`users/${id}/role`, { role: "admin" });
+  await runtime.config.set({
+    modules: { slack: { enabled: true }, discord: { enabled: true } },
+    slack: {
+      coworker_access: true, default_profile: { team: "T1", permissions: "Read docs" }, profile_instructions: "Ask before sharing",
+      people: [{ portal_account: id, permissions: "Review changes", context: "Reviewer" }, { discord_id: "123", permissions: "Read reports" }],
+    },
+  });
+  const slack = { platform: "slack", user_id: "URIVER" };
+  await owner(`users/${id}/connect`, slack);
+  await owner(`users/${id}/connect`, { platform: "discord", user_id: "123" });
+  expect((await request(member, `/api/${path}`)).status).toBe(403);
+  expect(await owner(path)).toEqual({
+    instructions: "Ask before sharing",
+    profiles: [
+      { permissions: "Review changes", individual: true, context: "Reviewer" },
+      { platform: "slack", permissions: "Read docs", individual: false },
+      { platform: "discord", permissions: "Read reports", individual: true },
+    ],
+  });
+  await owner(`users/${id}/disconnect`, slack);
+  expect((await owner(path)).profiles).toEqual([
+    { permissions: "Review changes", individual: true, context: "Reviewer" },
+    { platform: "discord", permissions: "Read reports", individual: true },
+  ]);
+  await owner(`users/${id}/revoke`, {});
+  expect((await request(cookie, `/api/${path}`)).status).toBe(404);
+});
+
 test("members manage only their own connections; only the owner can assign active members and revoking drops their links", async () => {
   const { request, api, owner, invite, cookie, store, runtime } = await memberPortal();
   await new ConfigStore(runtime.store).set({ modules: { slack: { enabled: true }, discord: { enabled: true } } });

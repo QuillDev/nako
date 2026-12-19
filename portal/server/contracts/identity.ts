@@ -72,6 +72,10 @@ export const PortalUser = z.object({
 export const ChatConnection = SetConnection.extend({ account_id: id });
 export const ChatContact = SetConnection.extend({ name: text });
 export const PortalUsers = z.object({ users: PortalUser.array(), contacts: ChatContact.array().optional(), connections: ChatConnection.array().optional() });
+export const PromptProfile = z.object({
+  platform: ChatPlatform.optional(), permissions: text, individual: z.boolean(), context: text.optional(),
+}).meta({ sensitive: true });
+export const UserPrompt = z.object({ profiles: PromptProfile.array(), instructions: text.optional() }).meta({ sensitive: true });
 export const InviteUser = z.strictObject({ name: id, role: MemberRole, account_id: id.optional(), connection: SetConnection.optional() });
 export const ChatConnections = z.strictObject({ connections: ChatConnection.array() });
 export const ClaimConnection = z.strictObject({ code: id }).meta({ sensitive: true });
@@ -95,6 +99,7 @@ export const endpoints = {
   "POST /api/me/services/disconnect": { name: "disconnect_service", body: SelectService, response: Acknowledged },
   "GET /api/me/services/callback/erp": { name: "service_callback", response: "redirect" },
   "GET /api/users": { name: "list_users", response: PortalUsers },
+  "GET /api/users/{account_id}/prompt": { name: "get_user_prompt", response: UserPrompt },
   "POST /api/users/invite": { name: "invite_user", body: InviteUser, response: InviteLink },
   "POST /api/users/{account_id}/role": { name: "change_role", body: ChangeRole, response: Acknowledged },
   "POST /api/users/{account_id}/revoke": { name: "revoke_user", response: Acknowledged },

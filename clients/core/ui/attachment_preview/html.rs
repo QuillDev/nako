@@ -200,6 +200,15 @@ impl View {
         let host = format!(
             r#"<!DOCTYPE html>{sandbox}<style>body{{margin:0;overflow:hidden}}iframe{{border:0;position:absolute;{style}}}</style><body>"#
         );
+        // WebView2 reports NavigateToString as a data URL. Allow only our exact host.
+        #[cfg(target_os = "windows")]
+        let host_url = {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            format!(
+                "data:text/html;charset=utf-8;base64,{}",
+                STANDARD.encode(&host)
+            )
+        };
         let source = serde_json::to_string(&*self.source).unwrap();
         let script = format!(
             r#"if (window === top) addEventListener('DOMContentLoaded', () => {{
@@ -216,7 +225,13 @@ impl View {
             .with_focused(false)
             .with_download_started_handler(|_, _| false)
             .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
-            .with_navigation_handler(|url| matches!(url.as_str(), "about:blank" | "about:srcdoc"))
+            .with_navigation_handler(move |url| {
+                #[cfg(target_os = "windows")]
+                if url == host_url {
+                    return true;
+                }
+                matches!(url.as_str(), "about:blank" | "about:srcdoc")
+            })
             .with_bounds(bounds)
             .with_html(host)
             .with_initialization_script_for_main_only(script, true)

@@ -109,11 +109,16 @@ pub fn start() {
             s.poll_services(now);
             let feedback_changed = s.poll_feedback(now);
             let video_changed = s.poll_video(tx);
+            #[cfg(target_os = "android")]
+            let original_changed = s.poll_original();
+            #[cfg(not(target_os = "android"))]
+            let original_changed = false;
             let sidebar_changed = s.poll_sidebar(now, tx);
             s.finish_viewer_frame()
                 || s.finish_desktop_frame()
                 || s.finish_preview_decode(tx)
                 || (s.lightbox.animating() && s.lightbox.poll(now, tx))
+                || original_changed
                 || sidebar_changed
                 || video_changed
                 || feedback_changed

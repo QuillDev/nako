@@ -4,13 +4,13 @@
  * and last use so idle desktops and desktops of finished chats can be closed.
  */
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { run } from "../../../../agent/src/tools/shared.ts";
-import { captureCommand, lockSeat, privacy, privateHost, resume, sharedGeneration } from "./privacy.ts";
+import { canUpgrade, captureCommand, lockSeat, privacy, privateHost, resume, sharedGeneration } from "./privacy.ts";
 
 export type DesktopsConfig = {
   root?: string;
@@ -225,7 +225,9 @@ export class DesktopManager {
       } else out.push(line);
     }
     for (const [key, value] of Object.entries(values)) if (!seen.has(key) && value !== null) out.push(`${key}=${value}`);
-    writeFileSync(path, `${out.join("\n")}\n`, { mode: 0o600 });
+    const temp = `${path}.${crypto.randomUUID()}`;
+    writeFileSync(temp, `${out.join("\n")}\n`, { mode: 0o600, flag: "wx" });
+    renameSync(temp, path);
   }
 
   names(): string[] {
@@ -356,6 +358,49 @@ export class DesktopManager {
     return d;
   }
 
+  // Explicit host-side opt-in only. Never bless an old browser profile as
+  // private: the seat service creates a clean profile when first started.
+  async enablePrivateSignIn(name: string) {
+    return this.#locked(async () => {
+      const d = this.read(name);
+      if (!d || !canUpgrade(this, d)) throw new Error("Choose an older, unpinned Waydesk desktop on a private sign-in host.");
+      const release = lockSeat(this, d);
+      if (!release) throw new Error("Private sign-in unavailable.");
+      try {
+        const state = await run(["systemctl", "--user", "show", "--all", "-p", "LoadState,ActiveState,Job", d.target], { timeoutMs: 5000 });
+        const props = state.stdout.split("\n");
+        if (state.exitCode || !props.includes("LoadState=loaded") || !props.includes("ActiveState=inactive") || !props.includes("Job=")) {
+          throw new Error("Stop the desktop first.");
+        }
+        const dir = this.#dir(name);
+        const profile = join(dir, "chrome-profile");
+        const env = parseEnv(readFileSync(this.#envPath(name), "utf8"));
+        const ports = [d.streamPort ?? 0, d.viewerPort, d.cdpPort];
+        if (env.DESK_NAME !== name || env.PROFILE !== profile || realpathSync(profile) !== profile ||
+            !statSync(profile).isDirectory() || !env.VIEWER_PORT || new Set(ports).size !== 3 ||
+            ports.some(p => p < 1024 || p > 65535)) throw new Error("Unsupported desktop layout.");
+        for (const port of ports) if (!await portFree(port)) throw new Error("Desktop ports still in use.");
+        const backup = mkdtempSync(join(this.root, `.before-private-${name}-`));
+        const previous = join(backup, "chrome-profile");
+        const marker = join(dir, "private-seat");
+        writeFileSync(marker, "", { mode: 0o600, flag: "wx" });
+        try {
+          renameSync(profile, previous);
+          try {
+            this.#update(name, { DESK_ID: crypto.randomUUID(), TARGET: `nako-private@${name}.service` });
+          } catch (error) {
+            renameSync(previous, profile);
+            throw error;
+          }
+        } catch (error) {
+          unlinkSync(marker);
+          throw error;
+        }
+        return previous;
+      } finally { release(); }
+    });
+  }
+
   /** Creates the desktop when it doesn't exist, starts it, publishes its viewer and waits for Chrome. */
   async open(name: string, owner: string | null, options: OpenOptions = {}): Promise<DesktopStatus> {
     desktopName(name);
@@ -375,8 +420,9 @@ export class DesktopManager {
 
   /** Marks the desktop as used now, which pushes back its idle stop. */
   touch(name: string, use?: DesktopUse) {
-    if (!this.read(name)) return;
-    this.#update(name, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
+    const d = this.read(name);
+    if (!d) return;
+    this.#metadata(d, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
     if (!use || use.accountId !== "default") return;
     // Lives with the allocation, so deletion and reuse of a name never inherit chat links.
     const key = chatKey(use.platform ?? "portal", use.chatId ?? use.sessionId);
@@ -412,7 +458,15 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
     if (d.task || d.pinned) throw new Error(`${name} is persistent`);
-    this.#update(name, { OWNER_SESSION: owner });
+    this.#metadata(d, { OWNER_SESSION: owner });
+  }
+
+  // Outside the allocation lock a legacy env rewrite must never race an
+  // upgrade and restore the old target after the profile has moved.
+  #metadata(d: Desktop, values: Record<string, string | null>) {
+    const release = canUpgrade(this, d) ? lockSeat(this, d) : undefined;
+    try { this.#update(d.name, values); }
+    finally { release?.(); }
   }
 
   async stop(name: string): Promise<void> {

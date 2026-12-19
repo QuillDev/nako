@@ -253,7 +253,7 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string; acquire?: () => (() => void) | undefined } | null>;
+  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string; acquire?: () => { release: () => void; disconnect: boolean } | undefined } | null>;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -377,18 +377,18 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
             return { error: `Unknown browser helper ${name}` };
         }
       };
-      const release = acquire?.();
+      const lock = acquire?.();
       let outcome;
       try {
         const pending = worker.exec(code, { handler, timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
         watchJob(ctx.checkJob, () => worker.kill(), pending);
         outcome = await pending;
       } finally {
-        if (release) {
+        if (lock?.disconnect) {
           browser.close();
           browsers.delete(`desktop:${session}`);
-          release();
         }
+        lock?.release();
       }
       const vault = deps.vault;
       const redact = (t: string) => redactLogin(vault ? vault.redact(t) : t, secrets);

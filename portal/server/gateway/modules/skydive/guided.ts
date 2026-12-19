@@ -45,7 +45,7 @@ export class GuidedCall {
 
   constructor(private ctx: ModuleContext, private call: {
     session(): Promise<string>;
-    submit(text: string): void;
+    submit(text: string, partial: boolean): void;
     local(text: string): boolean;
     onStart(): void;
     onSpeech(): void;
@@ -128,8 +128,9 @@ export class GuidedCall {
     // Never append a private answer to a partial sentence or send it to the judge.
     if (line.trim() && this.call.local(line)) {
       const interrupted = this.voiced >= 4;
+      const partial = !!this.draft || /[\r\n\u0085]/.test(line);
       this.draft = this.notice = "";
-      if (!interrupted) this.call.submit(instruction(line));
+      if (!interrupted) this.call.submit(instruction(line), partial);
       return;
     }
     this.draft = `${this.draft} ${line}`.trim();
@@ -151,7 +152,8 @@ export class GuidedCall {
       const text = this.draft;
       this.draft = this.notice = "";
       try {
-        this.call.submit(instruction(text));
+        // A judge-approved draft can contain fragments from multiple utterances.
+        this.call.submit(instruction(text), true);
       } catch {
         this.notice = "Give a plain instruction, not a command or confirmation.";
       }

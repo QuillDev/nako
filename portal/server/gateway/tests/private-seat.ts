@@ -1,7 +1,7 @@
 // Runs only in the throwaway home set up by bitwarden.test.ts.
 import type { z } from "zod";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
@@ -16,36 +16,11 @@ import { NakoRuntime } from "../runtime.ts";
 import { createBuiltinTools } from "../tools/index.ts";
 import { PortalLink } from "../transports/portal-link.ts";
 
-export async function exercise(port: number) {
+export async function exercise(port: number, youtube = false) {
   const home = homedir();
   const rootHome = join(home, "nako");
   assert.equal(process.env.NAKO_BUN_HOME, rootHome);
-  const root = join(home, ".local/share/nako-desks");
-  const dir = join(root, "studio");
-  const helpers = join(home, ".local/share/nako-waydesk");
-  const units = join(home, ".config/systemd/user");
-  const seat = join(home, "run/nako-waydesk-studio");
-  for (const path of [dir, helpers, units, seat]) mkdirSync(path, { recursive: true });
-  for (const unit of ["private", "share"]) writeFileSync(join(units, `nako-${unit}@.service`), "");
-  const instance = crypto.randomUUID();
-  writeFileSync(join(dir, "env"), `KIND=wayland\nDESK_ID=${instance}\nTARGET=nako-private@studio.service\nSTREAM_PORT=9001\nVIEWER_PORT=${port}\nCDP_PORT=${port}\n`);
-  writeFileSync(join(seat, "identity"), `${instance} fixture 9001 ${port} ${port}\n`);
-  writeFileSync(join(seat, "privacy"), `${instance} shared ${"a".repeat(32)}\n`);
-  writeFileSync(join(home, ".local/bin/systemctl"), "#!/bin/sh\necho ActiveState=active\n", { mode: 0o700 });
-  writeFileSync(join(helpers, "capture"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
-  writeFileSync(join(helpers, "privacy"), `#!/bin/sh
-    set -eu
-    cd "$XDG_RUNTIME_DIR/nako-waydesk-$2"
-    read id state gen < privacy
-    test "$id" = "$3" && test "$gen" = "$4" || exit 1
-    gen=$(tr -d - < /proc/sys/kernel/random/uuid)
-    if [ "$1" = resume ]; then echo "$id shared $gen" > privacy; exit; fi
-    test "$1" = hold
-    test ! -e unavailable
-    echo "$id private $gen" > privacy
-    echo private
-    cat >/dev/null
-  `, { mode: 0o700 });
+  const { root, seat, instance } = setup(home, port);
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
   runtime.vault().put("BW_CLIENTID", "user.fixture");
@@ -58,7 +33,7 @@ export async function exercise(port: number) {
   });
   let transcript = "Log me in.";
   const host = new ModuleHost({ runtime, modules: [desktops, guide], portal: async () => ({ transcript, durationMs: 900 }),
-    notify: async () => {}, post: async () => {}, judge: async () => ({ respond: true, reason: "" }) });
+    notify: async () => {}, post: async () => {}, judge: async ({ text }) => ({ respond: text !== "Don’t", reason: "" }) });
   const config = await runtime.config.update(d => { d.desktops = { root }; d.modules = { desktops: { enabled: true }, skydive: { enabled: true } }; });
   host.start();
   await host.sync();
@@ -104,6 +79,23 @@ export async function exercise(port: number) {
       for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
     };
     const used = join(home, ".config/nako-bitwarden/used");
+    if (youtube) {
+      await input({ kind: "guided_call" });
+      await speak("Please sign into YouTube using the personal account.");
+      await until(reply => !!reply.signingIn);
+      const phone = await until(reply => !!reply.signingIn?.includes("phone"));
+      assert.equal(phone.skydive?.activity, undefined);
+      assert.equal(await manager.preview("studio"), null);
+      assert.deepEqual(sent, []);
+      await fetch(`http://127.0.0.1:${port}/approve`);
+      const done = await until(reply => !reply.signingIn);
+      assert.match(done.skydive?.message ?? "", /Signed in to YouTube/);
+      assert(done.skydive?.active);
+      assert(sent.every(text => !/personal|@|phone|password/i.test(text)));
+      assert.deepEqual(help, []);
+      await view({ action: "close", ticket });
+      return;
+    }
     await input({ kind: "direct", text: "Find my saved theme" });
     await until(() => help.length > 0);
     assert.match(help[0]!, /Find my saved theme$/);
@@ -112,7 +104,11 @@ export async function exercise(port: number) {
     handoff?.("login");
     assert(!(await input()).signingIn);
     assert(!existsSync(used));
-    await speak("Log me in.");
+    await speak("Sign into the store with my profile.");
+    await until(reply => !!reply.skydive?.message.includes("sign-in form"));
+    assert(!existsSync(used));
+    assert.equal(help.length, 1);
+    await speak("Could you go ahead and sign in, please?");
     const prompt = await choice();
     assert.equal(prompt.signingIn, "https://accounts.example.test");
     assert.equal(prompt.skydive?.activity, undefined);
@@ -137,6 +133,18 @@ export async function exercise(port: number) {
     const different = await choice();
     await input(undefined, { id: different.choice!.id, index: 0xffffffff, select: true });
     await until(reply => !reply.signingIn);
+    await input({ kind: "stop" });
+    await input({ kind: "guided_call" });
+    await Bun.file(used).delete();
+    await speak("Don’t");
+    await until(reply => !!reply.skydive?.message.includes("Don’t"));
+    await speak("Log me in.");
+    await until(reply => !!reply.skydive?.message.includes("sign-in form"));
+    assert(!existsSync(used));
+    await speak("Could you please sign in?");
+    await choice();
+    await speak("Um, just use my personal account please.");
+    assert((await submitted()).skydive?.active);
     await input({ kind: "stop" });
     await input({ kind: "guided_call" });
     await speak("Log me in");
@@ -170,9 +178,68 @@ export async function exercise(port: number) {
     writeFileSync(join(seat, "unavailable"), "");
     await chat("Log me in");
     assert(!existsSync(used));
+
+    await upgrade(manager);
   } finally {
     tools.shutdown();
     host.stop();
     await runtime.close();
   }
+}
+
+async function upgrade(manager: ReturnType<typeof desktopManager>) {
+  const home = homedir();
+  const root = manager.root;
+  const instance = crypto.randomUUID();
+  // A running profile must stay intact. Opting in after shutdown keeps it
+  // as a backup, never as the profile used for a private login.
+  const old = join(root, "legacy");
+  const profile = join(old, "chrome-profile");
+  mkdirSync(profile, { recursive: true });
+  writeFileSync(join(profile, "Preferences"), "original");
+  const ports = Array.from({ length: 3 }, () => Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } }));
+  writeFileSync(join(old, "env"), `KIND=wayland\nDESK_NAME=legacy\nPROFILE=${profile}\nDESK_ID=${instance}\n` +
+    `STREAM_PORT=${ports[0].port}\nVIEWER_PORT=${ports[1].port}\nCDP_PORT=${ports[2].port}\n`);
+  for (const listener of ports) listener.stop(true);
+  const state = (active: string) => writeFileSync(join(home, ".local/bin/systemctl"),
+    `#!/bin/sh\necho LoadState=loaded\necho ActiveState=${active}\necho Job=\n`);
+  state("active");
+  await assert.rejects(manager.enablePrivateSignIn("legacy"));
+  assert.equal(readFileSync(join(profile, "Preferences"), "utf8"), "original");
+  state("inactive");
+  const backup = await manager.enablePrivateSignIn("legacy");
+  assert.equal(readFileSync(join(backup, "Preferences"), "utf8"), "original");
+  assert(!existsSync(profile));
+  assert.notEqual(manager.read("legacy")?.instance, instance);
+  assert.equal(manager.read("legacy")?.target, "nako-private@legacy.service");
+}
+
+function setup(home: string, port: number) {
+  const root = join(home, ".local/share/nako-desks");
+  const dir = join(root, "studio");
+  const helpers = join(home, ".local/share/nako-waydesk");
+  const units = join(home, ".config/systemd/user");
+  const seat = join(home, "run/nako-waydesk-studio");
+  for (const path of [dir, helpers, units, seat]) mkdirSync(path, { recursive: true });
+  for (const unit of ["private", "share"]) writeFileSync(join(units, `nako-${unit}@.service`), "");
+  const instance = crypto.randomUUID();
+  writeFileSync(join(dir, "env"), `KIND=wayland\nDESK_ID=${instance}\nTARGET=nako-private@studio.service\nSTREAM_PORT=9001\nVIEWER_PORT=${port}\nCDP_PORT=${port}\n`);
+  writeFileSync(join(seat, "identity"), `${instance} fixture 9001 ${port} ${port}\n`);
+  writeFileSync(join(seat, "privacy"), `${instance} shared ${"a".repeat(32)}\n`);
+  writeFileSync(join(home, ".local/bin/systemctl"), "#!/bin/sh\necho ActiveState=active\n", { mode: 0o700 });
+  writeFileSync(join(helpers, "capture"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  writeFileSync(join(helpers, "privacy"), `#!/bin/sh
+    set -eu
+    cd "$XDG_RUNTIME_DIR/nako-waydesk-$2"
+    read id state gen < privacy
+    test "$id" = "$3" && test "$gen" = "$4" || exit 1
+    gen=$(tr -d - < /proc/sys/kernel/random/uuid)
+    if [ "$1" = resume ]; then echo "$id shared $gen" > privacy; exit; fi
+    test "$1" = hold
+    test ! -e unavailable
+    echo "$id private $gen" > privacy
+    echo private
+    cat >/dev/null
+  `, { mode: 0o700 });
+  return { root, seat, instance };
 }

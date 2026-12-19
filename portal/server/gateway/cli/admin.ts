@@ -191,7 +191,10 @@ export async function desktopCommand(argv: string[]): Promise<void> {
   }
   if (!name) fail(`desktop ${sub} <name>`);
   if (sub === "open") console.log(JSON.stringify(await manager.open(name, null), null, 2));
-  else if (sub === "stop") await manager.stop(name);
+  else if (sub === "enable-private-sign-in") {
+    const previous = await manager.enablePrivateSignIn(name);
+    console.log(`Start ${name} to use a clean Chrome profile. Previous profile saved at ${previous}`);
+  } else if (sub === "stop") await manager.stop(name);
   else if (sub === "purge") await manager.purge(name);
   else fail(`Unknown desktop command "${sub}"`);
 }

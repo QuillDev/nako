@@ -2,7 +2,7 @@ use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
     AccountStatus, ChatContact, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser,
-    SetConnection,
+    SetConnection, WorkService,
 };
 use crate::icons;
 use crate::state::{ActiveModal, AppState};
@@ -48,45 +48,8 @@ fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
         .child(text(meta).font(k.ty.small).color(k.c.text_muted).truncate())
 }
 
-pub fn connections(s: &AppState, k: &Kit) -> El {
-    let code = &s.access.link_code;
-    let input = TextInput::new("connection-code", code)
-        .label("One-time code")
-        .placeholder("One-time code")
-        .secure()
-        .autofill(rune::Autofill::OneTimeCode)
-        .width(None)
-        .on_edit(|s: &mut AppState| &mut s.access.link_code)
-        .on_submit(|s: &mut AppState, _| s.claim_connection())
-        .build(k);
-    let link = Button::new("Link account")
-        .variant(ButtonVariant::Submit)
-        .disabled(s.access.busy || s.access.connections.is_none() || code.text.trim().is_empty())
-        .on_press(AppState::claim_connection)
-        .build(k);
-    let id = s.me.as_ref().and_then(|me| me.account_id.as_deref());
-    let help = "Send !link to Nako in a one-on-one DM on Slack or Discord. Enter the code from your own DM within 10 minutes. Never share it.";
-    col()
-        .w_full()
-        .gap(12.0)
-        .child(note(help, k))
-        .child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(8.0)
-                .child(el().grow(1.0).min_w(0.0).child(input))
-                .child(link),
-        )
-        .children(
-            s.access
-                .error
-                .as_deref()
-                .filter(|_| matches!(s.modal, ActiveModal::None))
-                .map(|e| inline_error(e, k)),
-        )
-        .children(id.map(|id| connection_rows(s, id, k)))
-}
+mod connections;
+pub use connections::connections;
 
 fn platform_name(platform: ChatPlatform) -> &'static str {
     match platform {
@@ -462,14 +425,30 @@ fn user_form(
     body
 }
 
+fn incomplete(s: &AppState, dialog: &AccessDialog) -> bool {
+    match dialog {
+        AccessDialog::Slack => s.access.link_code.text.trim().is_empty(),
+        AccessDialog::Github => s.access.github_token.text.trim().is_empty(),
+        AccessDialog::Application => {
+            s.access.client_id.text.trim().is_empty()
+                || s.access.client_secret.text.trim().is_empty()
+        }
+        _ => false,
+    }
+}
+
 fn submit(s: &mut AppState) {
     let ActiveModal::Access(dialog) = &s.modal else {
         return;
     };
-    if s.access.busy {
+    if s.access.busy || incomplete(s, dialog) {
         return;
     }
     let request = match dialog.clone() {
+        AccessDialog::Slack => s.access.claim(),
+        AccessDialog::Github => s.access.github(),
+        AccessDialog::Application => s.access.application(),
+        AccessDialog::DisconnectService(service) => AccessRequest::DisconnectService(service),
         AccessDialog::Connection {
             back,
             platform,
@@ -540,6 +519,24 @@ pub fn dialog(
 ) {
     let mut menus = Vec::new();
     let (title, action, body) = match dialog {
+        AccessDialog::Slack => ("Connect Slack", "Connect", connections::slack_form(s, k)),
+        AccessDialog::Github => ("Connect GitHub", "Connect", connections::github_form(s, k)),
+        AccessDialog::Application => (
+            "Connect ERP application",
+            "Connect",
+            connections::application_form(s, k),
+        ),
+        AccessDialog::DisconnectService(service) => (
+            match service {
+                WorkService::Github => "Disconnect GitHub?",
+                WorkService::Erp => "Disconnect ERP?",
+            },
+            "Disconnect",
+            note(
+                "Nako will lose access until you reconnect. It won’t switch back to the shared account.",
+                k,
+            ),
+        ),
         AccessDialog::Connection {
             back,
             platform,
@@ -655,6 +652,7 @@ pub fn dialog(
     let destructive = matches!(
         dialog,
         AccessDialog::Revoke(_)
+            | AccessDialog::DisconnectService(_)
             | AccessDialog::Connection {
                 linked_id: Some(_),
                 ..
@@ -670,12 +668,7 @@ pub fn dialog(
             ..
         }
     );
-    let footer = if phone
-        && !linking
-        && !matches!(
-            dialog,
-            AccessDialog::User { .. } | AccessDialog::Contact { .. }
-        ) {
+    let footer = if phone && destructive {
         slide_to_confirm(
             "access-confirm",
             &format!("Slide to {}", action.to_lowercase()),
@@ -713,7 +706,8 @@ pub fn dialog(
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Large)
             .disabled(
-                busy || missing_target
+                busy || incomplete(s, dialog)
+                    || missing_target
                     || missing_name
                     || (linking && s.access.external_id.text.trim().is_empty()),
             )

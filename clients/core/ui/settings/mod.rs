@@ -146,7 +146,7 @@ pub fn view(
         SettingsPage::General => general_page(s, k),
         SettingsPage::Notifications => notifications_page(s, k),
         SettingsPage::Account => account_page(s, k),
-        SettingsPage::Connections => access::connections(s, k),
+        SettingsPage::Connections => access::connections(s, k, phone, layer),
         SettingsPage::Users => access::users(s, k, phone),
         SettingsPage::Models => models::view(s, k, layer),
         SettingsPage::Errors => observability::errors_page(s, k),

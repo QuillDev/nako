@@ -195,6 +195,8 @@ fn web_signin_screen(s: &AppState, k: &Kit, cx: &mut Cx<AppState>) -> El {
     let press = |_: &mut AppState| {};
     let setup = matches!(s.auth_link, Some(AuthLink::Setup(_)));
     let note = setup.then_some("CREATE A PASSKEY ON THIS DEVICE. IT IS THE ONLY WAY IN.");
+    #[cfg(target_arch = "wasm32")]
+    let note = note.or(s.service_return.as_ref().map(|_| "SIGN IN TO CONTINUE CONNECTING YOUR ACCOUNT."));
     let action = caps_action(if setup { "CREATE PASSKEY" } else { "ENTER" }, true, s.signing_in, k)
         .on_press(press)
         .build(k);

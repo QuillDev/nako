@@ -91,6 +91,7 @@ type DownloadTarget = rune::FileHandle;
 #[derive(Debug)]
 pub enum BackendCmd {
     Access(u64, crate::access::AccessRequest),
+    LoadServices(u64),
     Disconnect,
     /// Drop the live socket and open a new one.
     Relink,
@@ -476,11 +477,13 @@ pub enum Setting {
     McpTool(String, String),
     Install(String),
     AddServer,
+    Service(&'static str),
 }
 
 #[derive(Debug)]
 pub enum BackendEvent {
     Access(u64, Result<crate::access::AccessResult, String>),
+    Services(u64, Result<Vec<contracts::WorkAccount>, String>),
     MeLoaded {
         origin: String,
         me: Me,
@@ -1205,6 +1208,20 @@ async fn run_worker(
             });
         }
         match cmd {
+            BackendCmd::LoadServices(generation) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let result = match c.call_status(api::list_services()).await {
+                            Ok(data) => Ok(data.services),
+                            Err((404, _)) => Ok(Vec::new()),
+                            Err((401, _)) => return emit(BackendEvent::SignedOut),
+                            Err(_) => Err("Couldn’t load services. Refresh to try again.".into()),
+                        };
+                        emit(BackendEvent::Services(generation, result));
+                    });
+                }
+            }
             BackendCmd::Access(generation, request) => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();

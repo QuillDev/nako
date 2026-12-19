@@ -273,6 +273,7 @@ pub enum ActivePopover {
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
+    ErpOptions,
     DictationModelPicker,
     VoicePicker,
     VoiceSpeedPicker,
@@ -625,6 +626,8 @@ pub struct AppState {
     pub auth_error: Option<String>,
     /// Web: the sign-in address the page opened with (first-passkey setup or desktop approval).
     pub auth_link: Option<crate::links::AuthLink>,
+    #[cfg(target_arch = "wasm32")]
+    pub service_return: Option<crate::web_auth::ServiceReturn>,
     /// The chat, settings page or docs to open once signed in: the web page's address, or a tapped notification.
     pub start_link: Option<String>,
     /// False while the app is in the background, when its chat isn't being read.
@@ -759,6 +762,8 @@ impl AppState {
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
         #[cfg(target_arch = "wasm32")]
+        let service_return = crate::web_auth::take_service_return();
+        #[cfg(target_arch = "wasm32")]
         let page_hash = crate::web_auth::page_hash();
         #[cfg(not(target_arch = "wasm32"))]
         let page_hash = String::new();
@@ -804,6 +809,8 @@ impl AppState {
             signing_in: false,
             auth_error,
             auth_link,
+            #[cfg(target_arch = "wasm32")]
+            service_return,
             start_link,
             on_screen: true,
             opening_address: false,
@@ -1153,6 +1160,7 @@ impl AppState {
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
         fresh.settings.usage_generation = self.settings.usage_generation + 1;
+        fresh.access.invalidate(&self.access);
         fresh.requests.seq = self.requests.seq + 1;
         fresh.requests.conversation_seq = self.requests.conversation_seq + 1;
         fresh.backend = self.backend.take();
@@ -1252,6 +1260,7 @@ impl AppState {
         if let ActiveModal::Access(dialog) = &mut self.modal {
             use crate::access::AccessDialog;
             self.access.error = None;
+            self.access.clear_inputs();
             if let AccessDialog::Connection { back, .. } = dialog
                 && let Some((user, role)) = back.take()
             {
@@ -2377,7 +2386,7 @@ impl AppState {
             SettingsPage::Notifications => {}
             SettingsPage::Account => self.send_cmd(BackendCmd::LoadPasskeys),
             SettingsPage::Connections => {
-                self.access.link_code = TextEdit::default();
+                self.load_services();
                 self.load_connections();
             }
             SettingsPage::Users => self.request_access(crate::access::AccessRequest::Users),
@@ -4049,7 +4058,8 @@ impl AppState {
             }
         }
         match event {
-            BackendEvent::Access(generation, result) => self.access_result(generation, result),
+            BackendEvent::Access(generation, result) => self.access_result(generation, result, tx),
+            BackendEvent::Services(generation, result) => self.services_loaded(generation, result, tx),
             BackendEvent::MeLoaded { origin, me } => {
                 if let Some(old) = &self.me
                     && old.signed_in
@@ -4083,6 +4093,10 @@ impl AppState {
                     self.screen = Screen::Main;
                     self.signing_in = false;
                     self.auth_error = None;
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(result) = self.service_return.take() {
+                        self.finish_service_return(result, tx);
+                    }
                     if let Some(link) = self.start_link.take() {
                         self.open_address(&link, tx);
                     } else if self.route == ActiveRoute::Settings(SettingsPage::Usage) {

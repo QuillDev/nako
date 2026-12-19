@@ -30,7 +30,7 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
   const backend = async (method: string, args: unknown[]): Promise<unknown> => {
     // A turn accepted on the old process must be in its snapshot before the new one takes over.
     // Never wait for gateway_handoff itself here: it returns only after promotion.
-    const admission = method === "inbound" || method === "member_upload" || method === "member_inbound" || method === "member_google_inbound" || method === "member_create_with_model" || method === "resolve";
+    const admission = method === "machine_chat" || method === "inbound" || method === "member_upload" || method === "member_inbound" || method === "member_google_inbound" || method === "member_create_with_model" || method === "resolve";
     if (gate && admission) {
       await gate.promise;
       return backend(method, args);
@@ -58,7 +58,13 @@ export function startRouter(root: string, portalDir: string, listenPort: number,
       }
     });
     ws.addEventListener("message", event => upstream?.receive(String(event.data)));
-    ws.addEventListener("close", () => { upstream?.close(); upstream = null; setTimeout(dial, 1000); });
+    ws.addEventListener("close", () => {
+      upstream?.close();
+      upstream = null;
+      // The worker's private connection stays open across a Portal disconnect.
+      void serving?.peer.call("router_disconnected").catch(() => {});
+      setTimeout(dial, 1000);
+    });
   }
   const workers = Bun.serve<{ slot?: Worker }>({ hostname: "127.0.0.1", port: 0,
     fetch(req, server) {

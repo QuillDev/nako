@@ -13,7 +13,7 @@ import { memberFetch, validateMemberUrl } from "../src/providers/member-http.ts"
 import { ProviderSignIns } from "../src/providers/signin.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
 import { type FetchLike, PromptByteLimitError } from "../src/providers/http.ts";
-import { AntigravityClient } from "../src/providers/gemini.ts";
+import { AntigravityClient, GeminiClient } from "../src/providers/gemini.ts";
 import { OpenAIChatClient, toResponsesInput } from "../src/providers/openai.ts";
 import { ProviderRegistry } from "../src/providers/registry.ts";
 import type { ChatMessage, StreamEvent, ToolSchemaSpec } from "../src/providers/types.ts";
@@ -866,8 +866,31 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
 });
 
 
-test("Codex receives the desktop image when a Skydive guide checks its work", () => {
+test.each(["skydive_control", "machine_desktop"])("Codex receives the desktop image from %s", toolName => {
   const frame = { type: "image" as const, mimeType: "image/jpeg", base64: "YWJj" };
-  const { input } = toResponsesInput([{ role: "tool", toolName: "skydive_control", toolCallId: "shot", content: [frame] }]);
+  const { input } = toResponsesInput([{ role: "tool", toolName, toolCallId: "shot", content: [frame] }]);
   expect(input).toEqual([{ type: "function_call_output", call_id: "shot", output: [{ type: "input_image", image_url: "data:image/jpeg;base64,YWJj" }] }]);
+});
+
+test.each(["chat", "google"])("%s receives the desktop image after all tool responses", async format => {
+  const data = format === "chat" ? { choices: [{ index: 0, delta: { content: "ok" }, finish_reason: "stop" }] }
+    : { candidates: [{ content: { role: "model", parts: [{ text: "ok" }] }, finishReason: "STOP" }] };
+  const server = mockServer(() => streamResponse(sse([{ data }])));
+  const Client = format === "chat" ? OpenAIChatClient : GeminiClient;
+  const client = new Client({
+    id: format, baseUrl: server.url,
+    credentials: { get: () => Promise.resolve({ kind: "api-key", apiKey: "test-key", source: "test" }) },
+  });
+  const shot = { name: "machine_desktop", id: "shot", arguments: { action: { kind: "screenshot" } } };
+  const frame = { type: "image" as const, mimeType: "image/jpeg", base64: "/9j/VGVzdA==" };
+  await collect(client.stream({ model: "test", messages: [
+    { role: "user", content: "check this screen" },
+    { role: "assistant", content: "", toolCalls: [shot, { ...shot, id: "again" }] },
+    { role: "tool", toolName: shot.name, toolCallId: shot.id, content: [{ type: "text", text: "640 x 480" }, frame] },
+    { role: "tool", toolName: shot.name, toolCallId: "again", content: "one action at a time" },
+  ] }));
+  const { body } = server.requests[0]!;
+  expect(body).toContain("640 x 480");
+  expect(body).toContain("one action at a time");
+  expect(body.indexOf(frame.base64)).toBeGreaterThan(body.indexOf("one action at a time"));
 });

@@ -5,6 +5,7 @@ import { chmodSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { z } from "zod";
 import { MemberRole, PortalUser, SetConnection } from "../contracts/identity.ts";
+import { LocalMachine } from "../contracts/machines.ts";
 import { BadRequestError, squash } from "../errors.ts";
 
 export const LOGIN_TTL = 30 * 24 * 3600;
@@ -45,6 +46,14 @@ CREATE TABLE IF NOT EXISTS logins (
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS local_machines (
+    id TEXT PRIMARY KEY,
+    profile TEXT NOT NULL,
+    key_hash TEXT NOT NULL,
+    name TEXT,
+    platform TEXT NOT NULL,
+    UNIQUE(profile, key_hash)
+);
 CREATE TABLE IF NOT EXISTS setup_links (
     token_hash TEXT PRIMARY KEY,
     expires_at REAL NOT NULL
@@ -83,7 +92,7 @@ export type StoreOptions = {
 
 type Row = unknown[];
 
-const sha256 = (token: string) => createHash("sha256").update(token, "utf8").digest("hex");
+export const sha256 = (token: string) => createHash("sha256").update(token, "utf8").digest("hex");
 const inboxRow = (r: Row): InboxRow => ({ id: r[0] as number, chat: r[1] as string, text: r[2] as string, created_at: r[3] as number });
 
 export class Store {
@@ -185,9 +194,44 @@ export class Store {
     return this.transaction(() => {
       this.run("DELETE FROM logins WHERE credential_id IN (SELECT id FROM member_credentials WHERE profile=?)", [accountId]);
       this.run("DELETE FROM member_credentials WHERE profile=?", [accountId]);
+      this.run("DELETE FROM local_machines WHERE profile=?", [accountId]);
       this.setMeta(`invite-connection:${accountId}`, null);
       return this.changes("UPDATE members SET status='revoked', invite_hash=NULL, expires_at=NULL WHERE profile=?", [accountId]).changes === 1;
     });
+  }
+
+  // Local desktops. A null name marks a forgotten key: a retry after a lost
+  // pairing response must never silently re-register a removed machine.
+  pairMachine(profile: string, key: string, name: string, platform: string): string | null {
+    return this.transaction(() => {
+      const hash = sha256(key);
+      const [previous] = this.run("SELECT id, name FROM local_machines WHERE profile=? AND key_hash=?", [profile, hash]);
+      if (previous) return previous[1] === null ? null : String(previous[0]);
+      const [count] = this.run("SELECT count(*) FROM local_machines WHERE profile=? AND name IS NOT NULL", [profile]);
+      if (Number(count[0]) >= 32) throw new BadRequestError("Forget an old desktop before pairing another");
+      const id = randomUUID();
+      this.run("INSERT INTO local_machines(id,profile,key_hash,name,platform) VALUES (?,?,?,?,?)", [id, profile, hash, name, platform]);
+      return id;
+    });
+  }
+
+  machines(profile: string) {
+    const query = this.db.query("SELECT id, name, platform FROM local_machines WHERE profile=? AND name IS NOT NULL ORDER BY name, id");
+    return LocalMachine.pick({ id: true, name: true, platform: true }).array().parse(query.all(profile));
+  }
+
+  hasMachine(profile: string, id: string, key?: string): boolean {
+    const [row] = this.run("SELECT key_hash FROM local_machines WHERE profile=? AND id=? AND name IS NOT NULL", [profile, id]);
+    return !!row && (key === undefined || row[0] === sha256(key));
+  }
+
+  forgetMachine(profile: string, id: string): boolean {
+    return this.changes("UPDATE local_machines SET name=NULL WHERE profile=? AND id=? AND name IS NOT NULL", [profile, id]).changes === 1;
+  }
+
+  machineLoginActive(profile: string, login: string): boolean {
+    return this.run(`SELECT 1 FROM logins l JOIN portal_credentials c ON c.id=l.credential_id
+      WHERE c.profile=? AND l.token_hash=? AND l.expires_at>=?`, [profile, login, this.clock()]).length > 0;
   }
 
   // Passkeys

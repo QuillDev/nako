@@ -199,6 +199,7 @@ pub enum ActiveModal {
         group_id: String,
     },
     ModelConfirm(ModelConfirmState),
+    Machine(crate::machines::MachineDialog),
     CreateDesktop,
     ConfirmPurgeDesktop {
         name: String,
@@ -753,6 +754,7 @@ pub struct AppState {
     pub settings: SettingsState,
     pub docs: DocsState,
     pub requests: RequestsState,
+    pub machines: crate::machines::Machines,
     pub desktops: DesktopsState,
 
     // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
@@ -911,6 +913,7 @@ impl AppState {
             settings: SettingsState::default(),
             docs: DocsState::default(),
             requests: RequestsState::default(),
+            machines: Default::default(),
             desktops: DesktopsState::default(),
             image_cache,
             avatar_image,
@@ -1185,6 +1188,11 @@ impl AppState {
         fresh.access.invalidate(&self.access);
         fresh.requests.seq = self.requests.seq + 1;
         fresh.requests.conversation_seq = self.requests.conversation_seq + 1;
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        {
+            self.machines.set_sharing(false);
+            fresh.machines.tray = self.machines.tray.take();
+        }
         fresh.backend = self.backend.take();
         fresh.screen = Screen::SignIn;
         fresh.app_update = self.app_update.clone();
@@ -2309,7 +2317,7 @@ impl AppState {
             return;
         }
         match crate::links::parse_portal_target(url, &origin) {
-            Some(crate::links::PortalTarget::Requests | crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Desktops | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
+            Some(crate::links::PortalTarget::Requests | crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
             Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
             Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
             Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
@@ -3010,7 +3018,7 @@ impl AppState {
     }
 
     pub fn desktops_enabled(&self) -> bool {
-        self.settings.modules.as_ref().is_some_and(|modules| {
+        self.owner() && self.settings.modules.as_ref().is_some_and(|modules| {
             modules.iter().any(|m| m.name == "desktops" && m.enabled)
         })
     }
@@ -3031,6 +3039,7 @@ impl AppState {
     }
 
     pub fn refresh_desktops(&mut self) {
+        self.machines.refresh_at = 0.0;
         if !self.demo_mode && !self.desktops_enabled() {
             self.load_modules();
         }
@@ -3072,7 +3081,22 @@ impl AppState {
             self.desktops.session = session;
             self.desktops.error = None;
         }
-        if !self.desktops_visible(tx) {
+        if let Some(id) = self.desktops.viewer.as_ref().and_then(|v| v.machine.as_deref()) {
+            // A personal stream has its own lease, independent of the hosted module.
+            if !matches!(self.modal, ActiveModal::DesktopViewer) {
+                self.disconnect_viewer();
+            } else if self.screen == Screen::Main
+                && self.route == ActiveRoute::Desktops
+                && tx.window_visible()
+                && self.can_view_machine(id)
+                && self.running_server_update.is_none()
+                && !matches!(self.app_update, AppUpdateState::Installing { .. })
+            {
+                self.poll_viewer(tx);
+            } else {
+                self.close_modal();
+            }
+        } else if !self.desktops_visible(tx) {
             self.hide_desktops();
         } else if matches!(self.modal, ActiveModal::DesktopViewer) {
             self.poll_viewer(tx);
@@ -4262,9 +4286,11 @@ impl AppState {
             }
             BackendEvent::WsLinked(linked) => {
                 self.linked = linked;
+                self.machines.refresh_at = 0.0;
             }
             BackendEvent::HubConnected(build) => {
                 self.connected = true;
+                self.machines.refresh_at = 0.0;
                 self.connection_settled = true;
                 if build.is_some() {
                     self.agent = build;
@@ -5210,9 +5236,14 @@ impl AppState {
                 self.settings.mcp_testing.remove(&name);
                 self.settings.mcp_tests.insert(name, result);
             }
+            BackendEvent::Machines(result) => self.machines.loaded(result, tx),
+            BackendEvent::ThisMachine { id, sharing, terminal, error } => {
+                self.machines.local(id, sharing, terminal, error);
+            }
+            BackendEvent::MachineChange(result) => self.machines.changed(result),
             BackendEvent::DesktopVideoReady(id, pixels) => self.viewer_ready(id, pixels),
-            BackendEvent::DesktopReply(id, name, result) => {
-                self.receive_viewer(id, name, result, tx)
+            BackendEvent::DesktopReply(id, name, machine, result) => {
+                self.receive_viewer(id, name, machine, result, tx)
             }
             BackendEvent::DesktopsLoaded(generation, result) => {
                 if generation != self.desktops.generation {

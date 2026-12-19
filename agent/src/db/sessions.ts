@@ -3,6 +3,7 @@ import { sql } from "kysely";
 import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
 import { GOOGLE_CHAT } from "./work.ts";
+import { MACHINE_CHAT_PREFIX } from "./machine-chat.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
 import { tally } from "../trace.ts";
@@ -862,13 +863,14 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; accountId?: string; source?: string; spokenOnly?: boolean }): Promise<SearchHit[]> {
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; accountId?: string; source?: string; spokenOnly?: boolean; excludeMachines?: boolean }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
     const includeArchived = options?.includeArchived ?? true;
     const accountFilter = sessionAccount(options?.accountId, "s");
     const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
+    const privacyFilter = options?.excludeMachines ? sql`AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE ${MACHINE_CHAT_PREFIX + "%"})` : sql``;
     // What someone said, not tool output or injected context.
     const roleFilter = options?.spokenOnly ? sql`AND m.role IN ('user', 'assistant')` : sql``;
 
@@ -893,6 +895,7 @@ export class SessionStore {
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}
+            ${privacyFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
@@ -912,6 +915,7 @@ export class SessionStore {
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}
+            ${privacyFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}

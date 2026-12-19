@@ -157,9 +157,25 @@ before upgrading, finish or stop older turns and review existing automation. if 
 
 automatic reviews cover PRs opened or marked ready by their authors in eligible repositories. GitHub must identify the author as a repository owner, member or collaborator, or the configured human owner. set the owner's numeric GitHub ID in review settings to let only that person request a review by tag. watched automatic reviews re-review new heads. comments, Slack replies and CI results can send notifications but never start a turn on their own.
 
+## local desktops
+
+sign in to the desktop app on macOS 14+ or Windows 10+ with the same Portal account you use on the web or phone. open Desktops. the app registers this computer and checks in while running. no extra service or inbound port. an online computer isn't shared. offline computers stay listed until you remove them. pairing and control require HTTPS (or loopback for development).
+
+on the computer itself, turn on Share this computer. on a Mac, first grant Nako screen recording and accessibility in System Settings → Privacy & Security. move private windows away and put a disposable document in front. from another device on your account, open the computer to see and control its primary screen. only one viewer can connect at a time. click, type or scroll to take over from automation. closing the viewer ends control, not sharing.
+
+choose Ask Nako in the viewer to start a private chat. try asking Nako to read the window title and type a short line. use a connected API model with image support, not a command-line model. the owner can also choose Dive when enabled on the server. sending a Dive instruction shares live video with OpenAI. local Dive uses typed instructions only, without microphone or sign-in tools.
+
+only the active private chat can send Nako actions. stopping it, taking over or closing the viewer disconnects that chat. other Portal accounts, including admins and the owner, can't see or control your computer through this feature. screen images and tool output go through your server to the model provider. chat text, including anything the model quotes, stays in history. trust the server operator and provider: this is account isolation, not protection from someone with access to the server or database.
+
+sharing gives control as the signed-in OS user. the optional terminal tool runs short commands in PowerShell or `/bin/sh`. leaving it off isn't a sandbox: mouse and keyboard control can run commands too. don't leave sensitive windows open. stopping won't undo actions already taken.
+
+stop from the app, tray or another signed-in device. closing the window alone isn't quitting. lock, sign-out, loss of connection or quitting ends sharing. remote stop takes effect when the app checks in. verify that the computer is no longer available and that reopening the app doesn't restart sharing. removing a computer also unpairs it. pair again on that computer, not remotely.
+
 ## dive (experimental)
 
 Off by default. On a Linux Waydesk host, install [Freefall](https://github.com/colonelpanic8/freefall) (tested with 0.13.1) with its sibling Wayland and RTC binaries, `hyprctl`, `wtype` and `grim` with JPEG support. Use the gateway user’s PATH or `~/.local/share/nako/skydive/`. Freefall is an unofficial client. It uses the host’s existing Codex CLI login (`CODEX_HOME` or `~/.codex`), which needs Skydive access. No key goes in module settings.
+
+For local Dive, build `freefall-signal` alongside `freefall-rtc` on the gateway. In a clean Freefall v0.13.1 source checkout with its Linux build dependencies installed, run `./scripts/prepare-deps.sh` to prepare the patched WebRTC dependency. Copy Nako’s `portal/server/gateway/modules/skydive/freefall-signal.rs` to `src/bin/freefall-signal.rs`, then run `cargo build --release --locked --bin freefall-signal`. Put the binary from `target/release` next to `freefall-rtc` in the gateway’s Skydive directory or PATH. It uses Freefall’s own login and sends the offer to its fixed Skydive endpoint. Without both helpers the local viewer offers manual control and Ask Nako only. No Freefall install is needed on the shared computer.
 
 In Settings → Modules, enable Desktops, then Dive. Open any desktop, including main or a pinned desktop, and choose Dive. Opening the controls does not start sharing. Sending the first instruction shares the entire selected desktop with OpenAI for viewing and control, without microphone input. Keep private windows and secrets off that desktop.
 

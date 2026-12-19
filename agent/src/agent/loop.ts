@@ -142,6 +142,7 @@ export type RunTurnOptions = {
   systemPrompt: string;
   presetInstructions?: string;
   coworker?: boolean;
+  privateTools?: boolean;
   /** Revalidate sensitive replies before saving or acting on them. */
   checkReply?: () => Promise<void>;
   /** Appended to the session before the first round; omit to continue from stored history. */
@@ -311,6 +312,9 @@ class TurnRunner {
   #measuredTokens = 0;
   /** The last stored row the request being streamed holds. */
   #sentThrough = 0;
+  // Overlay the private payload only while this turn is running. The transcript and
+  // future turns see the tool name but no arguments, command output or image bytes.
+  readonly #privateRows = new Map<number, Partial<MessageRow>>();
   readonly #toolPreambles = new Map<string, string>();
   /** Why a handoff was asked for (by /handoff, a model switch or the handoff tool). */
   #handoffReason: string | undefined;
@@ -361,15 +365,7 @@ class TurnRunner {
       return this.#streamFailed(error);
     }
     this.#lastText = output.text;
-    await this.#opts.store.appendMessage({
-      sessionId: this.#opts.sessionId,
-      role: "assistant",
-      content: output.text,
-      toolCalls: output.calls.length > 0 ? JSON.stringify(output.calls) : null,
-      reasoning: output.reasoning || null,
-      reasoningSignature: output.signature || null,
-      finishReason: output.finishReason,
-    });
+    await this.#saveRound(output);
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
@@ -382,6 +378,22 @@ class TurnRunner {
     if (this.#repeatedErrors(output.calls, outcomes)) return "repeated-errors";
     await this.#injectSteering();
     return null;
+  }
+
+  async #saveRound(output: RoundOutput) {
+    const calls = this.#opts.privateTools ? output.calls.map(({ id, name }) => ({ id, name, arguments: {} })) : output.calls;
+    const row = await this.#opts.store.appendMessage({
+      sessionId: this.#opts.sessionId,
+      role: "assistant",
+      content: output.text,
+      toolCalls: calls.length > 0 ? JSON.stringify(calls) : null,
+      reasoning: this.#opts.privateTools ? null : output.reasoning || null,
+      reasoningSignature: this.#opts.privateTools ? null : output.signature || null,
+      finishReason: output.finishReason,
+    });
+    if (this.#opts.privateTools && calls.length) this.#privateRows.set(row.id, {
+      tool_calls: JSON.stringify(output.calls), reasoning: output.reasoning, reasoning_signature: output.signature,
+    });
   }
 
   /** Pause, stop, hand off or compact before the next provider call; null to go ahead. */
@@ -513,6 +525,7 @@ class TurnRunner {
 
   async #history(trim = false): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
+    if (this.#opts.privateTools) rows.forEach(row => Object.assign(row, this.#privateRows.get(row.id)));
     const { summaries, conversation } = splitHistory(rows, this.#opts.toolContext.restricted);
     this.#sentThrough = rows.at(-1)?.id ?? 0;
     if (trim) {
@@ -628,7 +641,7 @@ class TurnRunner {
       cacheReadTokens: (this.#usage.cacheReadTokens ?? 0) - (usageBefore.cacheReadTokens ?? 0),
       cacheWriteTokens: (this.#usage.cacheWriteTokens ?? 0) - (usageBefore.cacheWriteTokens ?? 0),
       textChars: out.text.length, reasoningChars: out.reasoning.length, calls: out.calls.length, finishReason: out.finishReason,
-      ...(error ? { error } : {}),
+      ...(error && !this.#opts.privateTools ? { error } : {}),
     };
   }
 
@@ -700,7 +713,7 @@ class TurnRunner {
         sessionId: this.#opts.sessionId,
         role: "assistant",
         content: partial.text,
-        reasoning: partial.reasoning || null,
+        reasoning: this.#opts.privateTools ? null : partial.reasoning || null,
         finishReason: "interrupted",
       });
     }
@@ -713,9 +726,13 @@ class TurnRunner {
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
         const waiting = waitingOn(call.name, call.arguments);
-        const end = startSpan(`tool ${call.name}`, { callId: call.id, ...callDetail(call.name, call.arguments), argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}) });
+        const end = startSpan(`tool ${call.name}`, this.#opts.privateTools ? {} : {
+          callId: call.id, ...callDetail(call.name, call.arguments), argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}),
+        });
         const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
-        end({ resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure) });
+        end(this.#opts.privateTools ? { isError: outcome.isError } : {
+          resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure),
+        });
         this.#callbacks.onToolEnd?.(call, outcome);
         if (this.#opts.checkDelivery && !outcome.isError) this.#completedTools.push({ name: call.name, args: call.arguments, result: parseResult(outcome.content) });
         return outcome;
@@ -723,16 +740,28 @@ class TurnRunner {
     );
     // Results go in call order so every tool call has its result right after the assistant message.
     for (const [i, call] of calls.entries()) {
-      await this.#opts.store.appendMessage({
+      const content = outcomes[i]!.content;
+      const row = await this.#opts.store.appendMessage({
         sessionId: this.#opts.sessionId,
         role: "tool",
-        content: outcomes[i]!.content,
+        content: this.#opts.privateTools ? "[private result omitted]" : content,
         toolCallId: call.id,
         toolName: call.name,
         finishReason: outcomes[i]!.isError ? "tool_error" : null,
       });
+      if (this.#opts.privateTools) this.#savePrivateResult(row.id, content);
     }
     return outcomes;
+  }
+
+  #savePrivateResult(id: number, content: string) {
+    // Drop old screens rather than building up a multi-megabyte prompt on each step.
+    if (content.length > 64 * 1024) {
+      for (const [key, prev] of this.#privateRows) {
+        if (prev.content && prev.content.length > 64 * 1024) this.#privateRows.delete(key);
+      }
+    }
+    this.#privateRows.set(id, { content });
   }
 
   #repeatedErrors(calls: ToolCall[], outcomes: ToolOutcome[]): boolean {
@@ -787,7 +816,7 @@ class TurnRunner {
     annotate({
       status, rounds: this.#rounds, inputTokens: this.#usage.inputTokens, outputTokens: this.#usage.outputTokens,
       cacheReadTokens: this.#usage.cacheReadTokens ?? 0, cacheWriteTokens: this.#usage.cacheWriteTokens ?? 0,
-      ...(this.#error ? { error: this.#error.slice(0, 300) } : {}),
+      ...(this.#error && !this.#opts.privateTools ? { error: this.#error.slice(0, 300) } : {}),
     });
     if (this.#lastRoute) result.route = { provider: this.#lastRoute.provider, model: this.#lastRoute.model };
     if (this.#error) result.error = this.#error;

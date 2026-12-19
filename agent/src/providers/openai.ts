@@ -129,7 +129,7 @@ export function toResponsesInput(messages: ChatMessage[]): { instructions: strin
   for (const msg of messages) {
     if (msg.role === "system") {
       instructions.push(messageText(msg.content));
-    } else if (msg.role === "user" || (msg.role === "tool" && msg.toolName === "skydive_control" && Array.isArray(msg.content))) {
+    } else if (msg.role === "user" || (msg.role === "tool" && (msg.toolName === "skydive_control" || msg.toolName === "machine_desktop") && Array.isArray(msg.content))) {
       const parts =
         typeof msg.content === "string"
           ? [{ type: "input_text", text: msg.content }]

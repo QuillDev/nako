@@ -377,6 +377,9 @@ describe("skills, sessions, todo, cron", () => {
     const { registry } = createBuiltinTools({ rootHome: home, sessions });
     const defCtx = { sessionId: "now", accountId: "default", rootHome: home, cwd: home };
 
+    const desktop = await sessions.createSession({ source: "portal", chatId: `machine-${crypto.randomUUID()}`, userId: "owner" });
+    await sessions.appendMessage({ sessionId: desktop.id, role: "assistant", content: "migrate Kysely from private screen" });
+    expect(await registry.call("session_search", { session_id: desktop.id }, defCtx)).toEqual({ error: `No session ${desktop.id}` });
     const hits = (await registry.call("session_search", { query: "migrate kysely" }, defCtx)) as Any;
     expect(hits.results).toHaveLength(1);
     expect(hits.results[0]).toMatchObject({ session_id: s.id, title: "Kysely talk", role: "user" });

@@ -4,6 +4,7 @@ import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import type { SessionRow } from "../../../agent/src/state.ts";
 import { ChangeRole, ClaimConnection, InviteUser, SetConnection } from "../contracts/identity.ts";
+import { endpoints as machineEndpoints } from "../contracts/machines.ts";
 import { admissionContacts } from "../gateway/delegation/admissions.ts";
 import { personProfile } from "../gateway/delegation/people.ts";
 import { BadRequestError } from "../errors.ts";
@@ -26,6 +27,7 @@ const publicRoutes = new Set([
 ]);
 const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finish", "GET /api/desktop/session"]);
 const sharedRoutes = new Set([
+  ...Object.keys(machineEndpoints),
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
   "GET /api/me/services", "POST /api/me/services/google/chat", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
   "POST /api/me/services/github",

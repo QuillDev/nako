@@ -19,6 +19,7 @@ use std::sync::Arc;
 pub(crate) struct Viewer {
     id: Arc<()>,
     name: String,
+    pub(crate) machine: Option<String>,
     login: sign_in::Login,
     ticket: Option<String>,
     hash: String,
@@ -42,6 +43,7 @@ impl Viewer {
     fn command(&self, request: Request) -> BackendCmd {
         BackendCmd::ViewDesktop {
             name: self.name.clone(),
+            machine: self.machine.clone(),
             id: self.id.clone(),
             request,
         }
@@ -49,6 +51,11 @@ impl Viewer {
 
     fn push(&mut self, event: Input) {
         if self.login.visible() { return; }
+        if self.machine.is_some() && self.skydive.open
+            && !matches!(event, Input::Motion { .. } | Input::Release)
+        {
+            self.skydive.take_over();
+        }
         // Collapse pointer travel, never a button transition or a keystroke.
         if matches!(event, Input::Motion { .. })
             && matches!(self.pending.last(), Some(Input::Motion { .. }))
@@ -140,8 +147,21 @@ impl Viewer {
 
 impl AppState {
     pub(super) fn open_viewer(&mut self, name: String, instance: String, tx: &mut Tx) {
+        self.start_viewer(name, instance, None, tx);
+    }
+
+    pub(super) fn open_machine(&mut self, id: &str, tx: &mut Tx) {
+        if !self.can_view_machine(id) { return; }
+        let Some(machine) = self.machines.find(id) else { return };
+        let name = machine.name.clone();
+        self.close_popovers();
+        self.start_viewer(name, id.to_owned(), Some(id.to_owned()), tx);
+    }
+
+    fn start_viewer(&mut self, name: String, instance: String, machine: Option<String>, tx: &mut Tx) {
         let viewer = Viewer {
             name,
+            machine,
             zoom: 1.,
             ..Viewer::default()
         };
@@ -176,7 +196,12 @@ impl AppState {
             }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
-            let skydive = v.skydive.next_command(tx.clock());
+            // Flush manual input before starting automation on a shared computer.
+            let skydive = if v.machine.is_some() && !events.is_empty() {
+                None
+            } else {
+                v.skydive.next_command(tx.clock())
+            };
             v.awaiting_focus = std::mem::take(&mut v.check_focus);
             let pointer = v.login.pointer.take();
             let cmd = v.command(Request::Input {
@@ -204,6 +229,7 @@ impl AppState {
         &mut self,
         id: Arc<()>,
         name: String,
+        machine: Option<String>,
         result: Result<DesktopReply, String>,
         tx: &mut Tx,
     ) {
@@ -219,6 +245,7 @@ impl AppState {
             {
                 self.send_cmd(BackendCmd::ViewDesktop {
                     name,
+                    machine,
                     id,
                     request: Request::Close {
                         ticket: reply.ticket,
@@ -231,6 +258,9 @@ impl AppState {
             Err(error) => {
                 v.skydive = Default::default();
                 v.stream = None;
+                if v.machine.is_some() {
+                    v.frame = None;
+                }
                 v.login = Default::default();
                 v.error = Some(error);
                 v.pending.clear();
@@ -241,7 +271,11 @@ impl AppState {
             }
             Ok(reply) if v.error.is_none() => {
                 if reply.hash.is_none() {
-                    v.receive_login(&reply, tx);
+                    if v.machine.is_some() {
+                        v.skydive.local_dive = Some(reply.local_dive.unwrap_or(false));
+                    } else {
+                        v.receive_login(&reply, tx);
+                    }
                     v.skydive.receive(reply.skydive);
                 }
                 if let Some(hash) = reply.hash {
@@ -262,7 +296,7 @@ impl AppState {
                         v.next = tx.clock() + 2.;
                         tx.wake_at(v.next);
                         self.send_cmd(BackendCmd::StreamDesktop {
-                            name, id, ticket: reply.ticket, stop,
+                            name, machine, id, ticket: reply.ticket, stop,
                         });
                     }
                 } else {
@@ -375,6 +409,9 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
         w.min(1228.).min(h * aspect)
     };
     let h = if full { h } else if prompt { h.min(380.) } else { w / aspect };
+    let feedback = v.skydive.status.as_ref().filter(|status| {
+        v.machine.is_some() && !v.skydive.open && !status.active && !status.message.is_empty()
+    });
     let mut bar = row()
         .w_full()
         .h(header)
@@ -387,14 +424,16 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
             k.c.success.icon
         }))
         .child(
-            text(&v.name)
+            text(feedback.map_or(&v.name, |status| &status.message))
                 .font(k.ty.ui)
-                .color(k.c.text_base)
+                .color(if feedback.is_some() { k.c.warning.fg } else { k.c.text_base })
                 .grow(1.)
                 .min_w(0.)
                 .truncate(),
         );
-    if v.skydive.status.is_some() && (!prompt || v.skydive.open) {
+    if v.skydive.status.is_some() && (!prompt || v.skydive.open)
+        && (v.machine.is_none() || v.frame.is_some())
+    {
         bar = bar.child(v.skydive.button(k).key("skydive-toggle"));
     }
     if !prompt && !v.skydive.open && (phone || (full && cx.touch_controls())) {
@@ -406,7 +445,8 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                         v.set_keyboard(show, tx);
                     }
                 })
-                .build(k),
+                .build(k)
+                .key("desktop-keyboard-toggle"),
         );
     }
     let zoomed = v.zoom > 1.;
@@ -466,17 +506,18 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if let Some(rows) = activity
         && below > 0.
     {
-        content = content.child(skydive::activity_panel(k, rows, w, below, true));
+        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.machine.is_some()));
     }
     if v.skydive.open {
         content = content.child(v.skydive.composer(k, w, prompt).key("dive-composer"));
     }
-    if let Some(rows) = activity
-        && rail > 0.
-    {
-        content = row()
-            .child(content)
-            .child(skydive::activity_panel(k, rows, rail, h + composer, false));
+    // Keep the screen under the same parent when takeover hides the rail,
+    // otherwise the pointer capture (and button release) can be lost.
+    if v.machine.is_some() || rail > 0. {
+        content = row().key("desktop-with-activity").child(content);
+        if let Some(rows) = activity.filter(|_| rail > 0.) {
+            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.machine.is_some()));
+        }
     }
     let mut panel = col()
         .key("desktop-panel")
@@ -580,7 +621,11 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
         })
         .on_pointer_move_local(move |s: &mut AppState, p, tx| {
             if !phone && !p.pressing {
-                s.remote(tx, |v| v.push(motion(p.x, p.y, p.w, p.h)));
+                s.remote(tx, |v| {
+                    if v.machine.is_none() || !v.skydive.open {
+                        v.push(motion(p.x, p.y, p.w, p.h));
+                    }
+                });
             }
         })
         .on_secondary_press_local(move |s: &mut AppState, p, tx| {
@@ -602,7 +647,17 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                     v.push(Input::Release);
                     return;
                 }
-                let point = motion(d.x, d.y, d.w, d.h);
+                // Closing the composer during takeover resizes the surface. A click
+                // must still release at the original point, not drag across the screen.
+                let point = if v.machine.is_some() {
+                    if matches!(d.phase, Phase::Down) {
+                        d.set_data_rect([d.x, d.y, d.w, d.h]);
+                    }
+                    let [x, y, w, h] = d.data_rect();
+                    motion(x + d.dx, y + d.dy, w, h)
+                } else {
+                    motion(d.x, d.y, d.w, d.h)
+                };
                 if phone || d.touch() {
                     if matches!(d.phase, Phase::Down) {
                         v.cancel_focus_check();
@@ -624,7 +679,8 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                             d.set_data_xy([0., d.dy]);
                         }
                     } else if matches!(d.phase, Phase::Up) {
-                        v.check_focus = !v.skydive.open && (phone || v.maximized) && d.touch();
+                        v.check_focus = v.machine.is_none() && !v.skydive.open
+                            && (phone || v.maximized) && d.touch();
                         v.push(point);
                         v.push(Input::Button {
                             right: false,

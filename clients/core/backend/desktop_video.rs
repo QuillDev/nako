@@ -11,11 +11,16 @@ const INVALID: &str = "Could not decode desktop video";
 pub(super) async fn play(
     creds: &SessionCreds,
     name: &str,
+    machine: Option<&str>,
     ticket: String,
     resized: impl Fn(Pixels),
 ) -> Result<(), String> {
-    let request =
-        api::desktop_video(name, DesktopStream { ticket }).request(&creds.http, &creds.origin)?;
+    let stream = DesktopStream { ticket };
+    let call = match machine {
+        Some(id) => api::machine_video(id, stream),
+        None => api::desktop_video(name, stream),
+    };
+    let request = call.request(&creds.http, &creds.origin)?;
     // Normal calls time out after 30 seconds. The viewer owns this request
     // until it closes, including when a stationary desktop sends no updates.
     #[cfg(not(target_arch = "wasm32"))]
@@ -29,36 +34,60 @@ pub(super) async fn play(
     let mut input = Vec::new();
     let pixels = Pixels::new();
     let mut rgba = Vec::new();
-    let mut decoder = Decoder::new();
+    let mut decoder = machine.is_none().then(Decoder::new);
+    let limit = if machine.is_some() { 3 } else { 4 } * 1024 * 1024;
     while let Some(chunk) = stream.next().await {
         input.extend_from_slice(&chunk.map_err(|_| LOST)?);
         let mut bytes = input.as_slice();
         let mut latest = None;
+        let mut jpeg = None;
         // HTTP chunks can split or combine any number of length-prefixed
         // access units. Decode every reference but paint only the latest.
         while bytes.len() >= 4 {
             let size = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-            if !(1..=4 * 1024 * 1024).contains(&size) {
+            if !(1..=limit).contains(&size) {
                 return Err(INVALID.into());
             }
             if bytes.len() < size + 4 {
                 break;
             }
-            for nal in parse_annex_b(&bytes[4..4 + size]) {
-                decoder.decode_nal(&nal).map_err(|_| INVALID)?;
+            let frame = &bytes[4..4 + size];
+            if let Some(decoder) = &mut decoder {
+                for nal in parse_annex_b(frame) {
+                    decoder.decode_nal(&nal).map_err(|_| INVALID)?;
+                }
+                latest = Some(decoder.flush().ok_or(INVALID)?);
+            } else {
+                // Every local JPEG stands alone. Skip decoding superseded frames.
+                jpeg = Some(frame);
             }
-            latest = Some(decoder.flush().ok_or(INVALID)?);
             bytes = &bytes[4 + size..];
         }
         let consumed = input.len() - bytes.len();
-        input.drain(..consumed);
-        if let Some(frame) = latest {
+        let (width, height) = if let Some(frame) = latest {
             convert(&frame, &mut rgba)?;
-            let changed = pixels.size() != (frame.width, frame.height);
-            rgba = pixels.replace(frame.width, frame.height, rgba);
-            if changed {
-                resized(pixels.clone());
-            }
+            (frame.width, frame.height)
+        } else if let Some(bytes) = jpeg {
+            let mut reader = image::ImageReader::with_format(
+                std::io::Cursor::new(bytes),
+                image::ImageFormat::Jpeg,
+            );
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(1600);
+            limits.max_image_height = Some(1600);
+            reader.limits(limits);
+            let frame = reader.decode().map_err(|_| INVALID)?.into_rgba8();
+            let size = frame.dimensions();
+            rgba = frame.into_raw();
+            size
+        } else {
+            continue;
+        };
+        input.drain(..consumed);
+        let changed = pixels.size() != (width, height);
+        rgba = pixels.replace(width, height, rgba);
+        if changed {
+            resized(pixels.clone());
         }
     }
     Err(LOST.into())

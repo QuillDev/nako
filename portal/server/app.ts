@@ -29,6 +29,7 @@ import { accountRoutes } from "./routes/account.ts";
 import { agentRoutes } from "./routes/agent.ts";
 import { groupHandlers, groupRoutes } from "./routes/groups.ts";
 import { localApp } from "./routes/local.ts";
+import { machineRoutes } from "./routes/machines.ts";
 import { mcpRoutes } from "./routes/mcp.ts";
 import { memberRoutes } from "./routes/member.ts";
 import { messageRoutes } from "./routes/messages.ts";
@@ -203,6 +204,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation, transcribe),
     ...agentRoutes(store, origin, agent.call),
+    ...machineRoutes(store, origin, api),
     ...mcpRoutes(store, origin, api),
     ...providersRoutes(store, origin, api),
     ...servicesRoutes(store, origin, {

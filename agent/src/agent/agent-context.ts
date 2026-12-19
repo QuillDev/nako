@@ -59,7 +59,12 @@ export type AgentContext = ModelContext & {
 };
 
 /** Only the application resolves external identities. The core enforces the resulting scope. */
-export type TurnPolicy = { work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>; instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void> } & (
+export type TurnPolicy = {
+  /** Use only these per-turn tools and keep their inputs and results out of storage. */
+  machineTools?: RegisteredTool[];
+  work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>;
+  instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void>;
+} & (
   | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
   | { guest: true; privateTools?: true; reply?: string; teamWorkspace?: never; delegatedTools?: RegisteredTool[] }

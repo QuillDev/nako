@@ -32,6 +32,8 @@ pub(crate) struct ChatFiles {
     pub(super) drag_width: Option<f32>,
     pub return_to_grid: bool,
     pub video: Option<super::video::Video>,
+    #[cfg(target_os = "android")]
+    pub(super) original: Option<super::lightbox::Original>,
     thumbnails: HashMap<String, Thumbnail>,
     pending: VecDeque<LightboxItem>,
     request: Option<Arc<()>>,

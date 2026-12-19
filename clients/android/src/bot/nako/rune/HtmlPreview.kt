@@ -52,8 +52,8 @@ class HtmlPreview(private val activity: Activity) {
                 ready?.invoke(view)
             }
         }
-        view.loadData(android.util.Base64.encodeToString(html, android.util.Base64.NO_WRAP),
-            "text/html; charset=utf-8", "base64")
+        // loadData turns the entire page into a URL, which Chromium rejects past 2 MiB.
+        view.loadDataWithBaseURL(null, html.toString(Charsets.UTF_8), "text/html", "UTF-8", null)
         return view
     }
 

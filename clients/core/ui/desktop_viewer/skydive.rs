@@ -169,11 +169,11 @@ impl Controls {
         let mut button = Button::new(if self.call.is_some() {
             "Hang up"
         } else if live {
-            "Stop Skydive"
+            "Stop Dive"
         } else if self.open {
             "Cancel"
         } else {
-            "Skydive"
+            "Dive"
         })
         .variant(ButtonVariant::Outline)
         .on_press(toggle);
@@ -285,13 +285,13 @@ impl Controls {
         let field = TextInput::new("skydive-prompt", &self.input)
             .width(Some(width))
             .height(44.)
-            .label("Skydive instruction")
+            .label("Dive instruction")
             .placeholder(if private {
                 "Answer Nako"
             } else if self.nako {
-                "Ask Nako to guide Skydive"
+                "Ask Nako to guide Dive"
             } else {
-                "Tell Skydive what to do"
+                "Tell Dive what to do"
             })
             .on_edit(|s: &mut AppState| &mut s.desktops.viewer.as_mut().unwrap().skydive.input)
             .on_submit(send)

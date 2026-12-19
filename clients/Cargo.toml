@@ -58,6 +58,8 @@ jni = "=0.22.4"
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+nako-local-driver = { path = "core/backend/local_driver" }
+tokio = { version = "1", features = ["process"] }
 cpal = "0.18"
 wry = { version = "=0.57.4", default-features = false }
 

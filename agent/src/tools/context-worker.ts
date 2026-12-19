@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { ContextReader, ContextSource } from "./context-core.ts";
 import { GOOGLE_CHAT } from "../db/work.ts";
+import { MACHINE_CHAT_PREFIX } from "../db/machine-chat.ts";
 import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
 declare const self: Worker;
@@ -60,7 +61,10 @@ function forbiddenSql(query: string, rawSchema: string | null, skipErp = false):
   return rawSchema !== null && stripped.toLowerCase().includes(rawSchema.toLowerCase());
 }
 
-const OWNER_CHAT = "s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member')";
+// Private desktop chat replies can quote the screen. Keep them out of shared search,
+// including the owner's raw SQL views and searches from the team workspace.
+const SEARCHABLE = `(s.source <> 'portal' OR coalesce(s.chat_id, '') NOT GLOB '${MACHINE_CHAT_PREFIX}*')`;
+const OWNER_CHAT = `s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND ${SEARCHABLE}`;
 
 /** Copy only the chats this participant opened or wrote in, so SQL can't reach anyone else's. */
 function scopedCopy(source: Database, userId: string, sources: ContextSource[]): Database {
@@ -118,7 +122,7 @@ function visibleChat(schema: string, portal: ContextJob["portal"]): string {
   if (!portal) return OWNER_CHAT;
   const member = `s.account_id NOT IN ('', 'default') AND s.user_id = 'member'
     AND EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.account_id)`;
-  const spoken = `s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
+  const spoken = `${SEARCHABLE} AND s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
     AND s.chat_id NOT LIKE '${GOOGLE_CHAT}%'
     AND (s.ended_at IS NULL OR s.end_reason = 'handoff') AND COALESCE(m.display_kind, '') IN ('', 'steer')
     AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL

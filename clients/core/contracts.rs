@@ -655,6 +655,8 @@ pub struct DesktopLinkRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DesktopReply {
+    #[serde(rename = "localDive", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub local_dive: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub revision: Option<u32>,
     #[serde(rename = "signingIn", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -1733,6 +1735,15 @@ pub struct LiveTool {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct LocalMachine {
+    pub id: String,
+    pub name: String,
+    pub platform: MachinePlatform,
+    pub state: MachineState,
+    pub terminal: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct LocationFix {
     pub lat: f64,
     pub lon: f64,
@@ -1769,10 +1780,175 @@ pub struct LoginOptions {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind")]
+pub enum MachineAction {
+    #[serde(rename = "screenshot")]
+    Screenshot,
+    #[serde(rename = "click")]
+    Click {
+        #[serde(deserialize_with = "integer")]
+        x: i64,
+        #[serde(deserialize_with = "integer")]
+        y: i64,
+    },
+    #[serde(rename = "double_click")]
+    DoubleClick {
+        #[serde(deserialize_with = "integer")]
+        x: i64,
+        #[serde(deserialize_with = "integer")]
+        y: i64,
+    },
+    #[serde(rename = "right_click")]
+    RightClick {
+        #[serde(deserialize_with = "integer")]
+        x: i64,
+        #[serde(deserialize_with = "integer")]
+        y: i64,
+    },
+    #[serde(rename = "move")]
+    Move {
+        #[serde(deserialize_with = "integer")]
+        x: i64,
+        #[serde(deserialize_with = "integer")]
+        y: i64,
+    },
+    #[serde(rename = "scroll")]
+    Scroll {
+        #[serde(deserialize_with = "integer")]
+        dy: i64,
+    },
+    #[serde(rename = "type")]
+    Type {
+        text: String,
+    },
+    #[serde(rename = "key")]
+    Key {
+        key: String,
+    },
+    #[serde(rename = "terminal")]
+    Terminal {
+        command: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachineControl {
+    pub sequence: u32,
+    pub events: Vec<DesktopInput>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MachineJob {
+    pub id: String,
+    pub action: MachineAction,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct MachineLoad {
     pub memory: MemoryLoad,
     pub cpu: CpuLoad,
     pub warn_at: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachineOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_integer")]
+    pub width: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_integer")]
+    pub height: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum MachinePlatform {
+    #[serde(rename = "macos")]
+    Macos,
+    #[serde(rename = "windows")]
+    Windows,
+}
+
+impl MachinePlatform {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Macos => "macos",
+            Self::Windows => "windows",
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachinePoll {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub grant: Option<String>,
+    pub terminal: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub result: Option<MachineResult>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachinePublish {
+    pub key: String,
+    pub grant: String,
+    pub viewer: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachineReceipt {
+    pub sequence: u32,
+    pub ok: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MachineReply {
+    pub removed: bool,
+    pub sharing: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub viewer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub challenge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub job: Option<MachineJob>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachineResult {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub output: Option<MachineOutput>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum MachineState {
+    #[serde(rename = "available")]
+    Available,
+    #[serde(rename = "online")]
+    Online,
+    #[serde(rename = "offline")]
+    Offline,
+}
+
+impl MachineState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Available => "available",
+            Self::Online => "online",
+            Self::Offline => "offline",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
@@ -2332,6 +2508,19 @@ pub struct PageQuery {
     pub since: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub before: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PairMachine {
+    pub key: String,
+    pub name: String,
+    pub platform: MachinePlatform,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct PairedMachine {
+    pub id: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

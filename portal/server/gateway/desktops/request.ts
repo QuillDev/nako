@@ -31,5 +31,6 @@ export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("close"), ticket: z.string() }),
 ]);
 export const DesktopReply = z.object({
+  localDive: z.boolean().optional(),
   revision: z.uint32().optional(), signingIn: z.string().optional(), choice: AccountChoice.optional(),
   skydive: SkydiveStatus.optional(), ticket: z.string(), editable: z.boolean().optional(), stream: z.boolean().optional(), hash: z.string().optional(), jpeg: z.string().optional() });

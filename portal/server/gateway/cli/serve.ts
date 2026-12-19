@@ -114,6 +114,7 @@ async function serve(argv: string[], agentDir: string) {
     }
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
+    runtime.machines.disconnect();
     const handedOver = host.dropIngress();
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     if (!routed) portal?.relayTo(relay);
@@ -171,7 +172,7 @@ async function serve(argv: string[], agentDir: string) {
     // Portal calls an older Nako still received; this one answers them.
     backend: (method: BackendMethod, args: unknown[]) => {
       if (!portal) throw new Error("Portal isn't connected");
-      return (portal.methods()[method] as (...a: unknown[]) => unknown)(...args);
+      return portal.relayBackend(method, args);
     },
     ...handover.methods(),
     // A background job an older Nako started ended in a chat that Nako no longer runs.

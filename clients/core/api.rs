@@ -197,6 +197,16 @@ pub fn get_machine_load() -> Call<MachineLoad> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_machines() -> Call<Vec<LocalMachine>> {
+    let path = "/api/machines".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
+pub fn publish_machine(id: &str) -> Call<Raw> {
+    let path = format!("/api/machines/{}/publish", segment(id));
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn list_mcp_servers() -> Call<McpList> {
     let path = "/api/mcp".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -573,6 +583,36 @@ pub fn login_options() -> Call<LoginOptions> {
 pub fn logout() -> Call<Acknowledged> {
     let path = "/api/logout".to_owned();
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn pair_machine(body: PairMachine) -> Call<PairedMachine> {
+    let path = "/api/machines/pair".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn forget_machine(id: &str) -> Call<Acknowledged> {
+    let path = format!("/api/machines/{}/forget", segment(id));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn poll_machine(id: &str, body: MachinePoll) -> Call<MachineReply> {
+    let path = format!("/api/machines/{}/poll", segment(id));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn stop_machine(id: &str) -> Call<Acknowledged> {
+    let path = format!("/api/machines/{}/stop", segment(id));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn machine_video(id: &str, body: DesktopStream) -> Call<Raw> {
+    let path = format!("/api/machines/{}/video", segment(id));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn view_machine(id: &str, body: DesktopRequest) -> Call<DesktopReply> {
+    let path = format!("/api/machines/{}/view", segment(id));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
 pub fn install_mcp_catalog(name: &str, body: McpInstall) -> Call<McpServerName> {

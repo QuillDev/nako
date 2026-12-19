@@ -16,6 +16,7 @@ import { AccessStore } from "../../../agent/src/db/access.ts";
 
 import type { RequestAudience } from "./modules/api.ts";
 import type { ModuleHost } from "./modules/host.ts";
+import { Machines } from "./machines.ts";
 import { memberChat } from "./policy.ts";
 
 export * from "../../../agent/src/agent/runtime.ts";
@@ -54,6 +55,7 @@ export class NakoRuntime extends CoreRuntime {
   workSink?: (platform: string, chat: string, replyThread: string | null, account: string, workspace?: RequestAudience["workspace"]) => TurnSink | undefined;
   portalSink?: (chat: string) => TurnSink;
   memberReply?: (account: string, chat: string, text: string) => void;
+  readonly machines = new Machines();
   readonly gatewayView: GatewayView;
   readonly votes: VoteStore;
   readonly access: AccessStore;
@@ -69,6 +71,7 @@ export class NakoRuntime extends CoreRuntime {
   async checkInbound(message: InboundMessage) {
     const accountId = message.accountId ?? "default";
     const member = await memberChat(this, accountId, message.platform, message.userId ?? null, message.chatId);
+    await this.machines.checkInbound(this, message, accountId);
     if (platformChat(message.platform)) {
       const config = await new ConfigStore(this.store).get();
       const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null, message.slackEvent);

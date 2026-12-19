@@ -12,6 +12,7 @@ mod contracts;
 mod dictation;
 mod icons;
 mod links;
+mod machines;
 mod model;
 mod skydive_audio;
 mod state;
@@ -110,6 +111,7 @@ pub fn start() {
             ("lightbox-gallery", |s| s.load_demo_lightbox(true)),
         ],
         poll: Some(|s, now, tx| {
+            s.poll_machines(tx);
             s.poll_desktops(tx);
             s.poll_account_signin(now);
             s.poll_services(now);
@@ -180,8 +182,11 @@ pub fn start() {
     let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
     let app = app.on_visibility(|s, visible, _| {
         if visible {
-            // The socket may have died while the app was hidden, with nothing to say so.
-            s.relink();
+            s.machines.refresh_at = 0.0;
+            // Sharing monitors the connection itself. Forcing a reconnect would revoke it.
+            if !s.machines.sharing && !s.machines.local_busy {
+                s.relink();
+            }
             s.load_services();
         } else {
             s.hide_desktops();
@@ -245,7 +250,9 @@ pub fn start() {
 
     // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    let _tray = setup_tray(handle.clone());
+    if let Some(tray) = setup_tray(handle.clone()) {
+        handle.update(move |s, _| s.machines.tray = Some(tray));
+    }
 
     app.run();
 
@@ -258,9 +265,8 @@ pub fn start() {
 rune::android_main!(start);
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
-    let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
-    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(vec![
+fn tray_menu(sharing: bool) -> Vec<TrayItem> {
+    let mut menu = vec![
         TrayItem::Action {
             id: "show".into(),
             label: "Show Nako".into(),
@@ -271,6 +277,15 @@ fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
             label: "New Chat".into(),
             enabled: true,
         },
+    ];
+    if sharing {
+        menu.push(TrayItem::Action {
+            id: "stop-sharing".into(),
+            label: "Stop Sharing This Computer".into(),
+            enabled: true,
+        });
+    }
+    menu.extend([
         TrayItem::Separator,
         TrayItem::Action {
             id: "signout".into(),
@@ -284,6 +299,39 @@ fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
         },
     ]);
 
+    menu
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn update_tray(tray: &Tray, sharing: bool) {
+    tray.set_menu(tray_menu(sharing));
+    tray.set_tooltip(if sharing { "Nako is sharing this computer" } else { "Nako" });
+    if let Ok(mut icon) = TrayIcon::from_png(NAKO_AVATAR_PNG) {
+        if sharing {
+            // Recording dot with a dark rim so it stays visible on either taskbar theme.
+            let size = icon.width.min(icon.height) as i32;
+            let center = size * 3 / 4;
+            for (i, pixel) in icon.rgba.chunks_exact_mut(4).enumerate() {
+                let x = (i as u32 % icon.width) as i32 - center;
+                let y = (i as u32 / icon.width) as i32 - center;
+                let d = x * x + y * y;
+                if d <= (size / 4).pow(2) {
+                    pixel.copy_from_slice(if d <= (size / 5).pow(2) {
+                        &[248, 70, 76, 255]
+                    } else {
+                        &[24, 24, 27, 255]
+                    });
+                }
+            }
+        }
+        let _ = tray.set_icon(icon);
+    }
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
+    let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
+    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(tray_menu(false));
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
             if handle.is_visible() {
@@ -303,6 +351,7 @@ fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
                 handle.focus();
                 handle.update(|s, tx| s.open_new_chat(tx));
             }
+            "stop-sharing" => handle.update(|s, _| s.stop_sharing()),
             "signout" => {
                 handle.show();
                 handle.focus();

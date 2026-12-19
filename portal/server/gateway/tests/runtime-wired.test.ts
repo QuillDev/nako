@@ -1345,3 +1345,155 @@ test("the owner inbox gets attributed proposals and Slack work references, never
   expect(JSON.stringify(await inbox())).not.toContain(slack);
   expect(sent).toEqual([]);
 });
+
+test.each(["owner", "member", "team"])("a private desktop takes only direct input and keeps tool data out of Portal (%s)", async role => {
+  const root = makeTempDir("nako-machine-");
+  ensureRootDirs(root);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
+  const link = new PortalLink(runtime);
+  cleanups.push(() => runtime.close());
+  cleanups.push(() => link.stop());
+  const account = role === "owner" ? "default" : "guest";
+  const other = role === "owner" ? "guest" : "default";
+  await runtime.store.setKv("portal:role:guest", "user");
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: role === "team" ? {
+    team_preset: "staff", coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with shipping." },
+  } : undefined });
+  const preset = { id: "staff", name: "Staff", instructions: "", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  const path = join(root, "blocked.txt");
+  const calls = [
+    { name: "write_file", args: { path, content: "blocked" } },
+    { name: "machine_terminal", args: { command: "echo private-argument" } },
+    { name: "machine_desktop", args: { action: { kind: "screenshot" } } },
+  ];
+  const terminal = role !== "member";
+  const requests: string[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async () => [preset], fetch: async (_, init) => {
+    requests.push(String(init?.body));
+    const call = calls.shift();
+    const block = call ? { type: "tool_use", name: call.name, id: `t${requests.length}` } : { type: "text" };
+    const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text: "done" };
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  const methods = link.methods();
+  const rpc = async (method: keyof typeof methods, ...args: unknown[]) => Reflect.apply(methods[method], null, args);
+  const device = crypto.randomUUID();
+  let grant = "a".repeat(64);
+  let challenge: string | undefined;
+  const poll = async (sharing = true, result?: object) => {
+    const reply = await rpc("machine_poll", account, device, { challenge, grant: sharing ? grant : undefined, terminal: sharing && terminal, result }, "login");
+    challenge = reply.challenge;
+    return reply;
+  };
+  const chat = (who: string) => rpc("machine_chat", who, device, grant, "first", "check this screen");
+  await poll(false);
+  await expect(chat(account)).rejects.toThrow();
+  expect((await poll()).sharing).toBe(true);
+  await expect(chat(other)).rejects.toThrow();
+  expect(await rpc("machine_states", other)).toEqual([]);
+  const { session } = await chat(account);
+  const id = (await runtime.store.getSession(session))!.chat_id!;
+  const send = (text: string, call = rpc) => role === "owner"
+    ? call("inbound", id, text, [], null, { type: "user", id: "owner" })
+    : call("member_inbound", account, session, text);
+  const nextJob = async () => {
+    for (let i = 0; i < 100 && runtime.busy; i++) {
+      const { job } = await poll();
+      if (job) return job;
+      await Bun.sleep(5);
+    }
+    throw new Error("Expected a desktop action");
+  };
+  if (terminal) {
+    const shell = await nextJob();
+    expect(shell.action).toEqual({ kind: "terminal", command: "echo private-argument" });
+    expect(JSON.stringify(runtime.activePortalTurns())).not.toContain("private-argument");
+    await poll(true, { id: shell.id, output: { text: "private-result" } });
+  }
+  const frame = await nextJob();
+  expect(frame.action).toEqual({ kind: "screenshot" });
+  expect((await poll()).job).toBeUndefined();
+  const source = await runtime.ensureChat("portal", "ordinary");
+  await expect(rpc("inbound", id, "steer", [], null, { type: "thread", id: source.id })).rejects.toThrow();
+  await expect(rpc("inbound", id, "implicit")).rejects.toThrow();
+  await expect(rpc("member_inbound", "guest", session, "/skill:example")).rejects.toThrow();
+  await expect(link.post(session, "host message")).rejects.toThrow();
+  await expect(link.relayBackend("machine_states", [account])).rejects.toThrow();
+  await expect(send("relay", (method, ...args) => link.relayBackend(method, args))).rejects.toThrow();
+  await expect(runtime.handleInbound({
+    platform: "portal", accountId: account, chatId: id, text: "injected", userId: role === "owner" ? "owner" : "member",
+    sender: role === "owner" ? { type: "user", id: "owner" } : undefined,
+  })).rejects.toThrow();
+  const image = "/9j/VGVzdA==";
+  await poll(true, { id: frame.id, output: { image, width: 600, height: 400 } });
+  for (let i = 0; i < 100 && runtime.busy; i++) await Bun.sleep(5);
+  expect(existsSync(path)).toBe(false);
+  const last = JSON.parse(requests.at(-1)!);
+  expect(last.model).toBe(role === "team" ? preset.pick.model : "claude-sonnet-5-5");
+  expect(last.tools.map((tool: { name: string }) => tool.name)).toEqual(terminal ? ["machine_desktop", "machine_terminal"] : ["machine_desktop"]);
+  if (role === "team") expect(JSON.stringify(last.system)).toContain("Help with shipping.");
+  expect(JSON.stringify(last.messages)).toContain(image);
+  expect(JSON.stringify(last.messages).includes("private-result")).toBe(terminal);
+  const messages = await runtime.store.getMessages(session);
+  expect(messages.at(-1)?.content).toBe("done");
+  expect(messages.filter(m => m.role === "user").map(m => m.content)).toEqual(["check this screen"]);
+  const traces = await runtime.store.listTraces({ sessionId: session, accountId: account });
+  const spans = await runtime.store.traceSpans(traces.map(t => t.id));
+  expect(spans.some(span => span.name === "tool machine_desktop")).toBe(true);
+  for (const value of [image, "private-argument", "private-result"]) expect(JSON.stringify([messages, traces, spans])).not.toContain(value);
+  calls.push({ name: "machine_desktop", args: { action: { kind: "screenshot" } } });
+  await send("check again");
+  const pending = await nextJob();
+  expect(requests.at(-1)).not.toContain(image);
+  if (role === "owner") await send("/stop");
+  if (role === "member") await rpc("machine_stop", account, device);
+  if (role === "team") await runtime.store.deleteKv("portal:role:guest");
+  expect((await poll(true, { id: pending.id, output: { text: "too late" } })).sharing).toBe(false);
+  for (let i = 0; i < 100 && runtime.busy; i++) await Bun.sleep(5);
+  expect(requests.join("")).not.toContain("too late");
+  if (role === "team") await runtime.store.setKv("portal:role:guest", "user");
+  await expect(chat(account)).rejects.toThrow();
+  await poll(false);
+  grant = "b".repeat(64);
+  expect((await poll()).sharing).toBe(true);
+  await expect(send("revive the old chat")).rejects.toThrow();
+  expect((await poll()).job).toBeUndefined();
+});
+
+test("a private desktop needs fresh consent after a stale poll, changed permissions, disconnect or timeout", async () => {
+  const runtime = new NakoRuntime({ rootHome: makeTempDir("nako-machine-"), database: await openDatabase(":memory:") });
+  const link = new PortalLink(runtime);
+  cleanups.push(() => { setSystemTime(); }, () => runtime.close(), () => link.stop());
+  const methods = link.methods();
+  const rpc = async (method: keyof typeof methods, ...args: unknown[]) => Reflect.apply(methods[method], null, args);
+  const device = crypto.randomUUID();
+  const poll = async (challenge?: string, grant?: string, terminal = false, login = "first") =>
+    rpc("machine_poll", "default", device, { challenge, grant, terminal }, login);
+  const share = async (nonce: string) => poll((await poll()).challenge, nonce);
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  const c = "c".repeat(64);
+  const first = await poll();
+  expect((await poll(first.challenge, a)).sharing).toBe(true);
+  expect((await poll(first.challenge, a)).sharing).toBe(false);
+  expect((await share(a)).sharing).toBe(false);
+  const second = await share(b);
+  expect(second.sharing).toBe(true);
+  expect((await poll(second.challenge, b, true)).sharing).toBe(false);
+  const third = await share(c);
+  expect((await poll(third.challenge, c, false, "second")).sharing).toBe(false);
+  const fourth = await share("d".repeat(64));
+  await link.stop();
+  expect(await rpc("machine_states", "default")).toEqual([]);
+  expect((await poll(fourth.challenge, "d".repeat(64))).sharing).toBe(false);
+  const last = await share(a);
+  expect(last.sharing).toBe(true);
+  setSystemTime(Date.now() + 26_000);
+  expect(await rpc("machine_states", "default")).toEqual([]);
+  expect((await poll(last.challenge, a)).sharing).toBe(false);
+});

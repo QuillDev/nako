@@ -23,7 +23,9 @@ import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, prepareTeamUploads } from "../../../../agent/src/agent/team-uploads.ts";
 import { portalTeamWorkspace } from "../delegation/policy.ts";
-import { activeMember } from "../policy.ts";
+import { canDive, type Display } from "../machine-dive.ts";
+import { machineChat, type Machines } from "../machines.ts";
+import { activeMember, memberChat } from "../policy.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
 import type { GatewayState } from "../handover.ts";
 import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
@@ -266,7 +268,7 @@ export class PortalLink {
         [name, (...args: unknown[]) => this.#relay ? this.#relay.backend(name, args) : (method as (...a: unknown[]) => unknown)(...args)]));
       this.#peer = new Peer(
         (frame) => ws.send(frame),
-        routed,
+        { ...routed, router_disconnected: () => this.runtime.machines.disconnect() },
         this.#options.callTimeoutMs,
       );
       if (this.#options.gatewayState) this.gatewayChanged(this.#options.gatewayState());
@@ -290,6 +292,7 @@ export class PortalLink {
   }
 
   #drop(): void {
+    this.runtime.machines.disconnect();
     if (this.#snoozeTimer) clearTimeout(this.#snoozeTimer);
     this.#snoozeTimer = null;
     this.#peer?.close();
@@ -438,7 +441,7 @@ export class PortalLink {
         session = await this.runtime.findChat("portal", target);
       }
     }
-    if (!ownerSession(session) || !session.chat_id) throw new ValueError(`Portal thread not found: ${target}`);
+    if (!ownerSession(session) || !session.chat_id || machineChat(session.chat_id)) throw new ValueError(`Portal thread not found: ${target}`);
     await this.runtime.store.appendMessage({ sessionId: session.id, role: "assistant", content: text, active: !options?.displayOnly });
     this.tell("outgoing", session.chat_id, randomUUID().replaceAll("-", ""), text);
     this.tell("sessions_changed");
@@ -479,17 +482,18 @@ export class PortalLink {
     }));
   }
 
-  async #startTurn(chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, accountId = "default"): Promise<Record<string, unknown>> {
+  async #startTurn(source: "portal" | "relay", chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, accountId = "default"): Promise<Record<string, unknown>> {
     const existing = await this.runtime.findChat("portal", chat, accountId);
     if (existing?.snoozed_until !== null && existing?.snoozed_until !== undefined) {
       await this.runtime.store.setSnoozedUntil(existing.id, null);
       this.tell("sessions_changed");
       void this.#checkSnoozes();
     }
-    const { accepted, done } = await this.runtime.acceptInbound(
-      { platform: "portal", chatId: chat, text, id, files, accountId, userId: accountId === "default" ? "owner" : "member", displayName: "you", sender },
-      this.sinkFor(chat, accountId),
-    );
+    const message = { platform: "portal", chatId: chat, text, id, files, accountId, userId: accountId === "default" ? "owner" : "member", displayName: "you", sender };
+    if (source === "portal" && machineChat(chat) && (accountId === "default" ? sender?.type === "user" && sender.id === "owner" : !sender)) {
+      this.runtime.machines.direct(message);
+    }
+    const { accepted, done } = await this.runtime.acceptInbound(message, this.sinkFor(chat, accountId));
     void done.catch((error: unknown) => console.error(`portal: the turn in ${chat} failed`, error));
     return {
       delivery: accepted.delivery,
@@ -501,14 +505,65 @@ export class PortalLink {
     };
   }
 
+  #machineMethods() {
+    const rt = this.runtime;
+    return {
+      machine_poll: (...args: Parameters<Machines["poll"]>) => rt.machines.poll(...args),
+      machine_states: async (account: string) => {
+        const localDive = await canDive(rt, account);
+        return rt.machines.states(account, localDive);
+      },
+      machine_stop: (account: string, id: string) => rt.machines.stop(account, id),
+      machine_forget: (account: string, id: string) => rt.machines.stop(account, id, true),
+      machine_release: (...args: Parameters<Machines["release"]>) => rt.machines.release(...args),
+      machine_dive: async (account: string, id: string, nonce: string, lease: string, display: Display, text: string) => {
+        return rt.machines.dive(account, id, nonce, lease, display, text, () => canDive(rt, account));
+      },
+      machine_frame: async (account: string, id: string, lease: string, image: string, receipt?: boolean) => {
+        if (!await canDive(rt, account)) {
+          rt.machines.release(account, id, lease);
+          throw new ValueError("Dive unavailable");
+        }
+        return rt.machines.frame(account, id, lease, image, receipt ?? undefined);
+      },
+      machine_chat: async (accountId: string, id: string, nonce: string, lease: string, text: string) => {
+        const body = text.trim();
+        if (!body || MEMBER_COMMAND.test(body)) throw new ValueError("Send text only");
+        const userId = accountId === "default" ? "owner" : "member";
+        const sender = userId === "owner" ? { type: "user" as const, id: userId } : undefined;
+        const row = await rt.machines.bind(accountId, id, nonce, lease, async chat => {
+          await memberChat(rt, accountId, "portal", userId, chat);
+          return rt.ensureChat("portal", chat, { accountId, userId, title: "Private desktop" });
+        }, chat => {
+          void this.#startTurn("portal", chat, "/stop", [], undefined, sender, accountId).catch(() => {});
+        });
+        await this.#startTurn("portal", row.chat_id!, body, [], undefined, sender, accountId);
+        return { session: row.id };
+      },
+      machine_status: async (account: string, id: string, lease: string) => {
+        const session = rt.machines.session(account, id, lease);
+        const running = rt.turns().some(turn => turn.session === session);
+        const last = running ? undefined : (await rt.store.getMessages(session)).at(-1);
+        return { active: true, message: running ? "Nako is working…" : last?.role === "assistant" ? last.content : "Ready",
+          activity: [{ label: "Private desktop", state: running ? "running" : "recent", session }] };
+      },
+    };
+  }
+
+  async relayBackend(method: BackendMethod, args: unknown[]) {
+    if (typeof method !== "string" || method.startsWith("machine_")) throw new ValueError("Portal connection required");
+    return (this.methods("relay")[method] as (...a: unknown[]) => unknown)(...args);
+  }
+
   /** The backend the hub calls: every name in BACKEND_SYNC and BACKEND_ASYNC. */
-  methods(): Record<BackendMethod, Method> {
+  methods(source: "portal" | "relay" = "portal"): Record<BackendMethod, Method> {
     const rt = this.runtime;
     const store = rt.store;
     const db = store.db;
 
     const methods: Record<BackendMethod, Method> = {
       ...requestMethods(rt, this.#options.modules),
+      ...this.#machineMethods(),
       agent_errors: async (before?: number, includeShell?: boolean) => store.agentErrors("default", before ?? null, includeShell ?? true),
       // Recent turns of one chat, or of all owner chats, each with where its time went.
       turn_timings: async (session?: string | null, before?: number | null) => {
@@ -655,7 +710,7 @@ export class PortalLink {
           data: Buffer.from(String(f.data), "base64"),
         }));
         // Accepted here; reports started vs queued immediately while the turn runs on through hub calls.
-        return this.#startTurn(String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
+        return this.#startTurn(source, String(chat), String(text ?? ""), decoded, clientId ? String(clientId) : undefined, from);
       },
       send_now: async (session: string, id: string, timestamp: number) => {
         const row = await this.#portalSession(session);
@@ -671,13 +726,13 @@ export class PortalLink {
         refusing(async () => rt.facade.setSessionModel((await this.#requireOwnerSession(session)).id, body)),
       active_turns: () => this.#activeTurns(),
       ...this.#voteMethods(),
-      ...this.#memberMethods(),
+      ...this.#memberMethods(source),
     };
     return methods;
   }
 
   // Separate calls keep older gateways from silently accepting member input as the owner.
-  #memberMethods() {
+  #memberMethods(source: "portal" | "relay") {
     const rt = this.runtime;
     const check = async (accountId: string) => {
       const role = await rt.store.getKv(`portal:role:${accountId}`);
@@ -738,7 +793,7 @@ export class PortalLink {
           throw error;
         }
       }
-      return this.#startTurn(row.chat_id!, body, files, clientId, undefined, accountId);
+      return this.#startTurn(source, row.chat_id!, body, files, clientId, undefined, accountId);
     };
     return {
       member_google_chat: async (accountId: string) => {

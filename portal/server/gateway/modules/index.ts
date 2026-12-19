@@ -19,3 +19,6 @@ export { SlackTransport, type SlackHost } from "./slack/transport.ts";
 export { WatchSchema } from "./review/watches.ts";
 
 export { erpDocuments, legacyErp } from "./erp/index.ts";
+
+export { startLocalDive, hasLocalDive, type LocalDive } from "./skydive/local.ts";
+export { signalOffer, signalingHelper } from "./skydive/local-signal.ts";

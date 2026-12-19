@@ -366,6 +366,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
+        ActiveModal::Machine(dialog) => super::desktops::machines::dialog(s, dialog, k, cx, layer),
         // 5a. New desktop dialog
         ActiveModal::CreateDesktop => {
             let can_submit = !s.desktops.new_desktop_name.text.trim().is_empty();

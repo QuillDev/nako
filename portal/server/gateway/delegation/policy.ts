@@ -299,6 +299,15 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
   return { check, checkWrite, checkJob };
 }
 
+/** Keep the member's profile and model constraints, without constructing any work tools. */
+export async function privateMemberAccess(runtime: NakoRuntime, request: TurnRequest, initial: AppConfig) {
+  const config = await currentSettings(runtime.store, initial);
+  const { accounts, teamWorkspace, profile } = await workAccess(runtime.store, config, request, "member", userMessageId(request, "member"));
+  const { check } = await accessChecks(runtime, request, "member", false, config, accounts, teamWorkspace);
+  const instructions = profile && runtime.vault().redact(profileInstructions("", config.slack?.profile_instructions, profile, request.accountId));
+  return { check, teamWorkspace, instructions, sharedPresetId: teamWorkspace ? config.slack?.team_preset : undefined };
+}
+
 async function rememberSlackContact(store: SessionStore, session: SessionRow, team: string) {
   if (session.source !== "slack" || !session.user_id) return;
   const key = slackContactPrefix(team) + session.user_id;

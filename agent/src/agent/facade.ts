@@ -42,6 +42,10 @@ export type { AgentFacadeOptions };
 type TeamPolicy = TurnPolicy & { teamWorkspace: true };
 type OwnerPolicy = TurnPolicy & { guest: false };
 
+function hasPrivateTools(policy: TurnPolicy) {
+  return Boolean(policy.machineTools || (policy.guest && policy.privateTools));
+}
+
 function checkWorkspaceAccess(config: AppConfig, policy: TeamPolicy) {
   if (config.slack?.coworker_access !== true) throw new Error("Workspace unavailable");
   return policy.checkAccess();
@@ -484,7 +488,7 @@ export class CoreAgent implements CoreFacade {
     const routes = shared ? ctx.registry.ownerCompletionRoutes(shared)
       : policy.guest !== false ? ctx.registry.completionRoutes()
       : ctx.registry.ownerCompletionRoutes(this.#models.turnModel(request, ctx));
-    if (policy.guest !== false) {
+    if (policy.guest !== false || policy.machineTools) {
       if (shared && routes.some(route => ctx.registry.custom(route.provider))) throw new Error("Work profiles require a built-in provider");
       for (const route of routes) route.checkAccess = policy.checkAccess;
     }
@@ -509,10 +513,13 @@ export class CoreAgent implements CoreFacade {
     return text.trim();
   }
 
-  async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: Exclude<TurnPolicy, TeamPolicy>) {
+  async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
     if (policy.guest && policy.reply) return { reply: { text: policy.reply, outcome: "success" as const } };
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#completionModel(request, config, policy);
     if (policy.guest && policy.privateTools && !routes.every(isHttpCompletion)) throw new Error("Choose an API model for this chat");
+    if (policy.machineTools && (!routes.length || !routes.every(isHttpCompletion))) {
+      return { reply: { text: "Choose a connected API model to use this desktop.", outcome: "failure" as const } };
+    }
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"
         ? "Connect a provider in Settings to start chatting." : "This chat needs a model configured by the owner.";
@@ -521,7 +528,7 @@ export class CoreAgent implements CoreFacade {
 
     // Never build the owner's tools, even when the first turn after startup is a member's.
     const tools = new ToolRegistry();
-    for (const tool of policy.guest ? policy.delegatedTools ?? [] : []) {
+    for (const tool of policy.machineTools ?? (policy.guest ? policy.delegatedTools ?? [] : [])) {
       if (tool.name === "search_context") throw new Error("Reserved delegated tool");
       if (tools.has(tool.name)) throw new Error("Duplicate delegated tool");
       tools.register({
@@ -537,7 +544,7 @@ export class CoreAgent implements CoreFacade {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
       reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, checkDelivery: undefined,
-      checkReply: policy.guest && policy.privateTools ? policy.checkAccess : undefined,
+      checkReply: hasPrivateTools(policy) ? policy.checkAccess : undefined,
     };
   }
 
@@ -566,6 +573,7 @@ export class CoreAgent implements CoreFacade {
       if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
     }
 
+    if (policy.machineTools) return this.#isolatedTurn(request, config, policy);
     return this.#hostTurn(request, config, policy, callbacks);
   }
 
@@ -632,7 +640,8 @@ export class CoreAgent implements CoreFacade {
     const coworker = policy.coworker;
     const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
-    const summary = (call: ToolCall) => coworkerAccess || (policy.guest && policy.privateTools) ? "" : toolSummary(call.arguments);
+    const privateTools = hasPrivateTools(policy);
+    const summary = (call: ToolCall) => coworkerAccess || privateTools ? "" : toolSummary(call.arguments);
     const callable = new Set(specs.map(spec => spec.name));
     if (!restricted) this.#activeAsks.set(request.session.id, callbacks.ask);
     try {
@@ -643,6 +652,7 @@ export class CoreAgent implements CoreFacade {
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
         coworker: policy.teamWorkspace,
+        privateTools,
         checkReply: prepared.checkReply,
         tools: specs,
         agentHost: prepared.agentHost,

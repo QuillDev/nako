@@ -235,17 +235,15 @@ pub fn view(
         );
     }
 
-    if s.desktops_enabled() {
-        sb = sb.child(
-            SidebarRow::new("Desktops")
-                .icon(&icons::MONITOR)
-                .selected(s.route == ActiveRoute::Desktops)
-                .height(32.0)
-                .on_select(AppState::open_desktops)
-                .build(k)
-                .key("sb-desktops"),
-        );
+    let mut desktops = SidebarRow::new("Desktops")
+        .icon(&icons::MONITOR)
+        .selected(s.route == ActiveRoute::Desktops)
+        .height(32.0)
+        .on_select(AppState::open_desktops);
+    if s.machines.sharing {
+        desktops = desktops.trailing(text("Sharing").font(k.ty.small).color(k.c.success.fg));
     }
+    sb = sb.child(desktops.build(k).key("sb-desktops"));
 
     if !s.sessions_loaded && !s.demo_mode {
         sb = sb.child(skeleton::sidebar_rows(6, k));

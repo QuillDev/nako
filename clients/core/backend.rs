@@ -1,4 +1,9 @@
 mod desktop_video;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod local_driver;
+mod local_machines;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod local_publish;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::auth;
 use crate::{api, contracts};
@@ -434,11 +439,23 @@ pub enum BackendCmd {
     },
     StreamDesktop {
         name: String,
+        machine: Option<String>,
         id: std::sync::Arc<()>,
         ticket: String,
         stop: tokio::sync::oneshot::Receiver<()>,
     },
-    ViewDesktop { name: String, id: std::sync::Arc<()>, request: contracts::DesktopRequest },
+    ViewDesktop {
+        name: String,
+        machine: Option<String>,
+        id: std::sync::Arc<()>,
+        request: contracts::DesktopRequest,
+    },
+    LoadMachines,
+    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+    PairMachine,
+    ShareMachine { enabled: bool, terminal: bool },
+    StopMachine(String),
+    ForgetMachine(String),
     LoadDesktops { generation: u64, session: Option<String>, preview: bool },
     DesktopAction {
         name: String,
@@ -755,8 +772,17 @@ pub enum BackendEvent {
     DesktopReply(
         std::sync::Arc<()>,
         String,
+        Option<String>,
         Result<contracts::DesktopReply, String>,
     ),
+    Machines(Result<Vec<contracts::LocalMachine>, String>),
+    ThisMachine {
+        id: Option<String>,
+        sharing: bool,
+        terminal: bool,
+        error: Option<String>,
+    },
+    MachineChange(Result<(), String>),
     DesktopsLoaded(u64, Result<contracts::ChatDesktops, String>),
     DesktopActionDone {
         name: String,
@@ -928,19 +954,24 @@ async fn fetch_chat_file(
 
 impl SessionCreds {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(origin: String, cookie: Option<String>) -> Self {
+    fn headers(origin: &str, cookie: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static(UA));
-        if let Ok(val) = HeaderValue::from_str(&origin) {
+        if let Ok(val) = HeaderValue::from_str(origin) {
             headers.insert(ORIGIN, val);
         }
-        if let Some(ref c) = cookie
+        if let Some(c) = cookie
             && let Ok(val) = HeaderValue::from_str(c)
         {
             headers.insert(COOKIE, val);
         }
+        headers
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn new(origin: String, cookie: Option<String>) -> Self {
         let http = reqwest::Client::builder()
-            .default_headers(headers)
+            .default_headers(Self::headers(&origin, cookie.as_deref()))
             .timeout(Duration::from_secs(30))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
@@ -963,8 +994,7 @@ impl SessionCreds {
         }
     }
 
-    fn socket_url(&self) -> String {
-        let path = api::SOCKET;
+    fn socket_url(&self, path: &str) -> String {
         if let Some(rest) = self.origin.strip_prefix("https://") {
             format!("wss://{rest}{path}")
         } else if let Some(rest) = self.origin.strip_prefix("http://") {
@@ -1110,6 +1140,7 @@ async fn run_worker(
     let mut active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut owner = false;
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
+    let mut machines = local_machines::Machines::default();
     let mut ws_abort: Option<WsStop> = None;
     let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -1234,6 +1265,7 @@ async fn run_worker(
         };
         if matches!(cmd, BackendCmd::Connect { .. } | BackendCmd::SignOut | BackendCmd::Disconnect) {
             active.store(false, std::sync::atomic::Ordering::Release);
+            machines.disconnect().await;
             active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             let current = active.clone();
             let output = output.clone();
@@ -1304,11 +1336,13 @@ async fn run_worker(
                         let signed_in = me.signed_in;
                         owner = matches!(me.role, None | Some(contracts::PortalRole::Owner));
                         let machine_load = me.machine_load.unwrap_or(false);
+                        let account = me.account_id.clone();
                         emit(BackendEvent::MeLoaded {
                             origin: origin.clone(),
                             me,
                         });
                         if signed_in {
+                            emit = machines.connect(c.clone(), account, emit);
                             let (stop, out_tx) = start_ws(
                                 c.clone(),
                                 emit.clone(),
@@ -1594,6 +1628,7 @@ async fn run_worker(
                     && let Some(old) = ws_abort.take()
                 {
                     old.stop();
+                    emit(BackendEvent::WsLinked(false));
                     let (stop, out_tx) = start_ws(
                         c,
                         emit.clone(),
@@ -3074,35 +3109,57 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::StreamDesktop { name, id, ticket, stop } => {
+            BackendCmd::StreamDesktop { name, machine, id, ticket, stop } => {
                 if let Some(c) = creds.clone() {
+                    let client = if machine.is_some() { machines.creds() } else { Ok(c) };
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let play = desktop_video::play(&c, &name, ticket, |pixels| {
+                        let c = match client {
+                            Ok(c) => c,
+                            Err(e) => return emit(BackendEvent::DesktopReply(id, name, machine, Err(e.into()))),
+                        };
+                        let play = desktop_video::play(&c, &name, machine.as_deref(), ticket, |pixels| {
                             emit(BackendEvent::DesktopVideoReady(id.clone(), pixels));
                         });
                         // Dropping the viewer drops the sender and stops the HTTP stream.
                         if let futures_util::future::Either::Right((Err(error), _)) =
                             futures_util::future::select(stop, std::pin::pin!(play)).await
                         {
-                            emit(BackendEvent::DesktopReply(id.clone(), name.clone(), Err(error)));
+                            emit(BackendEvent::DesktopReply(id.clone(), name.clone(), machine.clone(), Err(error)));
                         }
                     });
                 }
             }
-            BackendCmd::ViewDesktop { name, id, request } => {
+            BackendCmd::ViewDesktop { name, machine, id, request } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
+                    let closing = matches!(request, contracts::DesktopRequest::Close { .. });
+                    let (client, call) = match &machine {
+                        Some(key) => (machines.creds(), api::view_machine(key, request)),
+                        None => (Ok(c), api::view_desktop(&name, request)),
+                    };
                     spawn_task(async move {
-                        let closing = matches!(request, contracts::DesktopRequest::Close { .. });
-                        let result = c.call_timeout(api::view_desktop(&name, request), Some(5)).await;
+                        let result = match client {
+                            Ok(c) => match c.execute(call, Some(5)).await {
+                                Err((401, _)) if machine.is_some() => return emit(BackendEvent::SignedOut),
+                                result => result.map_err(|(_, error)| error),
+                            },
+                            Err(e) => Err(e.into()),
+                        };
                         if !closing {
-                            emit(BackendEvent::DesktopReply(id, name, result));
+                            emit(BackendEvent::DesktopReply(id, name, machine, result));
                         }
                     });
                 }
             }
 
+            BackendCmd::LoadMachines => machines.request(api::list_machines(), &emit, BackendEvent::Machines),
+            BackendCmd::PairMachine => machines.local(local_machines::Control::Pair, &emit),
+            BackendCmd::ShareMachine { enabled, terminal } => {
+                machines.local(local_machines::Control::Share { enabled, terminal }, &emit);
+            }
+            BackendCmd::StopMachine(id) => machines.change(id, false, &emit),
+            BackendCmd::ForgetMachine(id) => machines.change(id, true, &emit),
             BackendCmd::LoadDesktops { generation, session, preview } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
@@ -3830,7 +3887,7 @@ async fn run_ws_loop(
             last_watch = Some(msg);
         }
 
-        let ws_url = creds.socket_url();
+        let ws_url = creds.socket_url(api::SOCKET);
 
         let mut req = match ws_url.into_client_request() {
             Ok(r) => r,
@@ -3986,7 +4043,7 @@ async fn run_ws_loop(
             last_watch = Some(msg);
         }
 
-        let ws_url = creds.socket_url();
+        let ws_url = creds.socket_url(api::SOCKET);
 
         let Ok(ws) = web_sys::WebSocket::new(&ws_url) else {
             emit(BackendEvent::WsLinked(false));

@@ -1,3 +1,5 @@
+pub(super) mod machines;
+
 use super::{is_phone, page_header, sidebar};
 use crate::icons;
 use crate::model::{DesktopInfo, DesktopState, format_uptime};
@@ -40,14 +42,19 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
             .on_press(AppState::open_create_desktop)
             .build(k)
     };
-    let header = page_header("desktops-header", "Desktops", s, k, cx, vec![refresh, new]);
+    let mut controls = vec![refresh];
+    if s.desktops_enabled() {
+        controls.push(new);
+    }
+    let header = page_header("desktops-header", "Desktops", s, k, cx, controls);
     let mut body = col()
         .w(width)
         .gap(if compact { 0.0 } else { 24.0 })
         .pt(if phone { 0.0 } else { 20.0 })
-        .pb(24.0 + safe[2]);
+        .pb(24.0 + safe[2])
+        .child(machines::section(s, k, width));
     let state = &s.desktops;
-    if !enabled && (s.settings.modules.is_some() || s.settings.modules_unavailable || !s.connected)
+    if s.owner() && !enabled && (s.settings.modules.is_some() || s.settings.modules_unavailable || !s.connected)
     {
         body = body.child(
             col()
@@ -60,7 +67,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                     } else if s.settings.modules_unavailable {
                         "Modules are unavailable."
                     } else {
-                        "The Desktops module isn’t enabled."
+                        "Hosted desktops aren’t enabled."
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted),
@@ -73,7 +80,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>) -
                         .build(k),
                 ),
         );
-    } else {
+    } else if enabled {
         if let Some(error) = state.error.as_ref().or(state.load_error.as_ref()) {
             body = body.child(
                 row()

@@ -134,11 +134,12 @@ async function memberPortal() {
   cleanups.push(() => app.close());
   app.hub.backend = hub.backend;
   app.hub.connected = true;
-  const request = (token: string, path: string, body?: unknown) => app.handler(new Request(`http://127.0.0.1${path}`, {
+  const request = (token: string, path: string, body?: unknown, native = false) => app.handler(new Request(`http://127.0.0.1${path}`, {
     method: body === undefined ? "GET" : "POST",
     headers: {
       Host: "portal.example.test", Origin: origin, Cookie: `__Host-portal=${token}`,
-      ...(path === "/ws" ? { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": Buffer.alloc(16).toString("base64") } : {}),
+      ...(native ? { "User-Agent": "NakoDesktop/test" } : {}),
+      ...(path === "/ws" || path.endsWith("/publish") ? { Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": Buffer.alloc(16).toString("base64") } : {}),
       ...(body && !(body instanceof FormData) ? { "Content-Type": "application/json" } : {}),
     },
     body: body instanceof FormData || body instanceof Blob ? body : JSON.stringify(body),
@@ -354,6 +355,113 @@ test("only the signed-in owner can reply in a legacy Slack task in Portal", asyn
   const refused = await request(cookie, `/api/${path}`, form);
   expect(refused.status).toBe(400);
   expect(await messagesOf(runtime, sessionId)).toHaveLength(3);
+});
+
+test("a desktop stays private to its account even when another user knows its id and pairing key", async () => {
+  const { app, api, invite, owner, request, cookie, store } = await memberPortal();
+  const member = await invite("River");
+  const admin = await invite("Sky");
+  await owner(`users/${(await api(admin)("me")).account_id}/role`, { role: "admin" });
+  const login = store.startLogin(store.login(member)!);
+  const device = { name: "Laptop", platform: "macos", key: "a".repeat(64) };
+  const native = (token: string, path: string, body: unknown) => request(token, `/api/machines/${path}`, body, true);
+  expect((await request(login, "/api/machines/pair", device)).status).toBe(403);
+  const { id } = await (await native(login, "pair", device)).json() as { id: string };
+  expect(await (await native(login, "pair", device)).json()).toEqual({ id });
+  const disabled = { key: device.key, terminal: false };
+  const view = `/api/machines/${id}/view`;
+  const publish = `/api/machines/${id}/publish`;
+  const video = `/api/machines/${id}/video`;
+  const open = { action: "open", instance: id };
+  const { challenge } = await (await native(login, `${id}/poll`, disabled)).json() as { challenge: string };
+  expect((await request(member, view, open)).status).toBe(409);
+  const enabled = { ...disabled, grant: "b".repeat(64), challenge };
+  const share = await (await native(login, `${id}/poll`, enabled)).json() as { challenge: string };
+  expect(share).toMatchObject({ sharing: true });
+  expect(share).not.toHaveProperty("viewer");
+  const wrong = await native(member, `${id}/poll`, { ...disabled, key: "e".repeat(64) });
+  expect(await wrong.json()).toEqual({ removed: true, sharing: false });
+  const row = { id, name: "Laptop", platform: "macos", terminal: false };
+  expect<unknown>(await api(member)("machines")).toEqual([{ ...row, state: "available" }]);
+  const opened = await api(member)(`machines/${id}/view`, open);
+  expect(opened).toMatchObject({ localDive: false, stream: true, skydive: { active: false } });
+  const { ticket } = opened;
+  const input = { action: "input", ticket, events: [] };
+  expect((await request(login, view, open)).status).toBe(409);
+  expect((await request(login, video, { ticket })).status).toBe(404);
+  expect((await request(login, view, input)).status).toBe(404);
+  expect((await request(member, publish, undefined, true)).status).toBe(404);
+  for (const token of [cookie, admin, await invite("Robin")]) {
+    expect<unknown>(await api(token)("machines")).toEqual([]);
+    expect(await (await native(token, `${id}/poll`, disabled)).json()).toEqual({ removed: true, sharing: false });
+    expect((await request(token, video, { ticket })).status).toBe(404);
+    expect((await request(token, publish, undefined, true)).status).toBe(404);
+    for (const action of ["stop", "forget", "view"]) {
+      expect((await request(token, `/api/machines/${id}/${action}`, open)).status).toBe(404);
+    }
+  }
+  const { viewer } = await (await native(login, `${id}/poll`, { ...enabled, challenge: share.challenge })).json() as { viewer: string };
+  const reader = (await request(member, video, { ticket })).body!.getReader();
+  const connect = async (key: string) => {
+    const { socket } = await request(login, publish, undefined, true) as SocketUpgrade;
+    const messages: unknown[] = [];
+    await socket.open({ readyState: 1, close: code => { messages.push(code); }, terminate() {}, send: text => {
+      const packet = JSON.parse(text);
+      messages.push(packet);
+      if (packet.sequence) void socket.message(JSON.stringify({ sequence: packet.sequence, ok: true }));
+      return 1;
+    } });
+    await socket.message(JSON.stringify({ viewer, grant: enabled.grant, key }));
+    return { socket, messages };
+  };
+  expect((await connect("e".repeat(64))).messages).toEqual([1008]);
+  const { socket, messages } = await connect(device.key);
+  expect(messages).toEqual([{ sequence: 0, events: [] }]);
+  const frame = Buffer.from("ffd8ffc0000b080280032001011100ffd9", "hex");
+  await socket.message(frame);
+  const record = Buffer.from((await reader.read()).value!);
+  expect(record.readUInt32LE()).toBe(frame.length);
+  expect(record.subarray(4)).toEqual(frame);
+  const text = "Read the window title";
+  expect((await request(member, view, { ...input, skydive: { kind: "direct", text } })).status).toBe(403);
+  const command = { ...input, skydive: { kind: "nako", text } };
+  const reply = await api(member)(`machines/${id}/view`, command);
+  expect(reply.skydive).toMatchObject({ active: true });
+  const { session } = (reply.skydive as { activity: { session: string }[] }).activity[0];
+  expect(await api(member)("sessions")).toMatchObject([{ id: session }]);
+  expect((await api(member)(`sessions/${session}`)).messages).toContainEqual(expect.objectContaining({ role: "user", text }));
+  for (const token of [cookie, admin]) expect([400, 404]).toContain((await request(token, `/api/sessions/${session}`)).status);
+  const motion = { kind: "motion", x: 12, y: 4 };
+  const control = (events: object[]) => api(member)(`machines/${id}/view`, { ...input, events });
+  expect((await control([motion])).skydive).toMatchObject({ active: true });
+  const click = [motion, { kind: "button", right: false, down: true }];
+  expect((await control(click)).skydive).toMatchObject({ active: false });
+  expect(messages.slice(-2)).toEqual([{ sequence: 2, events: [] }, { sequence: 3, events: click }]);
+  expect((await request(member, `/api/sessions/${session}/messages`, { text: "try again" })).ok).toBe(false);
+  await api(login)("logout", {});
+  await socket.message(frame);
+  expect((await reader.read()).done).toBe(true);
+  expect((await native(login, `${id}/poll`, enabled)).status).toBe(401);
+  expect((await request(member, view, command)).status).toBe(404);
+  expect((await request(member, view, open)).status).toBe(409);
+  expect<unknown>(await api(member)("machines")).toEqual([{ ...row, state: "offline" }]);
+  app.hub.connected = false;
+  expect<unknown>(await api(member)("machines")).toEqual([{ ...row, state: "offline" }]);
+});
+
+test("forgetting an offline desktop blocks polling and late pairing retries until a new local pairing", async () => {
+  const { api, app, cookie, request } = await memberPortal();
+  const device = { name: "Desktop", platform: "windows", key: "c".repeat(64) };
+  const pair = (key: string) => request(cookie, "/api/machines/pair", { ...device, key }, true);
+  const { id } = await (await pair(device.key)).json() as { id: string };
+  app.hub.connected = false;
+  await api(cookie)(`machines/${id}/forget`, {});
+  expect((await pair(device.key)).status).toBe(410);
+  const poll = await request(cookie, `/api/machines/${id}/poll`, { key: device.key, terminal: false }, true);
+  expect(await poll.json()).toEqual({ removed: true, sharing: false });
+  expect<unknown>(await api(cookie)("machines")).toEqual([]);
+  expect((await pair("d".repeat(64))).status).toBe(200);
+  expect(await api(cookie)("machines")).toMatchObject([{ id: expect.not.stringMatching(id), state: "offline" }]);
 });
 
 test("promoting a member keeps chats separate and re-inviting restores history without restoring old sign-ins", async () => {

@@ -1,0 +1,177 @@
+// Runs only in the throwaway home set up by bitwarden.test.ts.
+import type { z } from "zod";
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
+import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { DesktopReply } from "../desktops/request.ts";
+import { desktopManager } from "../desktops/reaper.ts";
+import { desktops } from "../modules/desktops/index.ts";
+import { ModuleHost } from "../modules/host.ts";
+import { createSkydive } from "../modules/skydive/index.ts";
+import { turnPolicy } from "../policy.ts";
+import { NakoRuntime } from "../runtime.ts";
+import { createBuiltinTools } from "../tools/index.ts";
+import { PortalLink } from "../transports/portal-link.ts";
+
+export async function exercise(port: number) {
+  const home = homedir();
+  const rootHome = join(home, "nako");
+  assert.equal(process.env.NAKO_BUN_HOME, rootHome);
+  const root = join(home, ".local/share/nako-desks");
+  const dir = join(root, "studio");
+  const helpers = join(home, ".local/share/nako-waydesk");
+  const units = join(home, ".config/systemd/user");
+  const seat = join(home, "run/nako-waydesk-studio");
+  for (const path of [dir, helpers, units, seat]) mkdirSync(path, { recursive: true });
+  for (const unit of ["private", "share"]) writeFileSync(join(units, `nako-${unit}@.service`), "");
+  const instance = crypto.randomUUID();
+  writeFileSync(join(dir, "env"), `KIND=wayland\nDESK_ID=${instance}\nTARGET=nako-private@studio.service\nSTREAM_PORT=9001\nVIEWER_PORT=${port}\nCDP_PORT=${port}\n`);
+  writeFileSync(join(seat, "identity"), `${instance} fixture 9001 ${port} ${port}\n`);
+  writeFileSync(join(seat, "privacy"), `${instance} shared ${"a".repeat(32)}\n`);
+  writeFileSync(join(home, ".local/bin/systemctl"), "#!/bin/sh\necho ActiveState=active\n", { mode: 0o700 });
+  writeFileSync(join(helpers, "capture"), "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+  writeFileSync(join(helpers, "privacy"), `#!/bin/sh
+    set -eu
+    cd "$XDG_RUNTIME_DIR/nako-waydesk-$2"
+    read id state gen < privacy
+    test "$id" = "$3" && test "$gen" = "$4" || exit 1
+    gen=$(tr -d - < /proc/sys/kernel/random/uuid)
+    if [ "$1" = resume ]; then echo "$id shared $gen" > privacy; exit; fi
+    test "$1" = hold
+    test ! -e unavailable
+    echo "$id private $gen" > privacy
+    echo private
+    cat >/dev/null
+  `, { mode: 0o700 });
+  ensureRootDirs(rootHome);
+  const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
+  runtime.vault().put("BW_CLIENTID", "user.fixture");
+  runtime.vault().put("BW_PASSWORD", "fixture");
+  const sent: string[] = [];
+  let handoff: ((kind: "login" | "help") => void) | undefined;
+  const guide = createSkydive((_, _prefix, _ended, voice, ask) => {
+    handoff = ask;
+    return { send: text => { sent.push(text); }, status: () => "Sharing", stop() {}, audio: voice ? () => "" : undefined };
+  });
+  let transcript = "Log me in.";
+  const host = new ModuleHost({ runtime, modules: [desktops, guide], portal: async () => ({ transcript, durationMs: 900 }),
+    notify: async () => {}, post: async () => {}, judge: async () => ({ respond: true, reason: "" }) });
+  const config = await runtime.config.update(d => { d.desktops = { root }; d.modules = { desktops: { enabled: true }, skydive: { enabled: true } }; });
+  host.start();
+  await host.sync();
+  const manager = desktopManager(config, rootHome);
+  const tools = createBuiltinTools({ rootHome, sessions: runtime.store, config });
+  const link = new PortalLink(runtime, { modules: host });
+  const method = link.methods().desktop_view;
+  const view = async (request: object) => DesktopReply.parse(await Reflect.apply(method, null, ["studio", { instance, ...request }]));
+  const heard: string[] = [];
+  const help: string[] = [];
+  runtime.facade.runTurn = async request => {
+    const sessionId = request.session.id;
+    const chatId = request.session.chat_id ?? "";
+    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal: request.signal };
+    const policy = await turnPolicy(runtime, request, config, host);
+    assert(!policy.guest);
+    const tool = policy.turnTools?.find(t => t.name === "desktop_sign_in");
+    if (chatId.startsWith("skydive-")) help.push(request.text);
+    if (tool) heard.push(JSON.stringify(await tool.execute({ name: "studio" }, ctx)));
+    return { outcome: "success", text: "Done" };
+  };
+  try {
+    const { ticket } = await view({ action: "open" });
+    let revision: number | undefined;
+    const input = async (skydive?: object, pointer?: object) => {
+      const reply = await view({ action: "input", events: [], ticket, revision, skydive, pointer });
+      revision = reply.revision;
+      return reply;
+    };
+    async function until(ready: (reply: z.infer<typeof DesktopReply>) => boolean) {
+      const deadline = Date.now() + 2500;
+      while (Date.now() < deadline) {
+        const reply = await input();
+        if (ready(reply)) return reply;
+        await Bun.sleep(5);
+      }
+      throw new Error("No matching viewer response");
+    }
+    const choice = () => until(reply => !!reply.choice);
+    const submitted = () => until(reply => !reply.signingIn && !!reply.skydive?.message.includes("submitted"));
+    const speak = async (words: string) => {
+      transcript = words;
+      for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    };
+    const used = join(home, ".config/nako-bitwarden/used");
+    await input({ kind: "direct", text: "Find my saved theme" });
+    handoff?.("help");
+    await until(() => help.length > 0);
+    assert.deepEqual(help, ["Find my saved theme"]);
+    await input({ kind: "stop" });
+    await input({ kind: "call" });
+    handoff?.("login");
+    assert(!(await input()).signingIn);
+    assert(!existsSync(used));
+    await speak("Log me in.");
+    const prompt = await choice();
+    assert.equal(prompt.signingIn, "https://accounts.example.test");
+    assert.deepEqual(prompt.choice?.accounts, ["Personal · first", "Work · second"]);
+    assert(!JSON.stringify(prompt).includes("second-password"));
+    assert.equal(await manager.preview("studio"), null);
+    const browser = await tools.registry.call("browser_exec", { desktop: "studio", language: "bun", code: "console.log('visible')" },
+      { sessionId: "owner", accountId: "default", rootHome, cwd: rootHome });
+    assert.match(JSON.stringify(browser), /private/);
+    await assert.rejects(view({ action: "open" }));
+    await input(undefined, { id: crypto.randomUUID(), index: 0, select: true });
+    await input(undefined, { id: prompt.choice.id, index: 1, select: false });
+    await speak("This one.");
+    assert((await submitted()).skydive?.active);
+    await view({ action: "input", events: [], ticket, revision: prompt.revision, skydive: { kind: "audio", pcm: "", text: "Work" } });
+    assert(sent.every(text => !text.includes("second") && !text.includes("Work")));
+    await input({ kind: "audio", pcm: "", text: "Sign me in" });
+    await submitted();
+    await input({ kind: "audio", pcm: "", text: "Don't use the work account" });
+    await input({ kind: "audio", pcm: "", text: "Log me in" });
+    const different = await choice();
+    await input(undefined, { id: different.choice!.id, index: 0xffffffff, select: true });
+    await until(reply => !reply.signingIn);
+    await input({ kind: "stop" });
+    await input({ kind: "guided_call" });
+    await speak("Log me in");
+    await choice();
+    await input({ kind: "audio" });
+    await until(reply => !reply.signingIn);
+    await input({ kind: "stop" });
+    await input({ kind: "direct", text: "Open the work or personal account" });
+    await input({ kind: "direct", text: "Log me in" });
+    const ambiguous = await choice();
+    await input(undefined, { id: ambiguous.choice!.id, index: 0xffffffff, select: true });
+    await until(reply => !reply.signingIn);
+    await input({ kind: "direct", text: "Open the work account" });
+    await input({ kind: "direct", text: "Log me in" });
+    await submitted();
+    await input({ kind: "stop" });
+    await assert.rejects(view({ action: "input", ticket, events: [] }), /reopen/i);
+    await assert.rejects(input(), /expired/i);
+    const chat = (text: string) => runtime.handleInbound({ platform: "portal", userId: "owner", sender: { type: "user", id: "owner" }, chatId: "private-chat", text });
+    await Bun.file(used).delete();
+    await chat("Login");
+    await chat("Don’t log me in.");
+    await chat("Log me in to another.example.test");
+    await chat("Log me in on another desktop");
+    await chat("Log me in with my work account if ready");
+    assert(!existsSync(used));
+    await chat("Log me in with my personal account on studio");
+    assert.match(heard.at(-1) ?? "", /submitted/);
+    assert(!heard.join("").includes("first"));
+    await Bun.file(used).delete();
+    writeFileSync(join(seat, "unavailable"), "");
+    await chat("Log me in");
+    assert(!existsSync(used));
+  } finally {
+    tools.shutdown();
+    host.stop();
+    await runtime.close();
+  }
+}

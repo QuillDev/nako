@@ -17,10 +17,14 @@ export const SkydiveCommand = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("stop") }),
 ]);
 export const SkydiveStatus = z.object({ active: z.boolean(), message: z.string(), audio: z.string().optional() });
+export const AccountChoice = z.object({ id: z.string(), accounts: z.string().array() });
+export const AccountPointer = z.object({ id: z.string(), index: z.uint32(), select: z.boolean() });
 export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open"), instance: z.string() }),
   z.object({ action: z.literal("frame"), ticket: z.string(), previous: z.string() }),
-  z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array(), checkFocus: z.boolean().optional(), skydive: SkydiveCommand.optional() }),
+  z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array(), revision: z.uint32().optional(), pointer: AccountPointer.optional(), checkFocus: z.boolean().optional(), skydive: SkydiveCommand.optional() }),
   z.object({ action: z.literal("close"), ticket: z.string() }),
 ]);
-export const DesktopReply = z.object({ skydive: SkydiveStatus.optional(), ticket: z.string(), editable: z.boolean().optional(), stream: z.boolean().optional(), hash: z.string().optional(), jpeg: z.string().optional() });
+export const DesktopReply = z.object({
+  revision: z.uint32().optional(), signingIn: z.string().optional(), choice: AccountChoice.optional(),
+  skydive: SkydiveStatus.optional(), ticket: z.string(), editable: z.boolean().optional(), stream: z.boolean().optional(), hash: z.string().optional(), jpeg: z.string().optional() });

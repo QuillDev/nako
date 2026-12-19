@@ -80,6 +80,20 @@ fn voice(s: &mut AppState, tx: &mut Tx) {
 }
 
 impl Controls {
+    pub(super) fn handoff(&mut self) {
+        if !matches!(self.pending, Some(SkydiveCommand::Stop)) {
+            self.pending = None;
+        }
+        self.input = TextEdit::default();
+        self.waiting = false;
+        if let Some(call) = &mut self.call {
+            // Drain any mic samples captured before the handoff boundary.
+            if let Err(error) = call.exchange(0., None) {
+                self.failed(error);
+            }
+        }
+    }
+
     fn failed(&mut self, error: String) {
         self.call = None;
         self.waiting = false;
@@ -88,7 +102,7 @@ impl Controls {
     }
 
     pub fn interval(&self) -> f64 {
-        if self.call.is_some() { 0.06 } else { 2. }
+        if self.call.is_some() { 0.06 } else if self.open { 0.3 } else { 2. }
     }
 
     pub fn next_command(&mut self, now: f64) -> Option<SkydiveCommand> {
@@ -169,7 +183,7 @@ impl Controls {
         button.build(k)
     }
 
-    pub fn composer(&self, k: &Kit, width: f32) -> El {
+    pub fn composer(&self, k: &Kit, width: f32, private: bool) -> El {
         let status = self.status.as_ref().unwrap();
         let connecting = self.call.as_ref().is_some_and(|call| !call.ready);
         let mut modes = row().gap(4.).center_y().w_full();
@@ -223,6 +237,12 @@ impl Controls {
         let guided;
         let message = if let Some(error) = &self.error {
             error
+        } else if private {
+            if status.message.starts_with("Couldn’t") {
+                "Sharing paused · Type or tap to choose an account"
+            } else {
+                "Sharing paused · Only Nako handles the login"
+            }
         } else if connecting {
             "Connecting…"
         } else if let Some(call) = &self.call
@@ -232,9 +252,10 @@ impl Controls {
             guided = format!("{mic} · {}", status.message);
             &guided
         } else if self.call.as_ref().is_some_and(|c| c.muted) {
-            "Mic muted"
+            if status.message.starts_with("Unmute") { &status.message } else { "Mic muted" }
         } else if self.call.is_some() {
-            "Mic live · Sharing with OpenAI"
+            guided = format!("Mic live · OpenAI · {}", status.message);
+            &guided
         } else if status.message.is_empty() && self.nako {
             "OpenAI sees the desktop. Screenshots stay in chat. Call sends speech to Nako."
         } else if status.message.is_empty() {
@@ -265,7 +286,9 @@ impl Controls {
             .width(Some(width))
             .height(44.)
             .label("Skydive instruction")
-            .placeholder(if self.nako {
+            .placeholder(if private {
+                "Answer Nako"
+            } else if self.nako {
                 "Ask Nako to guide Skydive"
             } else {
                 "Tell Skydive what to do"

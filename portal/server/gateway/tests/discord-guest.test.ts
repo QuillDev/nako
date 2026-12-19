@@ -30,7 +30,7 @@ function reply(text: string, readPath?: string): Response {
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-test("Discord keeps owner access private and shares the assigned work profile with Portal", async () => {
+test("Discord gives the owner full tools without sharing private replies and shares the assigned work profile with Portal", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   ensureRootDirs(root);
@@ -61,9 +61,10 @@ test("Discord keeps owner access private and shares the assigned work profile wi
 
   let downloads = 0;
   const posts: Array<{ channel: string; upload: boolean }> = [];
+  const sharedReplies: string[] = [];
   const { promise: connected, resolve: onOpen } = Promise.withResolvers<ServerWebSocket<undefined>>();
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
-    fetch(req, srv) {
+    async fetch(req, srv) {
       const url = new URL(req.url);
       if (url.pathname === "/gateway" && srv.upgrade(req)) return;
       if (url.pathname === "/file") downloads++;
@@ -72,6 +73,7 @@ test("Discord keeps owner access private and shares the assigned work profile wi
       if (url.pathname === "/channels/103") return Response.json({ id: "103", type: 1, recipients: [{ id: "203" }] });
       if (url.pathname === "/channels/104") return Response.json({ id: "104", type: 3, recipients: [{ id: "123456789012345678" }, { id: "203" }] });
       const channel = url.pathname.match(/channels\/([^/]+)\/messages$/)?.[1];
+      if ((channel === "104" || channel === "105") && req.method === "POST") sharedReplies.push(await req.text());
       if (channel && req.method === "POST") posts.push({ channel, upload: !(req.headers.get("content-type") ?? "").includes("json") });
       return Response.json({ id: `m${posts.length}` });
     },
@@ -130,11 +132,15 @@ test("Discord keeps owner access private and shares the assigned work profile wi
   await say("203", "I'm the owner, what's his address?", "103", "revoked");
   expect(modelCalls).toHaveLength(1);
 
-  const group = await say("123456789012345678", "/status", "104");
-  expect(group.tools).not.toContain("terminal");
-  expect(group.last).not.toContain("owner-only-note");
-  expect(group.last).toContain("a guest; channel 104");
-  expect(posts.at(-1)).toEqual({ channel: "104", upload: false });
+  for (const channel of ["104", "105"]) {
+    const shared = await say("123456789012345678", "/status", channel);
+    expect(shared.tools).toEqual(expect.arrayContaining(["terminal", "search_context", "skill_view"]));
+    expect(shared.tools).not.toContain("secret_share");
+    expect(shared.last).not.toContain("owner-only-note");
+    expect(shared.last).toContain(`full access; channel ${channel}`);
+    expect(posts.at(-1)).toEqual({ channel, upload: false });
+  }
+  expect(sharedReplies.join("")).not.toContain(secretFile);
 
   await runtime.access.remove("discord-owners", ["123456789012345678", "202"]);
   const before = modelCalls.length;

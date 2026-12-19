@@ -48,7 +48,7 @@ function fakeSlack() {
   const history = { broken: false, pages: new Map<string, object[]>() };
   const source = { members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
-  const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members]]);
+  const audiences = new Map([["C1", ["U123", "U456", "USTAFF", "ULOCAL"]], ["C2", source.members], ["G1", ["U123", "U456"]]]);
   const uploads: Buffer[] = [];
   const shares: unknown[] = [];
   const failures: number[] = [];
@@ -1312,7 +1312,11 @@ test("the owner sees only that thread's requests in a shared channel; a rejected
   slack.channel.is_mpim = true;
   slack.event({ ...mention, ts: "16.2" });
   await until(() => slack.posts.length === 5);
+  expect(JSON.parse(responses.at(-1)!).tools).toContainEqual(expect.objectContaining({ name: "terminal" }));
   expect(last()).not.toContain("blue posters");
+  slack.event({ ...mention, channel: "G1", ts: "16.3" });
+  await until(() => slack.posts.length === 6);
+  expect(responses.at(-1)).toContain("group DM G1");
   slack.channel.is_mpim = false;
   await send("D9", "17.0", "check requests", undefined, "U123");
   expect(last()).toContain("private catalog");

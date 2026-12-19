@@ -1223,8 +1223,8 @@ test("only verified owner chats get owner tools", async () => {
   expect(wire).toBe("");
   await expect(say("U2", "C1:owner-channel:U2", "channel")).rejects.toThrow();
   await expect(say("U2", "C1:owner-channel:U1", "channel")).rejects.toThrow();
-  expect((await say("U1", "C1:self:team:U1", "channel")).text).toBe("ok");
-  expect(wire).not.toContain("Private owner notes");
+  await expect(say("U1", "C1:self:team:U1", "channel")).rejects.toThrow();
+  expect(wire).toBe("");
   await expect(say("U2", "D1:owner:U1")).rejects.toThrow();
   await expect(say("U2", "D2:owner:U2")).rejects.toThrow();
   await expect(say("U1", "C1:owner:U1", "channel")).rejects.toThrow();

@@ -98,13 +98,14 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
   if (work) return { instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"), ...work };
-  const slackChannel = source === "slack" && scope === "owner" && request.session.chat_type !== "dm";
+  const sharedOwner = scope === "owner" && request.session.chat_type !== "dm";
   const turnTools = ownerTools(runtime, request, modules, !!origin, permissionCaller(request, config, portal));
   return {
     guest: false,
     turnTools,
-    sharedPresetId: slackChannel ? config.slack?.team_preset : undefined,
-    checkAccess: slackChannel ? async () => {
+    disabledTools: sharedOwner ? new Set(["secret_share"]) : undefined,
+    sharedPresetId: sharedOwner ? config.slack?.team_preset : undefined,
+    checkAccess: sharedOwner ? async () => {
       const row = await runtime.store.getSession(session);
       if (!row || row.hidden || row.ended_at !== null || row.account_id !== request.accountId || row.chat_id !== chatId ||
           row.source !== source || request.signal.aborted || await chatScope(runtime, { ...request, session: row }) !== "owner") {

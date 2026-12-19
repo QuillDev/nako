@@ -10,8 +10,8 @@ import type { TurnRequest } from "../runtime.ts";
 
 const timestamp = /^\d{1,12}(?:\.\d{1,6})?$/;
 const snowflake = /^\d{1,20}$/;
-const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|self|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(dm|team):([UW][A-Z0-9]+)$/;
-const discord = /^(\d{1,20}):(self|[a-f0-9]{32}):(dm|team):(\d{1,20})$/;
+const scope = /^([DCG][A-Z0-9]+)(?::(\d{1,12}(?:\.\d{1,6})?))?:(guest|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(dm|team):([UW][A-Z0-9]+)$/;
+const discord = /^(\d{1,20}):([a-f0-9]{32}):(dm|team):(\d{1,20})$/;
 export const originSchema = z.object({
   source: z.enum(["portal", "slack", "discord"]), chat: z.string(), user: z.string(), account: z.string(),
   channelType: z.string().optional(), profile: z.string().nullable().optional(),
@@ -98,7 +98,7 @@ async function currentIdentity(store: SessionStore, source: string, user: string
         (await new AccessStore(store).get("discord-users")).includes(user);
     }
   }
-  return binding ? token === binding : ["guest", "self"].includes(token);
+  return binding ? token === binding : token === "guest";
 }
 
 async function platformSource(store: SessionStore, session: SessionRow, actor: string, source: "slack" | "discord") {

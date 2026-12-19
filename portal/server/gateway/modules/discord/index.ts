@@ -4,7 +4,8 @@ import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
 import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuestHint, discordSenderHint } from "./transport.ts";
 
 const guestChat = (ctx: ModuleActions, chat: ModuleChat) => chat.source === "discord" &&
-  (!chat.userId || chat.userId !== ctx.settings.my_account || !chat.chatId?.endsWith(`:owner:${chat.userId}`));
+  (!chat.userId || chat.userId !== ctx.settings.my_account ||
+    !(chat.chatId?.endsWith(`:owner:${chat.userId}`) || chat.chatId?.endsWith(`:owner-channel:${chat.userId}`)));
 
 /** `connection` points the bot at another Discord, like a test's. */
 export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "apiUrl" | "fetch"> = {}) {

@@ -71,7 +71,7 @@ export class NakoRuntime extends CoreRuntime {
       const scope = await audience(this.store, config, message.platform, message.chatId, message.chatType ?? null, message.userId ?? null, message.slackEvent);
       if (!scope) throw new Error("Chat unavailable");
       if (message.platform === "slack" && scope === "owner" && message.chatType !== "dm" &&
-          message.channelType && !["channel", "group"].includes(message.channelType)) throw new Error("Chat unavailable");
+          message.channelType && !["channel", "group", "mpim"].includes(message.channelType)) throw new Error("Chat unavailable");
       if (scope !== "owner") {
         if (scope.profile) verifyPlatformEvent(message, scope.profile.team);
         await this.#checkRestricted(message, accountId, scope.teamWorkspace);

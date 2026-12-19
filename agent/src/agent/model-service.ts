@@ -1,4 +1,5 @@
 /** Model catalog, preset resolution, default and per-session model options, and model-switch handoff tracking. */
+import type { SessionStore } from "../db/sessions.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import { canonicalProviderId, type ModelRoute, PROVIDERS } from "../providers/registry.ts";
 import type { CoreRuntime, TurnRequest } from "./runtime.ts";
@@ -228,27 +229,29 @@ export class ModelService {
     if (!session || session.account_id !== "default" || session.user_id === "member") throw new Error("No chat with that id");
     const id = session.id;
     const ctx = await this.#access.getContext();
-    const def = this.defaultModelOf(ctx);
-    const parsed = await this.presetSelection(body);
     const before = this.chatModel(ctx, session);
-    if (parsed.reset) {
-      await this.#runtime.store.setSessionModel(id, null, null);
-      await this.#runtime.store.setKv(`session_effort:${id}`, "");
-      await this.#runtime.store.setKv(`session_speed:${id}`, "");
-    } else {
-      const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session.provider ?? def.provider);
-      const kept = session.model ?? def.model;
-      const model = parsed.model ?? (parsed.provider ? await this.#modelOffered(ctx, provider, kept) : kept);
-      if (!model) throw new Error("Pick a model");
-      await this.#runtime.store.setSessionModel(id, model, provider);
-      if (parsed.speed !== undefined) await this.#runtime.store.setKv(`session_speed:${id}`, parsed.speed);
-      if (parsed.effort !== undefined) {
-        await this.#runtime.store.setKv(`session_effort:${id}`, parsed.effort);
-      }
-    }
-    await this.#runtime.store.setKv(`session_preset:${id}`, parsed.presetId ?? "");
+    const apply = await this.prepareSessionModel(ctx, body, session);
+    await apply(this.#runtime.store, id);
     await this.#noteSwitch(ctx, id, before);
     return this.sessionModel(id);
+  }
+
+  /** Resolve the pick before opening a transaction: presets and providers can require I/O. */
+  async prepareSessionModel(ctx: ModelContext, body: unknown, session?: { provider: string | null; model: string | null }) {
+    const def = this.defaultModelOf(ctx);
+    const parsed = await this.presetSelection(body);
+    const provider = parsed.provider ? canonicalProviderId(parsed.provider) : (session?.provider ?? def.provider);
+    const kept = session?.model ?? def.model;
+    const model = parsed.reset ? null : parsed.model ?? (parsed.provider ? await this.#modelOffered(ctx, provider, kept) : kept);
+    if (!parsed.reset && !model) throw new Error("Pick a model");
+    const speed = parsed.reset ? "" : parsed.speed;
+    const effort = parsed.reset ? "" : parsed.effort;
+    return async (store: SessionStore, id: string) => {
+      await store.setSessionModel(id, model, parsed.reset ? null : provider);
+      if (speed !== undefined) await store.setKv(`session_speed:${id}`, speed);
+      if (effort !== undefined) await store.setKv(`session_effort:${id}`, effort);
+      await store.setKv(`session_preset:${id}`, parsed.presetId ?? "");
+    };
   }
 
   /**

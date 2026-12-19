@@ -680,6 +680,15 @@ pub fn answer_owner_request(id: &str, body: OwnerAnswer) -> Call<RequestInbox> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn instruct_owner_request(id: &str, body: CreateMessage, files: Vec<reqwest::multipart::Part>) -> Call<RequestInbox> {
+    let path = format!("/api/owner-requests/{}/instruction", segment(id));
+    let form = reqwest::multipart::Form::new();
+    let form = form.text("text", body.text);
+    let form = match body.model { Some(value) => form.text("model", serde_json::to_string(&value).expect("form field serializes as JSON")), None => form };
+    let form = files.into_iter().fold(form, |form, part| form.part("file", part));
+    Call::new(Method::POST, path, Body::Multipart(form))
+}
+
 pub fn remove_passkey(id: &str) -> Call<Acknowledged> {
     let path = format!("/api/passkeys/{}/remove", segment(id));
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))

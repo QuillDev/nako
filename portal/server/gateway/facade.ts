@@ -76,6 +76,10 @@ class PortalAgent extends CoreAgent {
     super(runtime, options);
   }
 
+  async prepareSessionModel(body: unknown) {
+    return this.modelsService.prepareSessionModel(await this.getContext(), body);
+  }
+
   override async memberModel(accountId?: string) {
     const config = await new ConfigStore(this.runtime.store).get();
     if (!accountId || !config.slack?.team_preset || !portalTeamWorkspace(config, accountId)) return super.memberModel();

@@ -642,8 +642,12 @@ export class CoreRuntime {
     const files = message.files ?? [];
     if (uploads) return { ...uploads.save(message.text, files), attachments: uploads.paths };
     if (files.length && usesTeamUploads(message)) throw new Error("Upload unavailable");
+    return this.ownerMessage(message.text, files);
+  }
+
+  ownerMessage(text: string, files: InboundFile[]) {
     const saved = files.map(file => ({ file, path: this.#saveAttachment(file) }));
-    return { ...attachmentMessage(message.text, saved), attachments: saved.map(a => a.path) };
+    return { ...attachmentMessage(text, saved), attachments: saved.map(a => a.path) };
   }
 
   async #saveUserMessage(sessionId: string, message: InboundMessage, uploads?: TeamUploads) {
@@ -869,12 +873,12 @@ export class CoreRuntime {
   }
 
   /** Run a first turn whose messages were committed atomically with the new chat. */
-  protected startSavedTurn(session: SessionRow, sink: TurnSink) {
+  protected startSavedTurn(session: SessionRow, sink: TurnSink, attachments: string[] = []) {
     const { id: sessionId, account_id: accountId, source, chat_id: chatId, user_id: userId } = session;
     const trace = new TurnTrace();
     return this.#enqueue(sessionId, () => runTraced(trace, () =>
       this.#tracedTurn(trace, { sessionId, accountId, source, trigger: "message" }, () =>
-        this.#runTurn(sessionId, accountId, { platform: source, chatId: chatId!, userId }, sink, { text: "", attachments: [] }))));
+        this.#runTurn(sessionId, accountId, { platform: source, chatId: chatId!, userId }, sink, { text: "", attachments }))));
   }
 
   /** Continues every turn a restart paused, telling each chat's transport through `sinkFor`. */

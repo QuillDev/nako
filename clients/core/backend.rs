@@ -59,6 +59,33 @@ impl UploadFile {
     }
 }
 
+async fn upload_parts(
+    files: Vec<UploadFile>,
+    preview: impl Fn(usize, &str, &[u8]),
+) -> Result<Vec<reqwest::multipart::Part>, String> {
+    use reqwest::multipart::Part;
+    let mut parts = Vec::with_capacity(files.len());
+    for (i, file) in files.into_iter().enumerate() {
+        let name = file.name();
+        let read_error = |e: std::io::Error| format!("Could not read attachment {name}: {e}");
+        let (bytes, mime) = match file {
+            UploadFile::Bytes { bytes, .. } => (bytes, None),
+            UploadFile::Handle(handle) => (handle.read().await.map_err(read_error)?, handle.mime().map(str::to_owned)),
+            #[cfg(not(target_arch = "wasm32"))]
+            UploadFile::Path(path) => (tokio::fs::read(path).await.map_err(read_error)?, None),
+            #[cfg(target_arch = "wasm32")]
+            UploadFile::Path(_) => return Err(format!("Could not read attachment {name}")),
+        };
+        preview(i, &name, &bytes);
+        let mut part = Part::bytes(bytes).file_name(name);
+        if let Some(mime) = mime && Part::bytes(Vec::new()).mime_str(&mime).is_ok() {
+            part = part.mime_str(&mime).expect("validated mime");
+        }
+        parts.push(part);
+    }
+    Ok(parts)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn_task<F>(fut: F)
 where
@@ -423,7 +450,7 @@ pub enum BackendCmd {
     },
 
     LoadRequests { seq: u64, count_only: bool },
-    AnswerOwnerRequest { seq: u64, id: String, body: contracts::OwnerAnswer },
+    InstructOwnerRequest { seq: u64, id: String, body: contracts::CreateMessage, files: Vec<UploadFile> },
     RequestConversation { seq: u64, id: String },
     // Docs
     LoadDocsList,
@@ -1587,80 +1614,23 @@ async fn run_worker(
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let mut parts = Vec::new();
-                        for (i, file) in files.into_iter().enumerate() {
-                            let preview = sent_image_url(&client_id, i, &file.name());
-                            let show = |bytes: &[u8]| {
-                                if session.is_some() && crate::model::is_image_path(&preview) {
-                                    emit(BackendEvent::FileFetched {
-                                        url: preview.clone(),
-                                        bytes: bytes.to_vec(),
-                                    });
-                                }
-                            };
-                            match file {
-                                UploadFile::Bytes { name, bytes } => {
-                                    show(&bytes);
-                                    let part =
-                                        reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                    parts.push(part);
-                                }
-                                UploadFile::Handle(handle) => match handle.read().await {
-                                    Ok(bytes) => {
-                                        show(&bytes);
-                                        let name = if handle.name().is_empty() {
-                                            "attachment".to_owned()
-                                        } else {
-                                            handle.name().to_owned()
-                                        };
-                                        let part = reqwest::multipart::Part::bytes(bytes)
-                                            .file_name(name);
-                                        let part = if let Some(mime) = handle.mime()
-                                            && reqwest::multipart::Part::bytes(Vec::new())
-                                                .mime_str(mime)
-                                                .is_ok()
-                                        {
-                                            part.mime_str(mime).expect("validated mime")
-                                        } else {
-                                            part
-                                        };
-                                        parts.push(part);
-                                    }
-                                    Err(e) => {
-                                        let error = format!(
-                                            "Could not read attachment {}: {e}",
-                                            handle.name()
-                                        );
-                                        if let Some(session_id) = session {
-                                            emit(BackendEvent::MessageSendFailed {
-                                                session: session_id,
-                                                client_id,
-                                                error,
-                                            });
-                                        } else {
-                                            emit(BackendEvent::Error(error));
-                                        }
-                                        return;
-                                    }
-                                },
-                                UploadFile::Path(path) => {
-                                    #[cfg(not(target_arch = "wasm32"))]
-                                    if let Ok(bytes) = tokio::fs::read(&path).await {
-                                        show(&bytes);
-                                        let name = path
-                                            .file_name()
-                                            .and_then(|n| n.to_str())
-                                            .unwrap_or("attachment")
-                                            .to_owned();
-                                        let part =
-                                            reqwest::multipart::Part::bytes(bytes).file_name(name);
-                                        parts.push(part);
-                                    }
-                                    #[cfg(target_arch = "wasm32")]
-                                    let _ = path;
-                                }
+                        let parts = upload_parts(files, |i, name, bytes| {
+                            let url = sent_image_url(&client_id, i, name);
+                            if session.is_some() && crate::model::is_image_path(&url) {
+                                emit(BackendEvent::FileFetched { url, bytes: bytes.to_vec() });
                             }
-                        }
+                        }).await;
+                        let parts = match parts {
+                            Ok(parts) => parts,
+                            Err(error) => {
+                                if let Some(session) = session {
+                                    emit(BackendEvent::MessageSendFailed { session, client_id, error });
+                                } else {
+                                    emit(BackendEvent::Error(error));
+                                }
+                                return;
+                            }
+                        };
                         if let Some(session) = session {
                             let body = contracts::SendMessage { text: text.clone(), id: Some(client_id.clone()) };
                             match c.call_status(api::send_message(&session, body, parts)).await {
@@ -3204,11 +3174,21 @@ async fn run_worker(
                     });
                 }
             }
-            BackendCmd::AnswerOwnerRequest { seq, id, body } => {
+            BackendCmd::InstructOwnerRequest { seq, id, body, files } => {
                 if owner && let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
-                        let result = c.call(api::answer_owner_request(&id, body)).await;
+                        let result = if files.is_empty() && body.model.is_none() {
+                            c.call(api::answer_owner_request(&id, contracts::OwnerAnswer {
+                                decision: contracts::RequestDecision::Reply, text: body.text,
+                                private_reply: None, instruction: Some(crate::wire::True),
+                            })).await
+                        } else {
+                            match upload_parts(files, |_, _, _| {}).await {
+                                Ok(parts) => c.call(api::instruct_owner_request(&id, body, parts)).await,
+                                Err(error) => Err(error),
+                            }
+                        };
                         emit(BackendEvent::RequestsLoaded(seq, result));
                     });
                 }

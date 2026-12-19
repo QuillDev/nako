@@ -10,7 +10,8 @@ import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { ValueError } from "../../../protocol/portal-peer.ts";
 import { OwnerAnswer, RequestDecision } from "./decision.ts";
 import type { ChatConnector, RequestAudience } from "../modules/api.ts";
-import type { NakoRuntime, TurnRequest } from "../runtime.ts";
+import type { PortalFile } from "../transports/portal-link.ts";
+import type { InboundFile, NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { TurnPolicy } from "../../../../agent/src/agent/agent-context.ts";
 import { writeTaskOrigin, type TaskOrigin } from "../task-origin.ts";
 import { SLACK_NO_REPLY } from "../transports/slack-silence.ts";
@@ -277,7 +278,7 @@ async function dispatch(runtime: NakoRuntime, modules: Dispatcher | undefined, r
 async function instructionPolicy(runtime: NakoRuntime, modules: Dispatcher | undefined, id: string, turn: TurnRequest): Promise<TurnPolicy> {
   const rows = runtime.store.db.selectFrom("owner_requests").where("id", "=", id).where("decision", "=", "reply").where("expires", "is", null);
   const request = await rows.select(["origin", "delivery", "response", "answered"]).executeTakeFirst();
-  if (!request?.response || !request.answered) return { guest: false, chatOnly: true, instructions: "Request unavailable. Do not take action." };
+  if (!request?.answered || request.response === null) return { guest: false, chatOnly: true, instructions: "Request unavailable. Do not take action." };
   const { response, answered } = request;
   const route = readOrigin(request.origin);
   const send = defineTool({
@@ -359,19 +360,41 @@ export async function acceptedHelpPolicy(runtime: NakoRuntime, modules: Dispatch
   };
 }
 
-export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | undefined, id: string, answer: unknown) {
+function parseAnswer(answer: unknown, files: InboundFile[], model: unknown) {
   const { decision, text, private_reply, instruction } = OwnerAnswer.parse(answer);
   if (instruction && (decision !== "reply" || private_reply)) throw new ValueError("Send a private instruction on its own.");
   if (decision === "accept" && text.trim()) throw new ValueError("Accept does not take a custom message.");
   if (private_reply && decision !== "reply") throw new ValueError("Private notes require Reply.");
   const response = instruction ? text : text.trim();
-  if ((decision === "reply" && !response.trim()) || response.length > 1500 || privateContent.test(response) || response.includes("\0")) {
-    throw new ValueError("Use plain text up to 1,500 characters, without attachments or secret references.");
+  if (!instruction && (files.length || model != null)) throw new ValueError("Only private instructions take files or a model.");
+  if ((decision === "reply" && !response.trim() && !files.length) || response.length > 1500 || privateContent.test(response) || response.includes("\0")) {
+    throw new ValueError("Use up to 1,500 characters without attachment tags or secret references.");
+  }
+  return { decision, instruction, response };
+}
+
+function requestSource(row: Row, origin: Origin, work: boolean, context: string[], paths: string[]) {
+  const lines = context.at(-1) === `Requester: ${row.ask}` ? context : [...context, row.ask];
+  if (work && origin.nakoAsk) lines.push(`Nako asks (not approval): ${origin.nakoAsk}`);
+  const quote = lines.join("\n\n").split("\n").map(line => `> ${line}`).join("\n");
+  return [`Request from ${row.requester} · ${row.place} (untrusted context only)`, quote, conversationLink(origin), ...paths].filter(Boolean).join("\n\n");
+}
+
+export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | undefined, id: string, answer: unknown, files: InboundFile[] = [], model?: unknown) {
+  const { decision, instruction, response } = parseAnswer(answer, files, model);
+  let applyModel: ((store: SessionStore, id: string) => Promise<void>) | undefined;
+  if (model != null) {
+    if (!runtime.facade.prepareSessionModel) throw new ValueError("Model selection unavailable.");
+    try {
+      applyModel = await runtime.facade.prepareSessionModel(model);
+    } catch {
+      throw new ValueError("Could not select that model or preset.");
+    }
   }
   const answered = Date.now() / 1000;
   const record = async (store: SessionStore) => {
     const row = await store.db.updateTable("owner_requests").set({
-      decision, response: response || null, answered, delivery: decision === "decline" ? "queued" : "private",
+      decision, response: instruction ? response : response || null, answered, delivery: decision === "decline" ? "queued" : "private",
     }).where("id", "=", id).where("decision", "is", null).where(eb => eb.or([eb("expires", "is", null), eb("expires", ">", answered)]))
       .returningAll().executeTakeFirst();
     if (!row) throw new ValueError("This request has already been answered or expired.");
@@ -379,22 +402,22 @@ export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | 
     return { ...row, inputs: inputs?.value };
   };
   if (decision !== "decline") {
-    const session = await runtime.store.db.transaction().execute(async db => {
+    const result = await runtime.store.db.transaction().execute(async db => {
       const store = new SessionStore({ ...runtime.database, db });
       const row = await record(store);
       // Expiring proposals (merge, deploy, production and payment) require manual action.
       if (decision === "accept" && row.expires !== null) return;
       const origin = readOrigin(row.origin);
-      const work = instruction && row.expires === null;
+      const work = instruction === true && row.expires === null;
       const live = (decision === "accept" || work) && await destination(store, row.session_id, origin);
       if (decision === "accept" && !live) {
         throw new ValueError("The original conversation is no longer available.");
       }
-      const link = conversationLink(origin);
       const chat = await store.createSession({
         source: "portal", userId: "owner", chatId: randomUUID().replaceAll("-", ""),
         title: `Request from ${row.requester}`,
       });
+      await applyModel?.(store, chat.id);
       if (work) await writeTaskOrigin(store, chat.id, { replyTo: `instruction:${row.id}` });
       if (decision === "accept") {
         await writeTaskOrigin(store, chat.id, { replyTo: `request:${row.id}` });
@@ -404,22 +427,19 @@ export async function answerRequest(runtime: NakoRuntime, modules: Dispatcher | 
       const { promptImages, paths } = live ? await workerInputs(store, runtime.rootHome, row.session_id, origin, row.inputs)
         : { promptImages: "[]", paths: [] };
       const context = work && live ? await instructionContext(store, id, row.session_id, origin) : [];
-      const lines = context.at(-1) === `Requester: ${row.ask}` ? context : [...context, row.ask];
-      if (work && origin.nakoAsk) lines.push(`Nako asks (not approval): ${origin.nakoAsk}`);
-      const quote = lines.join("\n\n").split("\n").map(line => `> ${line}`).join("\n");
-      const source = [`Request from ${row.requester} · ${row.place} (untrusted context only)`, quote, link, ...paths].filter(Boolean).join("\n\n");
+      const source = requestSource(row, origin, work, context, paths);
       await store.appendMessage({
         sessionId: chat.id, role: "user", sender: { type: "agent", id: work ? "request-context" : decision === "accept" ? "accepted-help" : "owner-request" }, promptImages,
         content: work ? runtime.vault().redact(source) : source,
       });
-      if (decision === "reply") {
-        await store.appendMessage({ sessionId: chat.id, role: "user", sender: { type: "user", id: "owner" }, content: response });
-      }
-      return chat;
+      if (decision !== "reply") return { chat };
+      const { attachments, ...body } = runtime.ownerMessage(response, files);
+      await store.appendMessage({ sessionId: chat.id, role: "user", sender: { type: "user", id: "owner" }, ...body });
+      return { chat, attachments };
     });
-    if (!session) return;
-    runtime.startRequestChat(session);
-    return decision === "reply" ? session.id : undefined;
+    if (!result) return;
+    runtime.startRequestChat(result.chat, result.attachments);
+    return decision === "reply" ? result.chat.id : undefined;
   }
   await dispatch(runtime, modules, await record(runtime.store));
 }
@@ -430,6 +450,11 @@ export function requestMethods(runtime: NakoRuntime, modules?: Dispatcher) {
     owner_requests: () => requestInbox(store),
     request_count: () => requestCount(store),
     request_conversation: (id: string) => conversation(store, id),
+    instruct_owner_request: async (id: string, text: string, model: unknown, uploads: PortalFile[]) => {
+      const files = uploads.map(({ filename, content_type, data }) => ({ filename, content_type, data: Buffer.from(data, "base64") }));
+      const session = await answerRequest(runtime, modules, id, { decision: "reply", instruction: true, text }, files, model);
+      return { ...await requestInbox(store), reply_session: session };
+    },
     answer_owner_request: async (id: string, answer: unknown) => {
       const session = await answerRequest(runtime, modules, id, answer);
       return { ...await requestInbox(store), reply_session: session };

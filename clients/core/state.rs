@@ -300,10 +300,16 @@ pub struct DictationUiState {
     pub level: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ComposerTarget {
+    Chat(String),
+    Request(String),
+}
+
 #[derive(Clone, Debug)]
 struct PendingDictation {
-    draft_key: String,
-    send: Option<(String, Vec<String>)>,
+    target: ComposerTarget,
+    send: Option<(String, Vec<String>, Option<ModelSelection>)>,
 }
 
 /// A module's settings as they're being edited.
@@ -533,14 +539,22 @@ pub struct DesktopsState {
 }
 
 #[derive(Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<PendingAttachment>,
+    model: Option<ModelSelection>,
+}
+
+#[derive(Default)]
 pub struct RequestsState {
     pub history_open: bool,
     pub history_details: HashSet<String>,
     pub pending: i64,
     pub items: Option<Vec<contracts::OwnerRequest>>,
     pub full_asks: HashSet<String>,
-    pub responding: HashSet<String>,
-    pub drafts: HashMap<String, TextEdit>,
+    pub responding: Option<String>,
+    drafts: HashMap<String, ComposerDraft>,
+    chat: ComposerDraft,
     pub sending: bool,
     pub error: Option<String>,
     pub expanded: Option<String>,
@@ -2190,19 +2204,32 @@ impl AppState {
         }
     }
 
-    pub fn instruct_request(&mut self, id: String) {
+    fn swap_composer(&mut self, draft: &mut ComposerDraft) {
+        let text = std::mem::replace(&mut draft.text, self.composer_text());
+        self.set_composer_text(text);
+        std::mem::swap(&mut self.attachments, &mut draft.attachments);
+        std::mem::swap(&mut self.new_chat_model, &mut draft.model);
+    }
+
+    fn close_instruction(&mut self) {
+        let Some(id) = self.requests.responding.take() else { return; };
+        self.close_popovers();
+        let mut draft = std::mem::take(&mut self.requests.chat);
+        self.swap_composer(&mut draft);
+        self.requests.drafts.insert(id, draft);
+    }
+
+    pub fn toggle_instruction(&mut self, id: &str, tx: &mut Tx) {
         if !self.owner() || self.requests.sending { return; }
-        let Some(draft) = self.requests.drafts.get(&id) else { return; };
-        if draft.text.trim().is_empty() { return; }
-        let text = draft.text.clone();
-        self.requests.seq += 1;
-        self.requests.sending = true;
-        self.requests.error = None;
-        self.send_cmd(BackendCmd::AnswerOwnerRequest {
-            seq: self.requests.seq, id, body: contracts::OwnerAnswer {
-                decision: contracts::RequestDecision::Reply, text, private_reply: None, instruction: Some(crate::wire::True),
-            },
-        });
+        let closing = self.requests.responding.as_deref() == Some(id);
+        self.save_current_draft();
+        if !closing {
+            let mut draft = self.requests.drafts.remove(id).unwrap_or_default();
+            self.swap_composer(&mut draft);
+            self.requests.chat = draft;
+            self.requests.responding = Some(id.to_owned());
+            tx.focus_when_shown(&self.composer_input_key(), false);
+        }
     }
 
     pub fn open_docs(&mut self, tx: &mut Tx) {
@@ -2469,7 +2496,22 @@ impl AppState {
         });
     }
 
+    pub(crate) fn composer_input_key(&self) -> String {
+        match &self.requests.responding {
+            Some(id) => format!("instruction-{id}-input"),
+            None => "composer-input".to_owned(),
+        }
+    }
+
+    pub(crate) fn composer_target(&self) -> Option<ComposerTarget> {
+        if self.route == ActiveRoute::Requests {
+            return self.requests.responding.clone().map(ComposerTarget::Request);
+        }
+        self.current_draft_key().map(ComposerTarget::Chat)
+    }
+
     fn current_draft_key(&self) -> Option<String> {
+        if self.route == ActiveRoute::Requests { return None; }
         if self.group_dock.stage == GroupDockStage::Chat
             && let Some(ref mini_id) = self.group_dock.mini_id
         {
@@ -2713,6 +2755,10 @@ impl AppState {
         if let Some(pending) = &mut self.dictation.pending {
             pending.send = None;
         }
+        if self.route == ActiveRoute::Requests {
+            self.close_instruction();
+            return;
+        }
         if !self.owner() {
             self.attachments.clear();
         }
@@ -2815,7 +2861,7 @@ impl AppState {
                 .get(id)
                 .cloned()
                 .or_else(|| self.default_model.clone()),
-            ActiveRoute::NewChat => {
+            ActiveRoute::NewChat | ActiveRoute::Requests => {
                 let mut base = self.default_model.clone()?;
                 if let Some(ref pick) = self.new_chat_model {
                     if let Some(ref p) = pick.provider {
@@ -2835,7 +2881,7 @@ impl AppState {
                 }
                 Some(base)
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => self.default_model.clone(),
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => self.default_model.clone(),
         }
     }
 
@@ -2895,7 +2941,7 @@ impl AppState {
                     },
                 });
             }
-            ActiveRoute::NewChat => {
+            ActiveRoute::NewChat | ActiveRoute::Requests => {
                 self.new_chat_model = None;
             }
             _ => {}
@@ -2934,7 +2980,7 @@ impl AppState {
                     });
                 }
             }
-            ActiveRoute::NewChat => {
+            ActiveRoute::NewChat | ActiveRoute::Requests => {
                 self.new_chat_model = Some(pick);
             }
             _ => {}
@@ -3225,9 +3271,14 @@ impl AppState {
             self.relink();
             return;
         }
-        if self.current.as_ref().is_some_and(OpenSession::is_read_only) {
-            return;
-        }
+        let request = if self.route == ActiveRoute::Requests {
+            if !self.owner() || self.requests.sending { return; }
+            let Some(id) = self.requests.responding.clone() else { return; };
+            Some(id)
+        } else {
+            if self.current.as_ref().is_some_and(OpenSession::is_read_only) { return; }
+            None
+        };
         match self.dictation.phase {
             DictationPhase::Recording => {
                 self.finish_dictation(true, tx);
@@ -3236,8 +3287,8 @@ impl AppState {
             DictationPhase::Starting | DictationPhase::Transcribing => return,
             DictationPhase::Idle => {}
         }
-        let text = self.composer_text().trim().to_owned();
-        if text.is_empty() && self.attachments.is_empty() {
+        let text = self.composer_text();
+        if text.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
         if self.needs_model() {
@@ -3248,9 +3299,12 @@ impl AppState {
             }
             return;
         }
-        let files: Vec<UploadFile> = self
-            .attachments
-            .drain(..)
+        let attachments = if request.is_some() {
+            self.attachments.clone()
+        } else {
+            std::mem::take(&mut self.attachments)
+        };
+        let files = attachments.into_iter()
             .map(|a| {
                 if let Some(bytes) = a.bytes {
                     UploadFile::Bytes {
@@ -3264,6 +3318,17 @@ impl AppState {
                 }
             })
             .collect();
+        if let Some(id) = request {
+            self.requests.seq += 1;
+            self.requests.sending = true;
+            self.requests.error = None;
+            self.send_cmd(BackendCmd::InstructOwnerRequest {
+                seq: self.requests.seq, id, files,
+                body: contracts::CreateMessage { text, model: self.new_chat_model.clone() },
+            });
+            return;
+        }
+        let text = text.trim().to_owned();
         self.composer = TextEdit::default();
         self.composer_menu_idx = 0;
         if let Some(key) = self.current_draft_key() {
@@ -3512,7 +3577,7 @@ impl AppState {
     }
 
     pub fn add_attachment_handles(&mut self, handles: &[FileHandle]) {
-        if !self.can_attach() {
+        if !self.can_attach() || (self.route == ActiveRoute::Requests && !self.can_paste_attachment()) {
             return;
         }
         static NEXT_ATTACHMENT_ID: AtomicU64 = AtomicU64::new(1);
@@ -3562,7 +3627,14 @@ impl AppState {
         }
     }
 
+    pub(crate) fn pending_attachments(&mut self) -> impl Iterator<Item = &mut PendingAttachment> {
+        self.attachments.iter_mut()
+            .chain(&mut self.requests.chat.attachments)
+            .chain(self.requests.drafts.values_mut().flat_map(|d| &mut d.attachments))
+    }
+
     pub fn remove_attachment(&mut self, index: usize) {
+        if self.route == ActiveRoute::Requests && self.requests.sending { return; }
         if index < self.attachments.len() {
             self.attachments.remove(index);
         }
@@ -3574,6 +3646,9 @@ impl AppState {
         }
         if self.screen != Screen::Main || !matches!(self.modal, ActiveModal::None) {
             return false;
+        }
+        if self.route == ActiveRoute::Requests {
+            return self.requests.responding.is_some() && !self.requests.sending;
         }
         if !matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat) {
             return false;
@@ -5254,7 +5329,9 @@ impl AppState {
                         let pending = |id: &String| inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired);
                         self.requests.full_asks.retain(pending);
                         self.requests.history_details.retain(|id| inbox.items.iter().any(|r| r.id == *id));
-                        self.requests.responding.retain(pending);
+                        if self.requests.responding.as_ref().is_some_and(|id| !pending(id)) {
+                            self.save_current_draft();
+                        }
                         self.requests.drafts.retain(|id, _| pending(id));
                         self.requests.items = Some(inbox.items);
                         if self.route == ActiveRoute::Requests && let Some(session) = inbox.reply_session {
@@ -5413,20 +5490,20 @@ impl AppState {
         }
     }
 
-    fn dictation_draft(&self) -> (String, Vec<String>) {
+    fn dictation_draft(&self) -> (String, Vec<String>, Option<ModelSelection>) {
         let files = self.attachments.iter().map(|file| file.key.clone()).collect();
-        (self.composer_text(), files)
+        (self.composer_text(), files, self.new_chat_model.clone())
     }
 
     pub fn finish_dictation(&mut self, send: bool, tx: &mut Tx) {
         if self.dictation.phase != DictationPhase::Recording {
             return;
         }
-        let Some(draft_key) = self.current_draft_key() else {
+        let Some(target) = self.composer_target() else {
             return;
         };
         self.dictation.pending = Some(PendingDictation {
-            draft_key,
+            target,
             send: send.then(|| self.dictation_draft()),
         });
         self.dictation.phase = DictationPhase::Transcribing;
@@ -5448,10 +5525,19 @@ impl AppState {
             self.banner_error = Some("No speech detected".into());
             return;
         }
-        if self.current_draft_key().as_ref() != Some(&pending.draft_key) {
-            let draft = self.drafts.entry(pending.draft_key).or_default();
-            *draft = append_transcript(draft, transcript);
-            self.store_drafts();
+        if self.composer_target().as_ref() != Some(&pending.target) {
+            match pending.target {
+                ComposerTarget::Request(id) => {
+                    if let Some(draft) = self.requests.drafts.get_mut(&id) {
+                        draft.text = append_transcript(&draft.text, transcript);
+                    }
+                }
+                ComposerTarget::Chat(key) => {
+                    let draft = self.drafts.entry(key).or_default();
+                    *draft = append_transcript(draft, transcript);
+                    self.store_drafts();
+                }
+            }
             return;
         }
         let next = append_transcript(&self.composer_text(), transcript);
@@ -5462,7 +5548,7 @@ impl AppState {
             self.send_composer(tx);
         } else {
             self.composer.focused = true;
-            tx.focus_when_shown("composer-input", false);
+            tx.focus_when_shown(&self.composer_input_key(), false);
         }
     }
 

@@ -1,6 +1,7 @@
 /** Sign-in, passkeys, the owner's name, push and inbox routes shared with Rune. */
 import { z } from "zod";
 import { Acknowledged, Me, PortalRole } from "../contracts.ts";
+import { CreateMessage } from "./chat.ts";
 import { OwnerAnswer, RequestDecision } from "../gateway/delegation/decision.ts";
 export { OwnerAnswer, RequestDecision };
 
@@ -110,6 +111,7 @@ export const endpoints = {
   "GET /api/owner-requests": { name: "owner_requests", response: RequestInbox },
   "GET /api/owner-requests/count": { name: "request_count", response: RequestCount },
   "GET /api/owner-requests/{id}/conversation": { name: "request_conversation", response: RequestConversation },
+  "POST /api/owner-requests/{id}/instruction": { name: "instruct_owner_request", body: { multipart: CreateMessage, file: "file" }, response: RequestInbox },
   "POST /api/owner-requests/{id}": { name: "answer_owner_request", body: OwnerAnswer, response: RequestInbox },
   "GET /api/inbox": { name: "get_inbox", response: InboxItem.array() },
   "GET /api/push/key": { name: "get_push_key", response: PushKey },

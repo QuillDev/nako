@@ -19,6 +19,7 @@ import { memberChat } from "./policy.ts";
 export * from "../../../agent/src/agent/runtime.ts";
 
 export interface AgentRuntimeFacade extends CoreFacade {
+  prepareSessionModel?: (body: unknown) => ReturnType<import("../../../agent/src/agent/model-service.ts").ModelService["prepareSessionModel"]>;
   restrictedReply?: import("../../../agent/src/agent/facade.ts").CoreAgent["restrictedReply"];
   draftSlackChange?: (config: AppConfig, input: import("./delegation/slack-draft.ts").DraftRequest) => Promise<number | undefined>;
   /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */
@@ -121,8 +122,8 @@ export class NakoRuntime extends CoreRuntime {
     return { nameChats: platform === "portal" };
   }
 
-  startRequestChat(session: SessionRow) {
-    void this.startSavedTurn(session, this.portalSink?.(session.chat_id!) ?? {})
+  startRequestChat(session: SessionRow, attachments?: string[]) {
+    void this.startSavedTurn(session, this.portalSink?.(session.chat_id!) ?? {}, attachments)
       .catch(error => console.error("Could not start private request chat", session.id, error));
     this.emit("sessions_changed");
   }

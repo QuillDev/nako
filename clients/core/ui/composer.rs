@@ -37,7 +37,7 @@ enum ComposerPopupItem {
 }
 
 fn active_popup_items(s: &AppState) -> Vec<ComposerPopupItem> {
-    if !s.owner() {
+    if !s.owner() || (s.route == ActiveRoute::Requests && s.requests.sending) {
         return Vec::new();
     }
     let raw = &s.composer.text;
@@ -274,6 +274,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         return secret_dock_view(s, id, params, k, pad_x, safe, pad_b);
     }
 
+    let private = s.route == ActiveRoute::Requests;
+    let sending = private && s.requests.sending;
     let mini_target = super::group_dock::active_mini_thread(s);
     let running = if let Some((_, mt)) = mini_target {
         mt.status == crate::contracts::GroupStatus::Working || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
@@ -434,6 +436,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         "Transcribing…".to_owned()
     } else if offline {
         "Nako is offline...".to_owned()
+    } else if private {
+        "Tell nako what to do".to_owned()
     } else if let Some((_, mt)) = mini_target {
         format!("Message {}…", mt.title)
     } else if running {
@@ -454,7 +458,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
             });
         }
     }
-    let editor = editor("composer-input", &s.composer, placeholder, "Message composer")
+    let label = if private { "Private instruction to Nako" } else { "Message composer" };
+    let editor = editor(s.composer_input_key(), &s.composer, placeholder, label)
+        .read_only(sending)
         .pills(style, move |id| swatches.get(id).cloned())
         .on_edit(|s: &mut AppState| &mut s.composer)
         .on_paste_files(|s: &mut AppState, files| {
@@ -474,8 +480,11 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let attach_btn = IconButton::new(&icons::PAPERCLIP)
         .variant(IconButtonVariant::Ghost)
         .label("Attach files")
-        .on_press(|_: &mut AppState, tx: &mut rune::Tx| {
-            tx.pick_files(FileDialogOptions::default(), |s: &mut AppState, res, _| {
+        .disabled(sending)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            let target = s.composer_target();
+            tx.pick_files(FileDialogOptions::default(), move |s: &mut AppState, res, _| {
+                if target != s.composer_target() { return; }
                 match res {
                     Ok(Some(handles)) => s.add_attachment_handles(&handles),
                     Ok(None) => {}
@@ -490,7 +499,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let model_btn = if s.needs_provider() {
         preset_picker::connect_provider(k)
     } else {
-        model_trigger(s, k, vw, layer, running)
+        model_trigger(s, k, vw, layer, running || sending)
     };
 
     let mut left_controls = row()
@@ -520,8 +529,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     }
 
     let can_submit = recording || (s.dictation.phase == DictationPhase::Idle && has_text);
-    let send_enabled = can_submit && !offline && !s.needs_model();
-    let send_label = if recording { "Transcribe and send" } else { "Send message" };
+    let send_enabled = can_submit && !sending && !offline && !s.needs_model();
+    let send_label = match (private, recording) {
+        (true, true) => "Transcribe and send privately",
+        (true, false) => "Send to Nako privately",
+        (false, true) => "Transcribe and send",
+        (false, false) => "Send message",
+    };
     let send_btn = send_button(k, "send-btn", send_label, send_enabled, move |s, tx| {
         if send_enabled || offline {
             s.send_composer(tx);
@@ -567,7 +581,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
             }
             DictationPhase::Idle => {
                 let preparing = s.dictation_preparing();
-                let mic_enabled = !offline && !preparing;
+                let mic_enabled = !offline && !preparing && !sending;
                 let mic_btn = el()
                     .key("dictation-mic-btn")
                     .role("button")
@@ -612,7 +626,6 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         right_btns = right_btns.child(send_btn);
     }
 
-    let set_composer_rect = super::composer_rect_writer();
     let group_top =
         super::group_dock::top_section(s, cx.is_reduced_motion() || cx.system_reduced_motion(), k);
     let pill = pill(
@@ -623,8 +636,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         Some(attach_slot),
         Some(left_controls),
         right_btns,
-    )
-    .on_layout_any(move |rect, tx| {
+    );
+    if private {
+        return pill.on_drop_file_handles(|s: &mut AppState, handles, _| s.add_attachment_handles(handles));
+    }
+    let set_composer_rect = super::composer_rect_writer();
+    let pill = pill.on_layout_any(move |rect, tx| {
         set_composer_rect(rect);
         tx.live_only();
     });
@@ -668,7 +685,7 @@ fn recording_controls(s: &AppState, k: &Kit) -> El {
         .child(wave)
 }
 
-pub(super) fn editor<'a>(
+fn editor<'a>(
     key: impl Into<String>,
     draft: &'a TextEdit,
     placeholder: impl Into<String>,
@@ -684,7 +701,7 @@ pub(super) fn editor<'a>(
         .scroll_bar(true)
 }
 
-pub(super) fn send_button(
+fn send_button(
     k: &Kit,
     key: impl Into<String>,
     label: &'static str,
@@ -717,7 +734,7 @@ pub(super) fn send_button(
         }))
 }
 
-pub(super) fn pill(
+fn pill(
     k: &Kit,
     key: &str,
     editor: El,

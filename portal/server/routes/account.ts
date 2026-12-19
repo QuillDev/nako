@@ -9,6 +9,7 @@ import { ModelRoute, SaveModelPreset } from "../contracts/models.ts";
 import type { Hub } from "../hub/api.ts";
 import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
+import { readInitialModel, readMessageForm } from "./messages.ts";
 import { b64url } from "../webauthn.ts";
 
 const NAME_MAX = 40;
@@ -71,6 +72,12 @@ export function accountRoutes(store: Store, origin: Origin, { data, stateDb, hub
     "GET /api/owner-requests": () => gateway().backend("owner_requests").then(items => json(RequestInbox.parse(items))),
     "GET /api/owner-requests/count": () => gateway().backend("request_count").then(count => json(count)),
     "GET /api/owner-requests/{id}/conversation": async (_, { id }) => json(RequestConversation.parse(await gateway().backend("request_conversation", id))),
+    "POST /api/owner-requests/{id}/instruction": async (request, { id }) => {
+      const { text, files, modelRaw } = await readMessageForm(request);
+      const model = readInitialModel(text, modelRaw);
+      const uploads = files.map(file => ({ ...file, data: Buffer.from(file.data).toString("base64") }));
+      return json(RequestInbox.parse(await gateway().backend("instruct_owner_request", id, text, model, uploads)));
+    },
     "POST /api/owner-requests/{id}": async (request, { id }) => {
       const answer = await readBody(request, OwnerAnswer);
       return json(RequestInbox.parse(await gateway().backend("answer_owner_request", id, answer)));

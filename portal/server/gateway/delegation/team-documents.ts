@@ -12,6 +12,7 @@ import type { TurnRequest } from "../runtime.ts";
 import { originSchema, privateContent } from "./request-source.ts";
 import { cellValue, checkCell, entered, protection, type Editor } from "./sheet-cells.ts";
 import { accessFields, requesterAccess, driveId, driveLink, driveName, driveSearch, metadata, type DriveCall, type File, type Target } from "./team-drive.ts";
+import { driveFileTool, driveWrite } from "./drive-files.ts";
 import type { Delegation } from "./types.ts";
 
 const link = /^https:\/\/docs\.google\.com\/(document|spreadsheets)\/(?:u\/\d+\/)?d\/([\w-]{10,180})(?:\/(?:edit|view|preview|copy)?)?(?:[?#][^\s<>|"`]*)?$/;
@@ -112,14 +113,20 @@ function fileUrl(url: string) {
   return `https://docs.google.com/${service}/d/${id}/edit`;
 }
 
-function sharedLinks(text: string) {
-  const files = new Map<string, File>();
+function* humanLinks(text: string) {
   // In particular, don't treat a URL in another URL's query or a Slack display label as a link.
   const links = text.replace(/<([^<>|]+)\|[^<>]*>/g, "<$1>");
   for (const [, raw] of links.matchAll(/(?:^|[\s<(`])(https:\/\/[^\s<>|"`]+)/g)) {
     const value = raw.replace(/[),.]+$/, "");
+    if (value.length <= 2048) yield value;
+  }
+}
+
+function sharedLinks(text: string) {
+  const files = new Map<string, File>();
+  for (const value of humanLinks(text)) {
     const match = link.exec(value);
-    if (match && value.length <= 2048) files.set(fileUrl(value), { id: match[2], service: match[1] === "document" ? "docs" : "sheets" });
+    if (match) files.set(fileUrl(value), { id: match[2], service: match[1] === "document" ? "docs" : "sheets" });
   }
   return files;
 }
@@ -237,19 +244,10 @@ async function dispatch(ctx: Delegation, api: RealGoogleBackend, file: File, sig
 }
 
 async function createItem(ctx: Delegation, connection: DriveCall, message: string | number, { kind, name, parent }: z.infer<typeof create>) {
-  const { requester, sessionId, runtime: { store } } = ctx;
   const mimeType = { doc: DOC_MIME, sheet: SHEET_MIME, folder: FOLDER_MIME }[kind];
   const body = { name, mimeType, ...(parent && { parents: [parent] }) };
-  const event = ctx.eventId ?? [requester, sessionId, message];
-  const key = `team-drive-create:${createHash("sha256").update(JSON.stringify([event, body])).digest("hex")}`;
-  const intent = { requester, sessionId, message, body, at: Date.now() };
-  const claim = await store.db.insertInto("kv").values({ key, value: JSON.stringify(intent) })
-    .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
-  const receipt = z.object({ id: driveId, name: z.literal(name), mimeType: z.literal(mimeType) });
-  if (!claim) return receipt.parse(JSON.parse(await store.getKv(key) ?? "null"));
-  const result = receipt.parse(await connection.api.documentRequest("drive", "?supportsAllDrives=true&ignoreDefaultVisibility=true&fields=id,name,mimeType", connection.signal, body));
-  await store.setKv(key, JSON.stringify(result));
-  return result;
+  return driveWrite(ctx, message, "create", body, { name, mimeType }, () => connection.api.documentRequest("drive",
+    "?supportsAllDrives=true&ignoreDefaultVisibility=true&fields=id,name,mimeType", connection.signal, body));
 }
 
 function safe(ctx: Delegation, data: object) {
@@ -305,7 +303,8 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
     safe(ctx, data);
     if (await bindings.containsCode(data)) throw Error();
   }
-  const { search, discovered, verify } = driveSearch(safeResult, email, !!request.continuation);
+  const drive = driveSearch(safeResult, email, !!request.continuation);
+  const { search, discovered, verify } = drive;
   const remember = await conversationTarget(ctx, request, current.row, files, discovered);
   const snapshots = new Map<string, Snapshot & { target: Target }>();
   async function authorize() {
@@ -320,8 +319,8 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
       signal.throwIfAborted();
     }
     const api = new RealGoogleBackend(ctx.runtime.rootHome, "work", { fetch: async (target, init) => {
-      if (init?.method === "POST" && !new Headers(init.headers).has("Authorization") && String(target) !== "https://oauth2.googleapis.com/token") throw Error();
-      if (init?.method === "POST" && new Headers(init.headers).has("Authorization")) {
+      if (init?.method === "POST" || init?.method === "PATCH") {
+        if (!new Headers(init.headers).has("Authorization") && String(target) !== "https://oauth2.googleapis.com/token") throw Error();
         await authorize();
       }
       await check();
@@ -409,6 +408,7 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
         const result = { id, name, url, ...(requesterCanEdit !== undefined && { requesterCanEdit }) };
         await safeResult(result);
         await connection.check();
+        drive.confirmed.add(id);
         if (service) {
           const target = { file: { id, service }, name };
           discovered.set(url, target);
@@ -423,5 +423,15 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
     description: "Only on the current human's explicit edit request, after a forEdit read. Use the same URL. Append text or replace one unique literal snippet in a Doc tab. Set a rectangle at the last Sheet read's top left. Use literals or explicit {formula:\"=SUM(A1:A5)\"} for requested calculations with built-in math, finance, dates, conditionals and lookups on visible grids. No imports, custom functions or permission changes. Protected cells require both editors.",
     execute: (input, call) => run(call, input),
   }));
+  if (!request.continuation) {
+    async function safeBytes(bytes: Buffer) {
+      const plain = bytes.toString("utf8");
+      if (privateContent.test(plain) || ctx.runtime.vault().redact(plain) !== plain || await bindings.containsCode(plain)) throw Error();
+    }
+    tools.push(driveFileTool({
+      ctx, request, message, links: humanLinks(current.text), drive, connect, authorize, safe: safeResult, safeBytes,
+      checkDoc: async ({ api, signal }, id) => safeResult((await document(api, id, signal, true)).result),
+    }));
+  }
   return tools;
 }

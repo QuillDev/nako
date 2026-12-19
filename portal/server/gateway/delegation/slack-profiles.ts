@@ -9,7 +9,7 @@ import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/reg
 import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
-import { financeMember } from "./sheet-access.ts";
+import { employeeEmail, financeMember } from "./sheet-access.ts";
 import { deliverErpWrite, isErpWrite } from "./erp-write.ts";
 import { personFor, personProfile, workSources } from "./people.ts";
 import type { Delegation } from "./types.ts";
@@ -208,6 +208,7 @@ export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServ
       } finally { await connection.close(); }
     };
     if (teamWorkspace && directory && erp && module) {
+      ctx.employeeEmail = (recipient, signal) => connect(connection => employeeEmail(connection, recipient, signal), signal);
       ctx.financeMember = (email, signal) => connect(connection => financeMember(connection, email, signal), signal);
     }
     // Share discovery only within this turn. Bound the wait even for a module doing its own auth.

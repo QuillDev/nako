@@ -3,7 +3,6 @@ import type { ServerWebSocket } from "bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { WorkServers } from "../delegation/slack-profiles.ts";
 import { createAgentFacade } from "../facade.ts";
 import { type AppConfig, slackSettings } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -11,7 +10,7 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { FetchLike } from "../../../../agent/src/providers/http.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
-import { linkSlack, slackAudience, slackHost, slackPolicy, slackUser } from "./slack-host.ts";
+import { directoryServer, linkSlack, slackAudience, slackHost, slackPolicy, slackUser } from "./slack-host.ts";
 
 async function until(check: () => boolean | Promise<boolean>) {
   for (let i = 0; i < 300; i++) { if (await check()) return; await Bun.sleep(10); }
@@ -20,27 +19,6 @@ async function until(check: () => boolean | Promise<boolean>) {
 
 type ModelCall = { url: string; effort?: string; instructions: string; said: string; history: string; model: string; tools: string[] };
 type SlackEvent = { ts?: string; user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
-
-function directoryServer(directory: Record<string, unknown>): WorkServers {
-  return () => [{
-    name: "whim-erp", config: { url: "https://work.example.org/erp-gpt/mcp" },
-    writeFetch: () => async () => { throw Error(); },
-    async fetch(url, init) {
-      const request = new Request(url, init);
-      if (request.method !== "POST") return new Response(null, { status: 405 });
-      const { id: rpcId, method, params } = await request.json();
-      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpcId, result: {
-        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
-      } });
-      if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpcId, result: { tools: [] } });
-      if (method !== "tools/call") return new Response(null, { status: 202 });
-      const data = params.name === "read" ? directory[params.arguments.path] : undefined;
-      const pageInfo = Array.isArray(data) ? { total: data.length, hasNextPage: false } : undefined;
-      const text = JSON.stringify({ status: 200, body: { success: true, data, pageInfo } });
-      return Response.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text }] } });
-    },
-  }];
-}
 
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}, holdHistory = false, directory?: Record<string, unknown>) {

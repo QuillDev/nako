@@ -80,7 +80,7 @@ export function sharingTool(tools: FileTools, config: AppConfig, permissions: st
         await exportFormat(call, file, checkDoc);
         const emailAddress = await ctx.employeeEmail(recipient, signal);
         const account = z.email().parse(await api.accountEmail()).toLowerCase();
-        if (emailAddress === account || emailAddress.split("@")[1] !== account.split("@")[1]) throw Error();
+        if (emailAddress === account) throw Error();
         const body = { type: "user", role: roles[role], emailAddress };
         const prior = await existing(call, id, emailAddress);
         if (prior && prior !== body.role) throw Error();

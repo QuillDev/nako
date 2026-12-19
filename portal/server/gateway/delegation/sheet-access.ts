@@ -43,10 +43,9 @@ export async function employeeEmail(connection: McpConnection, recipient: string
   const rows = await list("/workers", synced, { "fullName[eq]": name, "status[eq]": "ACTIVE" });
   if (rows.length !== 1 || !current(rows[0])) throw Error();
   const row = rows[0];
-  const alias = detail.shape.aliases.element.extend({ source: z.string() });
-  const person = synced.extend({ aliases: z.array(alias) }).parse((await read(`/workers/${row.id}`)).data);
+  const person = synced.extend({ aliases: detail.shape.aliases }).parse((await read(`/workers/${row.id}`)).data);
   if (!current(person) || person.id !== row.id || person.ripplingId !== row.ripplingId || !person.aliases.some(a =>
-    a.source === "RIPPLING" && a.workerId === row.id && a.deletedAt === null && a.removedAt === null && a.value.toLowerCase() === address)) throw Error();
+    a.workerId === row.id && a.deletedAt === null && a.removedAt === null && a.value.toLowerCase() === address)) throw Error();
   return address;
 }
 

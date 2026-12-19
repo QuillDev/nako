@@ -460,6 +460,18 @@ test("individual sharing grants one employee the requested file role without a s
   }
 });
 
+for (const [source, address] of [["MANUAL", recipient], ["RIPPLING", "jules@another.example"]]) {
+  test(`a Slack DM can share a Sheet with a verified employee at ${address} (${source})`, async () => {
+    const { request, state, users, alias } = await sharingWorkspace(allowSharing);
+    users[0].email = alias.value = address;
+    alias.source = source;
+    state.hidden = false;
+    const chat = await request("editor", address, sheet);
+    expect(await chat.share({ url: sheet, recipient: address, role: "editor" })).toMatchObject({ shared: true });
+    expect(state.permissions).toEqual([direct, { id: "123", type: "user", emailAddress: address, role: "writer" }]);
+  });
+}
+
 test("individual sharing cannot come from defaults, context, a denial, another grant or a revoked prompt", async () => {
   for (const permissions of [undefined, "May edit Sheets.", "Never share work Drive files with internal employees.", allowSharing]) {
     const { request, state, runtime } = await sharingWorkspace(permissions);
@@ -498,8 +510,12 @@ test("individual sharing rejects unverified recipients, substituted roles, prote
   const folder = "https://drive.google.com/drive/folders/shared_folder";
   expect(await (await request("viewer", recipient, folder)).share({ ...grant, url: folder })).toMatchObject(denied);
   const external = "jules@elsewhere.example";
-  users[0].email = alias.value = external;
   expect(await (await request("viewer", external)).share({ ...grant, recipient: external })).toMatchObject(denied);
+  users[0].email = external;
+  expect(await (await request("viewer", external)).share({ ...grant, recipient: external })).toMatchObject(denied);
+  const connected = "work@example.org";
+  users[0].email = alias.value = connected;
+  expect(await (await request("viewer", connected)).share({ ...grant, recipient: connected })).toMatchObject(denied);
   users[0].email = alias.value = recipient;
   state.hidden = false;
   state.protected = true;

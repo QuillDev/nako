@@ -51,11 +51,15 @@ tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false, features = ["native-file-dialog"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006" }
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "=0.22.4"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 cpal = "0.18"
+wry = { version = "=0.57.4", default-features = false }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false, features = ["webgl", "web-video", "web-browser"] }

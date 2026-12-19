@@ -360,9 +360,13 @@ const quoteAll = (name: string) =>
     /[A-Za-z0-9_.\-~]/.test(String.fromCharCode(byte)) ? String.fromCharCode(byte) : `%${byte.toString(16).toUpperCase().padStart(2, "0")}`,
   ).join("");
 
-function shownFileResponse(request: Request, path: string, raw: string, download: boolean) {
+const HTML_THUMBNAIL_CSP = "sandbox allow-scripts; frame-ancestors 'self'; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
+
+function shownFileResponse(request: Request, path: string, raw: string, download: boolean, thumbnail: boolean) {
   const name = windowsName(raw);
   const kind = guessType(name) ?? "application/octet-stream";
+  if (thumbnail && kind !== "text/html") return videoThumbnail(path);
+  if (thumbnail && statSync(path).size > 8 * 1024 * 1024) throw httpError(404);
   const inline = /^(image|audio|video)\//.test(kind) || kind === "application/pdf" || kind === "text/html";
   const disposition = inline && !download ? "inline" : "attachment";
   const plain = Array.from(name, (c) => (c.codePointAt(0)! >= 32 && c.codePointAt(0)! < 127 && c !== '"' && c !== "\\" ? c : "_")).join("");
@@ -371,7 +375,7 @@ function shownFileResponse(request: Request, path: string, raw: string, download
     "Content-Disposition": `${disposition}; filename="${plain}"; filename*=UTF-8''${quoteAll(name)}`,
     "Cache-Control": kind === "video/mp4" || kind === "video/quicktime" ? "private, no-store" : SHOWN_FILE_CACHE,
     "X-Content-Type-Options": "nosniff",
-    "Content-Security-Policy": kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
+    "Content-Security-Policy": thumbnail ? HTML_THUMBNAIL_CSP : kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
   }, download);
 }
 
@@ -432,8 +436,7 @@ export function fileRoutes(store: Store, origin: Origin, hub: FileHub, shown: Sh
       }
       const download = query.download === "1";
       if (!readable(path, download)) throw httpError(404);
-      if (!download && query.thumbnail === "1") return videoThumbnail(path);
-      return shownFileResponse(request, path, raw, download);
+      return shownFileResponse(request, path, raw, download, !download && query.thumbnail === "1");
     },
   };
 }

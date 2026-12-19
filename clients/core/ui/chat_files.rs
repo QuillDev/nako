@@ -5,7 +5,7 @@ use crate::backend::{BackendCmd, file_api_url};
 use crate::icons;
 use crate::model::{
     DesktopInfo, DesktopState, TranscriptBlock, build_transcript_blocks, chat_filename,
-    is_image_path, is_video_path, previewable_file,
+    is_html_path, is_image_path, is_video_path, previewable_file,
 };
 use crate::state::{ActiveModal, ActiveRoute, AppState, LightboxItem};
 use nako_rune_ui::TextInput;
@@ -176,8 +176,26 @@ impl AppState {
         self.chat_files.sources = sources;
     }
 
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn mount_html_thumbnails(&mut self) {
+        for thumbnail in self.chat_files.thumbnails.values_mut() {
+            if let Thumbnail::Html(views) = thumbnail
+                && !views.iter().all(|view| view.mount(true))
+            {
+                *thumbnail = Thumbnail::Unavailable;
+            }
+        }
+    }
+
     fn queue_thumbnail(&mut self, file: &LightboxItem) {
         let files = &mut self.chat_files;
+        #[cfg(target_arch = "wasm32")]
+        if is_html_path(&file.name) {
+            files.thumbnails.entry(file.url.clone()).or_insert_with(|| {
+                Thumbnail::html(format!("{}&thumbnail=1", file.url).into())
+            });
+            return;
+        }
         if !files.thumbnails.contains_key(&file.url) && !files.pending.contains(file) {
             files.pending.push_back(file.clone());
             self.next_thumbnail();
@@ -839,7 +857,9 @@ pub(super) fn media_strip(
             return reel;
         }
     }
-    if files.len() == 1 && (images.len() == 1 || is_video_path(&files[0].name)) {
+    if files.len() == 1
+        && (images.len() == 1 || is_video_path(&files[0].name) || is_html_path(&files[0].name))
+    {
         return tile(s, &files[0], &images, Tile::Single, k);
     }
     let (w, h) = if user { (117.0, 78.0) } else { (156.0, 104.0) };
@@ -898,7 +918,7 @@ fn tile(
     } else {
         "View"
     };
-    let mut button = col()
+    let mut tile = col()
         .key(if grid {
             format!("grid-{}", file.url)
         } else {
@@ -906,12 +926,7 @@ fn tile(
         })
         .w(w)
         .gap(4.0)
-        .role("button")
-        .focusable(true)
-        .cursor(Cursor::Pointer)
-        .label(format!("{action} {}", file.name))
-        .radius(8.0)
-        .hover_fill(k.c.hover);
+        .radius(8.0);
     let mut visual = if let Some(img) = s
         .fetched_images
         .get(&file.url)
@@ -926,13 +941,13 @@ fn tile(
             },
         )
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
-        thumb.render(k, w, h)
+        thumb.render(k, w, h, grid)
     } else if failed || !previewable_file(&file.name) {
-        Thumbnail::Unavailable.render(k, w, h)
+        Thumbnail::Unavailable.render(k, w, h, grid)
     } else {
         if !image && crate::api::is_file(&file.url) {
             let pending = file.clone();
-            button = button.on_visible(move |s: &mut AppState, visible, _| {
+            tile = tile.on_visible(move |s: &mut AppState, visible, _| {
                 if visible {
                     s.queue_thumbnail(&pending)
                 }
@@ -949,12 +964,38 @@ fn tile(
                 .child(icon(&icons::PLAY, 16.).color(Color::WHITE)),
         );
     }
-    button = button.child(
-        visual
-            .radius(8.0)
-            .clip_rounded(8.0)
-            .border(1.0, k.c.border_base),
-    );
+    let visual = visual.radius(8.0).clip_rounded(8.0).border(1.0, k.c.border_base);
+    if !grid && !download && is_html_path(&file.name) {
+        let url = file.url.clone();
+        let label = format!("Expand {}", file.name);
+        let header = row()
+            .w(w)
+            .center_y()
+            .pl(8.0)
+            .child(
+                text(&file.name)
+                    .font(k.ty.text_small)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .grow(1.0),
+            )
+            .child(IconButton::new(&icons::EXPAND_DESKTOP)
+                .variant(IconButtonVariant::Ghost)
+                .side(40.0)
+                .label(label)
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    s.open_link(&format!("{}{url}", s.origin_str()), tx);
+                })
+                .build(k));
+        return tile.gap(0.0).fill(k.c.layer_01).child(header).child(visual);
+    }
+    let mut button = tile
+        .role("button")
+        .focusable(true)
+        .cursor(Cursor::Pointer)
+        .label(format!("{action} {}", file.name))
+        .hover_fill(k.c.hover)
+        .child(visual);
     if grid || !image || failed {
         button = button.child(
             text(&file.name)

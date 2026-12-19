@@ -179,16 +179,31 @@ export class ChatBindings {
     }
     for (const { platform, user, name } of admissions) remember(platform, user, name);
     const senders = await this.#store.db.selectFrom("sessions as s").innerJoin("messages as m", "m.session_id", "s.id")
-      .select(["s.source", "s.user_id", "s.display_name", "m.sender_id", "s.started_at"]).distinct()
+      .select(["s.source", "s.user_id", "s.display_name", "s.chat_type", "m.sender_id", "s.started_at"]).distinct()
       .where("s.source", "in", ["slack", "discord"]).where("m.role", "=", "user")
       .where(eb => eb.or([eb("m.sender_type", "=", "user"), eb.and([eb("m.sender_type", "is", null), eb("s.chat_type", "=", "dm")])]))
       .orderBy("s.started_at").execute();
     for (const row of senders) {
       const id = row.sender_id ?? row.user_id;
-      remember(row.source, id, id === row.user_id ? row.display_name : null);
+      remember(row.source, id, row.chat_type === "dm" && id === row.user_id ? row.display_name : null);
     }
     const connections = await this.list();
     for (const link of connections) contacts.delete(`${link.platform}:${link.user_id}`);
+
+    // A shared chat's title belongs to the channel. Only use the log to name existing contacts.
+    if (contacts.size) {
+      const names = this.#store.db.selectFrom("platform_events")
+        .select(["platform", "user_id", "user_name"])
+        .select(({ fn }) => fn.agg<number>("row_number").over(w => w
+          .partitionBy(["platform", "user_id"]).orderBy("at", "desc").orderBy("id", "desc")).as("rank"))
+        .where("profile", "=", "default").where("platform", "in", ["slack", "discord"]).where("kind", "=", "message")
+        .where("user_id", "in", [...contacts.values()].map(c => c.user_id))
+        .where(({ fn, eb }) => eb(fn<string>("trim", ["user_name"]), "!=", "")).whereRef("user_name", "!=", "user_id");
+      const latest = await this.#store.db.selectFrom(names.as("names")).selectAll().where("rank", "=", 1).execute();
+      for (const row of latest) {
+        if (contacts.has(`${row.platform}:${row.user_id}`)) remember(row.platform, row.user_id, row.user_name);
+      }
+    }
     return { connections, contacts: [...contacts.values()].toSorted((a, b) => a.name.localeCompare(b.name) || a.user_id.localeCompare(b.user_id)) };
   }
 

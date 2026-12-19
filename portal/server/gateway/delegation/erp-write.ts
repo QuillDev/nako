@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { Delegation } from "./types.ts";
+import { ErpReconnect } from "./work-erp.ts";
 
 const pending = z.object({
   status: z.literal(202),
@@ -11,7 +12,15 @@ const saved = z.object({
   body: z.object({ success: z.literal(true), data: z.unknown().nonoptional() }),
 });
 const writeReceipt = z.discriminatedUnion("status", [pending, saved]);
+const savedDocument = z.object({ id: z.uuid(), revision: z.number() });
+const documentReceipt = z.object({ status: z.literal([200, 201]), body: z.object({ data: savedDocument }) });
+const editReceipt = savedDocument.extend({ saved: z.literal(true) });
 const uncertain = { error: "ERP outcome uncertain. Reconcile records and approvals; do not retry." };
+
+export function isErpWrite(tool: string, args: Record<string, unknown>) {
+  if (tool === "edit_context") return args.preview !== true;
+  return ["write", "write_context", "share_context", "link_context"].includes(tool);
+}
 
 // Match the listener's wire request, not the tool alias, caller or chat. Object order
 // and fresh transport IDs don't change the intent. Array order and amounts do.
@@ -46,7 +55,7 @@ function reportingCall({ method, path }: Record<string, unknown>) {
   if (resource === "erp-widgets" && ["data", "page", "export", "column-values", "groups"].includes(action)) return "read";
 }
 
-// Keep a global hold until a reporting save is acknowledged, and a permanent
+// Keep a global hold until a save is acknowledged, and a permanent
 // receipt per human event. A late replay must not overwrite a newer change.
 async function reserve(ctx: Delegation, key: string, value: string, event?: string) {
   const { store } = ctx.runtime;
@@ -65,20 +74,46 @@ async function reserve(ctx: Delegation, key: string, value: string, event?: stri
     .onConflict(oc => oc.column("key").doNothing()).returning("key").executeTakeFirst();
 }
 
-export async function deliverErpWrite(ctx: Delegation, origin: string, args: Record<string, unknown>, send: () => Promise<unknown>) {
+// Context tools have no method/path arguments. A whole-document save is also
+// available through write; use the same reservation for both forms.
+function contextRequest(tool: string, args: Record<string, unknown>) {
+  if (tool !== "write_context") return { method: tool, body: args };
+  const { id, ...body } = args;
+  return id === undefined ? { method: "POST", path: "/erp-context", body } : { method: "PUT", path: `/erp-context/${id}`, body };
+}
+
+function receiptFor(tool: string, value: unknown) {
+  if (tool === "write_context") return documentReceipt.parse(value);
+  if (tool === "edit_context") {
+    editReceipt.parse(value);
+    return { status: 200 as const };
+  }
+  return writeReceipt.parse(value);
+}
+
+export async function deliverErpWrite(ctx: Delegation, origin: string, args: Record<string, unknown>, send: () => Promise<unknown>, tool = "write") {
   const { store } = ctx.runtime;
   await (ctx.checkWrite ?? ctx.check)();
-  const reporting = reportingCall(args);
-  if (reporting === "read") return send();
-  const key = deliveryKey(origin, args);
-  const intent = { requester: ctx.requester, session: ctx.sessionId, origin, args };
-  if (!await reserve(ctx, key, JSON.stringify(intent), reporting === "save" ? ctx.eventId : undefined)) return uncertain;
+  const context = tool !== "write";
+  const kind = context ? "save" : reportingCall(args);
+  if (kind === "read") return send();
+  const key = deliveryKey(origin, context ? contextRequest(tool, args) : args);
+  const intent = { requester: ctx.requester, session: ctx.sessionId, origin, ...(context ? { tool } : { args }) };
+  const value = JSON.stringify(intent);
+  if (!await reserve(ctx, key, value, kind === "save" ? ctx.eventId : undefined)) return uncertain;
   try {
     const result = await send();
     if (typeof result !== "string") return uncertain;
-    const receipt = writeReceipt.parse(JSON.parse(result));
+    const receipt = receiptFor(tool, JSON.parse(result));
     const approvalId = receipt.status === 202 ? receipt.body.data.approvalId : undefined;
     await store.setKv(key, JSON.stringify({ ...intent, status: receipt.status, approvalId }));
     return result;
-  } catch { return uncertain; }
+  } catch (error) {
+    // A refused login is not an ambiguous delivery. Don't hold the global
+    // reservation against other members or a later request after reconnecting.
+    const cause = error instanceof Error && error.cause instanceof ErpReconnect ? error.cause : error;
+    if (!(cause instanceof ErpReconnect)) return uncertain;
+    await store.db.deleteFrom("kv").where("key", "=", key).where("value", "=", value).execute();
+    return { error: cause.message };
+  }
 }

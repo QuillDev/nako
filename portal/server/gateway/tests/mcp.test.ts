@@ -1,7 +1,10 @@
+import { workErp } from "../delegation/work-erp.ts";
+import { deliverErpWrite } from "../delegation/erp-write.ts";
+import { McpConnection } from "../../../../agent/src/mcp/client.ts";
 import { workTools } from "../delegation/slack-profiles.ts";
 import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { z } from "zod";
-import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
+import { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { CoreAgent } from "../../../../agent/src/agent/facade.ts";
 import { DocStore } from "../../../../agent/src/docs/store.ts";
 import { searchCachedDocs } from "../../../../agent/src/docs-view.ts";
@@ -618,4 +621,107 @@ test("shared ERP and simple expenses cannot send the same invoice twice", async 
   expect(await write(request)).toBe(receipt);
   expect(await expense({ ...invoice, totalCents: 125 })).toHaveProperty("error");
   expect(writes).toEqual([request]);
+});
+
+async function memberErp() {
+  const home = tempDir();
+  const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
+  cleanups.push(() => runtime.close());
+  const state = { token: "member", active: true, writable: true };
+  const scope = {
+    runtime, sessionId: "chat", eventId: "first", requester: "portal:member", grant: {},
+    check: async () => { if (!state.active) throw Error("Chat unavailable"); },
+    checkWrite: async () => { if (!state.writable) throw Error("Workspace changed"); },
+  };
+  const server = workErp(scope, async () => state.token, async token => {
+    if (state.token === token) state.token = "";
+  });
+  const original = globalThis.fetch;
+  function respond(handle: (req: Request) => Promise<Response>) {
+    globalThis.fetch = Object.assign((url: RequestInfo | URL, init?: RequestInit) => handle(new Request(url, init)), { preconnect: original.preconnect });
+  }
+  cleanups.push(() => { globalThis.fetch = original; });
+  return { scope, server, state, respond, url: `${DEFAULT_ERP_API_URL}/erp-gpt/mcp` };
+}
+
+test("member ERP sends only the current grant to the exact endpoint and stops when access changes", async () => {
+  const { scope, server, state, respond, url } = await memberErp();
+  const received: string[] = [];
+  respond(async req => {
+    received.push(req.url);
+    return Response.json({ headers: Object.fromEntries(req.headers), redirect: req.redirect });
+  });
+  const read = server.fetch!;
+  const write = server.writeFetch!(scope.checkWrite);
+  const headers = { authorization: "Bearer owner", cookie: "owner", "x-agent-client-secret": "owner", "mcp-protocol-version": "2025-06-18" };
+  expect(await (await read(new URL(url), { headers, redirect: "follow" })).json()).toEqual({
+    headers: { authorization: "Bearer member", "mcp-protocol-version": "2025-06-18" }, redirect: "error",
+  });
+  state.token = "app";
+  expect(await (await write(url)).json()).toMatchObject({ headers: { authorization: "Bearer app" } });
+  for (const target of [`${url}/oauth`, `${url}?query`, `https://other.test/erp-gpt/mcp`]) {
+    await expect(read(target)).rejects.toThrow(/endpoint/i);
+  }
+  state.writable = false;
+  await expect(write(url)).rejects.toThrow(/workspace/i);
+  state.active = false;
+  await expect(read(url)).rejects.toThrow(/chat/i);
+  expect(received).toEqual([url, url]);
+});
+
+test("member ERP reports denied operations and invalidates a rejected login without retrying a write", async () => {
+  const { scope, server, state, respond } = await memberErp();
+  const attempts: string[] = [];
+  respond(async req => {
+    if (req.method !== "POST") return new Response(null, { status: 405 });
+    const { id, method, params } = await req.json() as { id: number; method: string; params: { name: string } };
+    if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
+      protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
+    } });
+    if (method !== "tools/call") return new Response(null, { status: 202 });
+    attempts.push(params.name);
+    if (params.name === "write") {
+      if (req.headers.get("authorization") !== "Bearer renewed") return new Response("sensitive", { status: 401 });
+      const text = JSON.stringify({ status: 201, body: { success: true, data: change.body } });
+      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text }] } });
+    }
+    const text = JSON.stringify({ status: 403, body: { error: "sensitive" } });
+    return Response.json({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } });
+  });
+  const connection = new McpConnection(server.name, server.config!, {
+    tokenDir: join(scope.runtime.rootHome, "mcp-tokens"), fetch: server.writeFetch!(scope.checkWrite),
+  });
+  cleanups.push(() => connection.close());
+  await connection.connect();
+  await expect(connection.callTool("read", { path: "/accounts" })).rejects.toThrow(/reconnect/i);
+  expect(state.token).toBe("member");
+  const write = () => deliverErpWrite(scope, DEFAULT_ERP_API_URL, change, () => connection.callTool("write", change));
+  const result = await write();
+  expect(result).toEqual({ error: expect.stringMatching(/reconnect/i) });
+  expect(JSON.stringify(result)).not.toContain("sensitive");
+  expect(state.token).toBe("");
+  expect(attempts).toEqual(["read", "write"]);
+  scope.eventId = "next";
+  state.token = "renewed";
+  expect(await write()).toContain('"status":201');
+  expect(await write()).toHaveProperty("error");
+  expect(attempts).toEqual(["read", "write", "write"]);
+});
+
+test("member ERP records distinct context edits once and keeps an uncertain save on hold across events", async () => {
+  const { scope } = await memberErp();
+  const id = crypto.randomUUID();
+  const writes: string[] = [];
+  const save = (append: string) => deliverErpWrite(scope, DEFAULT_ERP_API_URL, { id, append }, async () => {
+    writes.push(append);
+    return JSON.stringify({ id, saved: append !== "uncertain", revision: writes.length });
+  }, "edit_context");
+  expect(await save("intro")).toContain('"revision":1');
+  expect(await save("intro")).toHaveProperty("error");
+  expect(await save("notes")).toContain('"revision":2');
+  expect(await save("uncertain")).toHaveProperty("error");
+  scope.eventId = "next";
+  expect(await save("uncertain")).toHaveProperty("error");
+  expect(await save("intro")).toContain('"revision":4');
+  expect(writes).toEqual(["intro", "notes", "uncertain", "intro"]);
 });

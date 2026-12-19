@@ -10,6 +10,7 @@ import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import type { FetchLike } from "../../agent/src/providers/http.ts";
+import { ERP_ORIGIN, rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
@@ -837,4 +838,182 @@ test("members can only download exports delivered by the assistant in their own 
   rmSync(file);
   symlinkSync(copy, file);
   expect((await request(member, link)).status).toBe(404);
+});
+
+async function workPortal() {
+  const { app, api, owner, request, cookie, invite, runtime, store } = await memberPortal();
+  const alice = await invite("Alice");
+  const bob = await invite("Bob");
+  const me = api(alice);
+  const id = String((await me("me")).account_id);
+  const origin = "https://portal.example.test";
+  const visit = (url: string, cookies = "") => app.handler(new Request(url, { headers: { Cookie: cookies } }));
+  const registration = `${origin}/api/me/services/callback/erp`;
+  const grants = new Map<string, URLSearchParams>();
+  let registered = false;
+  const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(async (url, init) => {
+    const headers = new Headers(init!.headers);
+    const params = new URLSearchParams(String(init!.body));
+    switch (String(url)) {
+      case `${ERP_ORIGIN}/erp-gpt/mcp/oauth/register`:
+        registered = JSON.parse(String(init!.body)).redirect_uris[0] === registration;
+        return Response.json({ client_id: "registered" });
+      case `${ERP_ORIGIN}/erp-gpt/mcp/oauth/token`:
+        if (!registered || params.get("client_id") !== "registered" || params.has("client_secret")) break;
+        return exchange(params);
+      case "https://api.github.com/user":
+        if (headers.get("authorization") === "Bearer ghp_classic") return Response.json({ login: "classic", id: 7 });
+        if (headers.get("authorization") === "Bearer github_pat_original") return Response.json({ login: "octo", id: 5 });
+        if (headers.get("authorization") === "Bearer github_pat_new") return Response.json({ login: "river", id: 6 });
+        if (headers.get("authorization") === "Bearer github_pat_expired") return Response.json({ login: "old", id: 8 }, {
+          headers: { "github-authentication-token-expiration": "2020-01-01 00:00:00 UTC" },
+        });
+        break;
+      case `${ERP_ORIGIN}/auth/token/application`: {
+        const input = JSON.parse(String(init?.body));
+        if (input.clientId === "example" && input.clientSecret === "app-credential") {
+          return Response.json({ data: { token: "machine", sessionTtlSeconds: 3600 } });
+        }
+        break;
+      }
+      case `${ERP_ORIGIN}/auth/session`: {
+        const actor = headers.get("cookie")?.match(/^fragile-fms-session=(.+)$/)?.[1];
+        if (actor === "personal" || actor === "machine") {
+          return Response.json({ application: { user: { id: actor, userName: `${actor}@example.test` } } });
+        }
+        break;
+      }
+    }
+    return new Response("sensitive refusal", { status: 401 });
+  });
+  cleanups.push(() => network.mockRestore());
+
+  function exchange(params: URLSearchParams) {
+    const code = params.get("code")!;
+    const grant = grants.get(code);
+    const challenge = createHash("sha256").update(params.get("code_verifier") ?? "").digest("base64url");
+    if (!grant || grant.get("code_challenge_method") !== "S256" || grant.get("code_challenge") !== challenge ||
+      params.get("redirect_uri") !== registration) return Response.json({ error: "invalid_grant" });
+    grants.delete(code);
+    return Response.json({ token_type: "Bearer", access_token: "personal", expires_in: 3600, refresh_token: "personal" });
+  }
+
+  async function consent(url?: string) {
+    const link = url ?? String((await me("me/services/start", { service: "erp" })).url);
+    const session = store.startLogin(store.login(alice)!);
+    const response = await visit(link, `__Host-portal=${session}`);
+    const provider = new URL(response.headers.get("location")!);
+    expect(provider.origin).toBe(ERP_ORIGIN);
+    const proof = response.headers.get("set-cookie")!.split(";")[0]!;
+    const code = crypto.randomUUID();
+    grants.set(code, provider.searchParams);
+    const back = new URL(provider.searchParams.get("redirect_uri")!);
+    back.searchParams.set("code", code);
+    back.searchParams.set("state", provider.searchParams.get("state")!);
+    back.searchParams.set("iss", provider.origin);
+    return { back: back.href, proof };
+  }
+  const revision = (service: WorkService) => workRevision(runtime.store, id, service);
+  const args = [runtime.rootHome, runtime.store, id] as const;
+  return { alice, bob, app, cookie, id, me, owner, invite, request, visit, consent, revision, args };
+}
+
+test("GitHub verifies a member’s fine-grained token before switching and never falls back to shared access", async () => {
+  const { me, alice, bob, cookie, request, revision, args } = await workPortal();
+  const path = "/api/me/services/github";
+  const original = "github_pat_original";
+  expect((await request(cookie, path, { token: original })).status).toBe(403);
+  expect((await request(alice, "/api/me/services/start", { service: "github" })).status).toBe(400);
+  for (const token of ["ghp_classic", "github_pat_invalid", "github_pat_expired"]) {
+    const failure = await request(alice, path, { token });
+    expect(failure.status).toBe(400);
+    const error = await failure.text();
+    expect(error).not.toContain(token);
+    expect(error).not.toContain("sensitive refusal");
+  }
+  expect(await me("me/services")).toMatchObject({ services: [{ status: "shared" }, { status: "shared" }] });
+  expect(await me("me/services/github", { token: ` ${original} ` })).toEqual({ ok: true });
+  const old = (await revision("github"))!;
+  expect((await request(alice, path, { token: "github_pat_invalid" })).status).toBe(400);
+  expect(await workBearer(...args, "github", old)).toBe(original);
+  await me("me/services/github", { token: "github_pat_new" });
+  await rejectBearer(...args, "github", old, original);
+  const rev = (await revision("github"))!;
+  expect(await workBearer(...args, "github", rev)).toBe("github_pat_new");
+  expect(await me("me/services")).toEqual({ services: [
+    { service: "github", status: "connected", label: "@river", application: false }, { service: "erp", status: "shared" },
+  ] });
+  expect(await (await request(bob, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "shared" }] });
+  await rejectBearer(...args, "github", rev, "github_pat_new");
+  await expect(workBearer(...args, "github", rev)).rejects.toThrow(/Reconnect/);
+  expect(await me("me/services")).toMatchObject({ services: [{ status: "reconnect" }, { status: "shared" }] });
+  await me("me/services/github", { token: original });
+  await me("me/services/disconnect", { service: "github" });
+  expect(await me("me/services")).toMatchObject({ services: [{ status: "reconnect" }, { status: "shared" }] });
+});
+
+test("only the initiating member’s browser can complete ERP sign-in", async () => {
+  const { me, bob, cookie, request, visit, consent, revision, app } = await workPortal();
+  const verifier = "v".repeat(43);
+  const challenge = createHash("sha256").update(verifier).digest("base64url");
+  const { code } = await me("desktop/link", { challenge });
+  const handoff = `https://portal.example.test/api/desktop/session?code=${code}&verifier=${verifier}`;
+  expect((await visit(handoff)).headers.get("set-cookie")).toBeNull();
+  const native = await app.handler(new Request(handoff, { headers: { "User-Agent": "NakoDesktop/0.1 (Rune)" } }));
+  expect(native.headers.get("set-cookie")).toContain("__Host-portal=");
+  expect((await request(cookie, "/api/me/services/start", { service: "erp" })).status).toBe(403);
+  const link = String((await me("me/services/start", { service: "erp" })).url);
+  expect((await visit(link)).headers.get("location")).toStartWith("/?services=login#service_launch=erp:");
+  expect((await visit(link, `__Host-portal=${bob}`)).headers.get("location")).toBe("/?services=failed");
+  const { back, proof } = await consent(link);
+  expect((await visit(back)).headers.get("location")).toBe("/?services=failed");
+  expect(await revision("erp")).toBeNull();
+  expect((await visit(back, proof)).headers.get("location")).toBe("/?services=connected");
+  expect((await visit(back, proof)).headers.get("location")).toBe("/?services=failed");
+});
+
+test("ERP application replaces personal access; disconnect and re-invite never restore old or shared access", async () => {
+  const { me, alice, id, owner, invite, request, consent, visit, revision, args } = await workPortal();
+  await owner(`users/${id}/role`, { role: "admin" });
+  const wrong = await consent();
+  const altered = new URL(wrong.back);
+  altered.searchParams.set("iss", "https://unrelated.example.test");
+  expect((await visit(altered.href, wrong.proof)).headers.get("location")).toBe("/?services=failed");
+  expect(await revision("erp")).toBeNull();
+  const { back, proof } = await consent();
+  expect((await visit(back, proof)).headers.get("location")).toBe("/?services=connected");
+  const personal = (await revision("erp"))!;
+  expect(await workBearer(...args, "erp", personal)).toBe("personal");
+  const config = new ConfigStore(args[1]);
+  for (const erp of [{ enabled: false }, { settings: { mcp_enabled: false } }]) {
+    await config.set({ modules: { erp } });
+    expect(await me("me/services")).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
+    await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
+  }
+  await config.set({});
+  expect(await workBearer(...args, "erp", personal)).toBe("personal");
+  const refused = await request(alice, "/api/me/services/application", { client_id: "example", client_secret: "sensitive refusal" });
+  expect(refused.status).toBe(400);
+  expect(await refused.text()).not.toContain("sensitive refusal");
+  expect(await revision("erp")).toBe(personal);
+  const connect = () => me("me/services/application", { client_id: "example", client_secret: "app-credential" });
+  await connect();
+  const machine = (await revision("erp"))!;
+  await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
+  expect(await workBearer(...args, "erp", machine)).toBe("machine");
+  expect(await me("me/services")).toEqual({ services: [
+    { service: "github", status: "shared" }, { service: "erp", status: "connected", label: "machine@example.test", application: true },
+  ] });
+  const pending = await consent();
+  await me("me/services/disconnect", { service: "erp" });
+  expect((await visit(pending.back, pending.proof)).headers.get("location")).toBe("/?services=failed");
+  expect(await revision("erp")).not.toBe(machine);
+  expect(await revision("erp")).not.toBeNull();
+  await expect(workBearer(...args, "erp", machine)).rejects.toThrow(/Reconnect/);
+  await connect();
+  const before = (await revision("erp"))!;
+  await owner(`users/${id}/revoke`, {});
+  const restored = await invite("Alice", id);
+  await expect(workBearer(...args, "erp", before)).rejects.toThrow(/Reconnect/);
+  expect(await (await request(restored, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
 });

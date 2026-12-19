@@ -20,11 +20,13 @@ export function memberChat(row: SessionRow | null, accountId: string) {
 
 const publicRoutes = new Set([
   "GET /{path:.*}", "GET /api/me", "POST /api/login/options", "POST /api/register/options",
-  "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
+  "GET /api/me/services/callback/erp", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
 ]);
 const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finish", "GET /api/desktop/session"]);
 const sharedRoutes = new Set([
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
+  "GET /api/me/services", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
+  "POST /api/me/services/github",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
   "GET /api/model-picks", "POST /api/model-picks/presets", "POST /api/model-picks/presets/{id}/remove", "POST /api/model-picks/favorites",
 ]);
@@ -35,6 +37,10 @@ export function authorizeRoutes(store: Store, cookie: string, db: StateDbPool, s
     if (publicRoutes.has(key)) continue;
     routes[key] = async (request, params) => {
       if (loginRoutes.has(key)) {
+        // Only Rune's native HTTP client redeems desktop handoffs. A link must never
+        // install someone else's login in a browser about to authorize a work account.
+        if (key === "GET /api/desktop/session" && (request.headers.has("Sec-Fetch-Mode") ||
+          !request.headers.get("User-Agent")?.startsWith("NakoDesktop/"))) throw httpError(403);
         const old = cookies(request).get(cookie);
         const response = await handler(request, params);
         if (old && response.headers.has("Set-Cookie")) {

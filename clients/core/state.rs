@@ -1283,6 +1283,11 @@ impl AppState {
             use crate::access::AccessDialog;
             self.access.error = None;
             self.access.clear_inputs();
+            if let AccessDialog::Prompt { user, role, .. } = dialog {
+                self.access.cancel_prompt();
+                *dialog = AccessDialog::User { user: Some(user.clone()), role: *role };
+                return;
+            }
             if let AccessDialog::Connection { back, .. } = dialog
                 && let Some((user, role)) = back.take()
             {

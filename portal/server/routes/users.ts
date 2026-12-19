@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
+import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import type { SessionRow } from "../../../agent/src/state.ts";
 import { ChangeRole, ClaimConnection, InviteUser, SetConnection } from "../contracts/identity.ts";
 import { admissionContacts } from "../gateway/delegation/admissions.ts";
+import { personProfile } from "../gateway/delegation/people.ts";
 import { BadRequestError } from "../errors.ts";
 import { cookies, httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { StateDbPool, StateHandle } from "../state-db.ts";
@@ -113,6 +115,19 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
 
   return {
     "GET /api/users": async () => json(await directory(await db.get())),
+    "GET /api/users/{account_id}/prompt": async (_request, { account_id: id }) => {
+      const member = store.accounts().find(a => a.account_id === id && a.status === "active" && a.role !== "owner");
+      if (!member) throw httpError(404);
+      const { sessions, bindings } = await db.get();
+      const config = await new ConfigStore(sessions).get();
+      const links = await bindings.list(member.account_id);
+      const profiles = [{ user_id: member.account_id, platform: undefined }, ...links].flatMap(({ user_id, platform }) => {
+        const profile = personProfile(config, platform ?? "portal", user_id);
+        if (!profile) return [];
+        return [{ platform, permissions: profile.permissions, individual: !!profile.individual, context: profile.context }];
+      });
+      return json({ profiles, instructions: config.slack?.profile_instructions });
+    },
     "POST /api/users/invite": async request => {
       const { name, role, account_id, connection } = await readBody(request, InviteUser);
       return edit(async state => {

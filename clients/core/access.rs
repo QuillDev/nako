@@ -3,13 +3,20 @@ use crate::backend::{BackendCmd, SessionCreds, Setting};
 use crate::contracts::{
     AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
     GithubToken, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, SelectService,
-    ServiceApplication, SetConnection, WorkAccount, WorkService, WorkStatus,
+    ServiceApplication, SetConnection, UserPrompt, WorkAccount, WorkService, WorkStatus,
 };
 use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
 use rune_kit::ComboboxState;
 
+#[derive(Clone)]
 pub struct Sensitive<T>(T);
+
+impl Sensitive<UserPrompt> {
+    pub fn prompt(&self) -> &UserPrompt {
+        &self.0
+    }
+}
 
 impl<T> std::fmt::Debug for Sensitive<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -28,6 +35,7 @@ pub enum AccessRequest {
     Connect(String, SetConnection),
     Disconnect(Option<String>, SetConnection),
     Users,
+    Prompt(String),
     Invite(InviteUser),
     Role(String, MemberRole),
     Revoke(String),
@@ -40,6 +48,7 @@ pub enum AccessResult {
     Browser(WorkService, Sensitive<String>),
     ServiceChanged,
     Users(PortalUsers),
+    Prompt(Sensitive<UserPrompt>),
     Invitation(String),
     Changed,
 }
@@ -107,6 +116,11 @@ impl AccessRequest {
                 ConnectionChanged
             }
             Self::Users => Users(c.call(api::list_users()).await?),
+            Self::Prompt(id) => {
+                Prompt(Sensitive(c.call(api::get_user_prompt(&id)).await.map_err(
+                    safe_error("Couldn’t load the user prompt. Try again."),
+                )?))
+            }
             Self::Invite(body) => Invitation(c.call(api::invite_user(body)).await?.url),
             Self::Role(account_id, role) => {
                 c.call(api::change_role(&account_id, ChangeRole { role }))
@@ -164,6 +178,13 @@ pub enum AccessDialog {
         user: Option<PortalUser>,
         role: MemberRole,
     },
+    Prompt {
+        user: PortalUser,
+        role: MemberRole,
+        data: Option<Sensitive<UserPrompt>>,
+        selected: usize,
+        copied: bool,
+    },
     Contact {
         contact: ChatContact,
         invite: bool,
@@ -181,6 +202,10 @@ impl AccessState {
     pub fn invalidate(&mut self, previous: &Self) {
         self.generation = previous.generation + 1;
         self.service_generation = previous.service_generation + 1;
+    }
+
+    pub fn cancel_prompt(&mut self) {
+        self.generation += 1;
     }
 
     pub fn clear_inputs(&mut self) {
@@ -410,10 +435,32 @@ impl AppState {
         });
     }
 
+    pub fn view_user_prompt(&mut self) {
+        let ActiveModal::Access(AccessDialog::User {
+            user: Some(user),
+            role,
+        }) = &self.modal
+        else {
+            return;
+        };
+        let id = user.account_id.clone();
+        self.modal = ActiveModal::Access(AccessDialog::Prompt {
+            user: user.clone(),
+            role: *role,
+            data: None,
+            selected: 0,
+            copied: false,
+        });
+        self.request_access(AccessRequest::Prompt(id));
+    }
+
     pub fn request_access(&mut self, request: AccessRequest) {
         self.access.generation += 1;
         self.access.error = None;
-        self.access.busy = !matches!(request, AccessRequest::Connections) || !self.owner();
+        self.access.busy = !matches!(
+            request,
+            AccessRequest::Connections | AccessRequest::Prompt(_)
+        ) || !self.owner();
         self.send_cmd(BackendCmd::Access(self.access.generation, request));
     }
 
@@ -473,6 +520,11 @@ impl AppState {
                     self.request_access(AccessRequest::Users);
                 } else {
                     self.load_connections();
+                }
+            }
+            Prompt(prompt) => {
+                if let ActiveModal::Access(AccessDialog::Prompt { data, .. }) = &mut self.modal {
+                    *data = Some(prompt);
                 }
             }
             Users(users) => {

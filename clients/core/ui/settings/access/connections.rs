@@ -17,7 +17,7 @@ static ERP: Icon = Icon::svg(
     "account-erp",
     include_str!("../../../../assets/service-marks/erp.svg"),
 );
-static SLACK: Icon = Icon::svg(
+pub(super) static SLACK: Icon = Icon::svg(
     "account-slack",
     include_str!("../../../../assets/service-marks/slack.svg"),
 );

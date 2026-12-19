@@ -2487,6 +2487,16 @@ pub struct ProcessLog {
     pub total_chars: i64,
 }
 
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct PromptProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub platform: Option<ChatPlatform>,
+    pub permissions: String,
+    pub individual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub context: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ProviderAccount {
     pub id: String,
@@ -3524,6 +3534,13 @@ pub struct UsageWindow {
     pub resets_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub scope: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+pub struct UserPrompt {
+    pub profiles: Vec<PromptProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub instructions: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

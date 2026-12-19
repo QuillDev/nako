@@ -35,6 +35,17 @@ pub(super) fn role_label(role: PortalRole) -> &'static str {
 }
 
 fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
+    with_subtitle(title, subtitle(meta, k), k)
+}
+
+fn subtitle(label: &str, k: &Kit) -> El {
+    text(label)
+        .font(k.ty.small)
+        .color(k.c.text_muted)
+        .truncate()
+}
+
+fn with_subtitle(title: &str, meta: El, k: &Kit) -> El {
     col()
         .grow(1.0)
         .min_w(0.0)
@@ -45,10 +56,11 @@ fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
                 .color(k.c.text_base)
                 .truncate(),
         )
-        .child(text(meta).font(k.ty.small).color(k.c.text_muted).truncate())
+        .child(meta)
 }
 
 mod connections;
+mod prompt;
 pub use connections::connections;
 
 fn platform_name(platform: ChatPlatform) -> &'static str {
@@ -56,6 +68,23 @@ fn platform_name(platform: ChatPlatform) -> &'static str {
         ChatPlatform::Slack => "Slack",
         ChatPlatform::Discord => "Discord",
     }
+}
+
+fn platform_mark(platform: ChatPlatform, size: f32) -> El {
+    match platform {
+        ChatPlatform::Slack => icon(&connections::SLACK, size),
+        ChatPlatform::Discord => {
+            icon(&icons::SOURCE_DISCORD, size).color(crate::theme::rgb(0x6673f6))
+        }
+    }
+}
+
+fn platform_label(platform: ChatPlatform, k: &Kit) -> El {
+    row()
+        .center_y()
+        .gap(4.0)
+        .child(platform_mark(platform, 12.0))
+        .child(subtitle(platform_name(platform), k))
 }
 
 fn connection_rows(s: &AppState, account_id: &str, k: &Kit) -> El {
@@ -76,7 +105,8 @@ fn connection_rows(s: &AppState, account_id: &str, k: &Kit) -> El {
             .w_full()
             .center_y()
             .min_h(52.0)
-            .gap(8.0)
+            .gap(12.0)
+            .child(platform_mark(platform, 20.0))
             .child(two_lines(
                 platform_name(platform),
                 linked_id.as_deref().unwrap_or("Not linked"),
@@ -117,7 +147,7 @@ fn connection_rows(s: &AppState, account_id: &str, k: &Kit) -> El {
     list
 }
 
-fn person_row(key: String, title: &str, subtitle: &str, status: &str, phone: bool, k: &Kit) -> El {
+fn person_row(key: String, title: &str, subtitle: El, status: &str, phone: bool, k: &Kit) -> El {
     let initial = title
         .chars()
         .next()
@@ -137,7 +167,7 @@ fn person_row(key: String, title: &str, subtitle: &str, status: &str, phone: boo
                 .fill(k.c.layer_03)
                 .child(text(initial).font(k.ty.ui).color(k.c.text_base)),
         )
-        .child(two_lines(title, subtitle, k))
+        .child(with_subtitle(title, subtitle, k))
         .child(text(status).font(k.ty.ui).color(k.c.text_muted))
 }
 
@@ -185,10 +215,9 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
         };
         let mut found =
             matches(&title) || matches("Portal") || user.account_id.eq_ignore_ascii_case(&query);
-        let mut subtitle = user.status.as_str().to_owned();
+        let mut platforms = Vec::new();
         if let Some(intent) = &user.invite_connection {
-            subtitle.push_str(" · ");
-            subtitle.push_str(platform_name(intent.platform));
+            platforms.push(intent.platform);
             found |= matches(&intent.user_id) || matches(platform_name(intent.platform));
         }
         for link in data
@@ -197,20 +226,27 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             .flatten()
             .filter(|c| c.account_id == user.account_id)
         {
-            if subtitle == "active" {
-                subtitle = "Portal".into();
-            }
-            subtitle.push_str(" · ");
-            subtitle.push_str(platform_name(link.platform));
+            platforms.push(link.platform);
             found |= matches(&link.user_id) || matches(platform_name(link.platform));
         }
         if !found {
             continue;
         }
+        let status = if user.status == AccountStatus::Active && !platforms.is_empty() {
+            "Portal"
+        } else {
+            user.status.as_str()
+        };
+        let mut meta = row().center_y().gap(4.0).child(subtitle(status, k));
+        for platform in platforms {
+            meta = meta
+                .child(subtitle("·", k))
+                .child(platform_label(platform, k));
+        }
         let mut item = person_row(
             format!("user-{}", user.account_id),
             &title,
-            &subtitle,
+            meta,
             role_label(user.role),
             phone,
             k,
@@ -240,7 +276,7 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
         let mut item = person_row(
             format!("contact-{platform}-{}", contact.user_id),
             &contact.name,
-            platform,
+            platform_label(contact.platform, k),
             "Not linked",
             phone,
             k,
@@ -385,6 +421,7 @@ fn user_form(
     let Some(user) = user else { return body };
     if user.active_member() {
         body = body
+            .child(prompt::entry(k))
             .child(section_heading("Connected accounts", k))
             .child(connection_rows(s, &user.account_id, k));
     }
@@ -505,7 +542,7 @@ fn submit(s: &mut AppState) {
             }
         }
         AccessDialog::Revoke(user) => AccessRequest::Revoke(user.account_id),
-        AccessDialog::InviteLink { .. } => return,
+        AccessDialog::InviteLink { .. } | AccessDialog::Prompt { .. } => return,
     };
     s.request_access(request);
 }
@@ -574,6 +611,34 @@ pub fn dialog(
                     col().w_full().gap(12.0).child(note(&help, k)).child(input),
                 )
             }
+        }
+        AccessDialog::Prompt {
+            user,
+            data,
+            selected,
+            copied,
+            ..
+        } => {
+            let content = match data {
+                Some(data) => prompt::profiles(data.prompt(), *selected, *copied, k),
+                None => match &s.access.error {
+                    Some(error) => inline_error(error, k),
+                    None => skeleton::list_rows(3, true, k),
+                },
+            };
+            Modal::new("user-prompt", "User prompt")
+                .back_button()
+                .width(390.0)
+                .child(
+                    text(&user.name)
+                        .font(k.ty.body_medium)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(content.mt(16.0))
+                .build(k, cx, layer);
+            return;
         }
         AccessDialog::InviteLink { url, copied } => {
             let copy = CopyButton::new(url)

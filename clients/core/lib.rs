@@ -32,19 +32,24 @@ mod tests;
 use crate::backend::BackendBridge;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
 use rune::{AppHandle, AppSpec, TextEdit};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::state::NAKO_AVATAR_PNG;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
-static WAKE_SLOT: OnceLock<AppHandle<AppState>> = OnceLock::new();
+// Android can create a new Rune host without restarting the process.
+static WAKE_SLOT: Mutex<Option<AppHandle<AppState>>> = Mutex::new(None);
+
+fn app_handle() -> Option<AppHandle<AppState>> {
+    WAKE_SLOT.lock().unwrap().clone()
+}
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(js_name = setVisibleBottom)]
 pub fn set_visible_bottom(bottom: Option<f32>) {
-    if let Some(app) = WAKE_SLOT.get() {
+    if let Some(app) = app_handle() {
         app.update_if(move |s, _| {
             let changed = s.visible_bottom != bottom;
             s.visible_bottom = bottom;
@@ -55,7 +60,7 @@ pub fn set_visible_bottom(bottom: Option<f32>) {
 
 fn init_state() -> AppState {
     let img_waker: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {
-        if let Some(handle) = WAKE_SLOT.get() {
+        if let Some(handle) = app_handle() {
             handle.wake();
         }
     });
@@ -187,7 +192,7 @@ pub fn start() {
     });
 
     let handle = app.handle();
-    let _ = WAKE_SLOT.set(handle.clone());
+    *WAKE_SLOT.lock().unwrap() = Some(handle.clone());
 
     // Web: follow the address when it changes outside the app (back, forward, a pasted link).
     #[cfg(target_arch = "wasm32")]

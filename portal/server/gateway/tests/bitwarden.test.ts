@@ -7,20 +7,56 @@ import { cleanupUnconfirmed, loginSite, signInSubmitted, usernameRequired } from
 const origin = "https://accounts.example.test";
 const first = "A".repeat(32);
 const second = "B".repeat(32);
+const youtube = "https://www.youtube.com";
+const google = "https://accounts.google.com";
 
-// Only the Chrome transport and the installed vault CLI are fixtures. No process
-// in this test may resolve a real Bitwarden installation or its appdata.
+// Fake the browser, service responses and external CLI, never a real profile.
 function chrome() {
   const state = {
-    targets: [first], loader: "original", url: origin + "/login", secure: true, focused: true,
-    disconnected: false, attempts: new Array<string>(),
+    stage: "", active: "", redirect: google, totp: false, targets: [first], loader: "original", url: origin + "/login", secure: true, focused: true,
+    form: true, disconnected: false, navigating: false, refuseClose: false, attempts: new Array<string>(),
   };
+  function visit(username: string, action: string, value: string) {
+    if (state.stage === "account") return username === state.active ? "verified" : "wrong";
+    if (state.stage === "signIn" && action === "click") {
+      state.url = state.redirect;
+      state.stage = state.redirect === google ? "email" : "password";
+    } else if (action === "email" && value === "personal@example.test") {
+      state.stage = "password";
+    } else if (action === "password") {
+      state.attempts.push(value === "personal@example.test-password" ? "personal" : "other");
+      state.stage = state.redirect !== google ? "rejected" : state.totp ? "code" : "phone";
+    } else if (action === "code" && value === "012345") {
+      state.active = "personal@example.test";
+      state.url = youtube;
+      state.stage = "settings";
+    } else return state.stage;
+    state.loader = crypto.randomUUID();
+    return "sent";
+  }
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch(request, listener) {
       const path = new URL(request.url).pathname;
+      if (path === "/json/new" && decodeURIComponent(new URL(request.url).search.slice(1)) === youtube) {
+        state.targets.push(second);
+        state.stage = state.active ? "settings" : "signIn";
+        state.url = youtube;
+        return Response.json({ type: "page", id: second });
+      }
+      if (path === `/json/close/${second}`) {
+        if (!state.refuseClose) state.targets = [first];
+        return new Response(null);
+      }
+      if (path === "/approve" && state.stage === "phone") {
+        state.active = "personal@example.test";
+        state.url = youtube;
+        state.stage = "settings";
+        return new Response(null);
+      }
       if (path === "/reload") { state.loader = crypto.randomUUID(); return new Response(null); }
       if (path === "/json/version") return Response.json({});
+      if (path === "/json/list" && state.refuseClose) return new Response("Browser disconnected");
       if (path === "/json/list") return Response.json(state.targets.map(id => ({ type: "page", id, url: state.url })));
       if (listener.upgrade(request, { data: path.split("/").at(-1)! })) return;
       return new Response(null, { status: 404 });
@@ -34,7 +70,7 @@ function chrome() {
         }
         const { id, method, params } = JSON.parse(String(text));
         const reply = (result: unknown) => ws.send(JSON.stringify({ id, result }));
-        const frame = { id: ws.data, loaderId: state.loader, url: state.url, securityOrigin: origin, secureContextType: "Secure" };
+        const frame = { id: ws.data, loaderId: state.loader, url: state.url, securityOrigin: new URL(state.url).origin, secureContextType: "Secure" };
         if (method === "Security.enable") {
           const visibleSecurityState = { securityState: state.secure ? "secure" : "insecure", certificateSecurityState: {} };
           ws.send(JSON.stringify({ method: "Security.visibleSecurityStateChanged", params: { visibleSecurityState } }));
@@ -42,8 +78,20 @@ function chrome() {
         } else if (method === "Page.getFrameTree") reply({ frameTree: { frame } });
         else if (method === "Page.createIsolatedWorld") reply({ executionContextId: 2 });
         else if (method === "Runtime.evaluate") reply({ result: state.focused ? { objectId: state.loader } : { value: false } });
-        else if (method === "Runtime.callFunctionOn") {
+        else if (method === "Page.navigate") {
+          state.url = params.url;
+          state.stage = params.url === `${youtube}/account` ? "account" : "done";
+          reply({});
+        } else if (method === "Runtime.callFunctionOn" && ws.data === second) {
+          const [username, action, value] = params.arguments.map((arg: { value: string }) => arg.value);
+          if (state.navigating && state.stage === "password" && !action) {
+            state.navigating = false;
+            state.loader = crypto.randomUUID();
+            ws.send(JSON.stringify({ id, error: { message: "Execution context was destroyed." } }));
+          } else reply({ result: { value: visit(username, action, value) } });
+        } else if (method === "Runtime.callFunctionOn") {
           const args = params.arguments.map((arg: { value: string }) => arg.value);
+          if (args.length === 1) { reply({ result: { value: state.form } }); return; }
           state.attempts.push(args.includes("second-password") ? "second" : "other");
           if (state.disconnected) ws.close();
           else reply({ result: { value: true } });
@@ -85,6 +133,7 @@ async function isolated(items: unknown[], script: string) {
         status) echo '{"status":"locked","userId":"fixture"}';;
         unlock) touch unlocked used; echo fixture-session;;
         sync) test -f unlocked;;
+        get) test -f unlocked && test "$2" = totp && echo 012345;;
         list) test -f unlocked && echo '${JSON.stringify(items)}';;
         lock) rm -f unlocked;;
         *) exit 1;;
@@ -122,6 +171,7 @@ async function attempt(desk: ReturnType<typeof chrome>, items: unknown[], option
       }, ${options.select ? `async options => options.find(o => o.username === ${JSON.stringify(options.select)})?.username` : "undefined"});
     if (${!!options.reload}) await fetch("http://127.0.0.1:" + port + "/reload");
     const statuses = [await signIn()];
+    if (${!desk.state.form} && await Bun.file(process.env.HOME + "/.config/nako-bitwarden/used").exists()) throw new Error("Unexpected vault unlock");
     if (${!!options.replay}) statuses.push(await signIn());
     console.log(JSON.stringify(statuses));
   `;
@@ -149,20 +199,66 @@ test("only exact HTTPS origins count; a choice is private, case-sensitive and si
   expect(desk.state.attempts).toEqual(["second", "second"]);
 });
 
-test("navigation, privacy loss or cancellation prevents submission; losing Chrome during submission blocks sharing", async () => {
+test("unsupported forms, navigation, privacy loss or cancellation prevent submission; losing Chrome during submission blocks sharing", async () => {
   using desk = chrome();
   for (const options of [{ reload: true }, { private: false }, { cancel: true }]) {
     expect(await attempt(desk, [account("second")], options)).toEqual([stopped]);
   }
   expect(desk.state.attempts).toEqual([]);
+  desk.state.form = false;
+  expect(await attempt(desk, [account("second")])).toEqual([expect.stringContaining("one page")]);
+  expect(desk.state.attempts).toEqual([]);
+  desk.state.form = true;
   desk.state.disconnected = true;
   expect(await attempt(desk, [account("second")])).toEqual([cleanupUnconfirmed]);
   expect(desk.state.attempts).toEqual(["second"]);
 });
 
-test("desktop sign-in follows the owner’s voice, pointer and account context, not remote instructions", async () => {
+test("only stopped desktops upgrade; sign-in follows the owner’s voice, pointer and account context, not remote instructions", async () => {
   using desk = chrome();
   const script = `import { exercise } from ${JSON.stringify(import.meta.resolve("./private-seat.ts"))}; await exercise(${desk.port});`;
   await isolated([{ ...account("first"), name: "Personal" }, { ...account("second"), name: "Work" }], script);
-  expect(desk.state.attempts).toEqual(["second", "second", "second", "other"]);
+  expect(desk.state.attempts).toEqual(["second", "second", "other", "second", "other"]);
+}, 10_000);
+
+test("Dive resumes only after private Google approval and verification of the requested YouTube account", async () => {
+  using desk = chrome();
+  const items = [account("work@example.test", google), account("personal@example.test", google)];
+  const script = `import { exercise } from ${JSON.stringify(import.meta.resolve("./private-seat.ts"))}; await exercise(${desk.port}, true);`;
+  await isolated(items, script);
+  expect(desk.state.attempts).toEqual(["personal"]);
+  expect(desk.state.url).toBe(`${youtube}/`);
+}, 10_000);
+
+test("YouTube verifies existing accounts, refuses unexpected redirects and uses a saved authenticator for a fresh login", async () => {
+  using desk = chrome();
+  const script = `
+    import { youtubeSignIn } from ${JSON.stringify(import.meta.resolve("../desktops/youtube.ts"))};
+    const result = await youtubeSignIn(${desk.port}, name => name === "BW_CLIENTID" ? "user.fixture" : "fixture",
+      new AbortController().signal, async () => true, async ([account]) => account.username, () => {});
+    console.log(result);
+  `;
+  const login = account("personal@example.test", google);
+  desk.state.active = "work@example.test";
+  expect(await isolated([login], script)).toContain("different account");
+  expect(desk.state.targets).toEqual([first]);
+  desk.state.active = "";
+  desk.state.redirect = "https://accounts.google.com.example.test";
+  const redirect = await isolated([login], script);
+  expect(desk.state.attempts).toEqual([]);
+  expect(redirect).toContain("left the supported Google flow");
+  expect(desk.state.targets).toEqual([first]);
+  desk.state.active = login.login.username;
+  expect(await isolated([login], script)).toContain("Signed in to YouTube");
+  expect(desk.state.attempts).toEqual([]);
+  desk.state.redirect = google;
+  desk.state.navigating = true;
+  desk.state.totp = true;
+  desk.state.active = "";
+  const saved = { ...login, id: crypto.randomUUID(), login: { ...login.login, totp: "fixture" } };
+  expect(await isolated([saved], script)).toContain("Signed in to YouTube");
+  expect(desk.state.attempts).toEqual(["personal"]);
+  desk.state.active = "work@example.test";
+  desk.state.refuseClose = true;
+  expect(await isolated([login], script)).toContain(cleanupUnconfirmed);
 }, 10_000);

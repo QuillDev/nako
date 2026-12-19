@@ -25,6 +25,11 @@ export function protectedSeat(d: Desktop) {
   return d.target === `nako-private@${d.name}.service`;
 }
 
+export function canUpgrade(manager: DesktopManager, d: Desktop) {
+  return d.name !== "main" && !d.pinned && d.kind === "wayland" &&
+    d.target === `nako-waydesk@${d.name}.service` && privateHost(manager);
+}
+
 // Only a legacy seat may skip generation checks. Missing or malformed state
 // during a restart, capture failure or sharing transition means no access.
 export function privacy(d: Desktop) {
@@ -66,11 +71,12 @@ export function captureCommand(d: Desktop, cmd: string[], env: Record<string, st
 // A lock released by the kernel even when an agent dies during handover.
 // A retiring gateway can still be running a browser tool on this allocation.
 export function lockSeat(manager: DesktopManager, d: Desktop) {
-  if (!protectedSeat(d)) return;
+  if (!protectedSeat(d) && !canUpgrade(manager, d)) return;
   const db = new Database(join(manager.root, d.name, "desktop.lock"), { create: true });
   try {
     db.run("BEGIN EXCLUSIVE");
-    if (manager.read(d.name)?.instance !== d.instance) throw unavailable();
+    const current = manager.read(d.name);
+    if (current?.target !== d.target || current.instance !== d.instance) throw unavailable();
     return () => db.close();
   } catch {
     db.close();

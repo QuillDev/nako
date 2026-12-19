@@ -2,7 +2,8 @@ import type { z } from "zod";
 import type { Desktop, DesktopManager } from "./manager.ts";
 import type { AccountPointer } from "./request.ts";
 import { bitwardenSignIn, cancelLoginSite, cleanupUnconfirmed, loginSite, signInSubmitted, usernameRequired, type Secret } from "./bitwarden.ts";
-import { hold, lockSeat, privacy, privateHost, resume } from "./privacy.ts";
+import { hold, lockSeat, privacy, privateHost, protectedSeat, resume } from "./privacy.ts";
+import { youtube, youtubeSignIn, verified } from "./youtube.ts";
 import { pauseViewers } from "./viewer.ts";
 
 type Option = { username: string; name: string };
@@ -22,6 +23,8 @@ export function loginCommand(text: string, desk: string) {
   const command = /^(?:hey[, ]+)?(?:(?:nako|skydive)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:log|sign) me in\b/.exec(words);
   if (!command) return;
   const rest = words.slice(command[0].length).replace(/^ (?:with|using) bitwarden\b/, "");
+  const service = /^ to you ?tube(?: with my profile| (?:with|using) (?:my |the )?(work|personal|home|business|school)(?: account| profile)?)?$/.exec(rest);
+  if (service) return { named: false, youtube: true, hint: service[1] };
   const target = / on (?:the )?([a-z0-9-]+)(?: desktop)?$/.exec(rest);
   const named = target && target[1] !== "this";
   if (named && target[1] !== desk) return;
@@ -79,7 +82,7 @@ class Choice {
       return;
     }
     if (/\b(?:this|that) one\b/.test(text)) return;
-    const hint = text.replace(/^(?:use |pick |choose )?(?:the |my )?/, "").replace(/(?: one| account)?(?: please)?$/, "");
+    const hint = text.replace(/^(?:(?:uh|um|okay)[, ]+)?(?:just )?(?:use |pick |choose )?(?:the |my )?/, "").replace(/(?: one| account)?(?: please)?$/, "");
     const selected = hint && match(this.options, hint);
     if (selected) this.result.resolve(selected);
   }
@@ -111,12 +114,13 @@ export class SignIns {
     const signal = AbortSignal.any([request.signal, this.#stop.signal]);
     const safe = async () => await this.enabled() && await request.verify() && !signal.aborted;
     if (!await safe()) return { error: unavailable };
+    if (!protectedSeat(d)) return { error: "Open a new privacy-enabled desktop." };
     const release = lockSeat(this.manager, d);
-    if (!release) return { error: "Open a new privacy-enabled desktop." };
+    if (!release) return { error: unavailable };
     try {
       const before = privacy(d);
       if (!before?.shared || before.blocked) return { error: unavailable };
-      const origin = await loginSite(d.cdpPort);
+      const origin = command.youtube ? youtube : await loginSite(d.cdpPort);
       if (!await safe()) return { error: unavailable };
       const attempt: Attempt = { scope: request.scope, origin };
       this.#attempts.set(d.instance, attempt);
@@ -148,12 +152,15 @@ export class SignIns {
           generation = fresh;
           const guard = async () => await safe() && check();
           if (!await guard()) return true;
-          notice = await bitwardenSignIn(d.cdpPort, origin, this.#secret, AbortSignal.any([signal, lost]), undefined, guard, choose);
+          const stop = AbortSignal.any([signal, lost]);
+          notice = origin === youtube
+            ? await youtubeSignIn(d.cdpPort, this.#secret, stop, guard, choose, message => { attempt.origin = `${youtube} · ${message}`; })
+            : await bitwardenSignIn(d.cdpPort, origin, this.#secret, stop, undefined, guard, choose);
           if (asked && notice === usernameRequired) notice = "Sign-in stopped.";
           return notice !== cleanupUnconfirmed;
         });
         await resume(d, generation);
-        if (notice === signInSubmitted && selected) {
+        if ((notice === signInSubmitted || notice === verified) && selected) {
           if (this.#last.size >= 100) this.#last.clear();
           this.#last.set(key, digest(selected));
         }

@@ -21,9 +21,9 @@ const jsonText = z.string().transform((text, ctx): unknown => {
 });
 const Status = jsonText.pipe(z.object({ status: z.literal("locked"), userId: z.string().min(1) }));
 const Items = jsonText.pipe(z.object({
-  type: z.number(), name: z.string().optional(), reprompt: z.number().nullish(), deletedDate: z.string().nullish(),
+  id: z.string().optional(), type: z.number(), name: z.string().optional(), reprompt: z.number().nullish(), deletedDate: z.string().nullish(),
   login: z.object({
-    username: z.string().nullish(), password: z.string().nullish(),
+    username: z.string().nullish(), password: z.string().nullish(), totp: z.string().nullish(),
     uris: z.object({ uri: z.string(), match: z.number().nullish() }).array().nullish(),
   }).nullish(),
 }).array());
@@ -55,12 +55,13 @@ function select(items: z.infer<typeof Items>, origin: string, username?: string)
   if (matches.length !== 1 || item.reprompt || !item.login) return;
   const login = item.login;
   if (!login.username || !login.password) return;
-  return { username: login.username, password: login.password, name: item.name ?? "" };
+  return { username: login.username, password: login.password, name: item.name ?? "",
+    authenticator: login.totp && item.id && z.uuid().safeParse(item.id).success ? item.id : undefined };
 }
 
 // Only the previously authenticated, dedicated CLI installation. Never resolve a
 // command from the workspace or inherit the gateway's environment, stdin or logs.
-async function vault(origin: string, secret: Secret, signal: AbortSignal, username?: string) {
+async function vault(origin: string, secret: Secret, signal: AbortSignal, username?: string, authenticator?: string) {
   const home = homedir();
   const cli = join(home, ".local/share/bw-cli/node_modules/@bitwarden/cli/build/bw.js");
   const data = join(home, ".config/nako-bitwarden");
@@ -85,19 +86,24 @@ async function vault(origin: string, secret: Secret, signal: AbortSignal, userna
     const env = { BW_SESSION: session };
     await bw(["sync", "--quiet"], env);
     const items = await bw(["list", "items", "--search", new URL(origin).hostname], env);
-    return select(Items.parse(items), origin, username);
+    const login = select(Items.parse(items), origin, username);
+    if (!authenticator) return login;
+    if (!login || Array.isArray(login) || login.authenticator !== authenticator) return;
+    const code = await bw(["get", "totp", authenticator], env);
+    if (/^\d{6}$/.test(code)) return { ...login, code };
   } finally {
     await bw(["lock"], {}, AbortSignal.timeout(8_000));
   }
 }
 
-const Targets = z.object({ type: z.string(), id: z.string(), subtype: z.string().optional() }).array();
+const Target = z.object({ type: z.string(), id: z.string(), subtype: z.string().optional() });
+const Targets = Target.array();
 const Frame = z.object({
   id: z.string(), loaderId: z.string(), url: z.string(), securityOrigin: z.string(), secureContextType: z.string(),
 });
 const Reply = z.object({
   frameTree: z.object({ frame: Frame }).optional(), executionContextId: z.int().optional(),
-  result: z.object({ objectId: z.string().optional(), value: z.boolean().optional() }).optional(),
+  result: z.object({ objectId: z.string().optional(), value: z.union([z.boolean(), z.string()]).optional() }).optional(),
   exceptionDetails: z.never().optional(),
 });
 const Message = jsonText.pipe(z.object({
@@ -109,12 +115,35 @@ const Secure = z.object({ visibleSecurityState: z.object({
 
 // One command at a time. Keep the original socket and isolated document handle
 // through the handoff, never resolving the target again by URL or context number.
-class Tab {
+export class Tab {
   readonly socket: WebSocket;
   readonly opened: Promise<void>;
   secure = false;
   #id = 0;
   #pending?: { resolve: (reply: z.infer<typeof Reply>) => void; reject: () => void };
+
+  static async open(port: number, origin: string, signal: AbortSignal) {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(noPage);
+    const response = await fetch(`http://127.0.0.1:${port}/json/new?${encodeURIComponent(origin)}`, {
+      method: "PUT", proxy: false, redirect: "error", signal,
+    });
+    if (!response.ok) throw new Error(noPage);
+    const page = Target.parse(await response.json());
+    if (page.type !== "page" || page.subtype || !/^[a-f0-9]{32}$/i.test(page.id)) throw new Error(noPage);
+    return new Tab(port, page.id);
+  }
+
+  async discard(port: number) {
+    const options = { proxy: false, redirect: "error", signal: AbortSignal.timeout(3000) } as const;
+    const endpoint = `http://127.0.0.1:${port}/json`;
+    await fetch(`${endpoint}/close/${this.id}`, options);
+    while (!options.signal.aborted) {
+      const response = await fetch(`${endpoint}/list`, options);
+      if (response.ok && !Targets.parse(await response.json()).some(t => t.id === this.id)) return true;
+      await Bun.sleep(100);
+    }
+    return false;
+  }
 
   constructor(port: number, readonly id: string) {
     const socket = this.socket = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${id}`);
@@ -150,11 +179,11 @@ class Tab {
     }).finally(() => { this.#pending = undefined; });
   }
 
-  async focused() {
+  async focused(worldName?: string) {
     await this.opened;
     const frame = (await this.call("Page.getFrameTree")).frameTree?.frame;
     if (!frame || frame.id !== this.id || !frame.loaderId) throw new Error(noPage);
-    const { executionContextId } = await this.call("Page.createIsolatedWorld", { frameId: frame.id });
+    const { executionContextId } = await this.call("Page.createIsolatedWorld", { frameId: frame.id, worldName });
     if (!executionContextId) throw new Error(noPage);
     const { result } = await this.call("Runtime.evaluate", {
       contextId: executionContextId, silent: true,
@@ -207,7 +236,7 @@ export async function loginSite(port: number): Promise<string> {
 
 // Runs synchronously in Chrome's isolated world. The focused site
 // owns its submit handlers and redirects. Only fixed code crosses as JS source.
-function submit(this: Document, origin: string, username: string, password: string) {
+function submit(this: Document, origin: string, username?: string, password?: string) {
   const active = () => document === this && window === top && isSecureContext && window.origin === origin &&
     location.origin === origin && document.visibilityState === "visible" && document.hasFocus();
   const visible = (field: HTMLElement) => {
@@ -246,6 +275,7 @@ function submit(this: Document, origin: string, username: string, password: stri
   const { form, pass } = candidate;
   const found = inputs(form, pass);
   if (!found) return false;
+  if (username === undefined || password === undefined) return username === undefined && password === undefined;
   const { user, button, controls } = found;
   const clear = () => {
     user.value = "";
@@ -263,7 +293,7 @@ function submit(this: Document, origin: string, username: string, password: stri
   }
 }
 
-type Choose = (options: { username: string; name: string }[], signal: AbortSignal) => Promise<string | undefined>;
+export type Choose = (options: { username: string; name: string }[], signal: AbortSignal) => Promise<string | undefined>;
 
 async function resolveLogin(origin: string, secret: Secret, stop: AbortSignal, username: string | undefined,
   choose: Choose | undefined, safe: () => Promise<boolean>) {
@@ -280,7 +310,35 @@ async function resolveLogin(origin: string, secret: Secret, stop: AbortSignal, u
   return Array.isArray(fresh) ? undefined : fresh;
 }
 
+// Check the same form before opening the vault and again at submission.
+async function supported({ tab, objectId, origin }: Page) {
+  const { result } = await tab.call("Runtime.callFunctionOn", {
+    objectId, functionDeclaration: submit.toString(), returnByValue: true, silent: true,
+    arguments: [{ value: origin }],
+  });
+  return result?.value === true;
+}
+
 let busy = false;
+
+// Use the same exclusive CLI and choice validation for multi-page sign-ins.
+export async function withLogin(origin: string, secret: Secret, stop: AbortSignal, safe: () => Promise<boolean>,
+  choose: Choose, run: (login: { username: string; password: string; code?: () => Promise<string | undefined> }) => Promise<string>) {
+  if (busy || stop.aborted) return stopped;
+  busy = true;
+  try {
+    const login = await resolveLogin(origin, secret, stop, undefined, choose, safe).catch(() => null);
+    if (login === null) return "Couldn’t access the desktop’s Bitwarden vault.";
+    if (!login) return "No matching saved Google login. Check the account label and accounts.google.com in Bitwarden.";
+    if (login === usernameRequired) return usernameRequired;
+    const code = login.authenticator ? async () => {
+      if (stop.aborted || !await safe()) return;
+      const fresh = await vault(origin, secret, stop, login.username, login.authenticator);
+      if (fresh && "code" in fresh) return fresh.code;
+    } : undefined;
+    return await run({ username: login.username, password: login.password, code });
+  } finally { busy = false; }
+}
 
 export async function bitwardenSignIn(port: number, origin: string, secret: Secret, signal: AbortSignal,
   username: string | undefined, privateNow: () => boolean | Promise<boolean>, choose?: Choose): Promise<string> {
@@ -303,12 +361,18 @@ export async function bitwardenSignIn(port: number, origin: string, secret: Secr
       return tab.secure && frame?.id === tab.id && frame.loaderId === page.loaderId &&
         frame.securityOrigin === origin && site(frame.url) === origin;
     };
-    if (!await unchanged()) return stopped;
-    const login = await resolveLogin(origin, secret, stop, username, choose, async () => await unchanged() && await privateNow());
+    const safe = async () => await unchanged() && await privateNow() === true &&
+      !stop.aborted && tab.secure && tab.socket.readyState === WebSocket.OPEN;
+    if (!await safe()) return stopped;
+    if (!await supported(page)) {
+      if (origin === "https://accounts.google.com") return "For YouTube, say ‘sign in to YouTube’. Other Google sign-ins aren’t supported here.";
+      return "Stop sharing to sign in manually. Private sign-in needs both fields on one page.";
+    }
+    if (!await safe()) return stopped;
+    const login = await resolveLogin(origin, secret, stop, username, choose, safe);
     if (stop.aborted || !login) return stopped;
     if (login === usernameRequired) return usernameRequired;
-    if (!await unchanged() || await privateNow() !== true) return stopped;
-    if (!tab.secure || stop.aborted || tab.socket.readyState !== WebSocket.OPEN) return stopped;
+    if (!await safe()) return stopped;
     sent = true;
     const { result } = await tab.call("Runtime.callFunctionOn", {
       objectId, functionDeclaration: submit.toString(), returnByValue: true, silent: true,

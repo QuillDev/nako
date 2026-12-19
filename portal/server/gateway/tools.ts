@@ -68,7 +68,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
       try {
         const now = manager.read(name);
         if (!now || now.instance !== desk.instance || sharedGeneration(now) !== generation) throw new Error("Desktop changed");
-        return release;
+        return release && { release, disconnect: !!generation };
       } catch (error) { release?.(); throw error; }
     };
     return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance, acquire };

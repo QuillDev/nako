@@ -295,8 +295,15 @@ pub struct DictationUiState {
     pub server: Option<DictationState>,
     pub models: Vec<DictationModel>,
     pub phase: DictationPhase,
+    pending: Option<PendingDictation>,
     pub elapsed_secs: u32,
     pub level: f32,
+}
+
+#[derive(Clone, Debug)]
+struct PendingDictation {
+    draft_key: String,
+    send: Option<(String, Vec<String>)>,
 }
 
 /// A module's settings as they're being edited.
@@ -2119,9 +2126,6 @@ impl AppState {
         if !self.settings_allowed(page) {
             return;
         }
-        if self.dictation_is_capturing() {
-            self.cancel_dictation();
-        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
@@ -2142,9 +2146,6 @@ impl AppState {
     }
 
     fn open_page(&mut self, route: ActiveRoute, title: &str, tx: &mut Tx) {
-        if self.dictation_is_capturing() {
-            self.cancel_dictation();
-        }
         if let ActiveRoute::Chat(ref id) = self.route {
             self.last_chat_route = Some(id.clone());
         }
@@ -2706,6 +2707,12 @@ impl AppState {
     }
 
     fn save_current_draft(&mut self) {
+        if self.dictation_is_capturing() {
+            self.cancel_dictation();
+        }
+        if let Some(pending) = &mut self.dictation.pending {
+            pending.send = None;
+        }
         if !self.owner() {
             self.attachments.clear();
         }
@@ -3220,6 +3227,14 @@ impl AppState {
         }
         if self.current.as_ref().is_some_and(OpenSession::is_read_only) {
             return;
+        }
+        match self.dictation.phase {
+            DictationPhase::Recording => {
+                self.finish_dictation(true, tx);
+                return;
+            }
+            DictationPhase::Starting | DictationPhase::Transcribing => return,
+            DictationPhase::Idle => {}
         }
         let text = self.composer_text().trim().to_owned();
         if text.is_empty() && self.attachments.is_empty() {
@@ -4817,6 +4832,9 @@ impl AppState {
                 }
             }
             BackendEvent::DictationRecordingStarted => {
+                if self.dictation.phase != DictationPhase::Starting {
+                    return;
+                }
                 self.dictation.phase = DictationPhase::Recording;
                 self.dictation.elapsed_secs = 0;
                 self.dictation.level = 0.0;
@@ -4834,21 +4852,14 @@ impl AppState {
                 self.dictation.phase = DictationPhase::Transcribing;
                 self.dictation.level = 0.0;
             }
-            BackendEvent::DictationTranscript(text) => {
-                self.dictation.phase = DictationPhase::Idle;
-                self.dictation.elapsed_secs = 0;
-                self.dictation.level = 0.0;
-                self.insert_dictation_transcript(&text, tx);
-            }
+            BackendEvent::DictationTranscript(text) => self.complete_dictation(&text, tx),
             BackendEvent::DictationCancelled => {
-                self.dictation.phase = DictationPhase::Idle;
-                self.dictation.elapsed_secs = 0;
-                self.dictation.level = 0.0;
+                if self.dictation.phase != DictationPhase::Starting {
+                    self.reset_dictation();
+                }
             }
             BackendEvent::DictationFailed(msg) => {
-                self.dictation.phase = DictationPhase::Idle;
-                self.dictation.elapsed_secs = 0;
-                self.dictation.level = 0.0;
+                self.reset_dictation();
                 self.banner_error = Some(msg);
             }
             BackendEvent::ErrorsLoaded { page, append } => {
@@ -5375,32 +5386,74 @@ impl AppState {
         self.send_cmd(BackendCmd::StartDictation);
     }
 
+    fn reset_dictation(&mut self) {
+        self.dictation.phase = DictationPhase::Idle;
+        self.dictation.elapsed_secs = 0;
+        self.dictation.level = 0.0;
+        self.dictation.pending = None;
+    }
+
     pub fn cancel_dictation(&mut self) {
         if self.dictation.phase == DictationPhase::Idle {
             return;
         }
-        self.dictation.phase = DictationPhase::Idle;
-        self.dictation.elapsed_secs = 0;
-        self.dictation.level = 0.0;
+        self.reset_dictation();
         if !self.demo_mode {
             self.send_cmd(BackendCmd::CancelDictation);
         }
     }
 
-    pub fn finish_dictation(&mut self, tx: &mut Tx) {
+    fn dictation_draft(&self) -> (String, Vec<String>) {
+        let files = self.attachments.iter().map(|file| file.key.clone()).collect();
+        (self.composer_text(), files)
+    }
+
+    pub fn finish_dictation(&mut self, send: bool, tx: &mut Tx) {
         if self.dictation.phase != DictationPhase::Recording {
             return;
         }
-        if self.demo_mode {
-            self.dictation.phase = DictationPhase::Idle;
-            self.dictation.elapsed_secs = 0;
-            self.dictation.level = 0.0;
-            self.insert_dictation_transcript("ship the rune dictation update", tx);
+        let Some(draft_key) = self.current_draft_key() else {
             return;
-        }
+        };
+        self.dictation.pending = Some(PendingDictation {
+            draft_key,
+            send: send.then(|| self.dictation_draft()),
+        });
         self.dictation.phase = DictationPhase::Transcribing;
         self.dictation.level = 0.0;
-        self.send_cmd(BackendCmd::FinishDictation);
+        if self.demo_mode {
+            self.complete_dictation("ship the rune dictation update", tx);
+        } else {
+            self.send_cmd(BackendCmd::FinishDictation);
+        }
+    }
+
+    fn complete_dictation(&mut self, transcript: &str, tx: &mut Tx) {
+        let pending = self.dictation.pending.take();
+        self.reset_dictation();
+        let Some(pending) = pending else {
+            return;
+        };
+        if transcript.trim().is_empty() {
+            self.banner_error = Some("No speech detected".into());
+            return;
+        }
+        if self.current_draft_key().as_ref() != Some(&pending.draft_key) {
+            let draft = self.drafts.entry(pending.draft_key).or_default();
+            *draft = append_transcript(draft, transcript);
+            self.store_drafts();
+            return;
+        }
+        let next = append_transcript(&self.composer_text(), transcript);
+        let send = pending.send.is_some_and(|draft| draft == self.dictation_draft())
+            && !self.is_slash_command(next.trim());
+        self.set_composer_text(next);
+        if send {
+            self.send_composer(tx);
+        } else {
+            self.composer.focused = true;
+            tx.focus_when_shown("composer-input", false);
+        }
     }
 
     pub fn update_dictation(&mut self, update: DictationUpdate) {
@@ -5423,16 +5476,6 @@ impl AppState {
             return;
         }
         self.send_cmd(BackendCmd::UpdateDictation { update });
-    }
-
-    pub fn insert_dictation_transcript(&mut self, transcript: &str, tx: &mut Tx) {
-        if transcript.is_empty() {
-            return;
-        }
-        let next = append_transcript(&self.composer_text(), transcript);
-        self.set_composer_text(next);
-        self.composer.focused = true;
-        tx.focus_when_shown("composer-input", false);
     }
 
     /// Populates realistic fixture data for headless visual verification & interactive tests.
@@ -6140,9 +6183,7 @@ impl AppState {
                 models: Some(demo_models.clone()),
             }),
             models: demo_models,
-            phase: DictationPhase::Idle,
-            elapsed_secs: 0,
-            level: 0.0,
+            ..Default::default()
         };
         self.settings.modules = Some(vec![ModuleInfo {
             name: "desktops".into(),

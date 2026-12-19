@@ -585,6 +585,11 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
             "Notifications",
             "Alerts when a chat finishes or needs you, and an alarm when something can't wait.",
         )
+    } else if cfg!(target_os = "ios") {
+        (
+            "Notifications",
+            "iOS notification alerts are not yet enabled in this build.",
+        )
     } else {
         (
             "Desktop alerts",
@@ -624,7 +629,7 @@ fn notifications_page(s: &AppState, k: &Kit) -> El {
         base
     };
 
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let base = base.child(
         row().pt(6.0).child(
             action_button("Send test notification", ButtonVariant::Neutral, feedback, k)

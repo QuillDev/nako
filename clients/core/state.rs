@@ -269,6 +269,8 @@ pub enum ActivePopover {
         point: PointerPress,
     },
     ModelPicker,
+    #[cfg(target_os = "ios")]
+    AttachPicker,
     ChatActions,
     Processes,
     DefaultModelPicker,
@@ -1371,7 +1373,7 @@ impl AppState {
         self.check_app_update();
     }
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     pub fn record_window_placement(&mut self, placement: rune::WindowPlacement) {
         if self.demo_mode {
             return;
@@ -1386,7 +1388,7 @@ impl AppState {
         self.config.window_placement = Some(saved);
     }
 
-    #[cfg_attr(any(target_arch = "wasm32", target_os = "android"), allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "android", target_os = "ios"), allow(dead_code))]
     pub fn save_session_state(&self) {
         if !self.demo_mode {
             self.config.save();
@@ -1640,16 +1642,39 @@ impl AppState {
             return;
         }
         let form = self.settings.custom_form;
-        let opts = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
-        tx.pick_file(opts, move |s: &mut AppState, res, _| match res {
-            _ if s.settings.custom_form != form => {}
-            Ok(Some(handle)) => {
-                s.settings.custom_icon_loading = true;
-                s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
-            }
-            Ok(None) => {}
-            Err(err) => s.settings.custom_error = Some(format!("Could not open file picker: {err}")),
-        });
+        #[cfg(target_os = "ios")]
+        {
+            let opts = rune::PhotoPickerOptions::new().filter(rune::PhotoFilter::Images);
+            tx.pick_photos(opts, move |s: &mut AppState, res, _| match res {
+                _ if s.settings.custom_form != form => {}
+                Ok(Some(mut handles)) => {
+                    if let Some(handle) = handles.drain(..).next() {
+                        s.settings.custom_icon_loading = true;
+                        s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.settings.custom_error = Some(format!("Could not open photo picker: {err}"));
+                }
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let opts =
+                FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+            tx.pick_file(opts, move |s: &mut AppState, res, _| match res {
+                _ if s.settings.custom_form != form => {}
+                Ok(Some(handle)) => {
+                    s.settings.custom_icon_loading = true;
+                    s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.settings.custom_error = Some(format!("Could not open file picker: {err}"));
+                }
+            });
+        }
     }
 
     /// Decodes the icons that provider and model rows carry so marks can draw them.
@@ -2240,7 +2265,7 @@ impl AppState {
     }
 
     /// Opens the chat of a tapped notification, once signed in.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn open_notification(&mut self, url: &str, tx: &mut Tx) {
         if self.me.is_some() {
             self.open_address(url, tx);
@@ -2249,7 +2274,7 @@ impl AppState {
         }
     }
 
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     pub fn set_on_screen(&mut self, on_screen: bool) {
         self.on_screen = on_screen;
         let session = match &self.route {
@@ -3599,7 +3624,7 @@ impl AppState {
             }
             attached = true;
         } else if let Some(img) = content.image() {
-            #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
             match save_pasted_png(img.png()) {
                 Ok(path) => {
                     self.add_attachments(&[path]);
@@ -3609,7 +3634,7 @@ impl AppState {
                     self.banner_error = Some(format!("Could not attach pasted image: {err}"));
                 }
             }
-            #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
             {
                 static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
                 let seq = NEXT_PASTE_ID.fetch_add(1, Ordering::Relaxed);
@@ -4453,7 +4478,7 @@ impl AppState {
                 title,
                 body,
             } => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
                 if self.config.notifications && !rune_notify::app_focused() {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
@@ -4466,7 +4491,7 @@ impl AppState {
                     }
                     let _ = rune_notify::post(&note);
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
                 let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {
@@ -6441,7 +6466,7 @@ pub fn valid_desktop_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
     static NEXT_PASTE_ID: AtomicU64 = AtomicU64::new(1);
     let dir = std::env::temp_dir().join("nako-desktop-rune-paste");

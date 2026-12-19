@@ -1079,7 +1079,13 @@ fn agent_version(s: &AppState, agent: &AgentBuild, k: &Kit, layer: &mut Vec<El>)
             .mt(4.0)
             .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
             .child(
-                text(if cfg!(target_os = "android") { "Nako Android" } else { "Nako Desktop" })
+                text(if cfg!(target_os = "android") {
+                    "Nako Android"
+                } else if cfg!(target_os = "ios") {
+                    "Nako iOS"
+                } else {
+                    "Nako Desktop"
+                })
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
             )

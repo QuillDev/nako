@@ -81,7 +81,7 @@ export type ChatConnector = {
 /** Chats on a platform, for a module that brings messages in. */
 export type ModuleChats = {
   /** Starts a turn for the message, or joins the one running in its chat. */
-  accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
+  accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink, options?: { steer?: boolean }): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
   record(message: Omit<InboundMessage, "accountId">): Promise<void>;
   find(platform: string, chatId: string): Promise<{ id: string } | null>;
@@ -167,6 +167,8 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   connect(platform: string, connector: ChatConnector): { bot(id: string): void };
   /** Runs a message through the agent and tells `sink` what the turn does. */
   inbound(message: Omit<InboundMessage, "accountId">, sink: TurnSink): Promise<TurnOutput>;
+  /** Transcribe a short WAV with Portal's local speech model. */
+  transcribe(wav: Uint8Array): Promise<string>;
   votes: ReplyVotes;
   chats: ModuleChats;
   kv: LegacyKv;

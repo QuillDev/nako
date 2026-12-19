@@ -65,7 +65,6 @@ fn voice(s: &mut AppState, tx: &mut Tx) {
                 c.failed(error);
             }
         } else if c.open
-            && !c.nako
             && !c.waiting
             && c.pending.is_none()
             && c.status.as_ref().is_some_and(|status| !status.active)
@@ -97,7 +96,7 @@ impl Controls {
             return self.pending.take();
         };
         let text = match self.pending.take() {
-            Some(SkydiveCommand::Direct { text }) => Some(text),
+            Some(SkydiveCommand::Direct { text } | SkydiveCommand::Nako { text }) => Some(text),
             _ => None,
         };
         let audio = self.status.as_mut()?.audio.take();
@@ -105,7 +104,11 @@ impl Controls {
             Ok(None) => None,
             Ok(Some(_)) if !call.started => {
                 call.started = true;
-                Some(SkydiveCommand::Call)
+                Some(if self.nako {
+                    SkydiveCommand::GuidedCall
+                } else {
+                    SkydiveCommand::Call
+                })
             }
             Ok(Some(pcm)) => Some(SkydiveCommand::Audio {
                 pcm: (!call.muted).then_some(pcm),
@@ -192,7 +195,7 @@ impl Controls {
                     .build(k),
             );
         }
-        if !self.nako && (self.call.is_some() || !status.active) {
+        if self.call.is_some() || !status.active {
             let label = match &self.call {
                 None => "Call",
                 Some(call) if call.muted => "Unmute",
@@ -217,16 +220,23 @@ impl Controls {
                     .build(k),
             );
         }
+        let guided;
         let message = if let Some(error) = &self.error {
             error
         } else if connecting {
             "Connecting…"
+        } else if let Some(call) = &self.call
+            && self.nako
+        {
+            let mic = if call.muted { "Mic muted" } else { "Mic live" };
+            guided = format!("{mic} · {}", status.message);
+            &guided
         } else if self.call.as_ref().is_some_and(|c| c.muted) {
             "Mic muted"
         } else if self.call.is_some() {
             "Mic live · Sharing with OpenAI"
         } else if status.message.is_empty() && self.nako {
-            "Send to share with OpenAI and your Nako model. Screenshots stay in chat."
+            "OpenAI sees the desktop. Screenshots stay in chat. Call sends speech to Nako."
         } else if status.message.is_empty() {
             "OpenAI can see and control this desktop. Call also shares your mic."
         } else {

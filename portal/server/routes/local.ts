@@ -7,6 +7,7 @@ import type { Hub } from "../hub/api.ts";
 import type { LocationTracker } from "../location.ts";
 import { parsePrRef } from "../pr-ref.ts";
 import { HttpError, compile, find, json, jsonObject as object, readBody, readJson, serverError, unquotePath, unrouted, type Handler } from "../reply.ts";
+import type { transcriptionQueue } from "./voice.ts";
 import type { Store } from "../store/store.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { ringFrom, type WakeAlarm } from "../wake.ts";
@@ -14,7 +15,7 @@ import { connected, sessionParam, type GroupHandlers } from "./groups.ts";
 
 const TOOL_RESULT_CHARS = 600;
 
-export type LocalDeps = { stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; location?: LocationTracker; wake?: WakeAlarm; accounts?: Store["accounts"] };
+export type LocalDeps = { stateDb: StateDbPool; hub: Hub; groups: GroupHandlers; chatRefs?: ChatRefs; gateway?: Handler; transcribe?: ReturnType<typeof transcriptionQueue>; location?: LocationTracker; wake?: WakeAlarm; accounts?: Store["accounts"] };
 
 const Spawn = z.strictObject({
   text: z.string(), preset: z.string(), title: z.string().nullish(), cwd: z.string().nullish(),
@@ -163,6 +164,11 @@ export function localApp(token: string, deps: LocalDeps) {
     .filter(user => user.status === "active" && user.role !== "owner")
     .map(({ account_id, name, role }) => ({ account_id, name, role })));
   if (deps.gateway) routes["GET /gateway"] = deps.gateway;
+  const { transcribe } = deps;
+  if (transcribe) routes["POST /dictation/transcribe"] = async request => {
+    const { wav } = await readBody(request, z.object({ wav: z.string().max(1_000_000).base64() }));
+    return json(await transcribe(Buffer.from(wav, "base64"), () => request.signal.throwIfAborted()));
+  };
   const { wake } = deps;
   if (wake) {
     routes["GET /wake"] = () => json(wake.status());

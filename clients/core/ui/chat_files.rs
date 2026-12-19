@@ -953,7 +953,14 @@ fn tile(
                 }
             });
         }
-        el().size(w, h).fill(k.c.layer_02)
+        let placeholder = el().size(w, h).fill(k.c.layer_02);
+        if cfg!(target_os = "android") && is_html_path(&file.name) {
+            placeholder.center().child(
+                rune_kit::Loader::new().size(20.).color(k.c.icon_muted).build(k),
+            )
+        } else {
+            placeholder
+        }
     };
     if video {
         visual = visual.center().child(
@@ -967,7 +974,27 @@ fn tile(
     let visual = visual.radius(8.0).clip_rounded(8.0).border(1.0, k.c.border_base);
     if !grid && !download && is_html_path(&file.name) {
         let url = file.url.clone();
-        let label = format!("Expand {}", file.name);
+        let expand = if cfg!(target_os = "android") {
+            IconButton::from_el(
+                el().size(28., 28.)
+                    .radius(14.)
+                    .fill(Color::BLACK)
+                    .center()
+                    .child(icon(&icons::EXPAND_DESKTOP, 14.).color(Color::WHITE)),
+            )
+        } else {
+            IconButton::new(&icons::EXPAND_DESKTOP)
+        }
+        .variant(IconButtonVariant::Ghost)
+        .side(40.)
+        .label(format!("Expand {}", file.name))
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.open_link(&format!("{}{url}", s.origin_str()), tx);
+        })
+        .build(k);
+        if cfg!(target_os = "android") {
+            return tile.child(visual).child(expand.absolute(w - 40., 0.));
+        }
         let header = row()
             .w(w)
             .center_y()
@@ -979,14 +1006,7 @@ fn tile(
                     .truncate()
                     .grow(1.0),
             )
-            .child(IconButton::new(&icons::EXPAND_DESKTOP)
-                .variant(IconButtonVariant::Ghost)
-                .side(40.0)
-                .label(label)
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.open_link(&format!("{}{url}", s.origin_str()), tx);
-                })
-                .build(k));
+            .child(expand);
         return tile.gap(0.0).fill(k.c.layer_01).child(header).child(visual);
     }
     let mut button = tile

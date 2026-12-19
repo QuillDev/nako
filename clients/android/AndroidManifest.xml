@@ -70,6 +70,11 @@
             </intent-filter>
         </receiver>
         <provider
+            android:name=".HtmlThumbnailProvider"
+            android:authorities="bot.nako.rune.html-thumbnail"
+            android:exported="false"
+            android:process=":thumbnail" />
+        <provider
             android:name=".UpdateProvider"
             android:authorities="bot.nako.rune.update"
             android:exported="false"

@@ -2,9 +2,9 @@ use crate::api;
 use crate::backend::{BackendCmd, SessionCreds, Setting};
 use crate::contracts::{
     AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
-    GithubToken, GoogleProduct, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers,
-    SelectService, ServiceApplication, SetConnection, UserPrompt, WorkAccount, WorkService,
-    WorkStatus,
+    GithubToken, GoogleAccess, GoogleProduct, InviteUser, MemberRole, PortalRole, PortalUser,
+    PortalUsers, SelectService, ServiceApplication, SetConnection, UserPrompt, WorkAccount,
+    WorkService, WorkStatus,
 };
 use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
@@ -30,6 +30,7 @@ pub enum AccessRequest {
     Connections,
     Claim(Sensitive<String>),
     StartService(SelectService),
+    StartGoogle(GoogleAccess),
     NewGoogleChat,
     ConnectGithub(Sensitive<GithubToken>),
     ConnectApplication(Sensitive<ServiceApplication>),
@@ -87,6 +88,13 @@ impl AccessRequest {
                     ))?
                     .session,
             ),
+            Self::StartGoogle(body) => {
+                let login = c
+                    .call(api::start_google(body))
+                    .await
+                    .map_err(safe_error("Couldn’t start sign-in. Try again."))?;
+                Browser(WorkService::Google, Sensitive(login.url))
+            }
             Self::StartService(body) => {
                 let service = body.service;
                 let login = c
@@ -185,6 +193,7 @@ pub enum AccessDialog {
     Github,
     Google {
         products: Vec<GoogleProduct>,
+        expanded: bool,
     },
     Application,
     DisconnectService(WorkService),

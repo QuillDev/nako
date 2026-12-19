@@ -65,6 +65,9 @@ export type AskRequest = {
 
 export type TurnOutcome = "success" | "failure" | "cancelled";
 
+// Set at authenticated Portal ingress only. JSON, saved turns and handoffs can't supply it.
+export const portalGoogle = Symbol("portalGoogle");
+
 export type TurnRequest = {
   session: SessionRow;
   accountId: string;
@@ -74,6 +77,7 @@ export type TurnRequest = {
   sender?: MessageSender;
   /** Direct teammate input, never a resumed, scheduled or delegated turn. */
   freshHuman?: boolean;
+  [portalGoogle]?: string;
   /** Verified application origin for internal work. Never taken from InboundMessage. */
   continuation?: string;
   rootHome: string;
@@ -108,6 +112,8 @@ export type TurnCallbacks = {
 };
 
 export type TurnOutput = {
+  /** Deliver only through the originating Slack sink, after checking the audience again. */
+  google?: { verify: () => Promise<void> };
   /** Virtual paths to turn-local bytes for delivery by a verified Slack or Discord sink only. */
   exports?: ReadonlyMap<string, Buffer<ArrayBuffer>>;
   text: string;
@@ -198,6 +204,7 @@ export type ThreadSignal = { event: "turn_finished" | "session_archived" | "sess
 export type DraftClarification = { human: string; question: string }[];
 
 export type InboundMessage = {
+  [portalGoogle]?: string;
   platform: string;
   chatId: string;
   text: string;
@@ -219,6 +226,11 @@ export type InboundMessage = {
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean; fileCount?: number;
     workspace?: { channel: string; user: string; linkedTurn?: string; verify: () => Promise<boolean>; confirmedEmail?: () => string | undefined };
+    google?: {
+      accountId: string; revision: string; text: string; thread: string | null;
+      verify: () => Promise<boolean>;
+      viewers?: () => Promise<{ private: boolean; users: { id: string; email: string }[] } | undefined>;
+    };
     correction?: boolean;
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;
@@ -307,6 +319,10 @@ function attachmentMessage(text: string, saved: { file: InboundFile; path: strin
   return { content, promptImages };
 }
 
+async function deliverText(sink: TurnSink, output: TurnOutput, streamed: string) {
+  if (!output.google && output.text && output.text !== streamed) await sink.text?.(output.text);
+}
+
 /** How a transport hears what a turn does. Every hook is optional. */
 export type TurnSink = {
   started?: (session: SessionRow) => void | Promise<void>;
@@ -323,6 +339,7 @@ function usesTeamUploads(message: InboundMessage) {
 
 type ActiveTurn = {
   freshHuman?: boolean;
+  [portalGoogle]?: string;
   uploads?: TeamUploads;
   accountId: string;
   requesterId: string | null;
@@ -501,6 +518,7 @@ export class CoreRuntime {
       accountId: session.account_id,
       requesterId: message.userId ?? null,
       sender: freshSender(message),
+      [portalGoogle]: message[portalGoogle],
       freshHuman: (message.trigger ?? "message") === "message" && !message.sender && !!message.userId &&
         (platformChat(message.platform) || (message.platform === "portal" && message.userId === "member")),
       controller: new AbortController(),
@@ -607,7 +625,7 @@ export class CoreRuntime {
       let name = await this.facade.nameChat?.(session, text);
       if (!name) {
         const output = await done;
-        if (output.outcome === "success" && output.text) name = await this.facade.nameChat?.(session, `${text}\n\n[Nako's reply]\n${output.text}`);
+        if (!output.google && output.outcome === "success" && output.text) name = await this.facade.nameChat?.(session, `${text}\n\n[Nako's reply]\n${output.text}`);
       }
       if (!name) return;
       await this.store.nameChat(session, name);
@@ -771,6 +789,7 @@ export class CoreRuntime {
           platformMessage: settings.platformMessage,
           sender: entry.sender,
           freshHuman: entry.freshHuman,
+          [portalGoogle]: entry[portalGoogle],
           continuation: input.continuation,
           rootHome: this.rootHome,
           text: input.text,
@@ -826,7 +845,7 @@ export class CoreRuntime {
         finishReason: output.outcome === "success" ? "stop" : output.outcome,
       });
     }
-    if (output.text && output.text !== streamed) await sink.text?.(output.text);
+    await deliverText(sink, output, streamed);
     if (output.usage && !output.persisted) {
       await this.store.recordUsage({ sessionId, ...output.usage });
     }

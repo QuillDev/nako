@@ -9,7 +9,7 @@
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
 import { randomUUID } from "node:crypto";
-import { GOOGLE_CHAT } from "../../../../agent/src/db/work.ts";
+import { GOOGLE_CHAT, workRevision } from "../../../../agent/src/db/work.ts";
 import { googleGrant } from "../../../../agent/src/providers/work.ts";
 import { activeMemberHome, memberProviders, removeMemberAccount, removeMemberKey, setMemberKey } from "../../../../agent/src/providers/member.ts";
 import { BadRequestError } from "../../../../agent/src/errors.ts";
@@ -28,7 +28,8 @@ import { machineChat, type Machines } from "../machines.ts";
 import { activeMember, memberChat } from "../policy.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
 import type { GatewayState } from "../handover.ts";
-import type { ActiveTurnSnapshot, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
+import { portalGoogle } from "../runtime.ts";
+import type { ActiveTurnSnapshot, InboundMessage, InboundFile, NakoRuntime, RuntimeEvent, TurnSink } from "../runtime.ts";
 import type { DesktopStatus } from "../desktops/manager.ts";
 import { DocNotFoundError, listCachedDocs, readCachedDocContent, resolveCachedDocAsset, searchCachedDocs } from "../../../../agent/src/docs-view.ts";
 import { startTally } from "../../../../agent/src/trace.ts";
@@ -484,12 +485,15 @@ export class PortalLink {
 
   async #startTurn(source: "portal" | "relay", chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, accountId = "default"): Promise<Record<string, unknown>> {
     const existing = await this.runtime.findChat("portal", chat, accountId);
-    if (existing?.snoozed_until !== null && existing?.snoozed_until !== undefined) {
+    if (existing?.snoozed_until != null) {
       await this.runtime.store.setSnoozedUntil(existing.id, null);
       this.tell("sessions_changed");
       void this.#checkSnoozes();
     }
-    const message = { platform: "portal", chatId: chat, text, id, files, accountId, userId: accountId === "default" ? "owner" : "member", displayName: "you", sender };
+    const message: InboundMessage = { platform: "portal", chatId: chat, text, id, files, accountId, userId: accountId === "default" ? "owner" : "member", displayName: "you", sender };
+    if (source === "portal" && accountId !== "default" && !sender && /^[a-f0-9]{32}$/.test(chat)) {
+      message[portalGoogle] = await workRevision(this.runtime.store, accountId, "google").catch(() => null) ?? undefined;
+    }
     if (source === "portal" && machineChat(chat) && (accountId === "default" ? sender?.type === "user" && sender.id === "owner" : !sender)) {
       this.runtime.machines.direct(message);
     }

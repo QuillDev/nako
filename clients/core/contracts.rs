@@ -1342,6 +1342,12 @@ pub struct GithubToken {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct GoogleAccess {
+    pub products: Vec<GoogleProduct>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct GoogleChat {
     #[serde(deserialize_with = "nonempty")]
     pub session: String,
@@ -3921,6 +3927,8 @@ pub struct WorkAccount {
     pub products: Option<Vec<GoogleProduct>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub revision: Option<String>,
+    #[serde(rename = "regularChats", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub regular_chats: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

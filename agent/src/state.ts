@@ -10,7 +10,8 @@ import { ChatBindings } from "./db/bindings.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
-import { GOOGLE_CHAT } from "./db/work.ts";
+import { sql } from "kysely";
+import { GOOGLE_CHAT, GOOGLE_HISTORY } from "./db/work.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { hasMediaLine } from "./transcript/media.ts";
 import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
@@ -61,7 +62,10 @@ function sessionReads(store: SessionStore): SessionReads {
   return {
     hideGoogleChats: async accountId => {
       await store.db.updateTable("sessions").set({ hidden: 1 }).where("account_id", "=", accountId)
-        .where("source", "=", "portal").where("chat_id", "like", `${GOOGLE_CHAT}%`).execute();
+        .where("source", "=", "portal").where(eb => eb.or([
+          eb("chat_id", "like", `${GOOGLE_CHAT}%`),
+          eb.exists(eb.selectFrom("kv").select("key").where("key", "=", sql<string>`${GOOGLE_HISTORY} || sessions.account_id || ':' || sessions.chat_id`)),
+        ])).execute();
     },
     hasExport: async (session, path, row) => {
       let query = store.db.selectFrom("messages").select("content").where("session_id", "=", session)

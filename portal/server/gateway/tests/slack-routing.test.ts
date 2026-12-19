@@ -1,10 +1,14 @@
 import { expect, test } from "bun:test";
 import type { ServerWebSocket } from "bun";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { workKey } from "../../../../agent/src/db/work.ts";
+import { backfillSlack } from "../backfill/slack.ts";
+import { ModuleHost } from "../modules/host.ts";
+import { createSlack } from "../modules/slack/index.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 import { SlackTransport } from "../modules/slack/transport.ts";
 import { profileScope } from "../delegation/slack-profiles.ts";
@@ -331,4 +335,108 @@ test("Slack posts markdown tables as table blocks between the prose, numbers rig
   } finally {
     server.stop(true);
   }
+});
+
+test("linked Slack Google answers stay in the DM or tagged thread, out of history, and stop on edit or revocation", async () => {
+  const root = mkdtempSync(join(tmpdir(), "nako-slack-google-"));
+  writeFileSync(join(root, ".env"), "SLACK_BOT_TOKEN=xoxb-test\nSLACK_APP_TOKEN=xapp-test\n");
+  const key = workKey("member-UHUMAN", "google");
+  const answer = "private answer <@UOTHER> https://example.test/";
+  const posts: { channel: string; thread_ts?: string; text: string; blocks?: unknown[] }[] = [];
+  const history: Record<string, unknown>[] = [];
+  const finished = new Set<string>();
+  let socket: ServerWebSocket<undefined> | undefined;
+  let guest = false;
+  let revoke = false;
+  const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
+    ...createStubFacade(), runTurn: async req => {
+      const google = req.slackEvent?.google;
+      if (!google) return { text: "ordinary reply", outcome: "success" };
+      const viewers = await google.viewers?.();
+      if (google.viewers && !viewers) return { text: "unknown audience", outcome: "success" };
+      const text = `${answer} ${google.text} ${viewers ? viewers.users.map(u => u.email).toSorted().join(",") : "dm"}`;
+      return { text, outcome: "success", persisted: true, google: { verify: async () => {
+        if (!await google.verify()) throw Error(text);
+      } } };
+    },
+  } });
+  const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
+    websocket: { open(ws) { socket = ws; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
+    async fetch(req, local) {
+      const { pathname, host } = new URL(req.url);
+      if (pathname === "/socket" && local.upgrade(req)) return;
+      if (pathname === "/auth.test") return Response.json({ ok: true, team_id: "TTEST", user_id: "UBOT" });
+      if (pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${host}/socket` });
+      if (pathname === "/conversations.members") return Response.json((await req.formData()).get("cursor")
+        ? { ok: true, members: ["UOTHER"] } : { ok: true, members: ["UBOT", "UHUMAN"], response_metadata: { next_cursor: "more" } });
+      if (pathname === "/users.info") {
+        const other = (await req.clone().formData()).get("user") === "UOTHER";
+        return slackUser(req, { is_restricted: other && guest, is_email_confirmed: true,
+          profile: { email: other ? "other@example.test" : "human@example.test" } });
+      }
+      if (pathname === "/conversations.history" || pathname === "/conversations.replies") {
+        const channel = (await req.formData()).get("channel");
+        return Response.json({ ok: true, messages: history.filter(m => m.channel === channel) });
+      }
+      if (pathname === "/reactions.remove") finished.add((await req.json()).timestamp);
+      if (pathname === "/chat.postMessage") {
+        if (revoke) {
+          revoke = false;
+          await runtime.store.setKv(key, crypto.randomUUID());
+          return new Response(null, { status: 429, headers: { "retry-after": "0" } });
+        }
+        const body = await req.json();
+        posts.push(body);
+        const ts = `${posts.length}.5`;
+        history.push({ ...body, user: "UBOT", ts });
+        return Response.json({ ok: true, ts });
+      }
+      return await slackAudience(req, [], { UHUMAN: "D1" }) ?? Response.json({ ok: true });
+    },
+  });
+  const host = new ModuleHost({ runtime, modules: [createSlack({ apiUrl: `http://127.0.0.1:${server.port}` })],
+    portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
+  async function ask(ts: string, text: string, channel = "C1", thread_ts?: string, edited = false) {
+    const event = { type: "message", user: "UHUMAN", channel, channel_type: channel === "D1" ? "im" : "channel", ts, thread_ts, text };
+    history.push(edited ? { ...event, edited: { user: "UHUMAN" } } : event);
+    socket!.send(JSON.stringify({ type: "events_api", envelope_id: ts, payload: { team_id: "TTEST", event } }));
+    await until(() => finished.has(ts));
+  }
+  try {
+    await runtime.config.set({ modules: { slack: { enabled: true } } });
+    await teamSlack(runtime, ["UHUMAN"]);
+    await linkSlack(runtime, "UHUMAN");
+    await runtime.store.setKv(key, crypto.randomUUID());
+    host.start();
+    await until(() => !!socket);
+    await ask("1.0", "<@UBOT> doc?");
+    expect(posts[0]).toMatchObject({ channel: "C1", thread_ts: "1.0", unfurl_links: false, unfurl_media: false,
+      blocks: [{ text: { type: "plain_text", text: `${answer} doc? human@example.test,other@example.test` } }] });
+    expect(posts[0]!.text).not.toContain(answer);
+    expect(await host.history("slack", "C1", "1.0", 10)).toMatchObject([{ ts: "1.0" }]);
+    expect(JSON.stringify(await runtime.platformLog.query({ platform: "slack", channel: "C1" }))).not.toContain(answer);
+    guest = true;
+    await ask("2.0", "<@UBOT> again?", "C1", "1.0");
+    expect(posts[1]?.text).toBe("unknown audience");
+    await ask("3.0", "mail?", "D1");
+    expect(posts[2]).toMatchObject({ channel: "D1", blocks: [{ text: { type: "plain_text", text: `${answer} mail? dm` } }] });
+    expect(posts[2]!.thread_ts).toBeUndefined();
+    guest = false;
+    await ask("3.1", "can you check again?", "C1", "1.0");
+    expect(posts[3]?.text).toBe("ordinary reply");
+    await ask("3.2", "<@UBOT> another doc?", "C1", "1.0");
+    expect(posts[4]).toMatchObject({ channel: "C1", thread_ts: "1.0",
+      blocks: [{ text: { text: `${answer} another doc? human@example.test,other@example.test` } }] });
+    await ask("4.0", "changed", "D1", "3.0", true);
+    await ask("4.1", "calendar?", "D1", "3.0");
+    expect(posts[5]).toMatchObject({ channel: "D1", thread_ts: "3.0", blocks: [{ text: { text: `${answer} calendar? dm` } }] });
+    revoke = true;
+    await ask("5.0", "revoked", "D1");
+    expect(revoke).toBe(false);
+    expect(posts).toHaveLength(6);
+    history.push({ user: "UBOT", ts: "6.0", channel: "D1", text: "ordinary post" });
+    await backfillSlack({ store: runtime.store, botToken: "test", api: `http://127.0.0.1:${server.port}`, channels: ["D1"], pace: 0 });
+    const dm = await runtime.platformLog.query({ platform: "slack", channel: "D1", kinds: ["sent"] });
+    expect(dm.map(row => row.text)).toEqual(["ordinary post"]);
+  } finally { host.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });

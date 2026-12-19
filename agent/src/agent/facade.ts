@@ -9,7 +9,7 @@ import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { type ModelRoute, canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
@@ -19,7 +19,7 @@ import { ToolRegistry } from "../tools/registry.ts";
 import { coworkerExport, publishTeamFiles, stageFile } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
-import { runAgentTurn } from "./loop.ts";
+import { runAgentTurn, type RunTurnOptions } from "./loop.ts";
 import { McpService } from "./mcp-service.ts";
 import { MemberModels } from "./member-models.ts";
 import { ModelService } from "./model-service.ts";
@@ -42,8 +42,31 @@ export type { AgentFacadeOptions };
 type TeamPolicy = TurnPolicy & { teamWorkspace: true };
 type OwnerPolicy = TurnPolicy & { guest: false };
 
+function failedTurn(restricted: boolean, result: { status: string; error?: string }): TurnOutput {
+  if (restricted) return { text: "The chat could not complete this request.", outcome: "failure" };
+  const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
+  return { text: `The turn failed: ${reason}`, outcome: "failure", persisted: false };
+}
+
 function hasPrivateTools(policy: TurnPolicy) {
-  return Boolean(policy.machineTools || (policy.guest && policy.privateTools));
+  return Boolean(policy.privatePhase || policy.machineTools || (policy.guest && policy.privateTools));
+}
+
+function privateReads(policy: TurnPolicy, tools: ToolRegistry, routes: ModelRoute[]): RunTurnOptions["privatePhase"] {
+  const phase = policy.privatePhase;
+  if (!phase) return;
+  if (!routes.every(isHttpCompletion)) throw new Error("Choose an API model for this chat");
+  const reads = new ToolRegistry();
+  for (const tool of phase.tools) {
+    if (tools.has(tool.name)) throw new Error("Reserved private tool");
+    reads.register(tool);
+  }
+  return {
+    ...phase, tools: reads.specs(),
+    execute: (call, { sessionId, accountId, signal, checkAccess }) => reads.call(call.name, call.arguments, {
+      restricted: true, sessionId, accountId, rootHome: "", cwd: "", signal, checkAccess,
+    }),
+  };
 }
 
 function checkWorkspaceAccess(config: AppConfig, policy: TeamPolicy) {
@@ -573,7 +596,7 @@ export class CoreAgent implements CoreFacade {
       if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
     }
 
-    if (policy.machineTools) return this.#isolatedTurn(request, config, policy);
+    if (policy.machineTools || (policy.privatePhase && !policy.privatePhase.workFirst)) return this.#isolatedTurn(request, config, policy);
     return this.#hostTurn(request, config, policy, callbacks);
   }
 
@@ -624,9 +647,9 @@ export class CoreAgent implements CoreFacade {
     // Replace only the services that switched. The normal host tools and other logins stay in place.
     const replaced = policy.teamWorkspace && policy.work?.sources;
     tools.registerAll(base.list().filter(tool => !replaced || !tool.source || !replaced.has(tool.source)));
-    const files = policy.teamWorkspace ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
+    const files = policy.teamWorkspace && !policy.privatePhase ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
     // Keep connected accounts when a workspace alias collides. work_read still addresses the team service.
-    for (const tool of policy.turnTools ?? []) if (!files || !tools.has(tool.name)) tools.register(tool);
+    for (const tool of policy.turnTools ?? []) if (!policy.teamWorkspace || !tools.has(tool.name)) tools.register(tool);
     const stage = files && stageFile(request, files);
     if (stage) tools.register(coworkerExport(stage));
     for (const name of policy.disabledTools ?? []) tools.unregister(name);
@@ -642,6 +665,7 @@ export class CoreAgent implements CoreFacade {
     const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
     const privateTools = hasPrivateTools(policy);
+    const delivery = policy.privatePhase?.delivery;
     const summary = (call: ToolCall) => coworkerAccess || privateTools ? "" : toolSummary(call.arguments);
     const callable = new Set(specs.map(spec => spec.name));
     if (!restricted) this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -654,6 +678,7 @@ export class CoreAgent implements CoreFacade {
         presetInstructions: prepared.presetInstructions,
         coworker: policy.teamWorkspace,
         privateTools,
+        privatePhase: privateReads(policy, tools, routes),
         checkReply: prepared.checkReply,
         tools: specs,
         agentHost: prepared.agentHost,
@@ -691,11 +716,13 @@ export class CoreAgent implements CoreFacade {
         callbacks: {
           onTextDelta: (delta) => { if (!coworkerAccess) roundText += delta; },
           onToolStart: (call) => {
+            if (delivery) return;
             if (roundText) callbacks.text(roundText);
             roundText = "";
             callbacks.tool({ callId: call.id, name: call.name, context: summary(call), state: "running" });
           },
           onToolEnd: (call, outcome) => {
+            if (delivery) return;
             callbacks.tool({
               callId: call.id,
               name: call.name,
@@ -716,11 +743,8 @@ export class CoreAgent implements CoreFacade {
       if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff, continuation: coworker?.origin };
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
-      if (outcome === "failure") {
-        if (restricted) return { text: "The chat could not complete this request.", outcome };
-        const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
-        return { text: `The turn failed: ${reason}`, outcome, persisted: false };
-      }
+      if (outcome === "failure") return failedTurn(restricted, result);
+      if (delivery) return { text: delivery.answer(result.text), outcome, persisted: true, google: { verify: delivery.verify } };
       const exports = outcome === "success" && prepared.files ? publishTeamFiles(request, prepared.files, result.text) : undefined;
       return { text: result.text, outcome, persisted: true, exports };
     } finally {

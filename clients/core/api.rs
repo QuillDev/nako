@@ -690,6 +690,11 @@ pub fn new_google_chat() -> Call<GoogleChat> {
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
+pub fn start_google(body: GoogleAccess) -> Call<ServiceLogin> {
+    let path = "/api/me/services/google/start".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn start_service(body: SelectService) -> Call<ServiceLogin> {
     let path = "/api/me/services/start".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))

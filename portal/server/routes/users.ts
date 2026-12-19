@@ -29,8 +29,8 @@ const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finis
 const sharedRoutes = new Set([
   ...Object.keys(machineEndpoints),
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
-  "GET /api/me/services", "POST /api/me/services/google/chat", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
-  "POST /api/me/services/github",
+  "GET /api/me/services", "POST /api/me/services/google/chat", "POST /api/me/services/google/start", "POST /api/me/services/start",
+  "POST /api/me/services/disconnect", "POST /api/me/services/application", "POST /api/me/services/github",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
   "GET /api/dictation", "POST /api/dictation/transcribe",
   "GET /api/model-picks", "POST /api/model-picks/presets", "POST /api/model-picks/presets/{id}/remove", "POST /api/model-picks/favorites",

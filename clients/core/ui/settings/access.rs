@@ -1,8 +1,8 @@
 use super::{inline_error, section_heading, setting_row};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::contracts::{
-    AccountStatus, ChatContact, ChatPlatform, InviteUser, MemberRole, PortalRole, PortalUser,
-    SelectService, SetConnection, WorkService,
+    AccountStatus, ChatContact, ChatPlatform, GoogleAccess, InviteUser, MemberRole, PortalRole,
+    PortalUser, SetConnection, WorkService,
 };
 use crate::icons;
 use crate::state::{ActiveModal, AppState};
@@ -466,7 +466,7 @@ fn incomplete(s: &AppState, dialog: &AccessDialog) -> bool {
     match dialog {
         AccessDialog::Slack => s.access.link_code.text.trim().is_empty(),
         AccessDialog::Github => s.access.github_token.text.trim().is_empty(),
-        AccessDialog::Google { products } => products.is_empty(),
+        AccessDialog::Google { products, .. } => products.is_empty(),
         AccessDialog::Application => {
             s.access.client_id.text.trim().is_empty()
                 || s.access.client_secret.text.trim().is_empty()
@@ -485,10 +485,9 @@ fn submit(s: &mut AppState) {
     let request = match dialog.clone() {
         AccessDialog::Slack => s.access.claim(),
         AccessDialog::Github => s.access.github(),
-        AccessDialog::Google { products } => AccessRequest::StartService(SelectService {
-            service: WorkService::Google,
-            products: Some(products),
-        }),
+        AccessDialog::Google { products, .. } => {
+            AccessRequest::StartGoogle(GoogleAccess { products })
+        }
         AccessDialog::Application => s.access.application(),
         AccessDialog::DisconnectService(service) => AccessRequest::DisconnectService(service),
         AccessDialog::Connection {
@@ -563,10 +562,10 @@ pub fn dialog(
     let (title, action, body) = match dialog {
         AccessDialog::Slack => ("Connect Slack", "Connect", connections::slack_form(s, k)),
         AccessDialog::Github => ("Connect GitHub", "Connect", connections::github_form(s, k)),
-        AccessDialog::Google { products } => (
+        AccessDialog::Google { products, expanded } => (
             "Connect Google",
             "Continue to Google",
-            connections::google_form(products, k),
+            connections::google_form(products, *expanded, k),
         ),
         AccessDialog::Application => (
             "Connect ERP application",
@@ -582,7 +581,7 @@ pub fn dialog(
             "Disconnect",
             note(
                 if *service == WorkService::Google {
-                    "Nako will lose access to Google. Your existing private Google chats will become read-only."
+                    "Google access stops in all chats. Private Google chats become read-only. Past messages stay."
                 } else {
                     "Nako will lose access until you reconnect. It won’t switch back to the shared account."
                 },

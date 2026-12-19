@@ -9,10 +9,12 @@ const client = z.string().trim().min(1).max(4096);
 const application = z.object({ clientId: client, clientSecret: client });
 export const GoogleProduct = z.enum(["drive", "gmail", "calendar"]);
 export type GoogleProduct = z.infer<typeof GoogleProduct>;
+const GoogleConsent = z.object({ products: GoogleProduct.array().min(1), disclosure: z.literal(2).optional() });
+export type GoogleConsent = z.infer<typeof GoogleConsent>;
 export const WorkLogin = z.object({
   label: z.string().min(1), id: z.string().min(1), clientId: client.optional(),
   access: token, expires: positive.nullable(), refresh: token.optional(), application: application.optional(),
-  google: z.object({ domain: z.string(), products: GoogleProduct.array().min(1) }).optional(),
+  google: GoogleConsent.extend({ domain: z.string() }).optional(),
 });
 export type WorkLogin = z.infer<typeof WorkLogin>;
 

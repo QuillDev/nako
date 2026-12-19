@@ -124,7 +124,7 @@ function* humanLinks(text: string) {
   }
 }
 
-function sharedLinks(text: string) {
+export function sharedLinks(text: string) {
   const files = new Map<string, File>();
   for (const value of humanLinks(text)) {
     const match = link.exec(value);

@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
+import { googleHistory } from "../../../../agent/src/db/work.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { teamDiscordToken, workspaceEnabled } from "./people.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -154,11 +155,18 @@ export function messageOrigin(session: SessionRow, message: number, request?: Tu
   return { source, chat, user, account, generation: null, message, external, channelType: request?.channelType, thread: request?.replyThread ?? null };
 }
 
-async function portalContext(store: SessionStore, session: SessionRow, route: Origin, proposal: string | null) {
+async function portalContext(store: SessionStore, session: SessionRow, route: Origin, proposal: string | null, currentOnly?: boolean) {
   route.profile = await store.getKv(`portal:work-scope:${session.id}`);
-  if (proposal) return;
+  if (proposal || currentOnly) return;
   const recent = await spoken(store, session, route.message).where("id", "<", route.message).where("active", "=", 1).limit(6).execute();
   route.contextIds = recent.map(row => Number(row.id));
+}
+
+async function limitHistory(store: SessionStore, route: Origin, currentOnly?: boolean) {
+  // Even a later work request must not carry the earlier Google conversation to the owner.
+  const google = route.source === "portal" && await store.getKv(googleHistory(route.account, route.chat)) !== null;
+  if (google || currentOnly) route.currentOnly = true;
+  return google;
 }
 
 export async function snapshot(store: SessionStore, session: SessionRow, actor: string, message: number, proposal: string | null, request?: TurnRequest, { context, currentOnly }: { context?: string; currentOnly?: boolean } = {}) {
@@ -166,13 +174,13 @@ export async function snapshot(store: SessionStore, session: SessionRow, actor: 
   if (!route) return;
   const { source } = route;
   const inbound = request?.platformMessage;
-  const [current, prior] = await spoken(store, session, message).where("role", "=", "user").limit(currentOnly ? 1 : 2).execute();
+  const google = await limitHistory(store, route, currentOnly);
+  const [current, prior] = await spoken(store, session, message).where("role", "=", "user").limit(route.currentOnly ? 1 : 2).execute();
   if (!current || Number(current.id) !== message) return;
   const info = await sourceInfo(store, session, actor, route, !request);
   if (!info) return;
   route.generation = info.generation;
-  if (source === "portal") await portalContext(store, session, route, proposal);
-  if (currentOnly) route.currentOnly = true;
+  if (source === "portal") await portalContext(store, session, route, proposal, google);
   const previous = source === "slack" ? await slackRoute(store, session, route, current, prior, !request) : body(source, prior?.content ?? null);
   if (source === "slack" && route.thread && !timestamp.test(route.thread)) return;
   const text = inbound ? body("portal", inbound.text) : body(source, current.content);

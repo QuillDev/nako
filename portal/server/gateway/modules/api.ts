@@ -38,6 +38,13 @@ export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/te
 export { saysName, slackNames } from "../transports/slack-names.ts";
 export { SLACK_NO_REPLY, slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
 
+export const GOOGLE_BLOCK = "nako_google_answer";
+
+// Slack returns the section's block_id in history, including inside forwarded messages.
+export function includesGoogleAnswer(message: unknown) {
+  return JSON.stringify(message).includes(`"block_id":"${GOOGLE_BLOCK}"`);
+}
+
 /** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. Add a static `setupPrompt` for Copy and Ask. */
 export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "secret" | "preset";
 
@@ -155,6 +162,7 @@ export type ModuleActions<S = Record<string, unknown>> = {
 };
 
 export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
+  slackGoogle?: (user: string, identity: string) => Promise<{ accountId: string; revision: string } | null>;
   slackWorkspace?: (config: AppConfig, user: string, identity: string, channel: string) => Promise<boolean>;
   /** A current member's chat generation, never an owner credential. */
   binding(userId: string): Promise<string | null>;

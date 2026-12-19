@@ -85,10 +85,11 @@ export const GoogleProduct = z.enum(["drive", "gmail", "calendar"]);
 export const WorkStatus = z.enum(["shared", "connected", "reconnect"]);
 export const WorkAccount = z.object({
   service: WorkService, status: WorkStatus, label: text.optional(), application: z.boolean().optional(),
-  products: GoogleProduct.array().optional(), revision: text.optional(),
+  products: GoogleProduct.array().optional(), revision: text.optional(), regularChats: z.boolean().optional(),
 });
 export const WorkServices = z.object({ services: WorkAccount.array() });
 export const SelectService = z.strictObject({ service: WorkService, products: GoogleProduct.array().optional() });
+export const GoogleAccess = z.strictObject({ products: GoogleProduct.array() });
 export const GoogleChat = z.object({ session: id });
 export const ServiceLogin = z.object({ url: id }).meta({ sensitive: true });
 export const GithubToken = z.strictObject({ token: id }).meta({ sensitive: true });
@@ -97,6 +98,7 @@ export const ServiceApplication = z.strictObject({ client_id: id, client_secret:
 export const endpoints = {
   "GET /api/me/services": { name: "list_services", response: WorkServices },
   "POST /api/me/services/start": { name: "start_service", body: SelectService, response: ServiceLogin },
+  "POST /api/me/services/google/start": { name: "start_google", body: GoogleAccess, response: ServiceLogin },
   "POST /api/me/services/google/chat": { name: "new_google_chat", response: GoogleChat },
   "POST /api/me/services/github": { name: "connect_github", body: GithubToken, response: Acknowledged },
   "POST /api/me/services/application": { name: "connect_application", body: ServiceApplication, response: Acknowledged },

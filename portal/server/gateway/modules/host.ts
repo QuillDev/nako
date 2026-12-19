@@ -3,6 +3,7 @@ import type { Delegation } from "../delegation/types.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { workRevision } from "../../../../agent/src/db/work.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
@@ -458,6 +459,12 @@ export class ModuleHost {
     const chatPlatform = module.name;
     return {
       ...this.#actions(module, settings),
+      slackGoogle: chatPlatform === "slack" ? async (user, identity) => {
+        const { accountId, token } = await bindings.workIdentity("slack", user);
+        if (!accountId || token !== identity) return null;
+        const revision = await workRevision(runtime.store, accountId, "google");
+        return revision ? { accountId, revision } : null;
+      } : undefined,
       slackWorkspace: chatPlatform === "slack" ? async (config, user, identity, channel) => {
         const binding = await bindings.workIdentity("slack", user);
         return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel);

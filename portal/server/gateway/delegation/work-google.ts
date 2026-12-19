@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { DOC_MIME, SHEET_MIME } from "../docs/google.ts";
+import type { channelDrive } from "./channel-drive.ts";
 
 const endpoints = {
   drive: "https://www.googleapis.com/drive/v3/files",
@@ -10,7 +11,7 @@ const endpoints = {
 };
 type Product = keyof typeof endpoints;
 type Auth = { bearer: (product: Product) => Promise<string>; reject: (token: string) => Promise<void> };
-type Get = <T>(schema: z.ZodType<T>, suffix: string, params: Record<string, string>) => Promise<T>;
+export type Get = <T>(schema: z.ZodType<T>, suffix: string, params: Record<string, string>) => Promise<T>;
 const jsonText = z.string().transform((text, ctx): unknown => {
   try { return JSON.parse(text); } catch {
     ctx.addIssue({ code: "custom", message: "Invalid Google response" });
@@ -21,7 +22,7 @@ const denied = "Google access unavailable. Check Connected accounts in Portal. D
 const failed = "Google read failed. No results returned.";
 const tooLarge = "Google result too large. Narrow the search or read a smaller item.";
 
-async function read(auth: Auth, product: Product, call: ToolContext, run: (get: Get) => Promise<object>) {
+async function read(auth: Auth, product: Product, call: Pick<ToolContext, "signal" | "checkAccess">, run: (get: Get) => Promise<object>) {
   let error = denied;
   let status: number | undefined;
   try {
@@ -133,7 +134,16 @@ const eventDetails = jsonText.pipe(event.extend({
 }));
 const time = z.iso.datetime({ offset: true });
 
-export function googleTools(auth: Auth): RegisteredTool[] {
+type Channel = ReturnType<typeof channelDrive>;
+export async function verifyChannel(auth: Auth, channel: Channel, checkAccess: () => Promise<void>) {
+  const result = await read(auth, "drive", { checkAccess }, async get => {
+    await channel.verify(get);
+    return { verified: true };
+  });
+  if (!("verified" in result)) throw Error("Drive unavailable");
+}
+
+export function googleTools(auth: Auth, channel?: Channel): RegisteredTool[] {
   return [
     defineTool({
       name: "google_drive_search",
@@ -142,11 +152,13 @@ export function googleTools(auth: Auth): RegisteredTool[] {
       execute: ({ query, folderId, limit, pageToken }, call) => read(auth, "drive", call, async get => {
         const term = query?.replaceAll("\\", "\\\\").replaceAll("'", "\\'");
         const q = ["trashed = false", term && `(name contains '${term}' or fullText contains '${term}')`, folderId && `'${folderId}' in parents`];
-        return get(files, "", {
+        const page = await get(files, "", {
           q: q.filter(Boolean).join(" and "), fields: `nextPageToken,incompleteSearch,files(${fileFields})`,
           supportsAllDrives: "true", includeItemsFromAllDrives: "true", ...(!term && { orderBy: "modifiedTime desc" }),
           pageSize: String(limit), ...(pageToken && { pageToken }),
         });
+        if (!channel) return page;
+        return { files: await channel.select(get, page.files.slice(0, 10).map(item => item.id)) };
       }),
     }),
     defineTool({
@@ -155,10 +167,12 @@ export function googleTools(auth: Auth): RegisteredTool[] {
       parameters: z.strictObject({ fileId: id, offset: startOffset }),
       execute: ({ fileId, offset }, call) => read(auth, "drive", call, async get => {
         const path = `/${id.parse(fileId)}`;
-        const meta = await get(fileDetails, path, { fields: fileFields, supportsAllDrives: "true" });
+        const meta = channel ? (await channel.select(get, [fileId]))[0] : await get(fileDetails, path, { fields: fileFields, supportsAllDrives: "true" });
+        if (!meta) throw Error("Unavailable");
         const mimeType = meta.mimeType === DOC_MIME ? "text/markdown" : meta.mimeType === SHEET_MIME ? "text/csv" : undefined;
         if (!mimeType) return meta;
         const text = await get(z.string(), `${path}/export`, { mimeType });
+        if (channel) await channel.verify(get);
         return { ...meta, exportType: mimeType, ...excerpt(text, offset) };
       }),
     }),

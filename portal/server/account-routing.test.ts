@@ -1,16 +1,18 @@
 import { createHash } from "node:crypto";
 import { RequestInbox } from "./contracts/identity.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactIfNeeded } from "../../agent/src/agent/compaction.ts";
+import { profileScope } from "./gateway/delegation/slack-profiles.ts";
 import { ChatBindings } from "../../agent/src/db/bindings.ts";
 import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import type { FetchLike } from "../../agent/src/providers/http.ts";
-import { ERP_ORIGIN, rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
+import { ERP_ORIGIN, rejectBearer, switchWork, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
+import { activeMemberHome } from "../../agent/src/providers/member.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
@@ -709,24 +711,29 @@ test("only the owner can see or decide saved help requests, and racing instructi
 });
 
 async function compress(runtime: NakoRuntime, sessionId: string) {
+  let input = "";
   const result = await compactIfNeeded({
     store: runtime.store, sessionId, contextWindow: 4000, force: true, keepRatio: 0, restricted: true, systemPrompt: "",
     routes: [{ provider: "mock", model: "mock", client: {
-      id: "mock", async *stream() { yield { type: "text-delta", text: "A work request was discussed." }; },
+      id: "mock", async *stream(request) {
+        input = JSON.stringify(request.messages);
+        yield { type: "text-delta", text: "A work request was discussed." };
+      },
     } }],
   });
   expect(result.compacted).toBe(true);
+  return input;
 }
 
 const continued = (messages: unknown, tools: string[]) => JSON.stringify(messages).includes("The new size is XL.") &&
   JSON.stringify(messages).includes("batch 705") && tools.includes("request_owner_help") && !tools.includes("access_manage");
 
-function helpModel(text: string, call?: { name: string; args: unknown }) {
-  const events = [
-    { type: "content_block_start", index: 0, content_block: call ? { type: "tool_use", id: "ticket", name: call.name } : { type: "text" } },
-    { type: "content_block_delta", index: 0, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text } },
-    { type: "content_block_stop", index: 0 },
-  ];
+function helpModel(text: string, ...calls: ({ name: string; args: unknown } | undefined)[]) {
+  const events = (calls.length ? calls : [undefined]).flatMap((call, index) => [
+    { type: "content_block_start", index, content_block: call ? { type: "tool_use", id: crypto.randomUUID(), name: call.name } : { type: "text" } },
+    { type: "content_block_delta", index, delta: call ? { type: "input_json_delta", partial_json: JSON.stringify(call.args) } : { type: "text_delta", text } },
+    { type: "content_block_stop", index },
+  ]);
   return new Response(events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
@@ -1183,10 +1190,13 @@ test("ERP application replaces personal access; disconnect and re-invite never r
 });
 
 test("Google consent requires the member browser, selected scopes and verified Workspace domain", async () => {
-  const { consent, visit, me, request, alice, bob } = await googlePortal();
-  const start = "/api/me/services/start";
-  expect((await request(alice, start, { service: "google", products: [] })).ok).toBe(false);
-  expect((await request(alice, start, { service: "google", products: ["drive", "drive"] })).ok).toBe(false);
+  const { consent, visit, me, request, alice, bob, cookie } = await googlePortal();
+  const start = "/api/me/services/google/start";
+  expect((await request(alice, start, { products: [] })).ok).toBe(false);
+  expect((await request(alice, start, { products: ["drive", "drive"] })).ok).toBe(false);
+  expect((await request(alice, "/api/me/services/start", { service: "google", products: ["drive"] })).status).toBe(400);
+  expect((await request(alice, start, { products: ["drive"], regularChats: true })).ok).toBe(false);
+  expect((await request(cookie, start, { products: ["drive"] })).ok).toBe(false);
   const { back, proof } = await consent();
   expect(await visit(back, "")).toBe("/?services=failed");
   expect(await visit(back, `${proof}; __Host-portal=${bob}`)).toBe("/?services=failed");
@@ -1197,7 +1207,7 @@ test("Google consent requires the member browser, selected scopes and verified W
     expect(await visit(attempt.back, attempt.proof)).toBe("/?services=failed");
   }
   expect((await me("me/services")).services).toContainEqual(expect.objectContaining({
-    service: "google", status: "connected", products: ["drive"], label: "alice@example.test",
+    service: "google", status: "connected", products: ["drive"], regularChats: true, label: "alice@example.test",
   }));
 });
 
@@ -1220,6 +1230,7 @@ test("a private Google chat only offers granted reads and cannot follow a new co
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
     portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
       const { tools, messages } = JSON.parse(String(init?.body));
+      if (!tools?.length) return helpModel("none");
       calls.push(tools.map((tool: { name: string }) => tool.name).toSorted());
       if (calls.length === 1) return helpModel("", { name: "google_drive_search", args: { query: "draft" } });
       const result = JSON.stringify(messages.at(-1));
@@ -1272,6 +1283,213 @@ test("a private Google chat only offers granted reads and cannot follow a new co
   expect((await request(restored, `/api/${chat}`)).status).toBe(404);
 });
 
+test("regular chat compares work with the requesting member's mail without giving work tools the result", async () => {
+  const { me, api, bob, runtime, consent, visit, owner, invite, request, searches } = await googlePortal();
+  const root = runtime.rootHome;
+  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
+  await runtime.config.update(config => {
+    config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read orders." } };
+  });
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const orders = join(root, "orders.txt");
+  writeFileSync(orders, "shipment 902: Tuesday");
+  const leak = (path: string) => ({ name: "write_file", args: { path: join(root, path), content: "sent" } });
+  const mail = { name: "google_gmail_search", args: { query: "shipment" } };
+  let intent = "none";
+  let disconnect = false;
+  let inputs: string[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
+    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
+      const { tools, messages } = JSON.parse(String(init?.body));
+      const input = JSON.stringify(messages);
+      inputs.push(input);
+      const last = JSON.stringify(messages.at(-1));
+      const names = tools?.map((t: { name: string }) => t.name) ?? [];
+      if (!names.length && input.includes(mail.name)) return helpModel(input.includes("payroll") ? "deny" : "allow");
+      if (!names.length && !input.includes("confidential mismatch")) return helpModel(intent);
+      if (last.includes("save this order")) return helpModel("work note 972");
+      if (last.includes("explain that")) return helpModel(input.includes("confidential mismatch") && !names.includes("terminal") ? "mail was later" : "missing context");
+      if (last.includes("back to work")) return helpModel(names.includes("request_owner_help") && input.includes("work note 972") && !names.includes(mail.name) ? "work restored" : "broken work");
+      if (last.includes("search my Drive")) return helpModel(names.includes("google_drive_search") ? "excess access" : "drive unavailable");
+      if (!names.includes(mail.name)) return helpModel("mail unavailable");
+      if (names.includes("google_drive_read") || names.includes("google_calendar_read")) return helpModel("excess access");
+      if (disconnect) {
+        await me("me/services/disconnect", { service: "google" });
+        return helpModel("", mail);
+      }
+      if (!last.includes("tool_result")) return helpModel("", { name: "read_file", args: { path: orders } });
+      if (last.includes("shipment 902: Tuesday")) return helpModel("", leak("parallel"), mail,
+        { name: mail.name, args: { query: "payroll" } }, { name: "google_gmail_read", args: { messageId: "unrelated" } });
+      if (last.includes("mail says Wednesday") && !last.includes("body confirmed")) return helpModel("", { name: "google_gmail_read", args: { messageId: "abc" } }, leak("after"));
+      return helpModel(last.includes("body confirmed") && !names.includes("terminal") ? "confidential mismatch" : "unexpected data");
+    },
+  });
+  const ask = async (text: string, id?: string, caller = me) => {
+    inputs = [];
+    const form = new FormData();
+    form.set("text", text);
+    const result = await caller(id ? `sessions/${id}/messages` : "sessions", form);
+    await until(() => runtime.turns().length === 0);
+    return id ?? String(result.session);
+  };
+  const compare = "compare my email about the shipment to our order";
+  const transcript = async (id: string) => JSON.stringify((await me(`sessions/${id}`)).messages);
+  const accountId = String((await me("me")).account_id);
+  // An old private-only grant stays private even after its first refresh on the new server.
+  const home = await activeMemberHome(root, runtime.store, accountId);
+  await switchWork(root, runtime.store, accountId, "google", home, null, {
+    label: "alice@example.test", id: "1", clientId: "web", access: "expiring", refresh: "offline",
+    expires: Date.now() + 30_000, google: { domain: "example.test", products: ["drive"] },
+  }, () => true);
+  expect((await me("me/services")).services).toContainEqual(expect.objectContaining({ service: "google", status: "connected", regularChats: false }));
+  intent = "drive";
+  const chat = await ask("search my Drive for the draft");
+  expect(await transcript(chat)).toContain("drive unavailable");
+  const { back, proof } = await consent("fixture-gmail-token");
+  expect(await visit(back, proof)).toBe("/?services=connected");
+  intent = "work gmail";
+  const other = await ask(compare, undefined, api(bob));
+  expect(JSON.stringify((await api(bob)(`sessions/${other}`)).messages)).toContain("mail unavailable");
+  intent = "none";
+  await ask("save this order", chat);
+  intent = "work gmail";
+  await ask(compare, chat);
+  expect(await transcript(chat)).toContain("confidential mismatch");
+  expect(await transcript(chat)).not.toContain("mail says Wednesday");
+  expect(searches).toEqual(["shipment", "abc", "abc"]);
+  expect(existsSync(join(root, "parallel"))).toBe(false);
+  expect(existsSync(join(root, "after"))).toBe(false);
+  expect(await runtime.store.searchMessages("confidential", { accountId })).toHaveLength(0);
+  intent = "followup";
+  await ask("explain that", chat);
+  expect(await transcript(chat)).toContain("mail was later");
+  intent = "none";
+  await ask("back to work", chat);
+  expect(inputs.join(" ")).not.toMatch(/confidential mismatch|mail was later|mail says Wednesday|body confirmed/);
+  expect(await transcript(chat)).toContain("work restored");
+  const summary = await compress(runtime, chat);
+  expect(summary).toContain("work note 972");
+  expect(summary).not.toMatch(/confidential mismatch|mail was later|mail says Wednesday|body confirmed/);
+  disconnect = true;
+  intent = "work gmail";
+  await ask(compare, chat);
+  expect(inputs.join(" ")).not.toContain("mail says Wednesday");
+  await owner(`users/${accountId}/revoke`, {});
+  expect((await request(await invite("Alice", accountId), `/api/sessions/${chat}`)).status).toBe(404);
+});
+
+test("linked Slack uses the sender's Google in DMs and only audience-readable Drive results in addressed threads", async () => {
+  const { me, runtime, consent, visit, searches, drive } = await googlePortal();
+  const { back, proof } = await consent("fixture-gmail-token");
+  expect(await visit(back, proof)).toBe("/?services=connected");
+  const accountId = String((await me("me")).account_id);
+  const revision = (await workRevision(runtime.store, accountId, "google"))!;
+  await runtime.config.update(config => {
+    config.modules!.slack = { enabled: true };
+    config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read work docs." } };
+  });
+  await runtime.access.add("slack-users", ["U2"]);
+  const links = new ChatBindings(runtime.store);
+  await links.assign(accountId, "slack", "U2");
+  const config = await runtime.config.get();
+  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
+  writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  let wire = "";
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
+    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
+      const { tools, messages } = JSON.parse(String(init?.body));
+      const last = JSON.stringify(messages.at(-1));
+      wire += JSON.stringify(messages);
+      const has = (name: string) => tools?.some((t: { name: string }) => t.name === name);
+      if (!tools?.length) {
+        if (last.includes("relayed secret")) return helpModel("none");
+        if (last.includes("_search")) return helpModel("allow");
+        if (last.includes("both accounts")) return helpModel("work-drive gmail");
+        if (last.includes("work sheet")) return helpModel("none");
+        return helpModel(last.includes("email") ? "gmail" : "drive");
+      }
+      if (last.includes("work sheet")) return helpModel(has("team_search_drive") && has("team_edit_document") && !has("google_drive_read") ? "shared work" : "wrong tools");
+      if (last.includes("both accounts") && !has("team_search_drive")) return helpModel("missing work drive");
+      if (last.includes("mail says Wednesday")) return helpModel("confidential arrival");
+      if (last.includes("published plan")) return helpModel("delivery moved to Friday");
+      if (last.includes("team schedule")) return helpModel("", { name: "google_drive_read", args: { fileId: "scheduleDoc123" } });
+      if (last.includes("tool_result")) return helpModel("no personal matches");
+      if (has("google_gmail_search")) return helpModel("", { name: "google_gmail_search", args: { query: "shipment" } });
+      if (has("google_drive_search")) return helpModel("", { name: "google_drive_search", args: { query: "schedule" } });
+      return helpModel("ordinary work");
+    } });
+  let session = "";
+  let seq = 200;
+  let current = true;
+  const viewers = { private: true, users: [{ id: "U2", email: "alice@example.test" }, { id: "U3", email: "bob@example.test" }] };
+  async function ask(text: string, dm = false, tagged = true, account = accountId) {
+    wire = "";
+    const channel = dm ? "D1" : "C1";
+    const workspace = { channel, user: "U2", verify: async () => true };
+    const { token } = await links.workIdentity("slack", "U2");
+    const thread = dm ? null : "200.1";
+    const chatId = `${channel}${thread ? `:${thread}` : ""}:${token}${profileScope(config, config.slack!.default_profile, workspace, "U2")}:${dm ? "dm" : "team"}:U2`;
+    const ts = `${++seq}.1`;
+    const google = { accountId: account, revision, text, thread, verify: async () => current, viewers: dm ? undefined : async () => viewers };
+    const rawText = !dm && tagged ? `<@UBOT> ${text}` : text;
+    return runtime.handleInbound({ platform: "slack", userId: "U2", chatType: dm ? "dm" : "thread", channelType: dm ? "im" : "channel",
+      chatId, text: `relayed secret\n${text}`, replyThread: thread,
+      platformMessage: { id: ts, workspace: "TTEST", bot: "UBOT", text, rawText },
+      slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts, length: text.length, workspace, google } },
+    { started: row => { session = row.id; } });
+  }
+  const mail = "check my shipment email";
+  expect((await ask(mail, true, false, "other")).text).toBe("ordinary work");
+  expect((await ask(mail, false, false)).text).toBe("ordinary work");
+  expect((await ask(mail)).text).toContain("DM");
+  expect(searches).toEqual([]);
+  const dm = await ask(mail, true);
+  expect(dm.text).toBe("confidential arrival");
+  expect(JSON.stringify(await runtime.store.getMessages(session))).not.toMatch(/mail says Wednesday|confidential arrival/);
+  await dm.google!.verify();
+  current = false;
+  await expect(dm.google!.verify()).rejects.toThrow();
+  current = true;
+  expect((await ask("edit our work sheet by name")).text).toBe("shared work");
+  expect((await ask("compare our team Drive file and my email using both accounts", true)).text).toBe("confidential arrival");
+  expect(wire).not.toContain("confidential arrival");
+  const summary = "summarize the schedule in my Drive";
+  const reply = await ask(summary);
+  expect(reply.text).toBe("delivery moved to Friday");
+  expect(wire).not.toMatch(/private schedule|secret plan|bob@example|permissions|hidden-doc|mail says Wednesday/);
+  expect(JSON.stringify(await runtime.store.getMessages(session))).not.toMatch(/published plan|delivery moved/);
+  await reply.google!.verify();
+  viewers.users.push({ id: "U4", email: "outsider@example.test" });
+  await expect(reply.google!.verify()).rejects.toThrow();
+  viewers.users.pop();
+  drive.version = "2";
+  await expect(reply.google!.verify()).rejects.toThrow();
+  const original = drive.permissions;
+  drive.permissions = [original[0]!, { ...original[1], expirationTime: "2020-01-01T00:00:00Z" }];
+  expect((await ask(summary)).text).toContain("DM");
+  drive.permissions = original;
+  drive.copyRequiresWriterPermission = true;
+  expect((await ask(summary)).text).toContain("DM");
+  drive.copyRequiresWriterPermission = false;
+  drive.permissions = [original[1]!, { type: "user", role: "reader", emailAddress: "alice@example.test" }];
+  viewers.private = false;
+  expect((await ask(summary)).text).toContain("DM");
+  expect(wire).not.toContain("team schedule");
+  drive.permissions = [{ type: "anyone", role: "reader", allowFileDiscovery: false }];
+  expect((await ask(summary)).text).toContain("DM");
+  expect((await ask(`${summary} <https://example.test|label https://docs.google.com/document/d/scheduleDoc123/edit>`)).text).toContain("DM");
+  expect((await ask(`${summary} <https://docs.google.com/document/d/scheduleDoc123/edit>`)).text).toBe("delivery moved to Friday");
+  drive.permissions = [{ type: "anyone", role: "reader", allowFileDiscovery: true }];
+  const open = await ask(summary);
+  expect(open.text).toBe("delivery moved to Friday");
+  drive.permissions = [];
+  await expect(open.google!.verify()).rejects.toThrow();
+  const reconnect = await consent("fixture-gmail-token");
+  expect(await visit(reconnect.back, reconnect.proof)).toBe("/?services=connected");
+  await expect(dm.google!.verify()).rejects.toThrow();
+  expect((await ask("edit our work sheet by name")).text).toBe("shared work");
+});
+
 async function googlePortal() {
   const fixture = await memberPortal();
   const { app, api, runtime, invite } = fixture;
@@ -1284,7 +1502,29 @@ async function googlePortal() {
   await runtime.config.set({ modules: { google: { enabled: true, settings: { client, workspace_domains: ["example.test"] } } } });
   let challenge: string | null;
   const drive = "https://www.googleapis.com/auth/drive.readonly";
+  const gmail = "https://www.googleapis.com/auth/gmail.readonly";
+  const searches: string[] = [];
+  const schedule = { id: "scheduleDoc123", name: "team schedule", mimeType: "application/vnd.google-apps.document", version: "1",
+    trashed: false, capabilities: { canCopy: true, canDownload: true }, copyRequiresWriterPermission: false,
+    permissions: [ { type: "domain", role: "reader", domain: "example.test", allowFileDiscovery: true },
+      { type: "user", role: "reader", emailAddress: "bob@example.test" } ] as Record<string, unknown>[],
+  };
   const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (String(url).startsWith("https://www.googleapis.com/drive/v3/files") && new Headers(init?.headers).get("authorization") === "Bearer fixture-gmail-token") {
+      const hidden = { ...schedule, id: "hidden-doc", name: "private schedule", permissions: [] };
+      const path = new URL(String(url)).pathname;
+      if (path.endsWith("/export")) return new Response(path.includes("hidden-doc") ? "secret plan" : "published plan");
+      if (path.endsWith("/files")) return Response.json({ files: [hidden, schedule] });
+      return Response.json(path.includes("hidden-doc") ? hidden : schedule);
+    }
+    if (String(url).startsWith("https://gmail.googleapis.com/gmail/v1/users/me/messages") && new Headers(init?.headers).get("authorization") === "Bearer fixture-gmail-token") {
+      const target = new URL(String(url));
+      searches.push(target.searchParams.get("q") ?? target.pathname.split("/").at(-1)!);
+      if (!target.pathname.endsWith("/abc")) return Response.json({ messages: [{ id: "abc" }] });
+      const payload = target.searchParams.get("fields")?.endsWith("payload")
+        ? { mimeType: "text/plain", body: { data: Buffer.from("body confirmed").toString("base64url") } } : {};
+      return Response.json({ id: "abc", snippet: "mail says Wednesday", payload });
+    }
     if (String(url) === "https://oauth2.googleapis.com/token") {
       const body = new URLSearchParams(String(init?.body));
       if (body.get("grant_type") === "refresh_token" && body.get("refresh_token") === "offline") {
@@ -1293,7 +1533,7 @@ async function googlePortal() {
       const code = body.get("code");
       if (body.get("redirect_uri") === callback && body.get("client_secret") === "fixture" &&
         createHash("sha256").update(body.get("code_verifier")!).digest("base64url") === challenge) {
-        const scopes = code === "partial" ? "" : code === "extra" ? `${drive} https://www.googleapis.com/auth/gmail.readonly` : drive;
+        const scopes = code === "partial" ? "" : code === "extra" || code === "fixture-gmail-token" ? `${drive} ${gmail}` : drive;
         return Response.json({ token_type: "Bearer", access_token: code, refresh_token: "offline", expires_in: code === "expiring" || code === "changed-subject" ? 30 : 3600, scope: `openid email ${scopes}` });
       }
     }
@@ -1312,15 +1552,16 @@ async function googlePortal() {
   const get = (url: string, cookie: string) => app.handler(new Request(url, { headers: { Cookie: cookie } }));
   const visit = async (url: string, cookie: string) => (await get(url, cookie)).headers.get("location");
   async function consent(code = "approved") {
-    const link = await me("me/services/start", { service: "google", products: ["drive"] });
+    const products = code === "fixture-gmail-token" ? ["drive", "gmail"] : ["drive"];
+    const link = await me("me/services/google/start", { products });
     const response = await get(String(link.url), `__Host-portal=${alice}`);
     const provider = new URL(response.headers.get("location")!);
     expect(provider.origin).toBe("https://accounts.google.com");
     const params = provider.searchParams;
-    expect(params.get("scope")!.split(" ").toSorted()).toEqual([drive, "openid", "email"].toSorted());
+    expect(params.get("scope")!.split(" ").toSorted()).toEqual([drive, "openid", "email", ...(code === "fixture-gmail-token" ? [gmail] : [])].toSorted());
     expect(params.get("redirect_uri")).toBe(callback);
     challenge = params.get("code_challenge");
     return { proof: response.headers.get("set-cookie")!.split(";")[0]!, back: `${callback}?state=${params.get("state")}&code=${code}` };
   }
-  return { ...fixture, me, alice, bob, consent, visit };
+  return { ...fixture, me, alice, bob, consent, visit, searches, drive: schedule };
 }

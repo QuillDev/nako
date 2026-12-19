@@ -86,7 +86,7 @@ function fakeSlack() {
     return Response.json({ ok: true, ts: `${posts.length}.0` });
   }
   async function upload(req: Request, url: URL) {
-    if (url.pathname === "/files.getUploadURLExternal") return Response.json({ ok: true, file_id: "FOUT", upload_url: `http://${url.host}/upload` });
+    if (url.pathname === "/files.getUploadURLExternal") return Response.json({ ok: true, file_id: "FOUT", upload_url: "https://files.slack.com/upload" });
     if (url.pathname === "/upload") uploads.push(Buffer.from(await req.arrayBuffer()));
     if (url.pathname === "/files.completeUploadExternal") shares.push(await req.json());
     if (url.pathname === "/files.info") return Response.json({ ok: true, file: { shares: { private: { C1: [{ ts: "90.0" }], DU456: [{ ts: "90.0" }], DUSTAFF: [{ ts: "91.0" }] } } } });
@@ -139,8 +139,10 @@ function fakeSlack() {
   const slackFetch = (async (input, init) => {
     const url = new URL(String(input));
     if (url.origin === apiUrl) return fetch(input, init);
+    if (url.href === "https://files.slack.com/upload") return fetch(`${apiUrl}/upload`, init);
     if (new Headers(init?.headers).get("authorization") !== "Bearer xoxb-test") return new Response(null, { status: 403 });
     downloads.push(url.href);
+    if (url.pathname.endsWith("photo.png")) return new Response(picture);
     if (url.pathname.endsWith("redirect.csv") && init?.redirect === "error") return Response.redirect("https://other.invalid/");
     return new Response("x,42");
   }) as typeof fetch;
@@ -348,6 +350,9 @@ function teamReply(last: string, stalled: boolean) {
 }
 
 function teamCall(last: string) {
+  if (last.includes("Tell sky I want this with 3 extra prints")) {
+    return { name: "team_send_message", args: { recipient: "sky", body: "I want this with 3 extra prints" } };
+  }
   if (last.includes("send sky a message on slack saying testing messaging")) {
     return { name: "team_send_message", args: { recipient: "sky", body: "testing messaging" } };
   }
@@ -895,6 +900,44 @@ test("a private request reaches the Slack owner by default but ordinary notices 
   expect(slack.posts.filter(post => post.channel === "D9")).toEqual([
     { channel: "D9", text: "From slack:U456:\n“testing messaging”" },
   ]);
+});
+
+const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAQMAAACDJEzCAAAAA1BMVEUAAP+KeNJXAAAAC0lEQVQI12NgAAEAAAYAAWb0yWwAAAAASUVORK5CYII=", "base64");
+
+test("a member's request about their uploaded picture reaches the named Slack owner as one attributed DM", async () => {
+  const { runtime, slack } = await team({ guest: true });
+  await runtime.store.setKv("portal:name:member-USTAFF", "River");
+  await runtime.handleInbound({ platform: "portal", chatId: "prints", userId: "member", accountId: "member-USTAFF",
+    text: "Tell sky I want this with 3 extra prints", files: [{ filename: "private name.png", data: picture }] });
+  expect(slack.shares).toEqual([{ channel_id: "D9", initial_comment: "From River (portal:member-USTAFF):\n“I want this with 3 extra prints”",
+    files: [{ id: "FOUT", title: "image.jpg" }] }]);
+  expect(slack.posts).toEqual([]);
+  expect(slack.uploads).toHaveLength(1);
+  expect(await new Bun.Image(slack.uploads[0]!).metadata()).toMatchObject({ width: 2, height: 3, format: "jpeg" });
+});
+
+test("a Slack DM can pass on the sender's image but never a partial set of files", async () => {
+  const { slack } = await team({ guest: true });
+  const file = { id: "F1", user: "U456", size: picture.length, name: "photo.png", is_external: false, mode: "hosted",
+    url_private_download: "https://files.slack.com/files-pri/TTEST-F1/download/photo.png" };
+  const share = (ts: string, files: object[]) => slack.event({ type: "message", subtype: "file_share", channel: "DU456", channel_type: "im",
+    user: "U456", text: "Tell sky I want this with 3 extra prints", ts, files });
+  share("73.1", [file, { ...file, user: "USTAFF" }]);
+  await until(() => slack.posts.some(post => post.channel === "DU456"));
+  expect(slack.uploads).toEqual([]);
+  share("73.2", [file]);
+  await until(() => slack.posts.filter(post => post.channel === "DU456").length === 2);
+  expect(slack.shares).toMatchObject([{ channel_id: "D9", initial_comment: "From slack:U456:\n“I want this with 3 extra prints”" }]);
+  expect(slack.uploads).toHaveLength(1);
+});
+
+test("revoking access during an upload stops Slack from sharing the image or caption", async () => {
+  const { slack, live } = await team({ guest: true });
+  const jpeg = Buffer.from(await new Bun.Image(picture).jpeg().toBuffer());
+  await expect(live.sendTeamDM("slack", "U456", "photo", crypto.randomUUID(), async () => !slack.uploads.length, false, jpeg)).rejects.toThrow();
+  expect(slack.uploads).toEqual([jpeg]);
+  expect(slack.shares).toEqual([]);
+  expect(slack.posts).toEqual([]);
 });
 
 test("only a verified internal Slack teammate can receive a private notice", async () => {

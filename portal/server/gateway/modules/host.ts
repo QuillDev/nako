@@ -697,13 +697,13 @@ export class ModuleHost {
     return this.#running.get("slack")?.connectors.get("slack")?.resolveRecipient?.(name);
   }
 
-  async sendTeamDM(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay = false) {
+  async sendTeamDM(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay = false, jpeg?: Buffer<ArrayBuffer>) {
     const connector = this.#running.get(platform)?.connectors.get(platform);
     const config = await new ConfigStore(this.#deps.runtime.store).get();
     const module = config.modules?.[platform];
     if (!connector?.sendDirectText || !module?.enabled || !workspaceEnabled(config.slack) ||
-        ownerRelay !== (user === module.settings?.my_account) || (ownerRelay && platform !== "slack")) throw new Error("Chat unavailable");
-    return connector.sendDirectText(user, text, id, verify, ownerRelay);
+        ownerRelay !== (user === module.settings?.my_account) || ((ownerRelay || jpeg) && platform !== "slack")) throw new Error("Chat unavailable");
+    return connector.sendDirectText(user, text, id, verify, ownerRelay, jpeg);
   }
 
   async #flushAdmissions(key?: string) {

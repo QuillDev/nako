@@ -4,6 +4,7 @@ use tokio::process::{Child, Command};
 unsafe extern "C" {
     fn nako_unlocked() -> bool;
     fn nako_supported() -> bool;
+    fn nako_guide_permissions(done: extern "C" fn(bool));
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
     fn nako_primary(width: *mut i32, height: *mut i32) -> u32;
@@ -21,6 +22,18 @@ fn permitted() -> bool {
     unsafe { CGPreflightScreenCaptureAccess() && CGPreflightPostEventAccess() }
 }
 
+/// Only called from the local share switch. The callback requests either a
+/// return to confirmation or a relaunch, never a grant.
+pub fn guide_permissions(done: extern "C" fn(bool)) -> bool {
+    unsafe {
+        if !nako_supported() || !nako_unlocked() || permitted() {
+            return false;
+        }
+        nako_guide_permissions(done);
+        true
+    }
+}
+
 // The client checks this while commands are in flight. Stop on revocation too.
 pub fn unlocked() -> bool {
     unsafe { nako_unlocked() && permitted() }
@@ -34,7 +47,9 @@ pub fn ready() -> Result<()> {
         return Err("Unlock this Mac before sharing".into());
     }
     if !permitted() {
-        return Err("Allow Nako in System Settings > Privacy & Security > Screen & System Audio Recording and Accessibility, then restart Nako".into());
+        return Err(
+            "Mac permissions changed. Turn on Share this computer again to review them.".into(),
+        );
     }
     Ok(())
 }

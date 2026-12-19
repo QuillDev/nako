@@ -9,6 +9,7 @@ import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/reg
 import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
+import { financeMember } from "./sheet-access.ts";
 import { deliverErpWrite, isErpWrite } from "./erp-write.ts";
 import { personFor, personProfile, workSources } from "./people.ts";
 import type { Delegation } from "./types.ts";
@@ -70,6 +71,7 @@ export async function portalProfile(store: SessionStore, config: AppConfig, acco
     await store.db.transaction().execute(async trx => {
       await trx.updateTable("messages").set({ active: 0 }).where("session_id", "=", session)
         .where("active", "=", 1).where("id", "<", message).execute();
+      await trx.deleteFrom("kv").where("key", "=", `team-drive-reference:${session}`).execute();
       if (scope) await trx.insertInto("kv").values({ key, value: scope })
         .onConflict(oc => oc.column("key").doUpdateSet({ value: scope })).execute();
       else await trx.deleteFrom("kv").where("key", "=", key).execute();
@@ -144,7 +146,7 @@ export function replacedSources(config: AppConfig, accounts: WorkAccounts) {
 function* personalErp(module: ModuleMcpServer) {
   const server = module.config!;
   const selected = new Set([...teamErpTools, "context_history", "write_context", "edit_context", "share_context", "link_context"]);
-  yield { name: module.name, module, server, endpoint: new URL(server.url!), erp: true, selected, personal: true };
+  yield { name: module.name, module, server, endpoint: new URL(server.url!), erp: true, selected, personal: true, directory: true };
 }
 
 function* workConnections(config: AppConfig, managed: ModuleMcpServer[], teamWorkspace: boolean) {
@@ -161,7 +163,7 @@ function* workConnections(config: AppConfig, managed: ModuleMcpServer[], teamWor
     const erp = endpoint && (name === erpName || /\/erp-gpt\/mcp\/?$/.test(endpoint.pathname));
     const selected = new Set(tools.filter(tool => toolAllowed(server, tool)));
     if (teamWorkspace && erp) for (const tool of teamErpTools) selected.add(tool);
-    yield { name, module, server, endpoint, erp, selected, personal: false };
+    yield { name, module, server, endpoint, erp, selected, personal: false, directory: name === erpName };
   }
 }
 
@@ -173,7 +175,7 @@ export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServ
   const shared = modules ? [...workConnections(config, modules(config), teamWorkspace)]
     .filter(({ name, erp }) => !scoped?.work.sources.has(`mcp:${name}`) && !(erp && scoped?.erp)) : [];
   const sources = scoped?.erp && scoped.erp !== "blocked" ? [...personalErp(scoped.erp), ...shared] : shared;
-  for (const { name, module, server, endpoint, erp, selected, personal } of sources) {
+  for (const { name, module, server, endpoint, erp, selected, personal, directory } of sources) {
     const connect = async <T>(use: (connection: McpConnection) => Promise<T>, signal?: AbortSignal, writing = false) => {
       const transport = writing && module?.writeFetch ? module.writeFetch(ctx.checkWrite ?? ctx.check) : module?.fetch;
       const home = ctx.runtime.rootHome;
@@ -202,6 +204,9 @@ export function workTools(ctx: Delegation, config: AppConfig, modules?: WorkServ
         throw error;
       } finally { await connection.close(); }
     };
+    if (teamWorkspace && directory && erp && module) {
+      ctx.financeMember = (email, signal) => connect(connection => financeMember(connection, email, signal), signal);
+    }
     // Share discovery only within this turn. Bound the wait even for a module doing its own auth.
     let catalog: Promise<McpToolInfo[]> | undefined;
     const discover = async () => {

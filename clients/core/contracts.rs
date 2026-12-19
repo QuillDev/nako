@@ -3137,6 +3137,14 @@ pub struct SetSessionGroup {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveActivity {
+    pub label: String,
+    pub state: SkydiveState,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub session: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind")]
 pub enum SkydiveCommand {
     #[serde(rename = "direct")]
@@ -3162,12 +3170,37 @@ pub enum SkydiveCommand {
     Stop,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum SkydiveState {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "recent")]
+    Recent,
+}
+
+impl SkydiveState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Queued => "queued",
+            Self::Waiting => "waiting",
+            Self::Recent => "recent",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkydiveStatus {
     pub active: bool,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub audio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub activity: Option<Vec<SkydiveActivity>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

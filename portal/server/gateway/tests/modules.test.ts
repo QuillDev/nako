@@ -10,6 +10,7 @@ import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
 import { desktops } from "../modules/desktops/index.ts";
+import { DiveActions } from "../modules/skydive/activity.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { viewDesktop } from "../desktops/viewer.ts";
 import { erp } from "../modules/erp/index.ts";
@@ -597,16 +598,20 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 
 async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
-  const module = createSkydive(({ desk }, _prefix, _ended, voice) => {
+  let ask: ((kind: "login" | "help", question?: string) => void) | undefined;
+  const module = createSkydive(({ desk }, _prefix, _ended, voice, report) => {
+    ask = report;
     sent.push(`share ${desk.name}`);
     return {
       send: text => { sent.push(text); },
       stop: () => { sent.push("stop"); },
       status: () => "sharing",
+      activity: () => [],
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
   });
-  const { host, runtime, rootHome, tools, thread } = await world([desktops, module], speech);
+  const { host, runtime, rootHome, tools, thread, messages, portal } = await world([desktops, module], speech);
+  runtime.facade.runTurn = async () => ({ outcome: "success", text: "" });
   const seat = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     fetch: (req, server) => server.upgrade(req) ? undefined : new Response("ok"),
@@ -626,9 +631,10 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   async function close() {
     host.stop();
     seat.stop(true);
+    await runtime.drain(1000);
     await runtime.close();
   }
-  return { host, runtime, open, manager, sent, tools, rootHome, thread, close };
+  return { host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close, question: (text: string) => ask?.("help", text) };
 }
 
 test("a pinned main desktop offers Skydive but shares only on request and keeps private login off", async () => {
@@ -774,6 +780,147 @@ test("Nako calls hold unfinished speech, steer a running task and discard late d
     expect(sent).toEqual(["share studio", "stop"]);
   } finally {
     finish.resolve();
+    await close();
+  }
+});
+
+test("Dive shows only ready actions once, without typed text, and retires batches on results", () => {
+  const actions = new DiveActions();
+  const prefix = "[ 0.52s] [SKYDIVE -> CLIENT] computer.commands: ";
+  const send = (...updates: unknown[]) => actions.read(prefix + JSON.stringify({ type: "computer.commands", updates }));
+  const move = { op: "ready", command_id: "a", command: { type: "computer.move" } };
+  const type = { op: "ready", command_id: "b", command: { type: "computer.text", text: "private words" } };
+  send(move, { ...type, op: "begin" });
+  send(move, type);
+  expect(actions.rows()).toEqual([{ label: "Move pointer", state: "running" }, { label: "Type text", state: "queued" }]);
+  actions.read("[ 0.62s] [CLIENT -> SKYDIVE] computer.command.results (1 cmds)");
+  expect(actions.rows()).toEqual([{ label: "Type text", state: "running" }, { label: "Move pointer", state: "recent" }]);
+  actions.read(prefix + '{"type":"computer.commands","updates":[');
+  send({ ...move, command_id: "c" });
+  actions.read("[ 0.72s] [CLIENT -> SKYDIVE] computer.command.results (1 cmds)");
+  expect(actions.rows()).toEqual([{ label: "Move pointer", state: "recent" }]);
+});
+
+test("Dive keeps driving during a lookup, gets advice but never the private chat reply", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, question, close } = await skydiveWorld();
+  const turns: string[] = [];
+  const ready = Promise.withResolvers<string>();
+  const answer = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
+  runtime.facade.runTurn = async ({ session, text, steering, signal }) => {
+    turns.push(text);
+    ready.resolve(session.id);
+    await answer.promise;
+    for (const item of steering!.drain()) {
+      if (item.sender?.type === "agent") turns.push(item.content);
+    }
+    if (!turns.some(t => t.includes("Which color?"))) return { outcome: "failure", text: "Missing question" };
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    await control.execute({ request: 1, instruction: "Use mint" }, { sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal });
+    return { outcome: "success", text: "private history" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    await input({ kind: "direct", text: "Pick my usual theme" });
+    expect(sent).toEqual(["share studio", "Pick my usual theme"]);
+    const thread = await ready.promise;
+    question("Which color?");
+    question("Which color?");
+    const queued = () => runtime.activeTurnsFor("portal").some(turn => turn.queued.length);
+    for (let i = 0; i < 100 && !queued(); i++) await Bun.sleep(1);
+    expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "running", session: thread }]);
+    answer.resolve();
+    await finished.promise;
+    await runtime.drain(1000);
+    expect(turns.filter(t => t.includes("Which color?"))).toHaveLength(1);
+    expect(sent).toEqual(["share studio", "Pick my usual theme", "[Nako] Use mint"]);
+    expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "recent", session: thread }]);
+  } finally {
+    answer.resolve();
+    await close();
+  }
+});
+
+test("Dive can delegate only the owner's own task once, and only the linked job can report back", async () => {
+  const goal = "Pull yesterday's sample totals";
+  const { host, runtime, open, manager, sent, tools, rootHome, question, messages, portal, close } = await skydiveWorld({
+    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "" }),
+  });
+  const ready = Promise.withResolvers<{ sessionId: string; chatId: string }>();
+  runtime.facade.runTurn = async ({ session }) => {
+    ready.resolve({ sessionId: session.id, chatId: session.chat_id! });
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (text: string) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive: { kind: "direct", text } });
+    const jobs = async () => (await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-work-"));
+    await input("Open settings");
+    const guide = { ...await ready.promise, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const delegate = (request: number) => control.execute({ request, delegate: true }, guide);
+    question(goal);
+    expect(await delegate(1)).toHaveProperty("error");
+    expect(await jobs()).toHaveLength(0);
+
+    await input(goal);
+    question("Change the deployment instead");
+    expect(await control.execute({ request: 1, instruction: "Use the old settings" }, guide)).toHaveProperty("error");
+    expect(sent).toEqual(["share studio", "Open settings", goal]);
+    portal.loseAck = true;
+    await Promise.all([delegate(2), delegate(2)]);
+    portal.loseAck = false;
+    await host.flush();
+    const tasks = await jobs();
+    expect(tasks).toHaveLength(1);
+    const job = tasks[0]!;
+    const delivered = await messages(job.id);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]).toContain(goal);
+    expect(delivered[0]).not.toContain("Change the deployment");
+    const worker = { ...guide, sessionId: job.id, chatId: job.chat_id! };
+    const update = { message: "Found 14 samples", progress: true };
+    await input("Open the chart");
+    expect(await report.execute(update, { ...worker, sessionId: guide.sessionId })).toHaveProperty("error");
+    expect(await report.execute(update, { ...worker, accountId: "member" })).toHaveProperty("error");
+    await expect(report.execute({ message: "SECRET: SAMPLE" }, worker)).rejects.toThrow();
+    expect(sent.at(-1)).toBe("Open the chart");
+    await report.execute(update, worker);
+    await report.execute(update, worker);
+    expect(sent.filter(t => t.includes(update.message))).toHaveLength(1);
+    const activity = async () => (await viewDesktop(manager, "studio", { action: "input", ticket, events: [] })).skydive?.activity;
+    await report.execute({ message: "Chart ready" }, worker);
+    expect(await activity()).toContainEqual({ label: goal, state: "recent", session: job.id });
+    expect(await report.execute({ message: "Late update" }, worker)).toHaveProperty("error");
+    expect(sent.at(-1)).toContain("Chart ready");
+
+    portal.down = true;
+    await input(goal);
+    await delegate(4);
+    const pending = (await jobs()).find(t => t.id !== job.id)!;
+    expect(await activity()).toContainEqual({ label: goal, state: "queued", session: pending.id });
+    await input("cancel");
+    expect(await activity()).toEqual([]);
+    expect(await report.execute(update, { ...worker, sessionId: pending.id, chatId: pending.chat_id! })).toHaveProperty("error");
+    expect(sent.at(-1)).toBe("cancel");
+    portal.down = false;
+    await host.flush();
+    expect(await messages(pending.id)).toEqual([]);
+    await input(goal);
+    await delegate(5);
+    const last = (await jobs()).find(t => t.id !== pending.id && t.id !== job.id)!;
+    await viewDesktop(manager, "studio", { action: "close", ticket });
+    expect(await report.execute(update, { ...guide, sessionId: last.id, chatId: last.chat_id! })).toHaveProperty("error");
+    expect(sent.at(-1)).toBe("stop");
+    expect((await messages(last.id))[0]).toContain(goal);
+  } finally {
     await close();
   }
 });

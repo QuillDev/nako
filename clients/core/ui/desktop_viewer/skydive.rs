@@ -1,7 +1,7 @@
 use super::*;
-use crate::contracts::{SkydiveCommand, SkydiveStatus};
+use crate::contracts::{SkydiveActivity, SkydiveCommand, SkydiveState, SkydiveStatus};
 use crate::skydive_audio::Call;
-use rune::icon;
+use rune::{ScrollSpec, icon};
 use rune_kit::{Button, ButtonVariant, ControlSize};
 
 #[derive(Default)]
@@ -9,7 +9,6 @@ pub(super) struct Controls {
     pub status: Option<SkydiveStatus>,
     pub pending: Option<SkydiveCommand>,
     pub open: bool,
-    nako: bool,
     input: TextEdit,
     waiting: bool,
     call: Option<Call>,
@@ -46,11 +45,7 @@ fn send(s: &mut AppState, tx: &mut Tx) {
             return;
         }
         c.error = None;
-        c.pending = Some(if c.nako {
-            SkydiveCommand::Nako { text }
-        } else {
-            SkydiveCommand::Direct { text }
-        });
+        c.pending = Some(SkydiveCommand::Direct { text });
         c.waiting = true;
     });
     tx.focus_when_shown("skydive-prompt", false);
@@ -110,7 +105,7 @@ impl Controls {
             return self.pending.take();
         };
         let text = match self.pending.take() {
-            Some(SkydiveCommand::Direct { text } | SkydiveCommand::Nako { text }) => Some(text),
+            Some(SkydiveCommand::Direct { text }) => Some(text),
             _ => None,
         };
         let audio = self.status.as_mut()?.audio.take();
@@ -118,11 +113,7 @@ impl Controls {
             Ok(None) => None,
             Ok(Some(_)) if !call.started => {
                 call.started = true;
-                Some(if self.nako {
-                    SkydiveCommand::GuidedCall
-                } else {
-                    SkydiveCommand::Call
-                })
+                Some(SkydiveCommand::Call)
             }
             Ok(Some(pcm)) => Some(SkydiveCommand::Audio {
                 pcm: (!call.muted).then_some(pcm),
@@ -151,6 +142,11 @@ impl Controls {
             }
         }
         self.status = status;
+    }
+
+    pub fn activity(&self) -> Option<&[SkydiveActivity]> {
+        let status = self.status.as_ref().filter(|s| self.open && s.active)?;
+        status.activity.as_deref()
     }
 
     pub fn height(&self, narrow: bool) -> f32 {
@@ -186,36 +182,14 @@ impl Controls {
     pub fn composer(&self, k: &Kit, width: f32, private: bool) -> El {
         let status = self.status.as_ref().unwrap();
         let connecting = self.call.as_ref().is_some_and(|call| !call.ready);
-        let mut modes = row().gap(4.).center_y().w_full();
-        for (label, nako) in [("Direct", false), ("Nako", true)] {
-            modes = modes.child(
-                Button::new(label)
-                    .variant(if self.nako == nako {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .pressed(self.nako == nako)
-                    .control_size(ControlSize::Small)
-                    .disabled(
-                        (status.active || self.waiting || self.call.is_some()) && self.nako != nako,
-                    )
-                    .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                        s.remote(tx, |v| {
-                            v.skydive.nako = nako;
-                            v.skydive.error = None;
-                        })
-                    })
-                    .build(k),
-            );
-        }
+        let mut options = row().gap(4.).center_y().w_full();
         if self.call.is_some() || !status.active {
             let label = match &self.call {
                 None => "Call",
                 Some(call) if call.muted => "Unmute",
                 Some(_) => "Mute",
             };
-            modes = modes.child(
+            options = options.child(
                 Button::new(label)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
@@ -245,21 +219,13 @@ impl Controls {
             }
         } else if connecting {
             "Connecting…"
-        } else if let Some(call) = &self.call
-            && self.nako
-        {
-            let mic = if call.muted { "Mic muted" } else { "Mic live" };
-            guided = format!("{mic} · {}", status.message);
-            &guided
         } else if self.call.as_ref().is_some_and(|c| c.muted) {
             if status.message.starts_with("Unmute") { &status.message } else { "Mic muted" }
         } else if self.call.is_some() {
             guided = format!("Mic live · OpenAI · {}", status.message);
             &guided
-        } else if status.message.is_empty() && self.nako {
-            "OpenAI sees the desktop. Screenshots stay in chat. Call sends speech to Nako."
         } else if status.message.is_empty() {
-            "OpenAI can see and control this desktop. Call also shares your mic."
+            "OpenAI controls this desktop. Call shares your mic. Nako chat can save screenshots."
         } else {
             &status.message
         };
@@ -270,9 +236,9 @@ impl Controls {
             .wrap()
             .max_lines(2);
         let options = if narrow {
-            col().w_full().gap(4.).child(modes).child(notice)
+            col().w_full().gap(4.).child(options).child(notice)
         } else {
-            modes.child(notice.grow(1.).min_w(0.).pl(6.))
+            options.child(notice.grow(1.).min_w(0.).pl(6.))
         };
         let submit = IconButton::new(&icons::ARROW_UP)
             .variant(IconButtonVariant::Submit)
@@ -288,8 +254,6 @@ impl Controls {
             .label("Dive instruction")
             .placeholder(if private {
                 "Answer Nako"
-            } else if self.nako {
-                "Ask Nako to guide Dive"
             } else {
                 "Tell Dive what to do"
             })
@@ -304,4 +268,119 @@ impl Controls {
             .center()
             .child(col().w(width).gap(6.).child(options).child(field))
     }
+}
+
+pub(super) fn activity_panel(
+    k: &Kit,
+    rows: &[SkydiveActivity],
+    width: f32,
+    height: f32,
+    compact: bool,
+) -> El {
+    let mut body = col().w_full().pt(if compact { 4. } else { 12. });
+    for (threads, heading, empty) in [
+        (false, "Dive", "No pending actions"),
+        (true, "Nako", "No active threads"),
+    ] {
+        if threads {
+            body = body.child(
+                el().w_full()
+                    .h(1.)
+                    .my(if compact { 10. } else { 18. })
+                    .fill(k.c.border_base),
+            );
+        }
+        body = body.child(
+            text(heading)
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .pl(7.)
+                .pb(if compact { 4. } else { 10. }),
+        );
+        let mut items = rows
+            .iter()
+            .filter(|item| item.session.is_some() == threads)
+            .peekable();
+        if items.peek().is_none() {
+            body = body.child(
+                text(empty)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .padding(7.),
+            );
+        }
+        for (index, item) in items.enumerate() {
+            let key = item.session.clone().unwrap_or_else(|| format!("dive-action-{index}"));
+            body = body.child(activity_row(k, item, compact).key(key));
+        }
+    }
+    col()
+        .key("dive-activity")
+        .size(width, height)
+        .pl(if compact { 10. } else { 20. })
+        .pr(if compact { 10. } else { 5. })
+        .scroll(ScrollSpec::default())
+        .child(body)
+}
+
+fn activity_row(k: &Kit, item: &SkydiveActivity, compact: bool) -> El {
+    let thread = item.session.is_some();
+    let stacked = thread && !compact;
+    let (marker, state) = match item.state {
+        SkydiveState::Running => (
+            sidebar::dot(k.c.success.icon),
+            if thread { "Running" } else { "Now" },
+        ),
+        SkydiveState::Waiting => (sidebar::dot(k.c.warning.icon), "Waiting"),
+        SkydiveState::Queued if thread => (sidebar::dot(k.c.icon_muted), "Queued"),
+        SkydiveState::Queued => (icon(&icons::CLOCK, 15.).color(k.c.icon_muted), "Queued"),
+        SkydiveState::Recent => (icon(&icons::REFRESH, 14.).color(k.c.icon_muted), "Recent"),
+    };
+    let label = text(&item.label)
+        .font(k.ty.ui)
+        .color(if item.state == SkydiveState::Recent {
+            k.c.text_muted
+        } else {
+            k.c.text_base
+        });
+    let caption = text(state).font(k.ty.small).color(k.c.text_muted);
+    let mut line = row()
+        .w_full()
+        .gap(10.)
+        .px(7.)
+        .py(if compact { 7. } else { 10. });
+    let marker = el().size(16., 18.).center().child(marker);
+    line = if stacked {
+        line.child(marker).child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(3.)
+                .child(label.wrap().max_lines(2))
+                .child(caption),
+        )
+    } else {
+        line.center_y()
+            .child(marker)
+            .child(label.grow(1.).min_w(0.).truncate())
+            .child(caption)
+    };
+    if let Some(id) = &item.session {
+        let id = id.clone();
+        line = line
+            .child(
+                el().size(16., 18.)
+                    .center()
+                    .child(icon(&icons::EXTERNAL, 14.).color(k.c.icon_muted)),
+            )
+            .role("button")
+            .label(format!("Open chat {}", item.label))
+            .focusable(true)
+            .radius(8.)
+            .hover_fill(k.c.hover)
+            .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                let _ = tx.open_url(&format!("{}/#/c/{id}", s.origin_str()));
+            });
+    }
+    line
 }

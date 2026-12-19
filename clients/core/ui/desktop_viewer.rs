@@ -350,8 +350,21 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let inset = if full { 0. } else { 10. };
     let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
     let prompt = v.login.visible();
+    let activity = v.skydive.activity().filter(|_| !prompt);
+    let rail = if activity.is_some() && w >= 820. {
+        274.
+    } else {
+        0.
+    };
+    let w = w - rail;
     let composer = v.skydive.height(w < 550.);
     let h = (available - header - composer - if full { 0. } else { 64. }).max(1.);
+    let below = if activity.is_some() && rail == 0. {
+        (available * 0.39).min(h * 0.5).min(320.)
+    } else {
+        0.
+    };
+    let h = h - below;
     let (iw, ih) = v.frame.as_ref().map(Pixels::size).unwrap_or((16, 9));
     let aspect = iw as f32 / ih as f32;
     let w = if full {
@@ -449,18 +462,31 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     } else {
         viewport = viewport.child(Loader::new().size(24.).color(k.c.icon_muted).build(k));
     }
+    let mut content = col().key("desktop-content").w(w).child(viewport);
+    if let Some(rows) = activity
+        && below > 0.
+    {
+        content = content.child(skydive::activity_panel(k, rows, w, below, true));
+    }
+    if v.skydive.open {
+        content = content.child(v.skydive.composer(k, w, prompt).key("dive-composer"));
+    }
+    if let Some(rows) = activity
+        && rail > 0.
+    {
+        content = row()
+            .child(content)
+            .child(skydive::activity_panel(k, rows, rail, h + composer, false));
+    }
     let mut panel = col()
         .key("desktop-panel")
-        .w(w + 2. * inset)
+        .w(w + rail + 2. * inset)
         .px(inset)
         .pb(inset)
         .radius(inset * 2.)
         .fill(k.c.bg_base)
         .child(bar)
-        .child(viewport);
-    if v.skydive.open {
-        panel = panel.child(v.skydive.composer(k, w, prompt));
-    }
+        .child(content);
     if !prompt && let Some(edit) = &v.keyboard {
         // Keep an editable sentinel for IMEs that report Backspace only as a deletion.
         let keyboard = TextInput::new("desktop-keyboard", edit)

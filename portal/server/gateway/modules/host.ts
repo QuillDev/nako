@@ -514,6 +514,9 @@ export class ModuleHost {
         const result = await this.#deps.portal("POST", "/dictation/transcribe", { wav: Buffer.from(wav).toString("base64") });
         return z.object({ transcript: z.string() }).parse(result).transcript;
       },
+      threadStates: ids => new Map((ids.size ? runtime.activePortalTurns() : [])
+        .filter(turn => ids.has(turn.session))
+        .map(turn => [turn.session, turn.requests?.length ? "waiting" : "running"])),
       chats: {
         accept: async (inbound, sink, options) => {
           const turn = await runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {});
@@ -646,6 +649,11 @@ export class ModuleHost {
       },
       failedToStart: (session, key, includeThreadStart) => this.#failedToStart(module.name, session, key, includeThreadStart),
       sendToThread: (session, text, key, options) => this.#send(module.name, session, text, key, options),
+      cancelDelivery: async key => {
+        const id = deliveryId(module.name, key);
+        await runtime.store.deleteKv(OUTBOX + id);
+        await this.#sending.get(id);
+      },
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
       config: () => module.name === "slack" || module.name === "discord" ? new ConfigStore(runtime.store).get() : runtime.config.get(),

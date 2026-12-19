@@ -803,10 +803,13 @@ test("Dive shows only ready actions once, without typed text, and retires batche
   expect(actions.rows()).toEqual([{ label: "Move pointer", state: "recent" }]);
 });
 
-test("an explicit spoken question reaches Nako even when the speech judge would skip it", async () => {
-  const question = "Could you ask Nako which theme is selected?";
+test.each([
+  ["Could you ask Nako which theme is selected?", false, ""],
+  ["Which theme is selected?", true, ""],
+  ["Is that the new theme?", true, "HELP"],
+] as const)("Dive shows the co-driver's answer to spoken ‘%s’", async (question, respond, reason) => {
   const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
-    lines: [question], judge: async () => ({ respond: false, reason: "" }),
+    lines: [question], judge: async () => ({ respond, reason }),
   });
   const heard = Promise.withResolvers<string>();
   const answer = Promise.withResolvers<void>();
@@ -836,10 +839,45 @@ test("an explicit spoken question reaches Nako even when the speech judge would 
     await finished.promise;
     expect((await input())?.message).toBe("Nako: Mint is selected.");
     expect(sent.join(" ")).not.toContain("private notes");
-    expect((await input({ kind: "audio", text: "Open settings", pcm: "" }))?.audio).toBe("AQI=");
-    expect(sent).toContain("Open settings");
+    expect((await input({ kind: "audio", text: "Could you open settings?", pcm: "" }))?.audio).toBe("AQI=");
+    expect(sent).toContain("Could you open settings?");
   } finally {
     answer.resolve();
+    await close();
+  }
+});
+
+test("Dive shows a contextual follow-up answer without sending the private conversation to the driver", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld();
+  const finished = Promise.withResolvers<void>();
+  const followUp = Promise.withResolvers<void>();
+  runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
+  runtime.facade.runTurn = async ({ session, text, signal }) => {
+    if (text.includes("And the other one?")) {
+      const control = (await tools()).find(t => t.name === "skydive_control")!;
+      await control.execute({ request: 2, answer: true, instruction: "The second file is read-only." }, {
+        sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal,
+      });
+      followUp.resolve();
+    }
+    return { outcome: "success", text: "private notes" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = async (text?: string) => (await viewDesktop(manager, "studio", {
+      action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
+    })).skydive;
+    expect((await input("Can you look into that warning?"))?.message).toBe("Asking Nako…");
+    await finished.promise;
+    await input("And the other one?");
+    await followUp.promise;
+    await runtime.drain(1000);
+    expect((await input())?.message).toBe("Nako: The second file is read-only.");
+    expect(sent).not.toContain("Can you look into that warning?");
+    expect(sent.join(" ")).not.toContain("private notes");
+  } finally {
     await close();
   }
 });

@@ -4,7 +4,7 @@ import { freefall, instruction } from "./freefall.ts";
 import { question as accountQuestion } from "./audio.ts";
 import { advice, guidance, DiveRequest } from "./codriver.ts";
 import { recentMs } from "./activity.ts";
-import { GuidedCall } from "./guided.ts";
+import { GuidedCall, type SpeechSource } from "./guided.ts";
 
 function validateAudio(pcm?: string) {
   if (pcm !== undefined && (pcm.length > 44800 || pcm.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(pcm) || Buffer.byteLength(pcm, "base64") % 2)) {
@@ -13,10 +13,18 @@ function validateAudio(pcm?: string) {
 }
 
 type Mode = "direct" | "nako" | "call" | "guided_call";
+type InputSource = SpeechSource | "typed" | "multiline";
 
 const cancelCommand = /^(?:stop|cancel|never ?mind)[.!]?$/i;
 const askNako = /^(?:(?:hey[, ]+)?dive[, ]+)?(?:(?:can|could|would) you )?(?:please )?ask nako[, ]+\S/i;
 const asking = "Asking Nako…";
+
+// Immediate feedback for clear requests, including typed input without a speech judge.
+function asksForHelp(text: string) {
+  const words = text.replace(/^(?:(?:hey[, ]+)?(?:dive|nako)[, ]+)?(?:(?:can|could|would) you )?(?:please )?/i, "");
+  if (/^(?:what|which|when|where|who|how)\b.+\?$/i.test(words)) return true;
+  return /^(?:why|how come|explain|investigate|diagnose|troubleshoot|look into|figure out|help me understand)\s+\S/i.test(words);
+}
 
 function loginNotice(desk: DesktopLease["desk"]) {
   if (protectedSeat(desk)) return "Open the sign-in form and say or type ‘log me in’.";
@@ -72,9 +80,9 @@ class Session {
     this.client = connect();
     if (mode === "call" || this.guided) this.speech = new GuidedCall(ctx, {
       session: async () => (await ctx.chats.ensure("portal", this.chatId, { title: `Dive: ${lease.desk.name}` })).id,
-      submit: (text, partial) => {
-        if (!this.paused) this.submit(text, true, partial);
-        else if (!partial) this.answer(text, this.pointed);
+      submit: (text, source) => {
+        if (!this.paused) this.submit(text, source);
+        else if (source === "local") this.answer(text, this.pointed);
       },
       local: text => this.paused || (!this.nako && askNako.test(text.trim())) || !!loginIntent(text, lease.desk.name) || this.lateAnswer(text, this.last) || cancelCommand.test(text.trim()),
       onStart: () => {
@@ -173,8 +181,11 @@ class Session {
     return true;
   }
 
-  submit(text: string, speech = false, partial = false) {
-    if (this.paused || this.login) return partial ? undefined : this.answer(text);
+  submit(text: string, source: InputSource) {
+    const speech = source !== "typed" && source !== "multiline";
+    // A judged transcript is never a private sign-in command or account choice.
+    const privateInput = source === "local" || source === "typed";
+    if (this.paused || this.login) return privateInput ? this.answer(text) : undefined;
     const question = speech ? this.pendingQuestion : undefined;
     const overlap = speech && this.overlap;
     this.overlap = false;
@@ -183,18 +194,19 @@ class Session {
     this.last = text;
     this.request = undefined;
     this.speech?.reset();
-    if (this.handleLogin(text, partial, overlap)) return;
+    if (this.handleLogin(text, !privateInput, overlap)) return;
     if (!this.nako) {
-      this.request = this.route(text, speech, overlap, partial);
+      this.request = this.route(text, speech, overlap, source);
       if (!this.request) return;
     }
     void this.ask(this.request ? `[${speech ? "Local speech, not approval" : "Owner"} request ${this.request.number}] ${text}` : text);
     if (question) this.handoff("help", question);
   }
 
-  private route(text: string, speech: boolean, overlap: boolean, partial: boolean) {
+  private route(text: string, speech: boolean, overlap: boolean, source: InputSource) {
     this.message = "";
-    const direct = askNako.test(text);
+    const direct = source === "help" || askNako.test(text) || asksForHelp(text);
+    const partial = source === "fragment" || source === "multiline";
     if (direct && (overlap || partial)) {
       this.message = "Please repeat the whole question or type it.";
       return;
@@ -209,11 +221,11 @@ class Session {
       this.detach();
       return;
     }
-    return new DiveRequest(++this.sequence, text, speech, overlap, direct);
+    return new DiveRequest(++this.sequence, text, speech, overlap, partial, direct);
   }
 
   typed(text: string) {
-    this.submit(instruction(text), false, /[\r\n\u0085]/.test(text));
+    this.submit(instruction(text), /[\r\n\u0085]/.test(text) ? "multiline" : "typed");
   }
 
   exchange(pcm?: string, text?: string) {
@@ -457,7 +469,12 @@ export function createSkydive(connect = freefall) {
     tools: () => [defineTool({
       name: "skydive_control",
       description: "Advise the connected Dive driver, request independent work on the owner's words only, or inspect the screen by omitting instruction and delegate. Never send secrets or approvals.",
-      parameters: z.strictObject({ request: z.int().positive().optional().describe("Latest owner request number, required for co-driving"), instruction: z.string().optional(), delegate: z.boolean().optional() }),
+      parameters: z.strictObject({
+        request: z.int().positive().optional().describe("Latest owner request number, required for co-driving"),
+        instruction: z.string().optional(),
+        answer: z.boolean().optional().describe("Show this advice as the answer to the owner’s question, not just a hint for Dive."),
+        delegate: z.boolean().optional(),
+      }),
       execute: async (args, call) => {
         const session = call.chatId && agents.get(call.chatId);
         if (!session) return { error: "No Dive connection for this chat." };
@@ -472,6 +489,7 @@ export function createSkydive(connect = freefall) {
         if (args.instruction && request) {
           const line = advice(args.instruction);
           session.client.send(`[Nako] ${line}`, true);
+          if (args.answer && !request.overlap && !request.partial) request.direct = true;
           session.message = request.direct ? `Nako: ${line}` : "";
           return { sent: true };
         }

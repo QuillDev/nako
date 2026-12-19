@@ -167,7 +167,8 @@ test("Discord gives the owner full tools without sharing private replies and sha
   await runtime.handleInbound({ platform: "portal", chatId: "returns", userId: "member", accountId: "member-203", text: "Check this return" });
   expect(modelCalls.at(-1)!.system).toContain("Portal: member-203");
   for (const turn of [unpinned, dm, channel, modelCalls.at(-1)!]) {
-    expect(turn.system).toContain("Check returns only");
+    expect(turn.system).toContain("Individual exceptions apply");
+    expect(turn.system).toMatch(/Individual permissions for (203|member-203): "Check returns only"/);
     expect(turn.system).toContain("<coworker_request> block is a request from a coworker");
     expect(turn.last).toContain("<coworker_request>");
     expect(turn.system).toContain("Warehouse lead");
@@ -187,4 +188,14 @@ test("Discord gives the owner full tools without sharing private replies and sha
   expect(changed.system).toContain("Only check dates");
   expect(changed.last).not.toContain("private return");
 
+  const grant = "May deploy the returns app to staging.";
+  await runtime.config.update(config => {
+    config.slack!.default_profile!.permissions = grant;
+    config.slack!.people![0].permissions = grant;
+  });
+  expect((await say("203", "deploy returns", "103")).system).toContain(`Individual permissions for 203: "${grant}"`);
+  await runtime.config.update(config => { delete config.slack!.people![0].permissions; });
+  const inherited = await say("203", "deploy returns", "103");
+  expect(inherited.system).toContain(`Default permissions for 203: "${grant}"`);
+  expect(inherited.system).not.toContain("Individual exceptions apply");
 });

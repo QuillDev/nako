@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -6,13 +7,15 @@ import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { CodeWorker, CodeWorkerPool } from "../../../../agent/src/tools/execute_code.ts";
 import type { ContentPart, ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
-import { headTail, which } from "../../../../agent/src/tools/shared.ts";
+import { headTail, watchJob, which } from "../../../../agent/src/tools/shared.ts";
+import { redactLogin, workEnvironment } from "../../../../agent/src/tools/work-env.ts";
 
 type Target = { id: string; type: string; url: string; title: string; webSocketDebuggerUrl: string };
 
 /** Minimal Chrome DevTools Protocol driver: one page connection at a time, Chrome launched on demand. */
 export class CdpBrowser {
-  readonly #endpoint: string;
+  #endpoint: string;
+  readonly #dynamic: boolean;
   readonly #desktop: boolean;
   readonly #profileDir: string;
   readonly #chromePath: string | undefined;
@@ -23,10 +26,12 @@ export class CdpBrowser {
   readonly #waiters = new Map<string, Set<() => void>>();
   #launched: ReturnType<typeof Bun.spawn> | null = null;
 
-  constructor(options: { endpoint?: string; rootHome: string; chromePath?: string; desktop?: boolean }) {
+  constructor(options: { endpoint?: string; rootHome: string; chromePath?: string; desktop?: boolean; scope?: string }) {
     this.#desktop = Boolean(options.desktop);
     this.#endpoint = (options.endpoint ?? "http://127.0.0.1:9222").replace(/\/$/, "");
-    this.#profileDir = join(options.rootHome, "browser", "chrome-profile");
+    this.#dynamic = !!options.scope && !this.#desktop;
+    const profile = options.scope ? `chrome-${createHash("sha256").update(options.scope).digest("hex")}` : "chrome-profile";
+    this.#profileDir = join(options.rootHome, "browser", profile);
     this.#chromePath = options.chromePath;
   }
 
@@ -45,9 +50,7 @@ export class CdpBrowser {
     }
   }
 
-  async #ensureChrome(): Promise<void> {
-    if (await this.#reachable()) return;
-    if (this.#desktop) throw new Error("Desktop Chrome is not reachable. Open the desktop first.");
+  #findChrome() {
     let chrome = this.#chromePath ?? ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"].map(which).find(Boolean);
     if (!chrome) {
       for (const root of [join(this.#profileDir, "..", "..", "tools"), join(homedir(), ".nako", "tools"), join(homedir(), ".hermes", "tools")]) {
@@ -63,14 +66,28 @@ export class CdpBrowser {
         if (chrome) break;
       }
     }
+    return chrome;
+  }
+
+  async #ensureChrome(): Promise<void> {
+    if ((!this.#dynamic || this.#launched?.exitCode === null) && await this.#reachable()) return;
+    if (this.#desktop) throw new Error("Desktop Chrome is not reachable. Open the desktop first.");
+    const chrome = this.#findChrome();
     if (!chrome) throw new Error(`No Chrome reachable at ${this.#endpoint} and none installed to launch`);
-    const port = new URL(this.#endpoint).port || "9222";
+    const port = this.#dynamic ? "0" : new URL(this.#endpoint).port || "9222";
+    const portFile = join(this.#profileDir, "DevToolsActivePort");
+    if (this.#dynamic) rmSync(portFile, { force: true });
     mkdirSync(this.#profileDir, { recursive: true });
     this.#launched = Bun.spawn(
       [chrome, "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${this.#profileDir}`, "--no-first-run", "--no-default-browser-check", "about:blank"],
       { stdout: "ignore", stderr: "ignore" },
     );
     for (let i = 0; i < 100; i++) {
+      if (this.#dynamic) {
+        const active = existsSync(portFile) && readFileSync(portFile, "utf8").split("\n")[0];
+        if (!active || !/^\d+$/.test(active)) { await Bun.sleep(100); continue; }
+        this.#endpoint = `http://127.0.0.1:${active}`;
+      }
       if (await this.#reachable()) return;
       await Bun.sleep(100);
     }
@@ -249,11 +266,11 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
   const screenshots = new Map<string, string[]>();
   const workspace = join(deps.rootHome, "browser", "workspace");
   const desktopSessions = new Map<string, string>();
-  const browserFor = (session: string, endpoint?: string) => {
+  const browserFor = (session: string, endpoint?: string, scope?: string) => {
     const key = endpoint ? `desktop:${session}` : `browser:${session}`;
     let b = browsers.get(key);
     if (!b) {
-      b = new CdpBrowser({ desktop: Boolean(endpoint), endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, rootHome: deps.rootHome, chromePath: deps.chromePath });
+      b = new CdpBrowser({ scope, desktop: Boolean(endpoint), endpoint: endpoint ?? deps.endpoint ?? process.env.NAKO_BROWSER_CDP_URL, rootHome: deps.rootHome, chromePath: deps.chromePath });
       browsers.set(key, b);
     }
     return b;
@@ -271,15 +288,17 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       timeout_s: z.number().int().min(1).max(1800).default(300),
     }),
     execute: async ({ code, language, session: named, desktop, timeout_s }, ctx) => {
-      let session = named;
+      const { env, secrets, fingerprint } = await workEnvironment(ctx);
+      const prefix = ctx.work ? `${ctx.work.scope}.` : "";
+      let session = prefix + named;
       let endpoint: string | undefined;
       if (desktop) {
         const found = await deps.desktopEndpoint?.(desktop, ctx);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
         // Names and ports can both be reused after deletion. Keep workers only for this allocation.
         endpoint = found.endpoint;
-        session = `desktop.${desktop}-${new URL(endpoint).port}-${found.instance}`;
-        const previous = desktopSessions.get(desktop);
+        session = `${prefix}desktop.${desktop}-${new URL(endpoint).port}-${found.instance}`;
+        const previous = desktopSessions.get(prefix + desktop);
         if (previous && previous !== session) {
           browsers.get(`desktop:${previous}`)?.close();
           browsers.delete(`desktop:${previous}`);
@@ -288,9 +307,9 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
             screenshots.delete(`${previous}:${lang}`);
           }
         }
-        desktopSessions.set(desktop, session);
+        desktopSessions.set(prefix + desktop, session);
       }
-      const browser = browserFor(session, endpoint);
+      const browser = browserFor(session, endpoint, ctx.work ? session : undefined);
       const dir = join(workspace, session);
       mkdirSync(dir, { recursive: true });
       const key = `${session}:${language}`;
@@ -300,7 +319,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
         screenshots.set(key, shots);
       }
       const taken = shots;
-      let worker = pool.get(key);
+      let worker = pool.get(key, fingerprint);
       if (!worker) {
         worker = new CodeWorker({
           language,
@@ -308,7 +327,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
           cwd: dir,
           params: HELPER_PARAMS,
           globals: Object.keys(HELPER_PARAMS),
-          env: { NAKO_BROWSER_WORKSPACE: dir },
+          fingerprint, env: { ...env, NAKO_BROWSER_WORKSPACE: dir },
           handler: async (name, args) => {
             switch (name) {
               case "new_tab":
@@ -347,9 +366,11 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
         });
         pool.set(key, worker);
       }
-      const outcome = await worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
+      const pending = worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
+      watchJob(ctx.checkJob, () => worker.kill(), pending);
+      const outcome = await pending;
       const vault = deps.vault;
-      const redact = (t: string) => (vault ? vault.redact(t) : t);
+      const redact = (t: string) => redactLogin(vault ? vault.redact(t) : t, secrets);
       const text = JSON.stringify({
         stdout: headTail(redact(outcome.stdout), 50_000).text,
         stderr: redact(outcome.stderr),
@@ -374,7 +395,7 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       selector: z.string().optional(),
       session: z.string().default("default"),
     }),
-    execute: async ({ action, name, selector, session }) => {
+    execute: async ({ action, name, selector, session }, ctx) => {
       if (!deps.vault) return { error: "No secrets vault configured" };
       if (action === "list") {
         return { secrets: deps.vault.list().map((s) => ({ name: s.name, note: s.note, origin: s.origin })) };
@@ -382,7 +403,8 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       if (!name || !selector) return { error: "fill needs name and selector" };
       const value = deps.vault.get(name);
       if (value === null) return { error: `No secret named ${name}` };
-      await browserFor(session).fill(selector, value);
+      const key = ctx.work ? `${ctx.work.scope}.${session}` : session;
+      await browserFor(key, undefined, ctx.work ? key : undefined).fill(selector, value);
       return { filled: true, name, selector };
     },
   });

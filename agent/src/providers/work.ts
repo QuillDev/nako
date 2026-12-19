@@ -117,6 +117,11 @@ function reconnect(service: WorkService) {
   return new Error(`Reconnect ${service === "github" ? "GitHub" : "the ERP"} in Portal's connected accounts.`);
 }
 
+export async function workGithubLogin(root: string, store: Store, account: string, revision: string) {
+  const { id, label, access } = await activeLogin(root, store, account, "github", revision);
+  return { id, label, access };
+}
+
 export async function workBearer(root: string, store: Store, account: string, service: WorkService, revision: string): Promise<string> {
   try {
     return (await activeLogin(root, store, account, service, revision)).access;

@@ -81,8 +81,9 @@ export type CoreContextDeps = {
 type DocArgs = { doc_id?: string; log_outcome?: "hit" | "miss"; query?: string; how_found?: string; notes?: string; limit: number };
 
 /** Reading one cached doc in full, or recording whether a doc search found the right one. */
-function docAction(deps: CoreContextDeps, args: DocArgs) {
+function docAction(deps: CoreContextDeps, args: DocArgs, skipErp: boolean) {
   if (!args.doc_id) return { error: "doc_id is required with log_outcome" };
+  if (skipErp && args.doc_id.startsWith("erp:")) return { error: "Use connected ERP tools for ERP context." };
   if (!args.log_outcome) return readDoc(deps, args.doc_id, args.limit);
   return logDocOutcome(deps, { outcome: args.log_outcome, doc_id: args.doc_id, query: args.query, how_found: args.how_found, notes: args.notes });
 }
@@ -112,8 +113,9 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
         const reader = await policy.reader(ctx);
         const accountId = searchAccount(ctx, reader);
         if (!accountId || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
+        const skipErp = !!ctx.work?.accounts.erp;
         const searching = Boolean(args.query?.trim() || args.sql);
-        if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args) : { error: "docs are only searchable by the owner" };
+        if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args, skipErp) : { error: "docs are only searchable by the owner" };
         if (!searching) return { error: "Pass a query, sql, or a doc_id to read." };
         const after = seconds(args.after);
         const before = seconds(args.before);
@@ -123,7 +125,8 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
           path: deps.path,
           accountId,
           portal: reader.portal,
-          sources: [...policy.sources],
+          sources: policy.sources.filter(s => !ctx.work?.accounts.github || s.name !== "github"),
+          skipErp,
           docsPath: reader.all ? ownerDocIndex(deps) : undefined,
           ...(reader.all ? {} : { onlyUser: reader.userId! }),
           query: args.query,

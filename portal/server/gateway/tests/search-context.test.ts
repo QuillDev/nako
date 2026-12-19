@@ -189,6 +189,28 @@ function seedDocStore(rootHome: string) {
 }
 
 describe("search_context", () => {
+  test("connected services don't mix shared GitHub and ERP caches into Drive results", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nako-context-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const docs = new Database(join(seedDocStore(home), "index.sqlite"));
+    docs.run("UPDATE docs SET source='erp_context',doc_id='erp:one' WHERE doc_id='gdrive:work:sheet1'");
+    docs.run("UPDATE chunks SET doc_id='erp:one' WHERE doc_id='gdrive:work:sheet1'");
+    docs.close();
+    const path = join(home, "state.db");
+    const db = await openDatabase(path);
+    cleanups.push(() => db.close());
+    const store = new SessionStore(db);
+    await new PlatformLog(store).putItem({ source: "github", channel: "example/project", id: "42", text: "vintage" });
+    const built = createBuiltinTools({ rootHome: home, sessions: store, historyPath: path });
+    cleanups.push(() => built.shutdown());
+    const ctx = { accountId: "default", sessionId: "one", rootHome: home, cwd: home };
+    const member = { ...ctx, work: { accounts: { github: "a", erp: "b" }, scope: "test", sources: new Set<string>() } };
+    const search = (c: ToolContext) => built.registry.call("search_context", { query: "vintage", sql: "select channel, place from hits order by channel, place" }, c);
+    expect(await search(ctx)).toMatchObject({ rows: [["doc", "Close Schedule"], ["doc", "Op Model Logic"], ["github", "example/project"]] });
+    expect(await search(member)).toMatchObject({ rows: [["doc", "Op Model Logic"]] });
+    expect(await built.registry.call("search_context", { doc_id: "erp:one" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
+  });
+
   test("searches chats, Slack and docs in one ranked list of same-shaped rows, with filters, sql and doc reads", async () => {
     const home = mkdtempSync(join(tmpdir(), "nako-search-context-"));
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));

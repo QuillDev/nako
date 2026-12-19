@@ -1,3 +1,5 @@
+import type { WorkAccess } from "../tools/work-env.ts";
+import type { ToolRegistry } from "../tools/registry.ts";
 import type { z } from "zod";
 
 export type ContentPart =
@@ -101,6 +103,10 @@ export type ToolContext = {
   restricted?: boolean;
   /** Verified coworker turn using the owner's resources, never an account change. */
   coworkerAccess?: boolean;
+  checkAccess?: () => Promise<void>;
+  work?: WorkAccess;
+  registry?: ToolRegistry;
+  checkJob?: () => Promise<void>;
   coworker?: {
     origin: string;
     spawn: (task: { brief: string; title?: string; cwd?: string; to?: string }) => Promise<{ session_id: string }>;

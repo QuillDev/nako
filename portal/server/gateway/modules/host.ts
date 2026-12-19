@@ -449,12 +449,12 @@ export class ModuleHost {
     return {
       ...this.#actions(module, settings),
       slackWorkspace: chatPlatform === "slack" ? async (config, user, identity, channel) => {
-        const binding = await bindings.resolve("slack", user);
+        const binding = await bindings.workIdentity("slack", user);
         return identity === (binding?.token ?? "guest") && slackWorkspace(config, user, channel);
       } : undefined,
       binding: async user => {
         if (chatPlatform !== "slack" && chatPlatform !== "discord") return null;
-        const binding = await bindings.resolve(chatPlatform, user);
+        const binding = await bindings.workIdentity(chatPlatform, user);
         if (chatPlatform === "discord") {
           const config = await new ConfigStore(runtime.store).get();
           if (user !== config.modules?.discord?.settings?.my_account) {
@@ -475,7 +475,7 @@ export class ModuleHost {
         return true;
       } : undefined,
       containsCode: text => bindings.containsCode(text),
-      linkCode: async userId => chatPlatform === "slack" || chatPlatform === "discord" ? bindings.issue(chatPlatform, userId) : null,
+      linkCode: async userId => chatPlatform === "slack" ? bindings.issue(chatPlatform, userId) : null,
       noDocSync: this.#deps.noDocSync,
       on: (event: ThreadEvent, handler) => {
         running.stops.push(this.#deps.runtime.onThread((signal: ThreadSignal) => {

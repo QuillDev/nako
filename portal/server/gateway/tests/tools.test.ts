@@ -48,6 +48,106 @@ function setup(options: { sessionId?: string } = {}) {
   return { home, work, vault, registry: built.registry, ctx, call, exits };
 }
 
+describe("personal service logins", () => {
+  test("simultaneous shells and tracked jobs use each member's git author and HTTPS credential without changing the shared shell", async () => {
+    const { ctx, call } = setup();
+    const member = (user: string, id: string): ToolContext => ({ ...ctx, work: {
+      accounts: { github: user, erp: null }, scope: user, sources: new Set(),
+      login: async () => ({ id, label: `@${user}`, access: `fixture-${user}` }),
+    } });
+    const a = member("river", "101"), b = member("brook", "102");
+    await call("terminal", { command: "export GIT_AUTHOR_NAME=shared" });
+    const command = `set -e
+      git ls-remote --get-url git@github.com:example/project.git
+      git var GIT_AUTHOR_IDENT
+      if command -v gh >/dev/null; then test "$(gh auth token)" = "fixture-$GIT_AUTHOR_NAME"; fi
+      cred=$(printf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill)
+      grep -Fxq "password=fixture-$GIT_AUTHOR_NAME" <<<"$cred" && echo matched
+      echo "$GH_TOKEN"; printf 'x-access-token:%s' "$GH_TOKEN" | base64`;
+    const results = await Promise.all([a, b].map(c => call("terminal", { command }, c)));
+    const job = await call("terminal", { command, background: true, notify: false }, a);
+    expect((await call("process_manage", { action: "poll", session_id: job.session_id }, b)).error).toBeTruthy();
+    results.push(await call("process_manage", { action: "wait", session_id: job.session_id }, a));
+    for (const [i, result] of results.entries()) {
+      const user = i === 1 ? "brook" : "river";
+      expect(result.output).toContain("https://github.com/example/project.git");
+      expect(result.output).toContain(`${user} <${i === 1 ? 102 : 101}+${user}@users.noreply.github.com>`);
+      expect(result.output).toContain("matched");
+      expect(result.output).not.toContain("fixture-");
+      expect(result.output).not.toContain(Buffer.from(`x-access-token:fixture-${user}`).toString("base64"));
+    }
+    expect((await call("terminal", { command: "echo $GIT_AUTHOR_NAME" })).output.trim()).toBe("shared");
+  });
+
+  test("switching one service leaves the other login alone and stops a tracked job on a new connection", async () => {
+    const { ctx, call, exits } = setup();
+    const prior = { NAKO_ERP_TOKEN: process.env.NAKO_ERP_TOKEN, GH_TOKEN: process.env.GH_TOKEN };
+    let current = true;
+    const team = { ...ctx, checkJob: async () => { if (!current) throw Error("connection changed"); } };
+    const erp = { ...team, work: { accounts: { github: null, erp: "revision" }, scope: "erp", sources: new Set<string>() } };
+    const github = { ...team, work: { accounts: { github: "blocked", erp: null }, scope: "gh", sources: new Set<string>() } };
+    try {
+      process.env.NAKO_ERP_TOKEN = "fixture-erp";
+      process.env.GH_TOKEN = "fixture-github";
+      const command = `if [ "$GH_TOKEN" = fixture-github ]; then echo shared-github; fi
+        if [ "$NAKO_ERP_TOKEN" = fixture-erp ]; then echo shared-erp; fi`;
+      expect((await call("terminal", { command }, erp)).output.trim()).toBe("shared-github");
+      expect((await call("terminal", { command }, github)).output.trim()).toBe("shared-erp");
+      expect((await call("terminal", { command }, team)).output.trim()).toBe("shared-github\nshared-erp");
+    } finally {
+      for (const [key, value] of Object.entries(prior)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+    const job = await call("terminal", { command: "read line; echo finished", background: true, notify: true }, erp);
+    current = false;
+    const result = await call("process_manage", { action: "wait", session_id: job.session_id, timeout: 2 }, erp);
+    expect(result.status).toBe("exited");
+    expect(result.output).not.toContain("finished");
+    expect(exits).toHaveLength(0);
+  });
+
+  test("browser scripts keep their session variables and login separate per connection", async () => {
+    const { ctx, call } = setup();
+    const run = async (name: string) => {
+      const work = { scope: name, accounts: { github: name, erp: null }, sources: new Set<string>(),
+        login: async () => ({ id: "101", label: `@${name}`, access: `fixture-${name}` }) };
+      return JSON.stringify(await call("browser_exec", { code: `import os
+print(globals().get('previous', 'fresh'), os.getenv('GIT_AUTHOR_NAME'), os.getenv('GH_TOKEN'))
+previous = 'returning'` }, { ...ctx, work }));
+    };
+    expect(await run("river")).toContain("fresh river");
+    expect(await run("brook")).toContain("fresh brook");
+    const again = await run("river");
+    expect(again).toContain("returning river");
+    expect(again).not.toContain("fixture-");
+  });
+
+  test("workers refresh credentials and disconnected logins still run ordinary commands without falling back", async () => {
+    const { ctx, call } = setup();
+    let token = "fixture-first";
+    const user = { ...ctx, work: { scope: "switched", accounts: { github: "revision", erp: null }, sources: new Set<string>(), login: async () => {
+      if (!token) throw Error("unavailable");
+      return { id: "101", label: "@river", access: token };
+    } } };
+    const run = () => call("execute_code", { code: `import os
+print(os.environ.get('GH_TOKEN') == '${token}')
+print(os.environ.get('GH_TOKEN'))` }, user);
+    expect((await run()).stdout).toBe("True\n[redacted]\n");
+    token = "fixture-next";
+    expect((await run()).stdout).toBe("True\n[redacted]\n");
+    token = "";
+    expect((await run()).stdout).toBe("False\nreconnect-GitHub\n");
+    const shell = await call("terminal", { command: `echo running
+      git init -q
+      git config credential.helper '!f() { echo username=shared; echo password=fixture-shared; }; f'
+      printf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill >/dev/null || echo unavailable` }, user);
+    expect(shell.output).toMatch(/running[\s\S]*unavailable/);
+    expect(shell.output).not.toContain("bad boolean");
+  });
+});
+
 describe("files", () => {
   test("write creates dirs; overwriting needs a fresh read in the same session", async () => {
     const { work, ctx, call } = setup();

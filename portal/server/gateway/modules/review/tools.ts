@@ -22,6 +22,7 @@ export function reviewTools(ctx: ReviewContext, github: GitHub): RegisteredTool[
         slack_channel: z.string().optional(), slack_user: z.string().optional(), slack_ts: z.string().optional(),
       }),
       execute: async ({ repo, pr, ask, session, since, wait_ci: waitCi, ...options }, call) => {
+        if (call.work?.accounts.github) return { error: "This watch uses the shared GitHub login. Use gh in a background terminal instead." };
         const owner = session ?? call.sessionId;
         if (!(await ctx.isThread(owner))) return { error: `${owner} isn't a portal thread, so it can't take messages. Pass \`session\` with the portal thread that owns the review.` };
         const pull = await github.pull(repo, pr);

@@ -583,7 +583,7 @@ export class CoreAgent implements CoreFacade {
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Sender, audience and permissions come from this turn, never from a cached prompt.
     const systemPrompt = policy.teamWorkspace
-      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills })
+      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills, workAccounts: policy.work?.accounts })
       : [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
     const { tools, files } = this.#turnTools(ctx, request, policy);
@@ -601,10 +601,12 @@ export class CoreAgent implements CoreFacade {
     const base = ctx.tools.registry;
     if (!policy.turnTools?.length && !policy.disabledTools && !policy.teamWorkspace) return { tools: base };
     const tools = new ToolRegistry();
-    tools.registerAll(base.list());
+    // Replace only the services that switched. The normal host tools and other logins stay in place.
+    const replaced = policy.teamWorkspace && policy.work?.sources;
+    tools.registerAll(base.list().filter(tool => !replaced || !tool.source || !replaced.has(tool.source)));
     const files = policy.teamWorkspace ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
     // Keep connected accounts when a workspace alias collides. work_read still addresses the team service.
-    for (const tool of policy.turnTools ?? []) if (!files || !base.has(tool.name)) tools.register(tool);
+    for (const tool of policy.turnTools ?? []) if (!files || !tools.has(tool.name)) tools.register(tool);
     if (files) tools.register(coworkerExport(request, files));
     for (const name of policy.disabledTools ?? []) tools.unregister(name);
     return { tools, files };
@@ -636,13 +638,16 @@ export class CoreAgent implements CoreFacade {
           // Only the shared host registry supports calling deferred tools directly.
           execute: async (call: ToolCall, toolCtx) => {
             if (isolated && !callable.has(call.name)) return { error: `"${call.name}" isn't available here` };
-            if (!isolated) await policy.checkAccess?.();
             return tools.call(call.name, call.arguments, toolCtx);
           },
         },
         toolContext: {
           restricted,
           coworkerAccess,
+          checkAccess: policy.checkAccess,
+          checkJob: policy.checkJob,
+          work: policy.work,
+          registry: tools,
           coworker,
           disabledTools: policy.disabledTools,
           accountId: request.accountId,
@@ -799,7 +804,7 @@ export class CoreAgent implements CoreFacade {
     const ctx = await this.getContext();
     const proc = ctx.tools.terminal.get(procId);
     if (!proc || proc.sessionId !== sessionId) return null;
-    const redacted = ctx.tools.terminal.redact(proc.output);
+    const redacted = ctx.tools.terminal.log(proc);
     const tail = redacted.split("\n").slice(-Math.max(1, lines)).join("\n");
     return { lines: tail, total_chars: redacted.length };
   }

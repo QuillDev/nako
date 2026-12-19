@@ -108,11 +108,11 @@ async function platformSource(store: SessionStore, session: SessionRow, actor: s
   if (!match || session.account_id !== "default" || match.at(-1) !== user || match.at(-2) !== (dm ? "dm" : "team")) return;
   const channel = match[1];
   if (source === "slack" && dm !== channel.startsWith("D")) return;
-  const binding = await new ChatBindings(store).resolve(source, user);
-  const expected = binding ? `portal:${binding.accountId} via ${source}:${user}` : `${source}:${user}`;
+  const binding = await new ChatBindings(store).workIdentity(source, user);
+  const expected = binding.accountId ? `portal:${binding.accountId} via ${source}:${user}` : `${source}:${user}`;
   if (actor !== expected) return;
   if (!await currentIdentity(store, source, user, match.at(-3)!, binding?.token)) return;
-  const name = binding && await store.getKv(`portal:name:${binding.accountId}`);
+  const name = binding.accountId && await store.getKv(`portal:name:${binding.accountId}`);
   const platform = source === "slack" ? "Slack" : "Discord";
   const requester = label(name || session.display_name) || `${platform} member`;
   const channelName = !dm && label(await store.getKv(channelNameKey(source, channel)));

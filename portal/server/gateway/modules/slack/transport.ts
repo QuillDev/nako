@@ -347,6 +347,7 @@ export class SlackTransport {
   readonly #api: string;
   #ws: WebSocket | null = null;
   #running = false;
+  #receiving = false;
   #attempt = 0;
   #team: string | null = null;
   #botUserId: string | null = null;
@@ -397,6 +398,7 @@ export class SlackTransport {
   async start(): Promise<void> {
     if (this.#running) return;
     this.#running = true;
+    this.#receiving = true;
     const auth = await this.#call("auth.test", {});
     this.#team = typeof auth.team_id === "string" ? auth.team_id : null;
     this.#botUserId = typeof auth.user_id === "string" ? auth.user_id : null;
@@ -407,6 +409,11 @@ export class SlackTransport {
 
   stop(): void {
     this.#running = false;
+    this.suspend();
+  }
+
+  suspend(): void {
+    this.#receiving = false;
     this.#ws?.close(1000);
     this.#ws = null;
   }
@@ -632,7 +639,7 @@ export class SlackTransport {
   }
 
   async #connect(): Promise<void> {
-    if (!this.#running) return;
+    if (!this.#receiving) return;
     let url: string;
     try {
       const opened = await this.#call("apps.connections.open", {}, { token: this.#options.appToken });
@@ -642,6 +649,7 @@ export class SlackTransport {
       this.#reconnectLater();
       return;
     }
+    if (!this.#receiving) return;
     const ws = new WebSocket(url);
     this.#ws = ws;
     ws.addEventListener("message", (event) => {
@@ -655,7 +663,7 @@ export class SlackTransport {
   }
 
   #reconnectLater(): void {
-    if (!this.#running) return;
+    if (!this.#receiving) return;
     const delay = Math.min(1000 * 2 ** this.#attempt, 60_000);
     this.#attempt += 1;
     setTimeout(() => void this.#connect(), delay);

@@ -59,7 +59,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
           if (active === slack) active = null;
         },
         // Socket Mode has no session to resume: the next Nako connects anew, and this one keeps posting for the turns it finishes.
-        suspend: () => { slack.stop(); return null; },
+        suspend: () => { slack.suspend(); return null; },
       };
     },
   });

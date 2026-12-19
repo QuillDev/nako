@@ -120,7 +120,7 @@ export function memberContext(home: string, fetchImpl?: FetchLike, previous?: Me
   const auth = new AuthLoader({ rootHome: home, member: true, config, env: {}, fetch: direct,
     memberKey: name => keys.get(name) });
   const registry = new ProviderRegistry({ auth, config, fetch: direct, secret: name => keys.get(name) ?? null });
-  return { auth, registry, config, revision, current: () => snapshot(home).revision === revision };
+  return { auth, registry, config, fetch: direct, revision, current: () => snapshot(home).revision === revision };
 }
 
-export type MemberContext = ModelContext & { revision: string; current: () => boolean };
+export type MemberContext = ModelContext & { fetch: FetchLike; revision: string; current: () => boolean };

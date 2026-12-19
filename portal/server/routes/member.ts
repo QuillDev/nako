@@ -8,6 +8,7 @@ import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
 import { FileQuery } from "../contracts/chat.ts";
 import { DefaultModel, ModelOptionsQuery, ModelSelection, SessionModel } from "../contracts/models.ts";
+import { UsageData, UsageQuery } from "../contracts/operations.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import { httpError, json, readBody, readQuery, requireLogin, type Handler, type Origin } from "../reply.ts";
@@ -90,6 +91,11 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
         "Content-Security-Policy": "sandbox; default-src 'none'",
         "Cache-Control": "private, no-store",
       } });
+    },
+    "GET /api/usage": async request => {
+      const { provider } = readQuery(request, UsageQuery);
+      const providers = await hub.backend("member_usage", accountOf(request), provider);
+      return json(UsageData.parse({ providers }));
     },
     "GET /api/model": request => model(request),
     "POST /api/model": request => model(request),

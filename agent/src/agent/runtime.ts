@@ -152,6 +152,7 @@ export interface CoreFacade {
   memberModel?: () => Promise<{ provider: string; model: string } | null>;
   setMemberCustomProvider?: (accountId: string, body: unknown) => Promise<void>;
   memberModels?: (accountId: string, sessionId?: string, selection?: unknown, refresh?: boolean) => Promise<unknown>;
+  memberUsage?: (accountId: string, provider?: string) => Promise<unknown[]>;
   memberOptions?: (accountId: string, provider: string, model: string) => Promise<unknown>;
   modelOptions?: (provider: string, model: string) => Promise<unknown>;
   setModelOptions?: (body: unknown) => Promise<void>;

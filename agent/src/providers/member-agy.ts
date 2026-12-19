@@ -68,14 +68,18 @@ function useLogin(home: string) {
   return { directory, release: done.resolve };
 }
 
-export async function listMemberAgyModels(home: string, command: string) {
+export async function withMemberAgy<T>(home: string, command: string, read: (directory: string) => Promise<T>) {
   const { directory, release } = useLogin(home);
   try {
     await requireMemberAgy(command, directory);
-    return await listAgyModels(command, 8000, memberAgyProcess(directory));
+    return await read(directory);
   } finally {
     release();
   }
+}
+
+export function listMemberAgyModels(home: string, command: string) {
+  return withMemberAgy(home, command, directory => listAgyModels(command, 8000, memberAgyProcess(directory)));
 }
 
 // No inherited MCP or default agent components. agy still adds a task manager, so deny every tool too.

@@ -136,6 +136,8 @@ export type TurnCallbacks = {
 export type CompletedTool = { name: string; args: unknown; result: unknown };
 
 export type RunTurnOptions = {
+  /** A passive listener may end a round without posting a reply. */
+  allowSilent?: boolean;
   store: SessionStore;
   sessionId: string;
   routes: ModelRoute[];
@@ -365,7 +367,7 @@ class TurnRunner {
       return this.#streamFailed(error);
     }
     this.#lastText = output.text;
-    await this.#saveRound(output);
+    if (output.calls.length || output.text) await this.#saveRound(output);
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
@@ -592,7 +594,7 @@ class TurnRunner {
   async #stream(extra: ChatMessage[] = [], routes = this.#routes, trim = false): Promise<RoundOutput> {
     const request = await this.#request(extra, trim);
     const { messages, systemPrompt: system } = request;
-    const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "stop", calls: [] };
+    const out: RoundOutput = { text: "", reasoning: "", signature: "", finishReason: "", calls: [] };
     this.#partial = out;
     this.#providerRanTool = false;
     const onFallback = async (route: ModelRoute, error: unknown) => {
@@ -627,7 +629,16 @@ class TurnRunner {
       parts.end();
       round(this.#roundAttrs(usageBefore, out, error));
     }
-    if (!out.calls.length && !out.text.trim()) throw new Error("The model returned no answer or tool call");
+    return this.#validateRound(out);
+  }
+
+  #validateRound(out: RoundOutput) {
+    if (!out.calls.length && !out.text.trim()) {
+      const stopped = out.finishReason === "stop" || out.finishReason === "end_turn";
+      if (!this.#opts.allowSilent || this.#writingNote || !stopped) throw new Error("The model returned no answer or tool call");
+      out.text = "";
+    }
+    out.finishReason ||= "stop";
     return out;
   }
 

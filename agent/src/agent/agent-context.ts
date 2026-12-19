@@ -65,7 +65,7 @@ export type TurnPolicy = {
   work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>;
   instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void>;
 } & (
-  | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; turnInstructions?: string; checkDelivery?: RunTurnOptions["checkDelivery"] }
+  | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; turnInstructions?: string; allowSilent?: boolean; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
   | { guest: true; privateTools?: true; reply?: string; teamWorkspace?: never; delegatedTools?: RegisteredTool[] }
 );

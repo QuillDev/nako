@@ -68,9 +68,11 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest, c
   // A stopped or resumed guide must not fall back to unrestricted tools.
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   if (chatId?.startsWith("skydive-")) {
-    const guidance = await modules?.prompt(config, { session, source, chatId, userId });
+    let allowSilent = false;
+    const guidance = await modules?.prompt(config, { session, source, chatId, userId, allowSilent: () => { allowSilent = true; } });
     return {
       guest: false, onlyTools: new Set(["skydive_control", "skill_view", "skills_list", "search_context"]),
+      allowSilent,
       turnInstructions: guidance || "Dive is disconnected. Ask the owner to start again from the desktop viewer.",
     };
   }

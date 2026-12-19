@@ -229,7 +229,7 @@ export class AnthropicStreamDecoder {
   readonly #toolNames: Map<string, string>;
   readonly #blocks = new Map<number, OpenBlock>();
   readonly #usage: UsageStats = { inputTokens: 0, outputTokens: 0 };
-  #finishReason = "stop";
+  #finishReason = "";
 
   constructor(provider: string, toolNames: Map<string, string>) {
     this.#provider = provider;
@@ -239,6 +239,9 @@ export class AnthropicStreamDecoder {
   handle(raw: string): StreamEvent[] {
     const data = parseJsonObject(raw);
     switch (data.type) {
+      case "message_stop":
+        this.#finishReason ||= "stop";
+        return [];
       case "message_start":
         this.#start(((data.message as Block | undefined)?.usage ?? {}) as Num);
         return [{ type: "request-accepted" }];

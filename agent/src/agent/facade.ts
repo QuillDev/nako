@@ -543,7 +543,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, checkDelivery: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, allowSilent: undefined, checkDelivery: undefined,
       checkReply: hasPrivateTools(policy) ? policy.checkAccess : undefined,
     };
   }
@@ -602,6 +602,7 @@ export class CoreAgent implements CoreFacade {
       ctx, request, policy, routes, tools, specs, files, stage, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
       handoff: !policy.teamWorkspace && policy.onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
+      allowSilent: policy.teamWorkspace ? undefined : policy.allowSilent,
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
       agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools, !policy.teamWorkspace && !!policy.onlyTools) : undefined,
     };
@@ -685,6 +686,7 @@ export class CoreAgent implements CoreFacade {
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
         handoff,
+        allowSilent: prepared.allowSilent,
         checkDelivery: prepared.checkDelivery,
         callbacks: {
           onTextDelta: (delta) => { if (!coworkerAccess) roundText += delta; },

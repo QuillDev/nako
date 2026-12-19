@@ -164,7 +164,7 @@ export async function* streamEvents(provider: string, opened: PromiseLike<Langua
         case "finish": {
           const usage = usageStats(part, format);
           if (usage) yield { type: "usage", usage };
-          const raw = part.finishReason.raw ?? "stop";
+          const raw = part.finishReason.raw ?? "";
           yield { type: "done", finishReason: format === "chat" ? raw : hasCalls ? "tool_calls" : raw.toLowerCase() };
           break;
         }

@@ -75,7 +75,7 @@ type Exports = ReadonlyMap<string, Buffer<ArrayBuffer>>;
 export type DiscordSession = { sessionId: string; resumeUrl: string; seq: number | null; botId?: string | null };
 
 /** What the connection uses of its module's context; `bot` names the bot's own account. */
-export type DiscordHost = Pick<ModuleContext, "config" | "access" | "binding" | "requestAdmission" | "linkCode" | "containsCode" | "log" | "inbound" | "votes"> & { bot(id: string): void };
+export type DiscordHost = Pick<ModuleContext, "config" | "access" | "binding" | "requestAdmission" | "containsCode" | "log" | "inbound" | "votes"> & { bot(id: string): void };
 
 export type DiscordOptions = {
   myAccount?: string;
@@ -449,18 +449,6 @@ export class DiscordTransport {
     return "dm";
   }
 
-  async #link(message: z.infer<typeof MessageCreateSchema>) {
-    if (message.content.trim() !== "!link" || message.guild_id != null || message.author.id === this.#options.myAccount) return;
-    if (await this.#scope(message) !== "dm") return;
-    const code = await this.#host.linkCode(message.author.id);
-    if (!code) return;
-    // Bypass send() and its platform log. The caller must not print Discord errors, which can echo the code.
-    await this.#rest("POST", `/channels/${message.channel_id}/messages`, {
-      content: `Nako link code: ${code}\nEnter it in Portal Settings > Connected accounts within 10 minutes. Don't share it.`,
-      allowed_mentions: { parse: [] },
-    });
-  }
-
   async #onMessage(message: z.infer<typeof MessageCreateSchema>, edit: boolean): Promise<void> {
     const { author, channel_id: channel, content } = message;
     const userId = author.id;
@@ -472,10 +460,7 @@ export class DiscordTransport {
       if (edit || !this.#addressed(message)) return this.#decided(message, "ignored", "not addressed");
       if (!token) return this.#request(message);
     }
-    if (linkAttempt.test(content)) {
-      if (!edit) await this.#link(message).catch(() => console.error("discord: account linking failed"));
-      return;
-    }
+    if (linkAttempt.test(content)) return;
     if (!token) return this.#decided(message, "ignored", "no access");
     if (edit) return this.#log({ kind: "edited", channel, messageId: message.id, userId, userName: author.username, text: content, raw: message });
     await this.#answer(message, token, team);

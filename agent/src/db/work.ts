@@ -1,0 +1,24 @@
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { SessionStore } from "./sessions.ts";
+
+export type WorkService = "github" | "erp";
+type Store = Pick<SessionStore, "getKv">;
+export const workKey = (accountId: string, service: WorkService) => `portal:work:${accountId}:${service}`;
+
+// Only the absence of a revision allows a shared login. The revision outlives the member vault.
+export async function workRevision(store: Store, accountId: string, service: WorkService) {
+  const value = await store.getKv(workKey(accountId, service));
+  return value === null ? null : z.uuidv4().parse(value);
+}
+
+export async function workAccounts(store: Store, accountId: string) {
+  const [github, erp] = await Promise.all([workRevision(store, accountId, "github"), workRevision(store, accountId, "erp")]);
+  return { github, erp };
+}
+
+export type WorkAccounts = Awaited<ReturnType<typeof workAccounts>>;
+
+export function workScope({ github, erp }: WorkAccounts) {
+  return github || erp ? createHash("sha256").update(JSON.stringify([github, erp])).digest("hex") : "";
+}

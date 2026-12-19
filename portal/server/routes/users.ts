@@ -149,7 +149,8 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
     "GET /api/me/connections": async request => {
       const { bindings } = await db.get();
       const user = actor(request);
-      return json({ connections: await bindings.list(user.role === "owner" ? undefined : user.account_id) });
+      const connections = await bindings.list(user.role === "owner" ? undefined : user.account_id);
+      return json({ connections: user.role === "owner" ? connections : connections.filter(link => link.platform === "slack") });
     },
     "POST /api/me/connections": async request => {
       const { code } = await readBody(request, ClaimConnection).catch(error => {
@@ -157,7 +158,7 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
         if (error instanceof BadRequestError) throw httpError(400, "Invalid request body");
         throw error;
       });
-      return editConnection(request, undefined, (bindings, id) => bindings.claim(id, code));
+      return editConnection(request, undefined, (bindings, id) => bindings.claim(id, code, "slack"));
     },
     "POST /api/me/disconnect": unlink,
   };

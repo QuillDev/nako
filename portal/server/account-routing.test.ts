@@ -469,6 +469,8 @@ test("members manage only their own connections; only the owner can assign activ
   expect((await request(alice, "/api/me/connections", { code, account_id: bobId })).status).toBe(400);
   expect(await owner("me/connections")).toEqual({ connections: [] });
 
+  const oldCode = await bindings.issue("discord", discord.user_id);
+  expect((await request(alice, "/api/me/connections", { code: oldCode })).status).toBe(400);
   await api(alice)("me/connections", { code });
   expect((await request(cookie, `/api/users/${bobId}/connect`, { ...discord, account_id: aliceId })).status).toBe(400);
   await owner(`users/${bobId}/connect`, discord);
@@ -478,7 +480,7 @@ test("members manage only their own connections; only the owner can assign activ
   const claimed = { account_id: aliceId, ...slack };
   const assigned = { account_id: bobId, ...discord };
   expect(await api(alice)("me/connections")).toEqual({ connections: [claimed] });
-  expect(await api(bob)("me/connections")).toEqual({ connections: [assigned] });
+  expect(await api(bob)("me/connections")).toEqual({ connections: [] });
   expect((await owner("me/connections")).connections).toEqual(expect.arrayContaining([claimed, assigned]));
 
   expect((await bindings.resolve("slack", slack.user_id))?.accountId).toBe(aliceId);

@@ -185,7 +185,7 @@ test("a listed Discord sender receives only staged bytes and revocation stops re
   expect(discord.uploads).toEqual(["shipment"]);
 });
 
-test("only a private Discord !link gets a code, without forwarding unlinked messages or logging the code", async () => {
+test("Discord no longer issues link codes and still suppresses pasted codes", async () => {
   const { runtime, discord, host } = await setup();
   await runtime.config.set({ modules: { discord: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Find stock" } } });
   await runtime.access.add("discord-users", ["201", "202"]);
@@ -204,22 +204,17 @@ test("only a private Discord !link gets a code, without forwarding unlinked mess
   discord.say("hook", "!link", false, { channel_id: "104", author: other, webhook_id: "305" });
   discord.dispatch("MESSAGE_UPDATE", { id: "edit", channel_id: "104", author: other, content: "!link" });
   discord.say("3", " !link ");
-  await until(() => discord.posts.length > 0);
-  expect(discord.posts.map(p => p.channel)).toEqual(["101"]);
-  const code = discord.posts[0]?.content.match(/^Nako link code: ([A-Z0-9]{5}-[A-Z0-9]{5})\b/)?.[1];
-  if (!code) throw new Error("No Discord link code in DM");
-  const bindings = new ChatBindings(runtime.store);
-  await runtime.store.setKv("portal:role:staff", "user");
-  expect(await bindings.claim("staff", code)).toBe(true);
-  expect((await runtime.platformLog.query({ kinds: ["message", "edited", "sent", "reaction_added"] })).length).toBe(0);
+  const code = await new ChatBindings(runtime.store).issue("discord", "205");
+  if (!code) throw Error("Expected a legacy code");
+  const legacy = { channel: "101", content: `Nako link code: ${code}` };
+  discord.posts.push(legacy);
   discord.say("5", "!link extra", true);
   discord.say("paste", `here it is:\n${code}`);
-  discord.say("echo", discord.posts[0]!.content, false, { author: { id: "205", username: "bot", bot: true } });
+  discord.say("echo", `Nako link code: ${code}`, false, { author: { id: "205", username: "bot", bot: true } });
   discord.dispatch("MESSAGE_REACTION_ADD", react);
-  discord.say("6", "SPLIT-SHIFT", false, { referenced_message: discord.posts[0] });
-  await until(() => discord.posts.length >= 2);
-  expect(discord.posts.map(p => p.channel)).toEqual(["101", "101"]);
-  expect(discord.posts[1]?.content === "reply 1").toBe(true);
+  discord.say("6", "SPLIT-SHIFT", false, { referenced_message: legacy });
+  await until(() => discord.posts.length > 1);
+  expect(discord.posts).toEqual([legacy, { channel: "101", content: "reply 1" }]);
   expect(await runtime.store.db.selectFrom("reply_votes").select("voter").execute()).toEqual([]);
   const log = await runtime.store.db.selectFrom("platform_events").selectAll().execute();
   expect(JSON.stringify(log).includes(code)).toBe(false);

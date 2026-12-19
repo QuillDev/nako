@@ -21,7 +21,6 @@ export function discordHost(runtime: NakoRuntime): DiscordHost {
       return teamDiscordToken(config, id, (await bindings.resolve("discord", id))?.token);
     },
     containsCode: text => bindings.containsCode(text),
-    linkCode: id => bindings.issue("discord", id),
     config: () => runtime.config.get(),
     access: (list) => runtime.access.get(list),
     log: (event) => runtime.platformLog.record(event),

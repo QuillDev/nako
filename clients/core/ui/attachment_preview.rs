@@ -68,7 +68,7 @@ impl AppState {
         let finish = move |bytes: std::io::Result<Vec<u8>>| {
             if let Ok(bytes) = bytes
                 && bytes.len() as u64 <= MAX_BYTES
-                && let Some(app) = crate::WAKE_SLOT.get()
+                && let Some(app) = crate::app_handle()
             {
                 app.update(move |s, _| {
                     let preview = s.image_cache.load_scaled(bytes, ATTACHMENT_THUMB_PT, 2.0);
@@ -236,7 +236,7 @@ impl Preview {
                 }
                 Ok(page)
             });
-            if let Some(app) = crate::WAKE_SLOT.get() {
+            if let Some(app) = crate::app_handle() {
                 app.update(move |s, tx| {
                     let ActiveModal::Attachment(p) = &mut s.modal else {
                         return;
@@ -671,7 +671,7 @@ impl AppState {
                 }
                 parse(&name, &Arc::new(bytes), 0, 320.0)
             });
-            if let Some(app) = crate::WAKE_SLOT.get() {
+            if let Some(app) = crate::app_handle() {
                 app.update(move |s, _| {
                     let thumb = match page {
                         #[cfg(target_os = "android")]

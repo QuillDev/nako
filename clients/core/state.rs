@@ -1925,7 +1925,7 @@ impl AppState {
         tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
             Ok(Some(handle)) => {
                 let finish = |result: std::io::Result<()>| {
-                    if let Err(err) = result && let Some(app) = crate::WAKE_SLOT.get() {
+                    if let Err(err) = result && let Some(app) = crate::app_handle() {
                         app.update(move |s, _| s.download_failed(format!("Could not save file: {err}")));
                     }
                 };

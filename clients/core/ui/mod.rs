@@ -275,7 +275,7 @@ fn main_shell(
     let right_pane = match s.route {
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
-        ActiveRoute::Requests => requests::view(s, k, cx, vw - visible),
+        ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()

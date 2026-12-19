@@ -497,7 +497,7 @@ test("members manage only their own connections; only the owner can assign activ
   expect(await bindings.resolve("slack", slack.user_id)).toBeNull();
 });
 
-test("only the owner can see or decide saved help requests, and racing replies create one private owner chat", async () => {
+test("only the owner can see or decide saved help requests, and racing instructions use the selected preset and files in one private chat", async () => {
   const { request, api, owner, invite, runtime, cookie } = await memberPortal();
   const member = await invite("Mira Lee");
   const artist = Me.parse(await api(member)("me")).account_id!;
@@ -520,27 +520,49 @@ test("only the owner can see or decide saved help requests, and racing replies c
   expect(item).toMatchObject({ requester: "Mira Lee", ask: "Can we list poster sizes?\n\nYes, ask.", expires: null });
   const detail = `${path}/${item.id}`;
   const answer = { decision: "reply", text: "Send a proof.", instruction: true };
+  const instruction = `/api/${detail}/instruction`;
+  const form = new FormData();
+  form.set("text", answer.text);
+  form.set("file", new Blob([png], { type: "image/png" }), "proof.png");
+  form.set("model", JSON.stringify({ presetId: "preset" }));
   for (const role of ["user", "admin"]) {
     if (role === "admin") await owner(`users/${artist}/role`, { role });
     for (const read of [path, `${path}/count`, `${detail}/conversation`]) expect((await request(member, `/api/${read}`)).status).toBe(403);
     expect((await request(member, `/api/${detail}`, answer)).status).toBe(403);
+    expect((await request(member, instruction, form)).status).toBe(403);
   }
   expect(await owner(`${detail}/conversation`)).toEqual({ lines: ["Requester: Can we list poster sizes?", "Requester: Yes, ask."] });
   expect(await count()).toEqual({ pending: 1 });
-  const decisions = await Promise.all([answer, answer].map(body => request(cookie, `/api/${detail}`, body)));
+  writeFileSync(join(runtime.rootHome, ".env"), "OPENAI_API_KEY=owner-test\n");
+  const turns: string[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, fetch: async (_, init) => {
+    turns.push(String(init?.body));
+    return openaiReply();
+  } });
+  form.set("model", JSON.stringify({ presetId: "removed" }));
+  expect((await request(cookie, instruction, form)).ok).toBe(false);
+  expect(await count()).toEqual({ pending: 1 });
+  form.set("model", JSON.stringify({ presetId: "preset" }));
+  const decisions = await Promise.all([form, form].map(body => request(cookie, instruction, body)));
   expect(decisions.filter(r => r.status === 200)).toHaveLength(1);
   expect(await count()).toEqual({ pending: 0 });
   expect((await inbox()).items).toMatchObject([{ decision: "reply", response: "Send a proof.", delivery: "private" }]);
   const result = RequestInbox.parse(await decisions.find(r => r.status === 200)!.json());
   const privateChat = result.reply_session;
+  await until(() => runtime.turns().length === 0);
+  expect(JSON.parse(turns[0]!)).toMatchObject({ model: PICK.model });
+  expect(turns[0]).toContain("data:image/");
+  expect(await owner(`sessions/${privateChat}/model`)).toMatchObject({ ...PICK, presetId: "preset" });
   const chats = await owner("sessions");
   expect(chats).toHaveLength(2);
   const opened = await owner(`sessions/${privateChat}`);
   expect(JSON.stringify(opened.messages)).toContain("Can we list poster sizes?");
   expect(JSON.stringify(opened.messages)).toContain(answer.text);
+  expect(JSON.stringify(opened.messages)).toContain("proof.png");
   expect((await request(member, `/api/sessions/${privateChat}`)).status).toBe(404);
   const thread = await api(member)(`sessions/${session.id}`);
   expect(JSON.stringify(thread.messages)).not.toContain(answer.text);
+  expect(JSON.stringify(thread.messages)).not.toContain("proof.png");
   expect(thread.running).toBe(false);
 });
 

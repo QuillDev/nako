@@ -3,12 +3,12 @@ use crate::icons;
 use crate::model::{format_datetime, format_time};
 use crate::state::AppState;
 use crate::ui::{composer, is_phone, page_header};
-use rune::{Cx, Edge, El, ScrollSpec, TextEdit, Transition, Tx, col, icon, row, text};
+use rune::{Cx, Edge, El, ScrollSpec, Transition, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar,
 };
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, width: f32) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>, width: f32) -> El {
     let refresh = IconButton::new(&icons::REFRESH)
         .variant(IconButtonVariant::Ghost)
         .label("Refresh requests")
@@ -31,7 +31,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, width: f32) -> El {
             list = list.child(note("No pending requests.", k).py(12.0));
         }
         for item in items.iter().filter(|i| i.decision.is_none() && !i.expired) {
-            list = list.child(pending_request(s, item, k, phone, list_width));
+            list = list.child(pending_request(s, item, k, cx, layer, list_width));
         }
         let mut history = items
             .iter()
@@ -284,7 +284,8 @@ fn history_row(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
 }
 
-fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, width: f32) -> El {
+fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, width: f32) -> El {
+    let phone = is_phone(cx);
     let expanded = s.requests.expanded.as_ref() == Some(&item.id);
     let header = row()
         .w_full()
@@ -363,7 +364,7 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, widt
         }
     }
     let id = item.id.clone();
-    let open = s.requests.responding.contains(&id);
+    let open = s.requests.responding.as_ref() == Some(&id);
     let arrow = if open {
         &icons::CHEVRON_UP
     } else {
@@ -380,10 +381,7 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, widt
         .expanded(open)
         .on_press(move |s: &mut AppState, tx: &mut Tx| {
             tx.animated();
-            if !s.requests.responding.remove(&id) {
-                s.requests.responding.insert(id.clone());
-                tx.focus_when_shown(&format!("instruction-{id}-input"), false);
-            }
+            s.toggle_instruction(&id, tx);
         })
         .build(k)
         .key(format!("respond-{}", item.id))
@@ -412,33 +410,7 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool, widt
         body = body.child(expiry(until, false, k));
     }
     if open {
-        body = body.child(instruction(s, &item.id, k).transition(Transition::reveal(Edge::Top)));
+        body = body.child(composer::view(s, k, cx, layer).transition(Transition::reveal(Edge::Top)));
     }
     body
-}
-
-fn instruction(s: &AppState, id: &str, k: &Kit) -> El {
-    let key = format!("instruction-{id}");
-    let empty = TextEdit::default();
-    let draft = s.requests.drafts.get(id).unwrap_or(&empty);
-    let edit = id.to_owned();
-    let send = id.to_owned();
-    let submit = move |s: &mut AppState, _: &mut Tx| s.instruct_request(send.clone());
-    let editor = composer::editor(
-        format!("{key}-input"),
-        draft,
-        "Tell nako what to do",
-        "Private instruction to Nako",
-    )
-    .on_edit(move |s| s.requests.drafts.entry(edit.clone()).or_default())
-    .on_submit(submit.clone())
-    .build(k);
-    let button = composer::send_button(
-        k,
-        format!("{key}-send"),
-        "Send to Nako privately",
-        !s.requests.sending && !draft.text.trim().is_empty(),
-        submit,
-    );
-    composer::pill(k, &key, editor, None, None, None, button)
 }

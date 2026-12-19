@@ -71,8 +71,9 @@ impl AppState {
                 && let Some(app) = crate::WAKE_SLOT.get()
             {
                 app.update(move |s, _| {
-                    if let Some(item) = s.attachments.iter_mut().find(|a| a.key == key) {
-                        item.preview = Some(s.image_cache.load_scaled(bytes, ATTACHMENT_THUMB_PT, 2.0));
+                    let preview = s.image_cache.load_scaled(bytes, ATTACHMENT_THUMB_PT, 2.0);
+                    if let Some(item) = s.pending_attachments().find(|a| a.key == key) {
+                        item.preview = Some(preview);
                     }
                 });
             }

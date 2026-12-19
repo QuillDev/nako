@@ -14,6 +14,7 @@ import type { ChatLiveness } from "../desktops/manager.ts";
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { loginCommand, requestSignIn, loginAnswer } from "../desktops/sign-in.ts";
 export { captureCommand, protectedSeat } from "../desktops/privacy.ts";
+export type { SkydiveActivity } from "../desktops/request.ts";
 export { viewDesktop, registerSkydive, type DesktopLease } from "../desktops/viewer.ts";
 export { reapDesktops, waylandEnv } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
@@ -136,6 +137,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
    * `giveUpAfterMs` loses it to the inbox. `notifyOnly` posts without starting a turn.
    */
   sendToThread(session: string, text: string, key: string, options?: { giveUpAfterMs?: number; notifyOnly?: boolean }): Promise<void>;
+  /** Withdraw a queued message for this module. A turn already started must be stopped separately. */
+  cancelDelivery(key: string): Promise<void>;
   /** Starts a thread and returns its session id; the same key returns the thread it already started. */
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */
@@ -174,6 +177,8 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   transcribe(wav: Uint8Array): Promise<string>;
   votes: ReplyVotes;
   chats: ModuleChats;
+  /** Only the live state of the requested Portal threads, never tools or message contents. */
+  threadStates(ids: Set<string>): Map<string, "running" | "waiting">;
   kv: LegacyKv;
   /** The Slack judge, when the agent has one: whether Nako should answer a message; null when it couldn't decide. */
   judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;

@@ -1,0 +1,77 @@
+import { z } from "zod";
+import type { SkydiveActivity } from "../api.ts";
+
+const batch = z.object({
+  type: z.literal("computer.commands"),
+  updates: z.array(z.object({
+    op: z.string(), command_id: z.string(), command: z.object({ type: z.string().optional() }).optional(),
+  })),
+});
+const labels = new Map(Object.entries({
+  "computer.move": "Move pointer", "computer.click": "Click", "computer.scroll": "Scroll",
+  "computer.text": "Type text", "computer.press": "Press key", "computer.hold": "Hold key",
+  "computer.drag": "Drag", "computer.release": "Release", "computer.ink": "Annotate",
+  "computer.wait": "Wait", "computer.sleep": "Wait",
+}));
+
+export const recentMs = 6000;
+
+// Freefall logs a count per completed batch, not per-action success or timing.
+// Keep only names, never command arguments, and drop the queue if we lose sync.
+export class DiveActions {
+  private readonly seen = new Set<string>();
+  private readonly pending: string[][] = [];
+  private recent: { label: string; until: number }[] = [];
+  private expires = 0;
+  private unsynced = false;
+
+  read(line: string) {
+    const now = performance.now();
+    if (now > this.expires) {
+      this.pending.length = 0;
+      this.unsynced = false;
+    }
+    const result = /^\[ *[\d.]+s\] \[CLIENT -> SKYDIVE\] computer\.command\.results \((\d+) cmds\)$/.exec(line);
+    if (result) {
+      if (this.unsynced) {
+        this.unsynced = false;
+        return;
+      }
+      const done = this.pending.shift();
+      if (done?.length !== Number(result[1])) this.pending.length = 0;
+      else this.recent = [...done.toReversed().map(label => ({ label, until: now + recentMs })), ...this.recent].slice(0, 3);
+      return;
+    }
+    const event = /^\[ *[\d.]+s\] \[SKYDIVE -> CLIENT\] computer\.commands: (.+)$/.exec(line);
+    if (!event || this.unsynced) return;
+    this.expires = now + 30000;
+    try {
+      const commands: string[] = [];
+      for (const update of batch.parse(JSON.parse(event[1])).updates) {
+        if (update.op !== "ready" || this.seen.has(update.command_id)) continue;
+        this.seen.add(update.command_id);
+        if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
+        commands.push(labels.get(update.command?.type ?? "") ?? "Desktop action");
+      }
+      if (!commands.length) return;
+      if (this.pending.length < 32) {
+        this.pending.push(commands);
+        return;
+      }
+    } catch {
+      // The interactive log truncates JSON at 500 characters.
+    }
+    // A result for a discarded batch must not retire the next visible action.
+    this.pending.length = 0;
+    this.unsynced = true;
+  }
+
+  rows(): SkydiveActivity[] {
+    const now = performance.now();
+    const pending = now < this.expires ? this.pending.flat() : [];
+    return [
+      ...pending.map((label, i): SkydiveActivity => ({ label, state: i ? "queued" : "running" })),
+      ...this.recent.filter(item => item.until > now).map(({ label }): SkydiveActivity => ({ label, state: "recent" })),
+    ];
+  }
+}

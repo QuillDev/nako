@@ -54,7 +54,7 @@ export async function exercise(port: number) {
   let handoff: ((kind: "login" | "help") => void) | undefined;
   const guide = createSkydive((_, _prefix, _ended, voice, ask) => {
     handoff = ask;
-    return { send: text => { sent.push(text); }, status: () => "Sharing", stop() {}, audio: voice ? () => "" : undefined };
+    return { send: text => { sent.push(text); }, status: () => "Sharing", activity: () => [], stop() {}, audio: voice ? () => "" : undefined };
   });
   let transcript = "Log me in.";
   const host = new ModuleHost({ runtime, modules: [desktops, guide], portal: async () => ({ transcript, durationMs: 900 }),
@@ -105,9 +105,8 @@ export async function exercise(port: number) {
     };
     const used = join(home, ".config/nako-bitwarden/used");
     await input({ kind: "direct", text: "Find my saved theme" });
-    handoff?.("help");
     await until(() => help.length > 0);
-    assert.deepEqual(help, ["Find my saved theme"]);
+    assert.match(help[0]!, /Find my saved theme$/);
     await input({ kind: "stop" });
     await input({ kind: "call" });
     handoff?.("login");
@@ -116,6 +115,7 @@ export async function exercise(port: number) {
     await speak("Log me in.");
     const prompt = await choice();
     assert.equal(prompt.signingIn, "https://accounts.example.test");
+    assert.equal(prompt.skydive?.activity, undefined);
     assert.deepEqual(prompt.choice?.accounts, ["Personal · first", "Work · second"]);
     assert(!JSON.stringify(prompt).includes("second-password"));
     assert.equal(await manager.preview("studio"), null);
@@ -129,6 +129,7 @@ export async function exercise(port: number) {
     assert((await submitted()).skydive?.active);
     await view({ action: "input", events: [], ticket, revision: prompt.revision, skydive: { kind: "audio", pcm: "", text: "Work" } });
     assert(sent.every(text => !text.includes("second") && !text.includes("Work")));
+    assert.equal(help.length, 1);
     await input({ kind: "audio", pcm: "", text: "Sign me in" });
     await submitted();
     await input({ kind: "audio", pcm: "", text: "Don't use the work account" });

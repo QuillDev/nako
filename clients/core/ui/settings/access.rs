@@ -179,19 +179,28 @@ fn person_row(key: String, title: &str, subtitle: &str, status: &str, phone: boo
 }
 
 pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
-    let mut header = row().w_full().center_y();
+    let mut header = row().w_full().center_y().gap(8.0);
     if !phone {
         header = header.child(text("Users").font(k.ty.body_medium).color(k.c.text_base));
     }
+    let search = TextInput::new("settings-users-filter", &s.access.users_filter)
+        .width(None)
+        .leading_icon(&icons::SEARCH)
+        .placeholder("Search users")
+        .label("Search users")
+        .on_edit(|s: &mut AppState| &mut s.access.users_filter)
+        .build(k);
     let invite = Button::new("Invite user")
         .variant(ButtonVariant::Submit)
         .icon(&icons::PLUS)
         .disabled(s.access.busy || s.access.users.is_none())
         .on_press(|s: &mut AppState| s.edit_user(None))
         .build(k);
-    let mut list = col()
-        .w_full()
-        .child(header.child(el().grow(1.0)).child(invite));
+    let mut list = col().w_full().child(
+        header
+            .child(el().grow(1.0).min_w(0.0).child(search))
+            .child(invite),
+    );
     if !matches!(s.modal, ActiveModal::Access(_))
         && let Some(err) = s.access.error.as_deref()
     {
@@ -200,7 +209,10 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     let Some(data) = &s.access.users else {
         return list.child(skeleton::list_rows(4, true, k));
     };
-    for (idx, user) in data.users.iter().enumerate() {
+    let query = s.access.users_filter.text.trim().to_lowercase();
+    let matches = |value: &str| query.is_empty() || value.to_lowercase().contains(&query);
+    let mut empty = true;
+    for user in &data.users {
         let owner = user.role == PortalRole::Owner;
         let name = user.name.trim();
         let title = match (owner, name) {
@@ -208,10 +220,13 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             (true, _) => format!("{name} (you)"),
             _ => name.to_owned(),
         };
+        let mut found =
+            matches(&title) || matches("Portal") || user.account_id.eq_ignore_ascii_case(&query);
         let mut subtitle = user.status.as_str().to_owned();
         if let Some(intent) = &user.invite_connection {
             subtitle.push_str(" · ");
             subtitle.push_str(platform_name(intent.platform));
+            found |= matches(&intent.user_id) || matches(platform_name(intent.platform));
         }
         for link in data
             .connections
@@ -224,6 +239,10 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             }
             subtitle.push_str(" · ");
             subtitle.push_str(platform_name(link.platform));
+            found |= matches(&link.user_id) || matches(platform_name(link.platform));
+        }
+        if !found {
+            continue;
         }
         let mut item = person_row(
             format!("user-{}", user.account_id),
@@ -233,9 +252,10 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             phone,
             k,
         );
-        if idx > 0 {
+        if !empty {
             item = item.border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base);
         }
+        empty = false;
         item = if owner {
             item.child(el().w(15.0))
         } else {
@@ -251,7 +271,10 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
     }
     for contact in data.contacts.iter().flatten() {
         let platform = platform_name(contact.platform);
-        let item = person_row(
+        if !matches(&contact.name) && !matches(platform) && !matches(&contact.user_id) {
+            continue;
+        }
+        let mut item = person_row(
             format!("contact-{platform}-{}", contact.user_id),
             &contact.name,
             platform,
@@ -259,16 +282,22 @@ pub fn users(s: &AppState, k: &Kit, phone: bool) -> El {
             phone,
             k,
         );
+        if !empty {
+            item = item.border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base);
+        }
+        empty = false;
         let contact = contact.clone();
         list = list.child(
-            item.border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
-                .role("button")
+            item.role("button")
                 .focusable(true)
                 .hover_fill(k.c.hover)
                 .label(format!("Manage {platform} account {}", contact.name))
                 .on_press(move |s: &mut AppState| s.edit_contact(contact.clone()))
                 .child(icon(&icons::CHEVRON_RIGHT, 15.0).color(k.c.icon_muted)),
         );
+    }
+    if empty && !query.is_empty() {
+        list = list.child(note("No matching users", k).pt(12.0));
     }
     list
 }

@@ -1,4 +1,4 @@
-import { cleanupUnconfirmed, Tab, withLogin, type Choose, type Secret } from "./bitwarden.ts";
+import { cleanupUnconfirmed, Tab, withLogin, type Choose, type Login, type Secret } from "./bitwarden.ts";
 
 export const youtube = "https://www.youtube.com";
 const google = "https://accounts.google.com";
@@ -119,7 +119,6 @@ function provider(this: Document, username: string, action?: string, value?: str
   return "wait";
 }
 
-type Login = { username: string; password: string; code?: () => Promise<string | undefined> };
 type Page = NonNullable<Awaited<ReturnType<Tab["focused"]>>>;
 
 async function evaluate(page: Page, fn: typeof service | typeof provider, ...args: string[]) {
@@ -151,6 +150,7 @@ async function follow(tab: Tab, login: Login, safe: () => Promise<boolean>, prom
     }
     if (!await safe()) return interrupted;
     if (step === "signIn" && phase === "start") {
+      if (!login.password) return "This account only has a passkey. Dive can’t use Bitwarden passkeys yet.";
       if (await evaluate(page, service, login.username, "click") !== "sent") return interrupted;
       phase = "google";
     } else if (step === "settings" || (step === "verified" && phase === "verify")) {
@@ -159,19 +159,24 @@ async function follow(tab: Tab, login: Login, safe: () => Promise<boolean>, prom
     } else return unverified;
     next(step);
   }
+  function blocked(step: string) {
+    if (step === "wrong") return wrong;
+    if (step === "rejected") return "Google didn’t accept the sign-in. I didn’t retry.";
+    if (sent.has("device") && (step === "password" || step === "usePassword")) return "Google didn’t complete device sign-in. I didn’t switch to a password.";
+    if (["authenticator", "code"].includes(step) && !login.code) return "Google needs an authenticator code that isn’t saved for this login.";
+  }
   async function onGoogle(page: Page) {
     if (page.origin !== google || phase !== "google") return "YouTube sign-in left the supported Google flow.";
     const step = await evaluate(page, provider, login.username).catch(() => "wait");
     if (step === "wait" || sent.has(step)) return;
-    if (step === "wrong") return wrong;
-    if (step === "rejected") return "Google didn’t accept the sign-in. I didn’t retry.";
+    const reason = blocked(step);
+    if (reason) return reason;
     if (step === "phone" || step === "device") {
       prompt(step === "phone" ? "Check your phone for Google’s approval request." : "Google needs your passkey or security key.");
       next(step, 90_000);
       return;
     }
     if (!["choose", "another", "email", "usePassword", "password", "authenticator", "code"].includes(step)) return interrupted;
-    if (["authenticator", "code"].includes(step) && !login.code) return "Google needs an authenticator code that isn’t saved for this login.";
     const value = step === "password" ? login.password : step === "code" ? await login.code?.() : login.username;
     if (!value || !await safe() || !tab.secure) return interrupted;
     if (await evaluate(page, provider, login.username, step, value) !== "sent") return interrupted;

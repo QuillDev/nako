@@ -81,9 +81,10 @@ export async function exercise(port: number, youtube = false) {
     const used = join(home, ".config/nako-bitwarden/used");
     if (youtube) {
       await input({ kind: "guided_call" });
-      await speak("Please sign into YouTube using the personal account.");
+      await speak("Please sign into YouTube as personal@example.test.");
       await until(reply => !!reply.signingIn);
-      const phone = await until(reply => !!reply.signingIn?.includes("phone"));
+      const phone = await until(reply => !reply.signingIn || !!reply.signingIn.includes("phone"));
+      assert.match(phone.signingIn ?? phone.skydive?.message ?? "", /phone/);
       assert.equal(phone.skydive?.activity, undefined);
       assert.equal(await manager.preview("studio"), null);
       assert.deepEqual(sent, []);

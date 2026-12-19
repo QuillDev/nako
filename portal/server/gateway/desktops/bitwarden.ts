@@ -24,6 +24,7 @@ const Items = jsonText.pipe(z.object({
   id: z.string().optional(), type: z.number(), name: z.string().optional(), reprompt: z.number().nullish(), deletedDate: z.string().nullish(),
   login: z.object({
     username: z.string().nullish(), password: z.string().nullish(), totp: z.string().nullish(),
+    fido2Credentials: z.object({ rpId: z.string().nullish() }).array().nullish(),
     uris: z.object({ uri: z.string(), match: z.number().nullish() }).array().nullish(),
   }).nullish(),
 }).array());
@@ -42,10 +43,14 @@ function select(items: z.infer<typeof Items>, origin: string, username?: string)
     // Never widen Bitwarden's path-specific, regex or "never" rules to a whole site.
     ({ uri, match }) => (match == null || match === 0 || match === 1) && site(uri) === origin,
   ) && (username === undefined || item.login.username === username));
+  // Keep passkey-only Google accounts in the chooser without treating a key as a password.
+  const googleKey = (login: z.infer<typeof Items>[number]["login"]) => origin === "https://accounts.google.com" &&
+    !!login?.fido2Credentials?.some(key => key.rpId === "google.com" || key.rpId === "accounts.google.com");
   if (matches.length && username === undefined) {
     const options = matches.flatMap(({ login, reprompt, name }) => {
       const user = login?.username;
-      if (reprompt || !user || !login.password || user.includes(login.password) || name?.includes(login.password) || user.length > 320 || /[\p{Cc}\p{Cf}]/u.test(user)) return [];
+      if (reprompt || !user || user.length > 320 || /[\p{Cc}\p{Cf}]/u.test(user)) return [];
+      if (login.password ? user.includes(login.password) || name?.includes(login.password) : !googleKey(login)) return [];
       return [{ username: user, name: name?.replace(/[\p{Cc}\p{Cf}]/gu, " ").slice(0, 80) ?? "" }];
     });
     if (options.length !== matches.length || new Set(options.map(o => o.username)).size !== options.length) return;
@@ -54,8 +59,8 @@ function select(items: z.infer<typeof Items>, origin: string, username?: string)
   const [item] = matches;
   if (matches.length !== 1 || item.reprompt || !item.login) return;
   const login = item.login;
-  if (!login.username || !login.password) return;
-  return { username: login.username, password: login.password, name: item.name ?? "",
+  if (!login.username || (!login.password && !googleKey(login))) return;
+  return { username: login.username, password: login.password || undefined, name: item.name ?? "",
     authenticator: login.totp && item.id && z.uuid().safeParse(item.id).success ? item.id : undefined };
 }
 
@@ -321,9 +326,11 @@ async function supported({ tab, objectId, origin }: Page) {
 
 let busy = false;
 
+export type Login = { username: string; password?: string; code?: () => Promise<string | undefined> };
+
 // Use the same exclusive CLI and choice validation for multi-page sign-ins.
 export async function withLogin(origin: string, secret: Secret, stop: AbortSignal, safe: () => Promise<boolean>,
-  choose: Choose, run: (login: { username: string; password: string; code?: () => Promise<string | undefined> }) => Promise<string>) {
+  choose: Choose, run: (login: Login) => Promise<string>) {
   if (busy || stop.aborted) return stopped;
   busy = true;
   try {
@@ -372,7 +379,7 @@ export async function bitwardenSignIn(port: number, origin: string, secret: Secr
     const login = await resolveLogin(origin, secret, stop, username, choose, safe);
     if (stop.aborted || !login) return stopped;
     if (login === usernameRequired) return usernameRequired;
-    if (!await safe()) return stopped;
+    if (!login.password || !await safe()) return stopped;
     sent = true;
     const { result } = await tab.call("Runtime.callFunctionOn", {
       objectId, functionDeclaration: submit.toString(), returnByValue: true, silent: true,

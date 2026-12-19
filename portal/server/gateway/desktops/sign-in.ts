@@ -23,6 +23,8 @@ export function loginCommand(text: string, desk: string) {
   const command = /^(?:hey[, ]+)?(?:(?:nako|skydive)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:log|sign) me in\b/.exec(words);
   if (!command) return;
   const rest = words.slice(command[0].length).replace(/^ (?:with|using) bitwarden\b/, "");
+  const email = /^ to you ?tube as ([\w.+-]+@[\w.-]+\.[a-z]+)$/.exec(rest);
+  if (email) return { named: false, youtube: true, email: email[1] };
   const service = /^ to you ?tube(?: with my profile| (?:with|using) (?:my |the )?(work|personal|home|business|school)(?: account| profile)?)?$/.exec(rest);
   if (service) return { named: false, youtube: true, hint: service[1] };
   const target = / on (?:the )?([a-z0-9-]+)(?: desktop)?$/.exec(rest);
@@ -130,6 +132,11 @@ export class SignIns {
       let selected: string | undefined;
       let asked = false;
       const choose = async (options: Option[], stop: AbortSignal) => {
+        if (command.email) {
+          const matches = options.filter(o => o.username.toLowerCase() === command.email);
+          if (matches.length === 1) selected = matches[0].username;
+          return selected;
+        }
         const hint = command.hint ?? contextHint(request.context ?? "");
         const previous = this.#last.get(key);
         if (hint === undefined) {
@@ -156,6 +163,7 @@ export class SignIns {
           notice = origin === youtube
             ? await youtubeSignIn(d.cdpPort, this.#secret, stop, guard, choose, message => { attempt.origin = `${youtube} · ${message}`; })
             : await bitwardenSignIn(d.cdpPort, origin, this.#secret, stop, undefined, guard, choose);
+          if (command.email && notice === usernameRequired) notice = "No unique saved Google login matches that email.";
           if (asked && notice === usernameRequired) notice = "Sign-in stopped.";
           return notice !== cleanupUnconfirmed;
         });

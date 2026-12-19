@@ -427,7 +427,12 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         attach_slot = attach_slot.child(strip);
     }
 
-    let placeholder = if offline {
+    let recording = s.dictation.phase == DictationPhase::Recording;
+    let placeholder = if recording {
+        "Listening…".to_owned()
+    } else if s.dictation.phase == DictationPhase::Transcribing {
+        "Transcribing…".to_owned()
+    } else if offline {
         "Nako is offline...".to_owned()
     } else if let Some((_, mt)) = mini_target {
         format!("Message {}…", mt.title)
@@ -488,7 +493,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         model_trigger(s, k, vw, layer, running)
     };
 
-    let left_controls = row()
+    let mut left_controls = row()
         .min_w(0.0)
         .shrink()
         .center_y()
@@ -514,8 +519,10 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         );
     }
 
-    let send_enabled = has_text && !offline && !s.needs_model();
-    let send_btn = send_button(k, "send-btn", "Send message", send_enabled, move |s, tx| {
+    let can_submit = recording || (s.dictation.phase == DictationPhase::Idle && has_text);
+    let send_enabled = can_submit && !offline && !s.needs_model();
+    let send_label = if recording { "Transcribe and send" } else { "Send message" };
+    let send_btn = send_button(k, "send-btn", send_label, send_enabled, move |s, tx| {
         if send_enabled || offline {
             s.send_composer(tx);
         }
@@ -524,74 +531,21 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     if s.dictation_enabled() {
         match s.dictation.phase {
             DictationPhase::Recording => {
-                let level = s.dictation.level.clamp(0.0, 1.0);
-                let bar_h = |weight: f32| (14.0 * (0.28 + level * weight).clamp(0.28, 1.0)).round();
-                let cancel_btn = el()
-                    .key("dictation-cancel-btn")
-                    .role("button")
-                    .label("Cancel dictation")
-                    .focusable(true)
-                    .size(30.0, 30.0)
-                    .radius(15.0)
-                    .center()
-                    .hover_fill(k.c.hover)
-                    .on_press(|s: &mut AppState| s.cancel_dictation())
-                    .child(icon(&icons::CLOSE, 15.0).color(k.c.icon_muted));
-
-                let pill = row()
-                    .key("dictation-recording")
-                    .center_y()
-                    .h(30.0)
-                    .gap(8.0)
-                    .px(10.0)
-                    .radius(15.0)
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.border_base)
-                    .child(el().size(7.0, 7.0).radius(4.0).fill(k.c.danger.fg))
-                    .child(
-                        text(format_elapsed(s.dictation.elapsed_secs))
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base),
-                    )
-                    .child(
-                        row()
-                            .center_y()
-                            .h(14.0)
-                            .gap(2.0)
-                            .child(
-                                el().size(2.0, bar_h(0.75))
-                                    .radius(1.0)
-                                    .fill(k.c.text_muted),
-                            )
-                            .child(
-                                el().size(2.0, bar_h(1.15))
-                                    .radius(1.0)
-                                    .fill(k.c.text_base),
-                            )
-                            .child(
-                                el().size(2.0, bar_h(0.85))
-                                    .radius(1.0)
-                                    .fill(k.c.text_muted),
-                            ),
-                    );
-
+                left_controls = recording_controls(s, k);
                 let finish_btn = el()
                     .key("dictation-finish-btn")
                     .role("button")
-                    .label("Finish dictation")
+                    .label("Transcribe to draft")
                     .focusable(true)
                     .size(30.0, 30.0)
                     .radius(15.0)
                     .center()
                     .fill(k.c.bg_accent)
                     .hover_fill(k.c.bg_accent.alpha(0.88))
-                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.finish_dictation(tx))
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.finish_dictation(false, tx))
                     .child(icon(&icons::CHECK, 15.0).color(k.c.submit_icon));
 
-                right_btns = right_btns
-                    .child(cancel_btn)
-                    .child(pill)
-                    .child(finish_btn);
+                right_btns = right_btns.child(finish_btn).child(send_btn);
             }
             DictationPhase::Starting | DictationPhase::Transcribing => {
                 let label = if s.dictation.phase == DictationPhase::Starting {
@@ -685,6 +639,33 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
         .pt(12.0)
         .pb(pad_b)
         .child(pill)
+}
+
+fn recording_controls(s: &AppState, k: &Kit) -> El {
+    let cancel = IconButton::new(&icons::CLOSE)
+        .variant(IconButtonVariant::Ghost)
+        .label("Cancel dictation")
+        .on_press(|s: &mut AppState| s.cancel_dictation())
+        .build(k);
+    let level = s.dictation.level.clamp(0.0, 1.0);
+    let mut wave = row().center_y().h(18.0).gap(2.0).min_w(0.0).shrink().clip_soft(0.0);
+    for weight in [2., 5., 3., 9., 15., 7., 12., 4., 2., 3., 7., 11., 16., 9., 4., 8., 3., 2.] {
+        let height = 2.0 + (level * weight).round();
+        wave = wave.child(el().size(2.0, height).radius(1.0).fill(k.c.text_muted));
+    }
+    row()
+        .min_w(0.0)
+        .shrink()
+        .center_y()
+        .gap(8.0)
+        .child(cancel)
+        .child(el().size(7.0, 7.0).radius(4.0).fill(k.c.danger.fg))
+        .child(
+            text(format_elapsed(s.dictation.elapsed_secs))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(wave)
 }
 
 pub(super) fn editor<'a>(

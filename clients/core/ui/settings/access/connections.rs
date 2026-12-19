@@ -1,17 +1,25 @@
-use super::{inline_error, note, submit, two_lines};
+use super::{inline_error, note, setting_row, submit, two_lines};
 use crate::access::{AccessDialog, AccessRequest};
 use crate::backend::Setting;
-use crate::contracts::{ChatPlatform, WorkAccount, WorkService, WorkStatus};
+use crate::contracts::{
+    ChatPlatform, GoogleProduct, SelectService, WorkAccount, WorkService, WorkStatus,
+};
 use crate::icons;
 use crate::state::{ActiveModal, ActivePopover, AppState, Feedback};
 use crate::ui::skeleton;
 use nako_rune_ui::TextInput;
 use rune::{El, Icon, Span, col, el, icon, rich, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, Kit, Menu, MenuItem, Placement};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, Kit, Menu, MenuItem, Placement, Switch,
+};
 
 static GITHUB: Icon = Icon::svg(
     "account-github",
     include_str!("../../../../assets/service-marks/github.svg"),
+);
+static GOOGLE: Icon = Icon::svg(
+    "account-google",
+    include_str!("../../../../assets/service-marks/google.svg"),
 );
 static ERP: Icon = Icon::svg(
     "account-erp",
@@ -65,6 +73,15 @@ fn action(label: &str, s: &AppState, phone: bool) -> Button {
         .disabled(s.access.busy)
 }
 
+fn google_action(label: &str, s: &AppState, account: &WorkAccount, phone: bool, k: &Kit) -> El {
+    let dialog = AccessDialog::Google {
+        products: account.products.clone().unwrap_or_default(),
+    };
+    action(label, s, phone)
+        .on_press(move |s: &mut AppState| open(s, dialog.clone()))
+        .build(k)
+}
+
 fn service_action(
     s: &AppState,
     account: &WorkAccount,
@@ -102,8 +119,16 @@ fn service_action(
             .on_press(|s: &mut AppState| open(s, AccessDialog::Github))
             .build(k);
     }
+    if service == WorkService::Google {
+        return google_action(label, s, account, phone, k);
+    }
     let connect = action(label, s, phone)
-        .on_press(move |s: &mut AppState| s.request_access(AccessRequest::StartService(service)))
+        .on_press(move |s: &mut AppState| {
+            s.request_access(AccessRequest::StartService(SelectService {
+                service,
+                products: None,
+            }))
+        })
         .build(k);
     let mut options = IconButton::new(&icons::CHEVRON_DOWN)
         .control_size(size(phone))
@@ -146,8 +171,10 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
         let (name, mark, size) = match account.service {
             WorkService::Github => ("GitHub", &GITHUB, 24.0),
             WorkService::Erp => ("ERP", &ERP, 30.0),
+            WorkService::Google => ("Google", &GOOGLE, 26.0),
         };
         let status = match account.status {
+            WorkStatus::Shared if account.service == WorkService::Google => "Not connected",
             WorkStatus::Shared => "Shared account",
             WorkStatus::Reconnect => "Reconnect required",
             WorkStatus::Connected if account.application == Some(true) => {
@@ -163,6 +190,24 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
             service_action(s, account, phone, k, layer),
             k,
         ));
+        if account.service == WorkService::Google && account.status == WorkStatus::Connected {
+            list = list.child(
+                row()
+                    .w_full()
+                    .flex_wrap()
+                    .gap(8.0)
+                    .pl(40.0)
+                    .pb(8.0)
+                    .child(
+                        action("New private Google chat", s, phone)
+                            .on_press(|s: &mut AppState| {
+                                s.request_access(AccessRequest::NewGoogleChat)
+                            })
+                            .build(k),
+                    )
+                    .child(google_action("Change access", s, account, phone, k)),
+            );
+        }
     }
     if let Some(rows) = &access.connections {
         let id = s.me.as_ref().and_then(|me| me.account_id.as_ref());
@@ -201,17 +246,18 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
             k,
         ));
     }
-    if services.iter().any(|a| a.status == WorkStatus::Shared) {
-        let reminder = match services {
-            [only] if only.service == WorkService::Github => {
-                "Once you connect GitHub, it won’t switch back to the shared account."
-            }
-            [_] => "Once you connect ERP, it won’t switch back to the shared account.",
-            _ => {
-                "Once you connect GitHub or ERP, that service won’t switch back to the shared account."
-            }
-        };
-        list = list.child(note(reminder, k).max_w(490.0).pt(14.0));
+    if services
+        .iter()
+        .any(|a| a.service != WorkService::Google && a.status == WorkStatus::Shared)
+    {
+        list = list.child(
+            note(
+                "Once you replace a shared account, Nako won’t switch back to it.",
+                k,
+            )
+            .max_w(490.0)
+            .pt(14.0),
+        );
     }
     list.children(access.service_error.as_deref().map(|e| inline_error(e, k)))
         .children(
@@ -221,6 +267,37 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
                 .filter(|_| matches!(s.modal, ActiveModal::None))
                 .map(|e| inline_error(e, k)),
         )
+}
+
+pub(super) fn google_form(products: &[GoogleProduct], k: &Kit) -> El {
+    let mut choices = col().w_full().gap(4.0);
+    for (product, label) in [
+        (GoogleProduct::Drive, "Drive"),
+        (GoogleProduct::Gmail, "Gmail"),
+        (GoogleProduct::Calendar, "Calendar"),
+    ] {
+        let toggle = Switch::new(products.contains(&product))
+            .label(label)
+            .hide_label()
+            .on_toggle(move |s: &mut AppState| {
+                if let ActiveModal::Access(AccessDialog::Google { products }) = &mut s.modal {
+                    if products.contains(&product) {
+                        products.retain(|p| *p != product);
+                    } else {
+                        products.push(product);
+                    }
+                }
+            })
+            .build(k);
+        choices = choices.child(setting_row(label, k, toggle));
+    }
+    col()
+        .w_full()
+        .gap(12.0)
+        .child(note("Choose at least one service for read-only access.", k).font(k.ty.ui))
+        .child(choices)
+        .child(note("Only private Google chats use this account. Changing access or disconnecting makes existing private Google chats read-only.", k))
+        .child(note("The configured model sees results. Host admins can access stored chats.", k))
 }
 
 pub(super) fn slack_form(s: &AppState, k: &Kit) -> El {

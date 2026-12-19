@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
 import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
+import { GOOGLE_CHAT } from "./work.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
 import { tally } from "../trace.ts";
@@ -888,6 +889,7 @@ export class SessionStore {
           JOIN sessions s ON s.id = m.session_id
           WHERE messages_fts MATCH ${ftsQuery}
             AND s.hidden = 0
+            AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}
@@ -906,6 +908,7 @@ export class SessionStore {
           JOIN sessions s ON s.id = m.session_id
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
             AND s.hidden = 0
+            AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}

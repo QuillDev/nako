@@ -2,8 +2,9 @@ use crate::api;
 use crate::backend::{BackendCmd, SessionCreds, Setting};
 use crate::contracts::{
     AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
-    GithubToken, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers, SelectService,
-    ServiceApplication, SetConnection, UserPrompt, WorkAccount, WorkService, WorkStatus,
+    GithubToken, GoogleProduct, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers,
+    SelectService, ServiceApplication, SetConnection, UserPrompt, WorkAccount, WorkService,
+    WorkStatus,
 };
 use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
@@ -28,7 +29,8 @@ impl<T> std::fmt::Debug for Sensitive<T> {
 pub enum AccessRequest {
     Connections,
     Claim(Sensitive<String>),
-    StartService(WorkService),
+    StartService(SelectService),
+    NewGoogleChat,
     ConnectGithub(Sensitive<GithubToken>),
     ConnectApplication(Sensitive<ServiceApplication>),
     DisconnectService(WorkService),
@@ -47,6 +49,7 @@ pub enum AccessResult {
     ConnectionChanged,
     Browser(WorkService, Sensitive<String>),
     ServiceChanged,
+    GoogleChat(String),
     Users(PortalUsers),
     Prompt(Sensitive<UserPrompt>),
     Invitation(String),
@@ -76,9 +79,18 @@ impl AccessRequest {
                     ))?;
                 ConnectionChanged
             }
-            Self::StartService(service) => {
+            Self::NewGoogleChat => GoogleChat(
+                c.call(api::new_google_chat())
+                    .await
+                    .map_err(safe_error(
+                        "Couldn’t start a private Google chat. Try again.",
+                    ))?
+                    .session,
+            ),
+            Self::StartService(body) => {
+                let service = body.service;
                 let login = c
-                    .call(api::start_service(SelectService { service }))
+                    .call(api::start_service(body))
                     .await
                     .map_err(safe_error("Couldn’t start sign-in. Try again."))?;
                 Browser(service, Sensitive(login.url))
@@ -98,9 +110,12 @@ impl AccessRequest {
                 ServiceChanged
             }
             Self::DisconnectService(service) => {
-                c.call(api::disconnect_service(SelectService { service }))
-                    .await
-                    .map_err(safe_error("Couldn’t disconnect this account. Try again."))?;
+                c.call(api::disconnect_service(SelectService {
+                    service,
+                    products: None,
+                }))
+                .await
+                .map_err(safe_error("Couldn’t disconnect this account. Try again."))?;
                 ServiceChanged
             }
             Self::Connect(id, body) => {
@@ -137,6 +152,7 @@ impl AccessRequest {
 
 struct PendingLogin {
     service: WorkService,
+    previous_revision: Option<String>,
     poll_at: f64,
     expires: f64,
 }
@@ -167,6 +183,9 @@ pub struct AccessState {
 pub enum AccessDialog {
     Slack,
     Github,
+    Google {
+        products: Vec<GoogleProduct>,
+    },
     Application,
     DisconnectService(WorkService),
     Connection {
@@ -294,9 +313,12 @@ impl AppState {
         match result {
             Ok(rows) => {
                 if let Some(login) = &self.access.pending
-                    && rows
-                        .iter()
-                        .any(|r| r.service == login.service && r.status == WorkStatus::Connected)
+                    && rows.iter().any(|r| {
+                        r.service == login.service
+                            && r.status == WorkStatus::Connected
+                            && (login.previous_revision.is_none()
+                                || login.previous_revision != r.revision)
+                    })
                 {
                     self.setting_result(Setting::Service(login.service.as_str()), Ok(()), tx);
                     self.access.pending = None;
@@ -351,8 +373,16 @@ impl AppState {
             return;
         }
         let poll_at = tx.clock() + 2.0;
+        let previous_revision = self
+            .access
+            .services
+            .iter()
+            .flatten()
+            .find(|row| row.service == service && row.status == WorkStatus::Connected)
+            .and_then(|row| row.revision.clone());
         self.access.pending = Some(PendingLogin {
             service,
+            previous_revision,
             poll_at,
             expires: tx.clock() + 600.0,
         });
@@ -490,7 +520,17 @@ impl AppState {
             }
         };
         match result {
-            Browser(service, Sensitive(url)) => self.open_service(service, &url, tx),
+            Browser(service, Sensitive(url)) => {
+                if matches!(self.modal, ActiveModal::Access(AccessDialog::Google { .. })) {
+                    self.close_modal();
+                }
+                self.open_service(service, &url, tx);
+            }
+            GoogleChat(session) => {
+                if self.route == ActiveRoute::Settings(SettingsPage::Connections) {
+                    self.open_session(session, tx);
+                }
+            }
             ServiceChanged => {
                 if matches!(
                     self.modal,

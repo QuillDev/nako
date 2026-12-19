@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { SessionStore } from "./sessions.ts";
 
-export type WorkService = "github" | "erp";
+export type WorkService = "github" | "erp" | "google";
+export const GOOGLE_CHAT = "google-private-";
 type Store = Pick<SessionStore, "getKv">;
 export const workKey = (accountId: string, service: WorkService) => `portal:work:${accountId}:${service}`;
 

@@ -22,12 +22,12 @@ export function memberChat(row: SessionRow | null, accountId: string) {
 
 const publicRoutes = new Set([
   "GET /{path:.*}", "GET /api/me", "POST /api/login/options", "POST /api/register/options",
-  "GET /api/me/services/callback/erp", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
+  "GET /api/me/services/callback/erp", "GET /api/me/services/callback/google", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
 ]);
 const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finish", "GET /api/desktop/session"]);
 const sharedRoutes = new Set([
   "GET /ws", "POST /api/desktop/link", "POST /api/me/name", "GET /api/passkeys", "POST /api/passkeys/{id}/remove",
-  "GET /api/me/services", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
+  "GET /api/me/services", "POST /api/me/services/google/chat", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
   "POST /api/me/services/github",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
   "GET /api/dictation", "POST /api/dictation/transcribe",
@@ -153,7 +153,8 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       if (!accountId || !store.accounts().some(user => user.account_id === accountId && user.role !== "owner")) throw httpError(404);
       // A revoked account can be re-invited, so drop its chat access first.
       await sessions.setKv(`portal:role:${accountId}`, "revoked");
-      // Re-inviting this account restores chat history, never the previous sign-ins.
+      // A re-invite restores normal chat history, never personal Google transcripts or sign-ins.
+      await sessions.hideGoogleChats(accountId);
       const oldHome = await activeMemberHome(activeHome(), sessions, accountId);
       await sessions.setKv(`portal:credential-generation:${accountId}`, randomUUID());
       await bindings.clear(accountId);

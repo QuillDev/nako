@@ -3554,7 +3554,15 @@ impl AppState {
     }
 
     pub fn can_attach(&self) -> bool {
-        self.owner() || self.me.as_ref().is_some_and(|me| me.signed_in && me.attachments == Some(true))
+        if self.owner() {
+            return true;
+        }
+        if let ActiveRoute::Chat(id) = &self.route
+            && self.current.as_ref().is_none_or(|cur| &cur.session != id || cur.is_private_google_chat())
+        {
+            return false;
+        }
+        self.me.as_ref().is_some_and(|me| me.signed_in && me.attachments == Some(true))
     }
 
     pub fn add_attachments(&mut self, paths: &[PathBuf]) {

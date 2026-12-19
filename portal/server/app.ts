@@ -199,7 +199,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
       stateDb,
     }),
     ...userRoutes(store, origin, stateDb, sockets, activeHome),
-    ...workRoutes(store, origin, stateDb, activeHome),
+    ...workRoutes(store, origin, stateDb, activeHome, api),
     ...secretsRoutes(store, origin, api),
     ...voiceRoutes(store, origin, config.data, agent, dictation, transcribe),
     ...agentRoutes(store, origin, agent.call),

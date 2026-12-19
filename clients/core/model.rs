@@ -448,9 +448,11 @@ impl OpenSession {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.source
-            .as_deref()
-            .is_some_and(|s| !s.is_empty() && s != "portal")
+        !matches!(self.source.as_deref(), None | Some("" | "portal" | "google-private-active"))
+    }
+
+    pub fn is_private_google_chat(&self) -> bool {
+        matches!(self.source.as_deref(), Some("google-private" | "google-private-active"))
     }
 
     /// Cursor for fetching the next older page, matching Portal web (`cursor ?? start`).

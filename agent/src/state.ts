@@ -10,6 +10,7 @@ import { ChatBindings } from "./db/bindings.ts";
 import { openDatabase, type AppDatabase } from "./db/database.ts";
 import { migratePortalStateFromSqlite, PortalStateStore, type PortalStateOptions } from "./db/portal-state.ts";
 import type { SessionRow } from "./db/schemas.ts";
+import { GOOGLE_CHAT } from "./db/work.ts";
 import { SessionStore } from "./db/sessions.ts";
 import { hasMediaLine } from "./transcript/media.ts";
 import { readThreadPage, readThreadStatus } from "./transcript/thread-page.ts";
@@ -26,6 +27,7 @@ export type SessionReads = Pick<
   SessionStore,
   "kvWithPrefix" | "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
 > & {
+  hideGoogleChats(accountId: string): Promise<void>;
   hasExport(session: string, path: string, row?: number): Promise<boolean>;
   legacyUploads(id: string, rootHome: string): Promise<string | null>;
   /** A transcript page of the chat's live session, with `moved_to` when the session was handed off. */
@@ -57,6 +59,10 @@ export function attachmentsDir(rootHome: string): string {
 
 function sessionReads(store: SessionStore): SessionReads {
   return {
+    hideGoogleChats: async accountId => {
+      await store.db.updateTable("sessions").set({ hidden: 1 }).where("account_id", "=", accountId)
+        .where("source", "=", "portal").where("chat_id", "like", `${GOOGLE_CHAT}%`).execute();
+    },
     hasExport: async (session, path, row) => {
       let query = store.db.selectFrom("messages").select("content").where("session_id", "=", session)
         .where("role", "=", "assistant").where("display_kind", "is", null);

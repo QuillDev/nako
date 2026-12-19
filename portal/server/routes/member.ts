@@ -3,6 +3,8 @@ import { constants } from "node:fs";
 import { open, readlink } from "node:fs/promises";
 import { resolve } from "node:path";
 import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
+import { GOOGLE_CHAT } from "../../../agent/src/db/work.ts";
+import { googleGrant } from "../../../agent/src/providers/work.ts";
 import { TEAM_EXPORT } from "../../../agent/src/transcript/media.ts";
 import { progressView } from "../../../agent/src/transcript/transcript.ts";
 import { ArchivedSession, ArchiveSession, Delivery, OpenSession, PinSession, SessionRow } from "../contracts.ts";
@@ -46,16 +48,25 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
     return json(schema.parse(current));
   }
 
+  async function privateGoogleChat(account: string, session: string | null) {
+    if (session === null) return false;
+    const row = await (await stateDb.sessions()).getSession(session);
+    if (!memberChat(row, account)) throw httpError(404);
+    return !!row?.chat_id?.startsWith(GOOGLE_CHAT);
+  }
+
   async function send(request: Request, session: string | null) {
     const { text, clientId, modelRaw, files } = await readMessageForm(request);
     const account = accountOf(request);
     const body = text.trim();
     if (!body && !files.length) throw new BadRequestError("Write something first");
     const skill = TEAM_SKILL.test(body);
+    const privateGoogle = await privateGoogleChat(account, session);
+    if (privateGoogle && (files.length || skill)) throw httpError(403, "Send text only");
     if ((session && modelRaw !== null) || (MEMBER_COMMAND.test(body) && !skill)) throw httpError(403, "Send text only");
     if ((files.length || skill) && await hub.backend("member_team_workspace", account).catch(() => false) !== true) throw httpError(403, "Send text only");
     if (files.length > 10 || files.reduce((sum, file) => sum + file.data.length, 0) > MAX_FILE) throw new BadRequestError("Send up to 10 files totaling 25 MiB");
-    const sent = await hub.memberSend(account, session, text, clientId, readInitialModel(text, modelRaw), files);
+    const sent = await hub.memberSend(account, session, text, clientId, readInitialModel(text, modelRaw), files, privateGoogle);
     return json(session ? Delivery.parse(sent) : sent);
   }
 
@@ -122,6 +133,9 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
       if (!row || !memberChat(row, accountId)) throw httpError(404);
       const { before, since } = pageBounds(request);
       const page = await db.threadPage(row, before, since);
+      if (row.chat_id?.startsWith(GOOGLE_CHAT)) {
+        page.source = await googleGrant(activeHome(), db, accountId, row.chat_id) ? "google-private-active" : "google-private";
+      }
       const id = page.moved_to ?? row.id;
       const running = hub.running.has(id);
       const progress = hub.progress.get(id);

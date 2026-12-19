@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { configuredGoogle, googleAuthorization, googleLogin } from "../../../agent/src/providers/google-oauth.ts";
+import type { Hub } from "../hub/api.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import { ERP_ORIGIN, switchWork, workRevision, workStatus, type WorkService } from "../../../agent/src/providers/work.ts";
-import { applicationLogin, authorization, githubLogin, oauthLogin, registerErp, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
+import { applicationLogin, authorization, githubLogin, oauthLogin, registerErp, type GoogleProduct, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
 import { GithubToken, SelectService, ServiceApplication, WorkService as Services } from "../contracts/identity.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
@@ -77,19 +79,20 @@ export function servicesRoutes(store: Store, origin: Origin, { environments, rel
   };
 }
 
-const redirect = (location: string) => new Response(null, { status: 303, headers: { Location: location } });
+const redirect = (location: string) => new Response(null, { status: 303, headers: { Location: location, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } });
 const failed = () => redirect("/?services=failed");
 const FLOW_SECONDS = 600;
 type Attempt = {
   service: WorkService; account: string; root: string; home: string; previous: string | null;
   login: string; expires: number; launch: string;
+  products?: GoogleProduct[];
   browser?: { login: string; nonce: string; state: string; clientId: string; verifier: string };
 };
 
-export function workRoutes(store: Store, origin: Origin, db: StateDbPool, activeHome: () => string): Record<string, Handler> {
+export function workRoutes(store: Store, origin: Origin, db: StateDbPool, activeHome: () => string, hub: Hub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const attempts = new Map<string, Attempt>();
-  const callback = `${origin.origin}/api/me/services/callback/erp`;
+  const callback = (service: WorkService) => `${origin.origin}/api/me/services/callback/${service}`;
   const loggedIn = (token: string, account: string) => {
     const credential = store.login(token);
     return credential !== null && store.account(credential).account_id === account;
@@ -122,10 +125,10 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
   }
 
   async function erpClient() {
-    const key = `erp-client:${callback}`;
+    const key = `erp-client:${callback("erp")}`;
     const saved = store.meta(key);
     if (typeof saved === "string" && saved) return saved;
-    const id = await registerErp(callback);
+    const id = await registerErp(callback("erp"));
     store.setMeta(key, id);
     return id;
   }
@@ -138,10 +141,13 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     if (!browser || !store.login(browser)) return redirect(`/?services=login#service_launch=${service}:${flow.launch}`);
     if (!loggedIn(browser, account)) return failed();
     flow.launch = "";
-    const clientId = await erpClient();
+    const redirectUri = callback(service);
+    const google = service === "google" ? await configuredGoogle(flow.root, await db.sessions(), redirectUri) : undefined;
+    const clientId = google?.client_id ?? await erpClient();
     if (!valid(flow)) return failed();
     const state = randomUUID();
-    const { url, verifier } = authorization(clientId, callback, state);
+    const { url, verifier } = google ? googleAuthorization(google, redirectUri, state, flow.products!)
+      : authorization(clientId, redirectUri, state);
     const nonce = randomUUID();
     flow.browser = { login: browser, nonce, state, clientId, verifier };
     const response = redirect(url);
@@ -151,23 +157,31 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     return response;
   }
 
-  async function finish(request: Request) {
+  async function finish(request: Request, service: "erp" | "google") {
     const query = new URL(request.url).searchParams;
     const id = query.get("launch");
     const state = query.get("state");
-    const flow = [...attempts.values()].find(item => item.service === "erp" &&
+    const flow = [...attempts.values()].find(item => item.service === service &&
       (id ? item.launch === id : state && item.browser?.state === state));
     if (!flow || !valid(flow) || request.method !== "GET") return failed();
-    const name = "__Host-work-erp";
+    const name = `__Host-work-${service}`;
     if (id) return launch(request, flow, name);
     const browser = flow.browser;
     const jar = cookies(request);
     if (!browser || jar.get(name) !== browser.nonce || (jar.has(cookie) && jar.get(cookie) !== browser.login)) return failed();
     browser.state = "";
     const code = query.get("code");
-    if (!code || query.has("error") || query.get("iss") !== ERP_ORIGIN) return failed();
-    const login = await oauthLogin(browser.clientId, { code, redirect_uri: callback, code_verifier: browser.verifier });
-    await save(flow, login);
+    if (!code || query.has("error")) return failed();
+    const exchange = { code, redirect_uri: callback(service), code_verifier: browser.verifier };
+    if (service === "google") {
+      if (query.has("iss") && query.get("iss") !== "https://accounts.google.com") return failed();
+      const client = await configuredGoogle(flow.root, await db.sessions(), exchange.redirect_uri);
+      if (client.client_id !== browser.clientId || !flow.products) return failed();
+      await save(flow, await googleLogin(client, flow.products, exchange));
+    } else {
+      if (query.get("iss") !== ERP_ORIGIN) return failed();
+      await save(flow, await oauthLogin(browser.clientId, exchange));
+    }
     const response = redirect("/?services=connected");
     response.headers.set("Set-Cookie", `${name}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`);
     return response;
@@ -186,19 +200,34 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       const account = store.account(requireLogin(store, request, cookie)).account_id;
       const sessions = await db.sessions();
       const services = await Promise.all(Services.options.map(service => workStatus(activeHome(), sessions, account, service)));
-      return json({ services });
+      const enabled = await configuredGoogle(activeHome(), sessions, callback("google")).then(() => true, () => false);
+      return json({ services: services.filter(item => item.service !== "google" || item.status !== "shared" || enabled) });
     }),
     "POST /api/me/services/start": member(async request => {
-      const { service } = await readBody(request, SelectService);
-      if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
+      const { service, products } = await readBody(request, SelectService);
+      if (service === "google") {
+        if (!products?.length || new Set(products).size !== products.length) throw httpError(400, "Choose Google services");
+        try { await configuredGoogle(activeHome(), await db.sessions(), callback(service)); }
+        catch { throw httpError(400, "Google isn't configured for this Portal"); }
+      } else if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
       const flow = await begin(request, service);
+      flow.products = products;
       flow.launch = randomUUID();
-      return json({ url: `${callback}?launch=${flow.launch}` });
+      return json({ url: `${callback(service)}?launch=${flow.launch}` });
     }),
     "GET /api/me/services/callback/erp": async request => {
-      try { return await finish(request); }
+      try { return await finish(request, "erp"); }
       catch { return failed(); }
     },
+    "GET /api/me/services/callback/google": async request => {
+      try { return await finish(request, "google"); }
+      catch { return failed(); }
+    },
+    "POST /api/me/services/google/chat": member(async request => {
+      const account = store.account(requireLogin(store, request, cookie)).account_id;
+      const session = await hub.backend("member_google_chat", account);
+      return json({ session });
+    }),
     "POST /api/me/services/github": member(async request => {
       try {
         const { token } = await readBody(request, GithubToken);

@@ -6,6 +6,8 @@ mod platform;
 #[path = "windows.rs"]
 mod platform;
 
+#[cfg(target_os = "macos")]
+pub use platform::guide_permissions;
 pub use platform::{ready, unlocked};
 use std::process::Stdio;
 use tokio::process::Child;

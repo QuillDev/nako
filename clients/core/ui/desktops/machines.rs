@@ -154,11 +154,8 @@ fn machine_row(s: &AppState, machine: &LocalMachine, k: &Kit, width: f32) -> El 
                 .on_toggle(move |s: &mut AppState| {
                     if s.machines.sharing {
                         s.stop_sharing();
-                    } else if s.can_share(&id) {
-                        s.modal = ActiveModal::Machine(MachineDialog::Share {
-                            id: id.clone(),
-                            terminal: false,
-                        });
+                    } else {
+                        s.begin_sharing(&id);
                     }
                 })
                 .build(k),

@@ -20,6 +20,8 @@ pub struct Machines {
     pub refresh_at: f64,
     pub load_error: Option<String>,
     pub local_id: Option<String>,
+    #[cfg(target_os = "macos")]
+    permission_for: Option<String>,
     pub sharing: bool,
     pub terminal: bool,
     pub local_busy: bool,
@@ -132,6 +134,22 @@ impl AppState {
             && m.local_id.as_deref() != Some(id)
     }
 
+    pub fn begin_sharing(&mut self, id: &str) {
+        if !self.can_share(id) {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if nako_local_driver::guide_permissions(finish_permissions) {
+            self.machines.permission_for = Some(id.to_owned());
+            self.machines.error = None;
+            return;
+        }
+        self.modal = ActiveModal::Machine(MachineDialog::Share {
+            id: id.to_owned(),
+            terminal: false,
+        });
+    }
+
     pub fn stop_sharing(&mut self) {
         self.machines.local_busy = true;
         self.send_cmd(BackendCmd::ShareMachine {
@@ -185,4 +203,37 @@ impl AppState {
             && m.find(id)
                 .is_some_and(|row| row.state == MachineState::Online)
     }
+}
+
+#[cfg(target_os = "macos")]
+extern "C" fn finish_permissions(restart: bool) {
+    let Some(app) = crate::app_handle() else {
+        return;
+    };
+    let window = app.clone();
+    app.update(move |s, tx| {
+        let Some(id) = s.machines.permission_for.take() else {
+            return;
+        };
+        if s.screen != Screen::Main
+            || s.machines.local_id.as_ref() != Some(&id)
+            || s.machines.sharing
+            || matches!(
+                s.app_update,
+                crate::model::AppUpdateState::Installing { .. }
+            )
+        {
+            return;
+        }
+        if restart {
+            s.store_drafts();
+            tx.relaunch();
+        } else if s.route == ActiveRoute::Desktops
+            && matches!(s.modal, ActiveModal::None)
+            && s.can_share(&id)
+        {
+            window.open();
+            s.begin_sharing(&id);
+        }
+    });
 }

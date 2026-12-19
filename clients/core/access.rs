@@ -76,7 +76,7 @@ impl AccessRequest {
             }
             Self::ConnectGithub(Sensitive(body)) => {
                 c.call(api::connect_github(body)).await.map_err(safe_error(
-                    "Couldn’t verify this token. Paste a valid fine-grained token from GitHub.",
+                    "Couldn’t verify this token. Paste a valid personal access token from GitHub.",
                 ))?;
                 ServiceChanged
             }

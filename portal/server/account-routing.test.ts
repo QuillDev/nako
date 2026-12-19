@@ -884,9 +884,9 @@ async function workPortal() {
         if (!registered || params.get("client_id") !== "registered" || params.has("client_secret")) break;
         return exchange(params);
       case "https://api.github.com/user":
-        if (headers.get("authorization") === "Bearer ghp_classic") return Response.json({ login: "classic", id: 7 });
+        if (headers.get("authorization") === "Bearer gho_app") return Response.json({ login: "app", id: 7 });
         if (headers.get("authorization") === "Bearer github_pat_original") return Response.json({ login: "octo", id: 5 });
-        if (headers.get("authorization") === "Bearer github_pat_new") return Response.json({ login: "river", id: 6 });
+        if (headers.get("authorization") === "Bearer ghp_classic") return Response.json({ login: "river", id: 6 });
         if (headers.get("authorization") === "Bearer github_pat_expired") return Response.json({ login: "old", id: 8 }, {
           headers: { "github-authentication-token-expiration": "2020-01-01 00:00:00 UTC" },
         });
@@ -940,13 +940,13 @@ async function workPortal() {
   return { alice, bob, app, cookie, id, me, owner, invite, request, visit, consent, revision, args };
 }
 
-test("GitHub verifies a member’s fine-grained token before switching and never falls back to shared access", async () => {
+test("GitHub verifies a member’s personal token before switching and never falls back to shared access", async () => {
   const { me, alice, bob, cookie, request, revision, args } = await workPortal();
   const path = "/api/me/services/github";
   const original = "github_pat_original";
   expect((await request(cookie, path, { token: original })).status).toBe(403);
   expect((await request(alice, "/api/me/services/start", { service: "github" })).status).toBe(400);
-  for (const token of ["ghp_classic", "github_pat_invalid", "github_pat_expired"]) {
+  for (const token of ["gho_app", "ghp_invalid", "github_pat_invalid", "github_pat_expired"]) {
     const failure = await request(alice, path, { token });
     expect(failure.status).toBe(400);
     const error = await failure.text();
@@ -958,15 +958,15 @@ test("GitHub verifies a member’s fine-grained token before switching and never
   const old = (await revision("github"))!;
   expect((await request(alice, path, { token: "github_pat_invalid" })).status).toBe(400);
   expect(await workBearer(...args, "github", old)).toBe(original);
-  await me("me/services/github", { token: "github_pat_new" });
+  await me("me/services/github", { token: "ghp_classic" });
   await rejectBearer(...args, "github", old, original);
   const rev = (await revision("github"))!;
-  expect(await workBearer(...args, "github", rev)).toBe("github_pat_new");
+  expect(await workBearer(...args, "github", rev)).toBe("ghp_classic");
   expect(await me("me/services")).toEqual({ services: [
     { service: "github", status: "connected", label: "@river", application: false }, { service: "erp", status: "shared" },
   ] });
   expect(await (await request(bob, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "shared" }] });
-  await rejectBearer(...args, "github", rev, "github_pat_new");
+  await rejectBearer(...args, "github", rev, "ghp_classic");
   await expect(workBearer(...args, "github", rev)).rejects.toThrow(/Reconnect/);
   expect(await me("me/services")).toMatchObject({ services: [{ status: "reconnect" }, { status: "shared" }] });
   await me("me/services/github", { token: original });

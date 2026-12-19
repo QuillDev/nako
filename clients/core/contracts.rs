@@ -644,6 +644,8 @@ pub struct DesktopLinkRequest {
 pub struct DesktopReply {
     pub ticket: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub editable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub stream: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub hash: Option<String>,
@@ -667,6 +669,8 @@ pub enum DesktopRequest {
     Input {
         ticket: String,
         events: Vec<DesktopInput>,
+        #[serde(rename = "checkFocus", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        check_focus: Option<bool>,
     },
     #[serde(rename = "close")]
     Close {

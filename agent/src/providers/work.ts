@@ -4,10 +4,11 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { ConfigStore } from "../db/config.ts";
 import type { SessionStore } from "../db/sessions.ts";
-import { workKey, workRevision, type WorkService } from "../db/work.ts";
+import { GOOGLE_CHAT, workKey, workRevision, type WorkService } from "../db/work.ts";
 import { SecretsVault } from "../vault/vault.ts";
 import { activeMemberHome, memberHome } from "./member.ts";
-import { applicationLogin, LoginRefused, oauthLogin, WorkLogin } from "./work-oauth.ts";
+import { configuredGoogle, googleLogin } from "./google-oauth.ts";
+import { type GoogleProduct, applicationLogin, LoginRefused, oauthLogin, WorkLogin } from "./work-oauth.ts";
 
 export { ERP_ORIGIN } from "./work-oauth.ts";
 export { workRevision, type WorkService };
@@ -67,6 +68,15 @@ export function switchWork(root: string, store: Store, account: string, service:
   });
 }
 
+async function checkGoogle(root: string, store: Store, login: WorkLogin) {
+  const client = await configuredGoogle(root, store);
+  if (!login.google || !login.refresh || client.client_id !== login.clientId || !client.domains.includes(login.google.domain)) {
+    throw new LoginRefused();
+  }
+  const { google, refresh } = login;
+  return () => googleLogin(client, google.products, { refresh_token: refresh });
+}
+
 async function renew(service: WorkService, login: WorkLogin) {
   if (service !== "erp") throw new LoginRefused();
   if (login.application) return applicationLogin(login.application);
@@ -87,12 +97,13 @@ async function activeLogin(root: string, store: Store, account: string, service:
     if (service === "erp") await checkErp(store);
     const login = secret(home, service, revision);
     if (!login) throw new LoginRefused();
+    const refreshGoogle = service === "google" ? await checkGoogle(root, store, login) : undefined;
     // ERP OAuth expires_in marks the earliest rotation time, not the end of the session.
-    const margin = login.application ? 60_000 : 0;
+    const margin = login.application || refreshGoogle ? 60_000 : 0;
     if (login.expires === null || login.expires > Date.now() + margin) return login;
     let next: WorkLogin;
     try {
-      next = await renew(service, login);
+      next = refreshGoogle ? await refreshGoogle() : await renew(service, login);
       if (next.id !== login.id || (next.expires !== null && next.expires <= Date.now()) || !await valid()) throw new LoginRefused();
     } catch (err) {
       if (err instanceof LoginRefused && await valid()) secret(home, service, revision, null);
@@ -109,12 +120,13 @@ export async function workStatus(root: string, store: Store, account: string, se
     const revision = await workRevision(store, account, service);
     if (revision === null) return { service, status: "shared" };
     const login = await activeLogin(root, store, account, service, revision);
+    if (login.google) return { service, status: "connected", label: login.label, revision, products: login.google.products };
     return { service, status: "connected", label: login.label, application: !!login.application };
   } catch { return { service, status: "reconnect" }; }
 }
 
 function reconnect(service: WorkService) {
-  return new Error(`Reconnect ${service === "github" ? "GitHub" : "the ERP"} in Portal's connected accounts.`);
+  return new Error(`Reconnect ${service === "github" ? "GitHub" : service === "google" ? "Google" : "the ERP"} in Portal's connected accounts.`);
 }
 
 export async function workGithubLogin(root: string, store: Store, account: string, revision: string) {
@@ -123,6 +135,7 @@ export async function workGithubLogin(root: string, store: Store, account: strin
 }
 
 export async function workBearer(root: string, store: Store, account: string, service: WorkService, revision: string): Promise<string> {
+  if (service === "google") throw reconnect(service);
   try {
     return (await activeLogin(root, store, account, service, revision)).access;
   } catch { throw reconnect(service); }
@@ -137,4 +150,23 @@ export async function rejectBearer(root: string, store: Store, account: string, 
       if (secret(home, service, revision)?.access === token) secret(home, service, revision, null);
     });
   } catch { throw reconnect(service); }
+}
+
+/** A chat keeps its original non-secret grant revision, even after disconnect or a new consent. */
+export async function googleGrant(root: string, store: Store, account: string, chatId?: string) {
+  try {
+    const revision = await workRevision(store, account, "google");
+    if (!revision || (chatId !== undefined && !chatId.startsWith(`${GOOGLE_CHAT}${revision}-`))) throw new LoginRefused();
+    const login = await activeLogin(root, store, account, "google", revision);
+    if (!login.google) throw new LoginRefused();
+    return { revision, products: login.google.products };
+  } catch { return null; }
+}
+
+export async function googleBearer(root: string, store: Store, account: string, revision: string, product: GoogleProduct) {
+  try {
+    const login = await activeLogin(root, store, account, "google", revision);
+    if (!login.google?.products.includes(product)) throw new LoginRefused();
+    return login.access;
+  } catch { throw reconnect("google"); }
 }

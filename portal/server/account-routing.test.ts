@@ -1073,3 +1073,146 @@ test("ERP application replaces personal access; disconnect and re-invite never r
   await expect(workBearer(...args, "erp", before)).rejects.toThrow(/Reconnect/);
   expect(await (await request(restored, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
 });
+
+test("Google consent requires the member browser, selected scopes and verified Workspace domain", async () => {
+  const { consent, visit, me, request, alice, bob } = await googlePortal();
+  const start = "/api/me/services/start";
+  expect((await request(alice, start, { service: "google", products: [] })).ok).toBe(false);
+  expect((await request(alice, start, { service: "google", products: ["drive", "drive"] })).ok).toBe(false);
+  const { back, proof } = await consent();
+  expect(await visit(back, "")).toBe("/?services=failed");
+  expect(await visit(back, `${proof}; __Host-portal=${bob}`)).toBe("/?services=failed");
+  expect(await visit(back, proof)).toBe("/?services=connected");
+  expect(await visit(back, proof)).toBe("/?services=failed");
+  for (const code of ["wrong-domain", "unverified", "partial", "extra"]) {
+    const attempt = await consent(code);
+    expect(await visit(attempt.back, attempt.proof)).toBe("/?services=failed");
+  }
+  expect((await me("me/services")).services).toContainEqual(expect.objectContaining({
+    service: "google", status: "connected", products: ["drive"], label: "alice@example.test",
+  }));
+});
+
+test("Google requires a fresh consent if a refresh returns a different identity", async () => {
+  const { consent, visit, me, request, alice } = await googlePortal();
+  const { back, proof } = await consent("changed-subject");
+  expect(await visit(back, proof)).toBe("/?services=connected");
+  expect((await request(alice, "/api/me/services/google/chat", {})).ok).toBe(false);
+  expect((await me("me/services")).services).toContainEqual({ service: "google", status: "reconnect" });
+});
+
+test("a private Google chat only offers granted reads and cannot follow a new connection or fall back to work", async () => {
+  const { me, request, alice, bob, runtime, consent, visit, owner, invite } = await googlePortal();
+  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
+  await runtime.config.update(config => {
+    config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read orders." } };
+  });
+  writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const calls: string[][] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
+    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
+      const { tools, messages } = JSON.parse(String(init?.body));
+      calls.push(tools.map((tool: { name: string }) => tool.name).toSorted());
+      if (calls.length === 1) return helpModel("", { name: "google_drive_search", args: { query: "draft" } });
+      const result = JSON.stringify(messages.at(-1));
+      return helpModel(result.includes("member draft") && !result.includes("refreshed-token") ? "private result" : "unexpected data");
+    },
+  });
+  const open = async () => {
+    const { back, proof } = await consent("expiring");
+    expect(await visit(back, proof)).toBe("/?services=connected");
+    return `sessions/${(await me("me/services/google/chat", {})).session}`;
+  };
+  const chat = await open();
+  expect((await me(chat)).source).toBe("google-private-active");
+  expect((await request(bob, `/api/${chat}`)).status).toBe(404);
+  expect((await request(bob, "/api/me/services/google/chat", {})).ok).toBe(false);
+  const send = (path: string, text: string) => {
+    const form = new FormData();
+    form.set("text", text);
+    return request(alice, `/api/${path}/messages`, form);
+  };
+  expect((await send(chat, "/skill:work hello")).ok).toBe(false);
+  expect((await send(chat, "find my draft")).ok).toBe(true);
+  await until(() => runtime.turns().length === 0);
+  const allowed = ["google_drive_read", "google_drive_search"];
+  expect(calls).toEqual([allowed, allowed]);
+  const cancelled = await consent();
+  expect(await visit(cancelled.back.replace("code=approved", "error=access_denied"), cancelled.proof)).toBe("/?services=failed");
+  expect((await me(chat)).source).toBe("google-private-active");
+  const work = new FormData();
+  work.set("text", "regular work question");
+  await me("sessions", work);
+  await until(() => runtime.turns().length === 0);
+  expect(calls.at(-1)).toContain("request_owner_help");
+  expect(calls.at(-1)).not.toContain("google_drive_search");
+  const next = await open();
+  expect((await send(chat, "use the new account")).ok).toBe(false);
+  await runtime.config.update(config => { config.modules!.google!.enabled = false; });
+  expect((await send(next, "try after module disabled")).ok).toBe(false);
+  await runtime.config.update(config => { config.modules!.google!.enabled = true; });
+  await me("me/services/disconnect", { service: "google" });
+  expect((await send(next, "use work")).ok).toBe(false);
+  expect((await me(next)).source).toBe("google-private");
+  const old = await me(chat);
+  expect(old.source).toBe("google-private");
+  expect(JSON.stringify(old.messages)).toContain("private result");
+  expect(JSON.stringify(old.messages)).not.toContain("use the new account");
+  const id = String((await me("me")).account_id);
+  await owner(`users/${id}/revoke`, {});
+  const restored = await invite("Alice", id);
+  expect((await request(restored, `/api/${chat}`)).status).toBe(404);
+});
+
+async function googlePortal() {
+  const fixture = await memberPortal();
+  const { app, api, runtime, invite } = fixture;
+  const alice = await invite("Alice");
+  const bob = await invite("Bob");
+  const me = api(alice);
+  const callback = "https://portal.example.test/api/me/services/callback/google";
+  const client = "NAKO_GOOGLE_OAUTH_CLIENT";
+  runtime.vault().put(client, JSON.stringify({ web: { client_id: "web", client_secret: "fixture", redirect_uris: [callback] } }));
+  await runtime.config.set({ modules: { google: { enabled: true, settings: { client, workspace_domains: ["example.test"] } } } });
+  let challenge: string | null;
+  const drive = "https://www.googleapis.com/auth/drive.readonly";
+  const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(async (url, init) => {
+    if (String(url) === "https://oauth2.googleapis.com/token") {
+      const body = new URLSearchParams(String(init?.body));
+      if (body.get("grant_type") === "refresh_token" && body.get("refresh_token") === "offline") {
+        return Response.json({ token_type: "Bearer", access_token: "refreshed-token", expires_in: 3600, scope: `openid email ${drive}` });
+      }
+      const code = body.get("code");
+      if (body.get("redirect_uri") === callback && body.get("client_secret") === "fixture" &&
+        createHash("sha256").update(body.get("code_verifier")!).digest("base64url") === challenge) {
+        const scopes = code === "partial" ? "" : code === "extra" ? `${drive} https://www.googleapis.com/auth/gmail.readonly` : drive;
+        return Response.json({ token_type: "Bearer", access_token: code, refresh_token: "offline", expires_in: code === "expiring" || code === "changed-subject" ? 30 : 3600, scope: `openid email ${scopes}` });
+      }
+    }
+    if (String(url).startsWith("https://www.googleapis.com/drive/v3/files?") &&
+      new Headers(init?.headers).get("authorization") === "Bearer refreshed-token") {
+      return Response.json({ files: [{ id: "abc", name: "member draft", mimeType: "text/plain" }] });
+    }
+    if (String(url) === "https://openidconnect.googleapis.com/v1/userinfo") {
+      const auth = new Headers(init?.headers).get("authorization");
+      return Response.json({ sub: auth === "Bearer changed-subject" ? "2" : "1", email: "alice@example.test", email_verified: auth !== "Bearer unverified",
+        hd: auth === "Bearer wrong-domain" ? "other.test" : "example.test" });
+    }
+    return new Response(null, { status: 401 });
+  });
+  cleanups.push(() => network.mockRestore());
+  const get = (url: string, cookie: string) => app.handler(new Request(url, { headers: { Cookie: cookie } }));
+  const visit = async (url: string, cookie: string) => (await get(url, cookie)).headers.get("location");
+  async function consent(code = "approved") {
+    const link = await me("me/services/start", { service: "google", products: ["drive"] });
+    const response = await get(String(link.url), `__Host-portal=${alice}`);
+    const provider = new URL(response.headers.get("location")!);
+    expect(provider.origin).toBe("https://accounts.google.com");
+    const params = provider.searchParams;
+    expect(params.get("scope")!.split(" ").toSorted()).toEqual([drive, "openid", "email"].toSorted());
+    expect(params.get("redirect_uri")).toBe(callback);
+    challenge = params.get("code_challenge");
+    return { proof: response.headers.get("set-cookie")!.split(";")[0]!, back: `${callback}?state=${params.get("state")}&code=${code}` };
+  }
+  return { ...fixture, me, alice, bob, consent, visit };
+}

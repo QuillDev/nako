@@ -9,6 +9,8 @@
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
 import { randomUUID } from "node:crypto";
+import { GOOGLE_CHAT } from "../../../../agent/src/db/work.ts";
+import { googleGrant } from "../../../../agent/src/providers/work.ts";
 import { activeMemberHome, memberProviders, removeMemberAccount, removeMemberKey, setMemberKey } from "../../../../agent/src/providers/member.ts";
 import { BadRequestError } from "../../../../agent/src/errors.ts";
 import { readBuildInfo } from "../../../../agent/src/build-info.ts";
@@ -718,7 +720,7 @@ export class PortalLink {
       await check(accountId);
       return portalTeamWorkspace(await new ConfigStore(rt.store).get(), accountId);
     };
-    const inbound = async (accountId: string, session: string | null, text: string, clientId?: string, model?: unknown, files: InboundFile[] = []) => {
+    const inbound = async (accountId: string, session: string | null, text: string, clientId?: string, model?: unknown, files: InboundFile[] = [], privateGoogle = false) => {
       await check(accountId);
       const body = text.trim();
       const stop = session && !files.length && body === "/stop";
@@ -727,6 +729,7 @@ export class PortalLink {
       const row = session === null
         ? await rt.ensureChat("portal", randomUUID().replaceAll("-", ""), { accountId, userId: "member" })
         : await thread(accountId, session);
+      if (!stop && privateGoogle !== row.chat_id!.startsWith(GOOGLE_CHAT)) throw new ValueError("No such chat");
       if (model !== undefined) {
         try {
           await models(accountId, row.id, model);
@@ -738,6 +741,14 @@ export class PortalLink {
       return this.#startTurn(row.chat_id!, body, files, clientId, undefined, accountId);
     };
     return {
+      member_google_chat: async (accountId: string) => {
+        await check(accountId);
+        const grant = await googleGrant(rt.rootHome, rt.store, accountId);
+        if (!grant) throw new ValueError("Connect Google first");
+        const chat = `${GOOGLE_CHAT}${grant.revision}-${randomUUID()}`;
+        const session = await rt.ensureChat("portal", chat, { accountId, userId: "member", title: "Private Google chat" });
+        return session.id;
+      },
       member_sessions: async (accountId: string, archived = false) => {
         await check(accountId);
         const rows = await rt.store.listSessions({ source: "portal", accountId, archived, limit: 300 });
@@ -807,6 +818,8 @@ export class PortalLink {
           throw error instanceof ValueError ? error : new ValueError("Couldn't attach these files. Check the file types and sizes.");
         }
       },
+      member_google_inbound: (accountId: string, session: string, text: string, clientId?: string) =>
+        inbound(accountId, session, text, clientId, undefined, [], true),
       member_inbound: (accountId: string, session: string | null, text: string, clientId?: string) =>
         inbound(accountId, session, text, clientId),
       member_create_with_model: (accountId: string, text: string, clientId: string, model: unknown) =>

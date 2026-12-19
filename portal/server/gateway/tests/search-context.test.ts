@@ -379,6 +379,8 @@ test("Portal admin status alone grants no host search; owner search includes spo
   await store.setKv("portal:name:research", "Editor");
   const member = await store.createSession({ accountId: "research", chatId: "mine", source: "portal", userId: "member" });
   await store.appendMessage({ sessionId: member.id, role: "user", content: "vintage notes" });
+  const google = await store.createSession({ accountId: "research", chatId: `google-private-${crypto.randomUUID()}-${crypto.randomUUID()}`, source: "portal", userId: "member" });
+  await store.appendMessage({ sessionId: google.id, role: "assistant", content: "vintage private mail" });
   const next = (await store.handOff(member.id))!;
   await store.appendMessage({ sessionId: next.id, role: "assistant", content: "vintage continuation" });
   await store.appendMessage({ sessionId: next.id, role: "tool", content: "vintage output" });

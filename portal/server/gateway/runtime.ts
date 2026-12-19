@@ -1,5 +1,7 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
 import type { AppConfig } from "../../../agent/src/config/index.ts";
+import { GOOGLE_CHAT } from "../../../agent/src/db/work.ts";
+import { googleGrant } from "../../../agent/src/providers/work.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { prepareTeamUploads } from "../../../agent/src/agent/team-uploads.ts";
 import { audience, portalTeamWorkspace, verifyDiscordEvent } from "./delegation/policy.ts";
@@ -98,7 +100,17 @@ export class NakoRuntime extends CoreRuntime {
         (command !== "/stop" && MEMBER_COMMAND.test(command) && !(teamWorkspace && TEAM_SKILL.test(command)))) throw new Error("Send text only");
     const session = await this.findChat(message.platform, message.chatId, accountId);
     if (session?.hidden) throw new Error("Chat unavailable");
+    if (message.chatId.startsWith(GOOGLE_CHAT)) await this.#checkGoogle(message, accountId, session);
     if (message.files?.length) await this.#checkUploads(message, teamWorkspace);
+  }
+
+  async #checkGoogle(message: InboundMessage, accountId: string, session: SessionRow | null) {
+    if (message.platform !== "portal") return;
+    const command = message.text.trim();
+    if (message.files?.length || TEAM_SKILL.test(command)) throw new ValueError("Send text only");
+    if (!session || (command !== "/stop" && !await googleGrant(this.rootHome, this.store, accountId, message.chatId))) {
+      throw new ValueError("This private Google chat is read-only. Start a new one from Connected accounts.");
+    }
   }
 
   async #checkUploads(message: InboundMessage, teamWorkspace: boolean) {

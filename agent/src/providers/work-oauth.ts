@@ -7,9 +7,12 @@ const token = z.string().regex(/^[A-Za-z0-9._~+/-]+=*$/);
 const positive = z.int().positive();
 const client = z.string().trim().min(1).max(4096);
 const application = z.object({ clientId: client, clientSecret: client });
+export const GoogleProduct = z.enum(["drive", "gmail", "calendar"]);
+export type GoogleProduct = z.infer<typeof GoogleProduct>;
 export const WorkLogin = z.object({
   label: z.string().min(1), id: z.string().min(1), clientId: client.optional(),
   access: token, expires: positive.nullable(), refresh: token.optional(), application: application.optional(),
+  google: z.object({ domain: z.string(), products: GoogleProduct.array().min(1) }).optional(),
 });
 export type WorkLogin = z.infer<typeof WorkLogin>;
 
@@ -19,7 +22,7 @@ export class LoginRefused extends Error {}
 async function send(url: string, init: RequestInit) {
   const options: BunFetchRequestInit = {
     ...init, headers: { Accept: "application/json", "User-Agent": "Nako", ...init.headers },
-    proxy: false, redirect: "error", signal: AbortSignal.timeout(12_000),
+    proxy: false, verbose: false, redirect: "error", signal: AbortSignal.timeout(12_000),
   };
   const response = await fetch(url, options);
   if ([400, 401].includes(response.status)) throw new LoginRefused();
@@ -27,7 +30,7 @@ async function send(url: string, init: RequestInit) {
   return response;
 }
 
-async function request(url: string, init: RequestInit): Promise<unknown> {
+export async function request(url: string, init: RequestInit): Promise<unknown> {
   return (await send(url, init)).json();
 }
 

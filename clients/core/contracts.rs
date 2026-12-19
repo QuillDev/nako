@@ -1340,6 +1340,32 @@ pub struct GithubToken {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct GoogleChat {
+    #[serde(deserialize_with = "nonempty")]
+    pub session: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum GoogleProduct {
+    #[serde(rename = "drive")]
+    Drive,
+    #[serde(rename = "gmail")]
+    Gmail,
+    #[serde(rename = "calendar")]
+    Calendar,
+}
+
+impl GoogleProduct {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Drive => "drive",
+            Self::Gmail => "gmail",
+            Self::Calendar => "calendar",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct GroupArchiveIdle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sessions: Option<Vec<String>>,
@@ -2949,6 +2975,8 @@ pub struct SecretWrite {
 #[serde(deny_unknown_fields)]
 pub struct SelectService {
     pub service: WorkService,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub products: Option<Vec<GoogleProduct>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -3700,6 +3728,10 @@ pub struct WorkAccount {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub application: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub products: Option<Vec<GoogleProduct>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub revision: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
@@ -3708,6 +3740,8 @@ pub enum WorkService {
     Github,
     #[serde(rename = "erp")]
     Erp,
+    #[serde(rename = "google")]
+    Google,
 }
 
 impl WorkService {
@@ -3715,6 +3749,7 @@ impl WorkService {
         match self {
             Self::Github => "github",
             Self::Erp => "erp",
+            Self::Google => "google",
         }
     }
 }

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { workScope, type WorkAccounts, type WorkService } from "../../../../agent/src/db/work.ts";
+import { workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { rejectBearer, workBearer, workGithubLogin } from "../../../../agent/src/providers/work.ts";
 import type { Delegation } from "./types.ts";
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
@@ -13,7 +13,7 @@ export function accountTools(ctx: Delegation, accountId: string | null, accounts
   if (!revisionKey) return;
   const scope = createHash("sha256").update(`${ctx.requester}:${revisionKey}`).digest("hex");
   const { rootHome, store } = ctx.runtime;
-  function credentials(service: WorkService) {
+  function credentials(service: keyof WorkAccounts) {
     const revision = accounts[service];
     if (!accountId || !revision || revision === "blocked") throw Error("Service account unavailable");
     const id = accountId;

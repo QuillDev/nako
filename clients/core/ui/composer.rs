@@ -252,9 +252,13 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
             inner = inner.child(mark);
         }
         inner = inner.child(
-            text(format!("Read-only, from {src}"))
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
+            text(if cur.is_private_google_chat() {
+                "Read-only private Google chat".to_owned()
+            } else {
+                format!("Read-only, from {src}")
+            })
+            .font(k.ty.text_small)
+            .color(k.c.text_muted),
         );
         return col()
             .key("composer-readonly")

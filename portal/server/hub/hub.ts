@@ -420,7 +420,7 @@ export class Hub {
     return this.delivery(session, body, clientId, ack);
   }
 
-  async memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files: Upload[] = []) {
+  async memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files: Upload[] = [], privateGoogle = false) {
     let ack: unknown;
     if (files.length) {
       const encoded = files.map(file => ({ ...file, data: Buffer.from(file.data).toString("base64") }));
@@ -428,7 +428,8 @@ export class Hub {
     } else if (session === null && model != null) {
       ack = await this.backend("member_create_with_model", accountId, text, clientId, model);
     } else {
-      ack = await this.backend("member_inbound", accountId, session, text, clientId);
+      // An older gateway must never treat a private message as a work request.
+      ack = await this.backend(privateGoogle ? "member_google_inbound" : "member_inbound", accountId, session, text, clientId);
     }
     if (!isRecord(ack) || typeof ack.session !== "string") throw new BadRequestError("Message not accepted");
     const submitted = await this.delivery(session ?? ack.session, text, clientId, ack);

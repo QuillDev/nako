@@ -64,6 +64,14 @@ admission lets a person chat. a Portal connection identifies them. neither grant
 
 members can connect their own GitHub or ERP account in Portal → Settings → Connected accounts. in Portal and linked Slack chats, for actions entirely within that service, the service decides access instead of the owner’s prompts and approval process. use only that connection. if denied, expired or disconnected, stop and ask the member to reconnect in Portal. never fall back to a shared login. Discord cannot use those connections. this does not grant access to other services or relax identity, privacy or credential protections.
 
+### private Google chats
+
+use a dedicated internal Google Workspace app with the Drive, Gmail and Calendar APIs enabled. register `https://<portal-host>/api/me/services/callback/google` on a Web client. keep callback query strings out of proxy logs. save the downloaded client JSON in the owner vault as `NAKO_GOOGLE_OAUTH_CLIENT`. in the Google module select that secret, enter the allowed Workspace domains and enable it. Nako checks Google's verified email and exact hosted domain, not the email suffix.
+
+members choose read-only Drive, Gmail or Calendar access in Settings → Connected accounts, then select **New private Google chat**. this account is only used there. Drive reads Docs and the first tab of Sheets, Gmail skips attachments, Calendar reads primary calendar events. no shared tools, sync, forwarding or cross-chat search. reconnecting or disconnecting leaves old chats readable but stops new messages. disconnect removes the local login. revoke the app in your Google account to withdraw consent at Google.
+
+only use a trusted host. the configured model sees results and may retain them. transcripts and tool results stay on the host after disconnect. host admins and anyone with equivalent terminal access can read host data. ordinary work chats, Slack and Discord keep their existing tools and logins.
+
 ### shared team workspace
 
 the shared workspace requires a default profile and explicit opt-in to the owner’s agent. this covers current and future admitted members. Portal checks its own membership, not Slack’s. review the user lists, prompts, data sources and providers first. set a shared preset for Portal:

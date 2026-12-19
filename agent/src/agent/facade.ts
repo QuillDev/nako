@@ -9,7 +9,7 @@ import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { canonicalProviderId, hasProviderProxy, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
@@ -477,7 +477,7 @@ export class CoreAgent implements CoreFacade {
       const personal = await this.#personalModel(request, policy);
       if (personal) return personal;
     }
-    const shared = policy.teamWorkspace && policy.sharedPresetId
+    const shared = policy.guest !== false && policy.sharedPresetId
       ? await this.sharedPick(policy.sharedPresetId, config, request.session.source) : undefined;
     if (policy.teamWorkspace && !shared) throw new Error("Select a shared workspace model");
     const ctx = this.getModelContext(config);
@@ -485,7 +485,7 @@ export class CoreAgent implements CoreFacade {
       : policy.guest !== false ? ctx.registry.completionRoutes()
       : ctx.registry.ownerCompletionRoutes(this.#models.turnModel(request, ctx));
     if (policy.guest !== false) {
-      if (policy.teamWorkspace && routes.some(route => ctx.registry.custom(route.provider))) throw new Error("Work profiles require a built-in provider");
+      if (shared && routes.some(route => ctx.registry.custom(route.provider))) throw new Error("Work profiles require a built-in provider");
       for (const route of routes) route.checkAccess = policy.checkAccess;
     }
     return { ctx, routes, reasoningEffort: shared?.effort ?? (member ? undefined : config.model?.reasoning_effort), presetInstructions: undefined };
@@ -512,6 +512,7 @@ export class CoreAgent implements CoreFacade {
   async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: Exclude<TurnPolicy, TeamPolicy>) {
     if (policy.guest && policy.reply) return { reply: { text: policy.reply, outcome: "success" as const } };
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#completionModel(request, config, policy);
+    if (policy.guest && policy.privateTools && !routes.every(isHttpCompletion)) throw new Error("Choose an API model for this chat");
     if (!routes.length) {
       const text = policy.guest && request.session.source === "portal"
         ? "Connect a provider in Settings to start chatting." : "This chat needs a model configured by the owner.";
@@ -535,7 +536,8 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, checkDelivery: undefined, checkReply: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, checkDelivery: undefined,
+      checkReply: policy.guest && policy.privateTools ? policy.checkAccess : undefined,
     };
   }
 
@@ -630,7 +632,7 @@ export class CoreAgent implements CoreFacade {
     const coworker = policy.coworker;
     const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
-    const summary = (call: ToolCall) => coworkerAccess ? "" : toolSummary(call.arguments);
+    const summary = (call: ToolCall) => coworkerAccess || (policy.guest && policy.privateTools) ? "" : toolSummary(call.arguments);
     const callable = new Set(specs.map(spec => spec.name));
     if (!restricted) this.#activeAsks.set(request.session.id, callbacks.ask);
     try {

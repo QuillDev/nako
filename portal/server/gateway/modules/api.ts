@@ -20,6 +20,7 @@ export { reapDesktops, waylandEnv } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
+export { googleClient, googleSettings } from "../../../../agent/src/providers/google-oauth.ts";
 export { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, erpBaseUrl } from "../docs/erp.ts";
 export { type FetchLike, HttpStatusError } from "../docs/http.ts";
 export { Fernet } from "../../../../agent/src/vault/fernet.ts";

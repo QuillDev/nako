@@ -136,7 +136,7 @@ export type ProviderStatus = {
 export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
 
 /** These clients only return completions and tool requests. Local agent CLIs can act on the host. */
-function isHttpCompletion({ client }: ModelRoute): boolean {
+export function isHttpCompletion({ client }: ModelRoute): boolean {
   return client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
 }
 

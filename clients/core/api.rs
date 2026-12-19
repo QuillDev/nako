@@ -244,6 +244,11 @@ pub fn service_callback() -> Call<Raw> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn google_service_callback() -> Call<Raw> {
+    let path = "/api/me/services/callback/google".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_model() -> Call<DefaultModel> {
     let path = "/api/model".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -638,6 +643,11 @@ pub fn disconnect_service(body: SelectService) -> Call<Acknowledged> {
 pub fn connect_github(body: GithubToken) -> Call<Acknowledged> {
     let path = "/api/me/services/github".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn new_google_chat() -> Call<GoogleChat> {
+    let path = "/api/me/services/google/chat".to_owned();
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
 pub fn start_service(body: SelectService) -> Call<ServiceLogin> {

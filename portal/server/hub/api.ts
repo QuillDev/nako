@@ -77,7 +77,7 @@ export interface Hub {
   create(text: unknown, files?: Upload[], title?: string | null, cwd?: string | null, yolo?: boolean, archived?: boolean, sender?: unknown, model?: unknown, actor?: "owner"): Promise<{ session: string } & JsonObject>;
   adopt(session: string): Promise<{ session: unknown }>;
   send(session: string, text: unknown, files?: Upload[], sender?: unknown, clientId?: string | null, actor?: "owner"): Promise<Sent>;
-  memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files?: Upload[]): Promise<Sent & { session: string }>;
+  memberSend(accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files?: Upload[], privateGoogle?: boolean): Promise<Sent & { session: string }>;
   interrupt(session: string, actor?: "owner"): Promise<{ ok: true }>;
   answer(requestId: unknown, result: JsonObject): Promise<{ ok: true }>;
   archive(session: string, archived?: boolean): Promise<{ ok: true }>;

@@ -32,8 +32,7 @@ pub fn take_service_return() -> Option<ServiceReturn> {
 
 fn service_launch(hash: &str) -> Option<ServiceReturn> {
     let (service, id) = hash.strip_prefix("#service_launch=")?.split_once(':')?;
-    if service != "erp"
-        || id.len() != 36
+    if id.len() != 36
         || !id.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_hexdigit(),
@@ -41,7 +40,11 @@ fn service_launch(hash: &str) -> Option<ServiceReturn> {
     {
         return None;
     }
-    let callback = crate::api::service_callback();
+    let callback = match service {
+        "erp" => crate::api::service_callback(),
+        "google" => crate::api::google_service_callback(),
+        _ => return None,
+    };
     Some(ServiceReturn::Launch(format!(
         "{}?launch={id}",
         callback.path()

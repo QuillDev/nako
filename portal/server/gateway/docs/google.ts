@@ -351,9 +351,9 @@ export class RealGoogleBackend implements GoogleBackend {
           return this.#fetch(url, {
             method: options.method ?? "GET",
             signal: options.signal,
-            body: JSON.stringify(options.body),
+            body: options.body instanceof Blob ? options.body : JSON.stringify(options.body),
             headers: {
-              ...(options.body ? { "Content-Type": "application/json" } : {}),
+              ...(options.body ? { "Content-Type": options.body instanceof Blob ? options.body.type : "application/json" } : {}),
               Authorization: `Bearer ${token}`,
               ...(options.accept ? { Accept: options.accept } : {}),
             },
@@ -379,11 +379,21 @@ export class RealGoogleBackend implements GoogleBackend {
   }
 
   /** Fixed work services only. Never automatically retry a batch after a lost response. */
-  async documentRequest(service: "drive" | "docs" | "sheets", path: string, signal: AbortSignal, body?: object): Promise<unknown> {
+  async documentRequest(service: "drive" | "docs" | "sheets", path: string, signal: AbortSignal, body?: object, method: "GET" | "POST" | "PATCH" = body ? "POST" : "GET"): Promise<unknown> {
     if (this.#account !== "work") throw Error();
-    const base = service === "drive" ? "www.googleapis.com/drive/v3/files" :
+    const base = body instanceof Blob ? "www.googleapis.com/upload/drive/v3/files" : service === "drive" ? "www.googleapis.com/drive/v3/files" :
       service === "docs" ? "docs.googleapis.com/v1/documents" : "sheets.googleapis.com/v4/spreadsheets";
-    const response = await this.#request(`https://${base}${path.startsWith("?") ? "" : "/"}${path}`, { method: body ? "POST" : "GET", body, signal });
+    const response = await this.#request(`https://${base}${path.startsWith("?") ? "" : "/"}${path}`, { method, body, signal });
+    return JSON.parse((await this.#documentBytes(response)).toString("utf8"));
+  }
+
+  async downloadWorkFile(id: string, signal: AbortSignal, format?: string) {
+    if (this.#account !== "work") throw Error();
+    const suffix = format ? `/export?mimeType=${encodeURIComponent(format)}` : "?alt=media&supportsAllDrives=true";
+    return this.#documentBytes(await this.#request(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(id)}${suffix}`, { signal }));
+  }
+
+  async #documentBytes(response: Response) {
     if (!response.body) throw Error();
     const chunks: Uint8Array[] = [];
     let size = 0;
@@ -392,7 +402,7 @@ export class RealGoogleBackend implements GoogleBackend {
       if (size > 8 * 1024 * 1024) throw Error();
       chunks.push(chunk);
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    return Buffer.concat(chunks);
   }
 
   /** Event calls retry on the listener's next pass, not inside a stopped long poll. */

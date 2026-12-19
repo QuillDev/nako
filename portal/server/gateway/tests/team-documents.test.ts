@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AppConfigSchema } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
+import { publishTeamFiles, stageFile } from "../../../../agent/src/tools/team-workspace.ts";
 import { ToolRegistry } from "../../../../agent/src/tools/registry.ts";
 import { teamDocumentTools } from "../delegation/team-documents.ts";
 import { teamDiscordToken } from "../delegation/people.ts";
@@ -29,7 +30,8 @@ async function setup() {
   const config = AppConfigSchema.parse({ slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Edit documents" },
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
-    missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
+    hidden: true, missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
+    uploads: [] as { name: string; parents: string[]; mimeType: string; bytes: Buffer<ArrayBuffer> }[], copies: [] as object[],
     created: [] as object[], protections: [] as object[], formula: "", verified: undefined as string | undefined,
     catalog: [{ id: "shared_notes", name: "Shipping notes west" }], readerLimit: false, writerLimit: false, trashed: false, incomplete: false,
     permissions: [direct] as object[], files: new Set<string>(), writes: 0, credentials: new Set<string>(),
@@ -44,11 +46,11 @@ async function setup() {
     }
   }
   function metadata(id: string) {
-    return { id, copyRequiresWriterPermission: state.readerLimit,
+    return { id, parents: ["shared_folder"], copyRequiresWriterPermission: state.readerLimit,
       downloadRestrictions: { effectiveDownloadRestrictionWithContext: { restrictedForWriters: state.writerLimit, restrictedForReaders: state.readerLimit } },
       name: state.catalog.find(f => f.id === id)?.name ?? "Week's plan", permissions: state.permissions,
-      mimeType: `application/vnd.google-apps.${id === "shared_cells" ? "spreadsheet" : id === "shared_folder" ? "folder" : "document"}`,
-      version: state.revision, trashed: state.trashed, capabilities: { canCopy: id !== "shared_folder", canModifyContent: state.canEdit } };
+      mimeType: id === "shared_report" ? "text/csv" : `application/vnd.google-apps.${id === "shared_cells" ? "spreadsheet" : id === "shared_folder" ? "folder" : "document"}`,
+      version: state.revision, trashed: state.trashed, capabilities: { canRename: state.canEdit, canAddChildren: state.canEdit, canListChildren: true, canDownload: true, canCopy: id !== "shared_folder", canModifyContent: state.canEdit } };
   }
   function drive(route: string, params: URLSearchParams, method: string | undefined, body: { name: string; mimeType: string }) {
     if (route === "www.googleapis.com/drive/v3/files") {
@@ -57,16 +59,21 @@ async function setup() {
         return create(body);
       }
       const query = params.get("q");
+      if (query?.includes("'shared_folder' in parents")) return Response.json({ files: state.catalog.map(f => metadata(f.id)) });
       const literal = /name contains '((?:\\.|[^'\\])*)'/.exec(query ?? "")?.[1]?.replace(/\\(.)/g, "$1");
       if (!literal) throw Error("missing filename");
       const files = state.catalog.filter(f => f.name.toLowerCase().startsWith(literal.toLowerCase()));
       return Response.json({ files: files.map(f => metadata(f.id)), incompleteSearch: state.incomplete });
     }
+    if (route === "www.googleapis.com/drive/v3/files/shared_cells/export" &&
+        params.get("mimeType") === "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet") return new Response("workbook");
     const match = /^www.googleapis.com\/drive\/v3\/files\/([\w-]+)$/.exec(route);
     if (match) {
       const id = match[1];
       if (state.missing) return new Response("missing", { status: 404 });
       state.files.add(id);
+      if (params.get("alt") === "media") return new Response(state.uploads[0]?.bytes ?? "orders");
+      if (method === "PATCH") Object.assign(state.catalog.find(f => f.id === id)!, body);
       return Response.json(metadata(id));
     }
   }
@@ -83,15 +90,34 @@ async function setup() {
     state.revision = String(Number(state.revision) + 1);
   }
   function render(params: URLSearchParams) { return params.get("valueRenderOption") === "FORMULA" && state.formula || state.value; }
+  async function fileRequest(route: string, searchParams: URLSearchParams, init: RequestInit) {
+    if (route === "www.googleapis.com/upload/drive/v3/files" && searchParams.get("uploadType") === "multipart" &&
+        searchParams.get("ignoreDefaultVisibility") === "true" && init.method === "POST") {
+      const headers = new Headers(init.headers);
+      if (!headers.get("Content-Type")?.startsWith("multipart/related;")) throw Error();
+      const raw = Buffer.from(await new Response(init.body).arrayBuffer()).toString("latin1");
+      const parts = raw.split("--" + headers.get("Content-Type")!.split("boundary=")[1]);
+      const file = JSON.parse(parts[1].split("\r\n\r\n")[1]);
+      const bytes = Buffer.from(parts[2].slice(parts[2].indexOf("\r\n\r\n") + 4, -2), "latin1");
+      state.uploads.push({ ...file, bytes });
+      return Response.json({ ...file, id: "shared_report" });
+    }
+    const body = JSON.parse(String(init.body ?? "{}"));
+    if (route === "www.googleapis.com/drive/v3/files/shared_notes/copy" && init.method === "POST" && searchParams.get("ignoreDefaultVisibility") === "true") {
+      state.copies.push({ ...body, text: state.text });
+      if (state.loseReply) throw Error("lost reply");
+      return Response.json({ ...metadata("copied_notes"), ...body });
+    }
+    return drive(route, searchParams, init.method, body) ?? new Response(null, { status: 404 });
+  }
   async function google(target: string | URL, init: RequestInit = {}) {
     const { hostname, pathname, searchParams } = new URL(target);
     const auth = new Headers(init.headers).get("Authorization")!;
     state.credentials.add(auth);
     if (auth !== "Bearer work" || init.redirect !== "error") throw Error();
-    const body = JSON.parse(String(init.body ?? "{}"));
     const route = hostname + decodeURIComponent(pathname);
-    const response = drive(route, searchParams, init.method, body);
-    if (response) return response;
+    if (hostname === "www.googleapis.com") return fileRequest(route, searchParams, init);
+    const body = JSON.parse(String(init.body ?? "{}"));
     if (init.method === "POST") state.writes++;
     switch (route) {
       case "docs.googleapis.com/v1/documents/shared_notes":
@@ -110,7 +136,7 @@ async function setup() {
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells":
         return Response.json({ spreadsheetId: "shared_cells", sheets: [
           { properties: { sheetId: 4, sheetType: "GRID", title: "Week's plan" }, protectedRanges: state.protected ? [{ protectedRangeId: 1 }] : state.protections },
-          { properties: { sheetId: 5, sheetType: "GRID", title: "Hidden", hidden: true } },
+          { properties: { sheetId: 5, sheetType: "GRID", title: "Hidden", hidden: state.hidden } },
         ] });
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells/values/'Week''s plan'!B2:B2":
         return Response.json({ values: [[render(searchParams)]] });
@@ -291,7 +317,7 @@ async function setupWorkspace() {
   await runtime.store.setKv("portal:role:staff", "user");
   const inbox: string[] = [];
   let seq = 200;
-  async function ask(platform: "portal" | "slack" | "discord", shared = false, said = "find shipping notes", reply?: string, id = String(++seq)) {
+  async function ask(platform: "portal" | "slack" | "discord", shared = false, said = "find shipping notes", reply?: string, id = String(++seq), files?: { filename: string; data: Uint8Array }[]) {
     const slack = platform === "slack";
     const user = slack ? "USTAFF" : "121";
     const channel = shared ? "CROOM" : "DCHAT";
@@ -300,13 +326,13 @@ async function setupWorkspace() {
     let turn!: TurnRequest;
     runtime.facade.runTurn = async request => { turn = request; return { outcome: "success", text: "" }; };
     await runtime.handleInbound(platform === "portal" ? { platform, userId: "member", accountId: "staff", chatId: "work", text: said } : {
-      platform, userId: user, ...audience(slack, shared),
+      platform, userId: user, files, ...audience(slack, shared),
       chatId: slack ? `${channel}${shared ? ":111.01" : ""}:guest${profileScope(config, config.slack!.default_profile, workspace, user)}:${scope}:${user}`
         : `${shared ? "222" : "333"}:${teamDiscordToken(config, user)}:${scope}:${user}`,
       text: slack ? `[Slack: from <@USTAFF>]\n${said}` : said,
       replyThread: slack ? reply : id,
       platformMessage: { id, replyTo: slack ? undefined : reply, bot: slack ? "UBOT" : "77", workspace: slack ? "TTEST" : shared ? "100" : null, text: said, rawText: said },
-      slackEvent: slack ? { team: "TTEST", internal: true, bot: "UBOT", ts: id, length: said.length, workspace } : undefined,
+      slackEvent: slack ? { team: "TTEST", internal: true, bot: "UBOT", ts: id, fileCount: files?.length, length: said.length, workspace } : undefined,
     });
     const policy = await turnPolicy(runtime, turn, config, {
       prompt: async () => "", restricted: async () => false,
@@ -322,8 +348,11 @@ async function setupWorkspace() {
     registry.registerAll(policy.turnTools);
     const { session, accountId } = turn;
     const call = { platform, sessionId: session.id, chatId: session.chat_id!, accountId, restricted: true, rootHome: "", cwd: "" };
+    const outputs = new Map<string, Buffer<ArrayBuffer>>();
+    const stage = stageFile(turn, outputs);
     return {
-      turn, policy, registry, call,
+      turn, policy, registry, call, outputs,
+      drive: (action: object) => registry.call("team_drive_file", { action }, { ...call, stageFile: stage }),
       search: (query = "shipping notes") => registry.call("team_search_drive", { query }, call),
       read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
       edit: (url: string, change: object = append) => registry.call("team_edit_document", { url, change }, call),
@@ -585,4 +614,89 @@ test("folder delivery confirms only the requester’s inherited editing access a
   expect(JSON.stringify(result)).not.toContain(email);
   state.permissions = [{ ...direct, role: "reader" }];
   expect(await chat.search("Shipping")).toMatchObject({ files: [{ requesterCanEdit: false }] });
+});
+
+const shipping = "https://drive.google.com/drive/folders/shared_folder";
+const report = "https://drive.google.com/open?id=shared_report";
+
+test("a work folder lists safe entries, renames the requested file and copies it in place once", async () => {
+  const { ask, state, work } = await setupWorkspace();
+  work();
+  state.catalog.push({ id: "unsafe_notes", name: "SECRET:omit" });
+  const chat = await ask("slack", false, `list <${shipping}?usp=sharing|Shipping>, rename ${doc} to West and copy it as Backup`);
+  expect(await chat.drive({ kind: "list", url: shipping })).toEqual({ files: [match] });
+  expect(await chat.drive({ kind: "rename", url: doc, name: "West" })).toMatchObject({ url: found, name: "West" });
+  expect(state.catalog[0].name).toBe("West");
+  const copy = { kind: "copy", url: found, name: "Backup" };
+  expect(await chat.drive({ ...copy, parents: ["public_folder"] })).toMatchObject(denied);
+  expect(state.copies).toHaveLength(0);
+  expect(await chat.drive(copy)).toMatchObject({ url: "https://docs.google.com/document/d/copied_notes/edit" });
+  expect(await chat.drive(copy)).toMatchObject({ name: "Backup" });
+  expect(state.copies).toEqual([{ name: "Backup", parents: ["shared_folder"], text: "notes\n" }]);
+  expect([...state.credentials]).toEqual(["Bearer work"]);
+});
+
+test("a private download delivers the initiating Slack attachment byte for byte, never a supplied path or another channel", async () => {
+  const { ask, state, work } = await setupWorkspace();
+  work();
+  const data = Buffer.from("east,4\r\nwest,5\r\n");
+  const filename = "orders.csv";
+  state.catalog.push({ id: "shared_report", name: filename });
+  const chat = await ask("slack", false, `upload orders to ${shipping} and send me the file`, undefined, "713", [{ filename, data }]);
+  const upload = { kind: "upload", url: shipping, filename };
+  expect(await chat.drive({ ...upload, filename: "/etc/passwd" })).toMatchObject(denied);
+  expect(state.uploads).toHaveLength(0);
+  expect(await chat.drive(upload)).toMatchObject({ url: report });
+  expect(await chat.drive(upload)).toMatchObject({ url: report });
+  expect(state.uploads).toEqual([{ name: filename, parents: ["shared_folder"], mimeType: "text/csv", bytes: data }]);
+  const download = { kind: "download", url: report };
+  const { media } = await chat.drive(download) as { media: string };
+  expect(media).toEndWith("/orders.csv");
+  expect([...publishTeamFiles(chat.turn, chat.outputs, media)!.values()]).toEqual([data]);
+  const room = await ask("slack", true, `download ${report}`);
+  expect(await room.drive(download)).toMatchObject(denied);
+  expect(room.outputs.size).toBe(0);
+});
+
+test("work file changes reject unverified links, ambiguous results, revoked rights and lost-reply retries", async () => {
+  const { ask, state, work } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", false, `rename shipping notes to West <https://example.org|${doc}>`);
+  const rename = { kind: "rename", url: found, name: "West" };
+  expect(await chat.drive(rename)).toMatchObject(denied);
+  await chat.search();
+  state.catalog.push({ id: "another_file", name: "Shipping notes east" });
+  expect(await chat.drive(rename)).toMatchObject(denied);
+  state.catalog.pop();
+  state.canEdit = false;
+  expect(await chat.drive(rename)).toMatchObject(denied);
+  expect(state.catalog).toEqual([{ id: "shared_notes", name: match.name }]);
+  state.canEdit = true;
+  expect(await chat.drive(rename)).toMatchObject({ name: "West" });
+  const next = await ask("slack", false, `copy ${doc} as Backup`);
+  const copy = { kind: "copy", url: doc, name: "Backup" };
+  state.loseReply = true;
+  expect(await next.drive(copy)).toMatchObject(denied);
+  state.loseReply = false;
+  expect(await next.drive(copy)).toMatchObject(denied);
+  expect(state.copies).toHaveLength(1);
+});
+
+test("a private Sheets export cannot include hidden or protected cells or override Google download limits", async () => {
+  const { ask, state, work } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", false, `download ${sheet}`);
+  const download = () => chat.drive({ kind: "download", url: sheet });
+  expect(await download()).toMatchObject(denied);
+  state.hidden = false;
+  state.protected = true;
+  expect(await download()).toMatchObject(denied);
+  state.protected = false;
+  state.readerLimit = true;
+  expect(await download()).toMatchObject(denied);
+  expect(chat.outputs.size).toBe(0);
+  state.readerLimit = false;
+  const { media } = await download() as { media: string };
+  expect(media).toEndWith(".xlsx");
+  expect([...publishTeamFiles(chat.turn, chat.outputs, media)!.values()]).toEqual([Buffer.from("workbook")]);
 });

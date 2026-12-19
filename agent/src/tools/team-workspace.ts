@@ -23,7 +23,7 @@ export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer
   return platformChat(request.session.source) && files.size ? files : undefined;
 }
 
-function stageFile(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
+export function stageFile(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
   let remaining = 8 * 1024 ** 2;
   return (path: string, bytes: Buffer<ArrayBuffer>) => {
     const name = basename(path);
@@ -36,8 +36,7 @@ function stageFile(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>
   };
 }
 
-export function coworkerExport(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
-  const stage = stageFile(request, files);
+export function coworkerExport(stage: ReturnType<typeof stageFile>) {
   return defineTool({
     name: "export_file", description: "Attach a finished deliverable by absolute path. Include its returned MEDIA: line in the final answer. Up to 10 files, 8 MiB total.",
     parameters: z.strictObject({ path: filePath }),

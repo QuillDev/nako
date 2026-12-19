@@ -16,7 +16,7 @@ import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type
 import { SkillsStore } from "../skills/store.ts";
 import { createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
-import { coworkerExport, publishTeamFiles } from "../tools/team-workspace.ts";
+import { coworkerExport, publishTeamFiles, stageFile } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { runAgentTurn } from "./loop.ts";
@@ -535,7 +535,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, checkDelivery: undefined, checkReply: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, checkDelivery: undefined, checkReply: undefined,
     };
   }
 
@@ -586,10 +586,10 @@ export class CoreAgent implements CoreFacade {
       ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills, workAccounts: policy.work?.accounts })
       : [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    const { tools, files } = this.#turnTools(ctx, request, policy);
+    const { tools, files, stage } = this.#turnTools(ctx, request, policy);
     const specs = this.#toolSpecs(request, ctx, tools.specs());
     return {
-      ctx, request, policy, routes, tools, specs, files, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
+      ctx, request, policy, routes, tools, specs, files, stage, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
       handoff: !policy.teamWorkspace && policy.onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
@@ -616,9 +616,10 @@ export class CoreAgent implements CoreFacade {
     const files = policy.teamWorkspace ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
     // Keep connected accounts when a workspace alias collides. work_read still addresses the team service.
     for (const tool of policy.turnTools ?? []) if (!files || !tools.has(tool.name)) tools.register(tool);
-    if (files) tools.register(coworkerExport(request, files));
+    const stage = files && stageFile(request, files);
+    if (stage) tools.register(coworkerExport(stage));
     for (const name of policy.disabledTools ?? []) tools.unregister(name);
-    return { tools, files };
+    return { tools, files, stage };
   }
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
@@ -653,6 +654,7 @@ export class CoreAgent implements CoreFacade {
         toolContext: {
           restricted,
           coworkerAccess,
+          stageFile: prepared.stage,
           checkAccess: policy.checkAccess,
           checkJob: policy.checkJob,
           work: policy.work,

@@ -24,7 +24,7 @@ export function personProfile(config: AppConfig, source: string, id: string): Sl
   const person = personFor(config, source, id);
   if (!person) return slack.default_profile;
   return { team: slack.default_profile.team, permissions: person.permissions ?? slack.default_profile.permissions,
-    context: person.context, portal_account: person.portal_account };
+    individual: person.permissions !== undefined, context: person.context, portal_account: person.portal_account };
 }
 
 export function workSources(config: AppConfig) {

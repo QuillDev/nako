@@ -527,6 +527,10 @@ print(call_tool('github_api', path='/user'))` } });
   expect(sent).toEqual([]);
 });
 
+function canEdit(prompt: string) {
+  return JSON.parse(prompt).tools?.some((tool: { name: string }) => tool.name === "team_edit_document") ?? false;
+}
+
 test("a member's private worker and background job report back across a handoff, not after access changes", async () => {
   const root = makeTempDir("nako-follow-up-");
   ensureRootDirs(root);
@@ -576,13 +580,19 @@ test("a member's private worker and background job report back across a handoff,
   expect((await runtime.findChat("portal", "shipping", "work"))?.id).toBe(first!.id);
   call = { name: "thread_handoff", input: {} };
   expect((await say("continue in a fresh chat")).text).toBe("resumed");
+  expect(prompts.at(-1)).toContain("continue in a fresh chat");
+  expect(canEdit(prompts.at(-1)!)).toBe(true);
   const live = (await runtime.findChat("portal", "shipping", "work"))!;
   expect(live.parent_session_id).toBe(first!.id);
   call = { name: "spawn_thread", input: { brief: "check the depot" } };
   await say("ask a worker to find the route");
   await reported.promise;
+  const privateBrief = prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("Private worker brief"));
+  expect(canEdit(privateBrief!)).toBe(false);
+  expect(canEdit(prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("private route 7"))!)).toBe(true);
   const job = await exit.promise;
   await processResult(runtime, job);
+  expect(canEdit(prompts.at(-1)!)).toBe(false);
   expect(deliveries).toEqual([
     ["portal", "shipping", null, "work", live.id, "shipment routed"],
     ["portal", "shipping", null, "work", live.id, "shipment delayed"],

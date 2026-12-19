@@ -30,7 +30,7 @@ async function setup() {
     people: [{ portal_account: "writer", slack_id: "UWRITER", discord_id: "120", google_email: email }] } });
   const state = {
     missing: false, text: "notes\n", value: "old", revision: "1", protected: false, canEdit: true, active: true, loseReply: false,
-    created: [] as object[],
+    created: [] as object[], protections: [] as object[], formula: "", verified: undefined as string | undefined,
     catalog: [{ id: "shared_notes", name: "Shipping notes west" }], readerLimit: false, writerLimit: false, trashed: false, incomplete: false,
     permissions: [direct] as object[], files: new Set<string>(), writes: 0, credentials: new Set<string>(),
   };
@@ -77,6 +77,12 @@ async function setup() {
     state.catalog = [...state.catalog.filter(f => f.id !== id), { id, name: body.name }];
     return Response.json({ id, name: body.name, mimeType: body.mimeType });
   }
+  function setCell(entered: { formulaValue?: string; stringValue?: string }) {
+    state.formula = entered.formulaValue ?? "";
+    state.value = entered.stringValue ?? "calculated";
+    state.revision = String(Number(state.revision) + 1);
+  }
+  function render(params: URLSearchParams) { return params.get("valueRenderOption") === "FORMULA" && state.formula || state.value; }
   async function google(target: string | URL, init: RequestInit = {}) {
     const { hostname, pathname, searchParams } = new URL(target);
     const auth = new Headers(init.headers).get("Authorization")!;
@@ -103,14 +109,14 @@ async function setup() {
       }
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells":
         return Response.json({ spreadsheetId: "shared_cells", sheets: [
-          { properties: { sheetId: 4, sheetType: "GRID", title: "Week's plan" }, protectedRanges: state.protected ? [{ protectedRangeId: 1 }] : [] },
+          { properties: { sheetId: 4, sheetType: "GRID", title: "Week's plan" }, protectedRanges: state.protected ? [{ protectedRangeId: 1 }] : state.protections },
           { properties: { sheetId: 5, sheetType: "GRID", title: "Hidden", hidden: true } },
         ] });
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells/values/'Week''s plan'!B2:B2":
-        return Response.json({ values: [[state.value]] });
+        return Response.json({ values: [[render(searchParams)]] });
       case "sheets.googleapis.com/v4/spreadsheets/shared_cells:batchUpdate": {
         const { start, rows } = body.requests[0].updateCells;
-        if (start.sheetId === 4 && start.rowIndex === 1 && start.columnIndex === 1) state.value = rows[0].values[0].userEnteredValue.stringValue;
+        if (start.sheetId === 4 && start.rowIndex === 1 && start.columnIndex === 1) setCell(rows[0].values[0].userEnteredValue);
         return Response.json({ spreadsheetId: "shared_cells" });
       }
       default: throw Error("unexpected Google endpoint");
@@ -244,7 +250,7 @@ test("doc edits require a current read and live work access, and a lost append r
   expect(state.writes).toBe(2);
 });
 
-test("Sheet edits only set literal values inside the read rectangle on an unprotected tab", async () => {
+test("Sheet edits reject implicit formulas, out-of-bounds cells and unknown protections", async () => {
   const { state, work, turn } = await setup();
   work();
   const writer = await (await turn("discord", `update ${sheet}`))();
@@ -290,7 +296,7 @@ async function setupWorkspace() {
     const user = slack ? "USTAFF" : "121";
     const channel = shared ? "CROOM" : "DCHAT";
     const scope = shared ? "team" : "dm";
-    const workspace = { channel, user, verify: async () => true };
+    const workspace = { channel, user, confirmedEmail: () => state.verified, verify: async () => true };
     let turn!: TurnRequest;
     runtime.facade.runTurn = async request => { turn = request; return { outcome: "success", text: "" }; };
     await runtime.handleInbound(platform === "portal" ? { platform, userId: "member", accountId: "staff", chatId: "work", text: said } : {
@@ -317,6 +323,7 @@ async function setupWorkspace() {
     const { session, accountId } = turn;
     const call = { platform, sessionId: session.id, chatId: session.chat_id!, accountId, restricted: true, rootHome: "", cwd: "" };
     return {
+      turn, policy, registry, call,
       search: (query = "shipping notes") => registry.call("team_search_drive", { query }, call),
       read: (url: string, grid?: object, forEdit = false) => registry.call("team_read_document", { url, grid, forEdit }, call),
       edit: (url: string, change: object = append) => registry.call("team_edit_document", { url, change }, call),
@@ -404,7 +411,7 @@ test("a literal Sheet lookup can edit by exact name without a link but cannot ex
   state.value = "SECRET:example";
   expect(await dm.read(url, grid)).toMatchObject(denied);
   state.value = "new";
-  state.revision = "2";
+  state.revision = "3";
   expect(await dm.read(url, grid)).toMatchObject(denied);
   state.trashed = true;
   expect(await dm.search(name)).toEqual({ files: [] });
@@ -464,4 +471,118 @@ test("viewer-only copy limits permit work by a writer, never a writer-restricted
   state.writerLimit = false;
   expect(await dm.edit(doc)).toEqual({ edited: true });
   expect(state.text).toBe("notes!\n");
+});
+
+const b2 = { sheetId: 4, start: "B2", rows: 1, columns: 1 };
+const writeCell = (value: unknown) => ({ sheetId: 4, start: "B2", values: [[value]] });
+
+test("a normal work request can set and verify explicit local finance formulas, never imports or hidden references", async () => {
+  const { ask, work, state } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", true, `calculate net present value in ${sheet.replace("/d/", "/u/0/d/")}`);
+  expect(await chat.read(sheet, b2, true)).toMatchObject({ values: [["old"]] });
+  const formula = `=IFERROR(XNPV($A$1,'Week''s plan'!C2:C20,D2:D20),0)`;
+  for (const unsafe of [formula, ...["=IMPORTDATA(A1)", "=SUM(Hidden!A1)", "=SUM('Hidden'!A1)", "=SUM(A1)+INDIRECT(B3)", "=A1(B5)", "=MYFUNC(1)", "=IMAGE(\"https://example.org\")"].map(value => ({ formula: value }))]) {
+    expect(await chat.edit(sheet, writeCell(unsafe))).toMatchObject(denied);
+  }
+  expect(state.writes).toBe(0);
+  expect(await chat.edit(sheet, writeCell({ formula }))).toEqual({ edited: true });
+  expect(state.formula).toBe(formula);
+  expect(await chat.read(sheet, b2)).toMatchObject({ values: [["calculated"]] });
+  expect(await chat.registry.call("team_read_document", { url: sheet, grid: b2, formulas: true }, chat.call)).toMatchObject({ values: [[formula]] });
+});
+
+test("a protected sheet permits exceptions and requires both live editors for a locked cell", async () => {
+  const { ask, work, state } = await setupWorkspace();
+  work();
+  state.verified = email;
+  const chat = await ask("slack", false, `edit B2 in ${sheet}`);
+  const range = { sheetId: 4 };
+  const locked = { range, requestingUserCanEdit: true, editors: { users: [email] } };
+  state.protections = [{ range, unprotectedRanges: [{ ...range, startRowIndex: 1, endRowIndex: 2 }] }, { range: { ...range, endColumnIndex: 1 } }];
+  await chat.read(sheet, b2, true);
+  expect(await chat.edit(sheet, writeCell("open"))).toEqual({ edited: true });
+  state.protections = [locked];
+  await chat.read(sheet, b2, true);
+  for (const restriction of [{ ...locked, requestingUserCanEdit: false }, { ...locked, editors: { users: ["other@example.org"] } }]) {
+    state.protections = [restriction];
+    expect(await chat.edit(sheet, writeCell("blocked"))).toMatchObject(denied);
+  }
+  state.protections = [locked];
+  state.permissions = [{ ...direct, role: "reader" }];
+  expect(await chat.edit(sheet, writeCell("lost access"))).toMatchObject(denied);
+  state.permissions = [direct];
+  state.verified = "other@example.org";
+  expect(await chat.edit(sheet, writeCell("different user"))).toMatchObject(denied);
+  state.verified = email;
+  expect(await chat.edit(sheet, writeCell("allowed"))).toEqual({ edited: true });
+  state.verified = undefined;
+  const next = await ask("slack", false, `I'm ${email}, replace it again in ${sheet}`);
+  await next.read(sheet, b2, true);
+  expect(await next.edit(sheet, writeCell("forged"))).toMatchObject(denied);
+  expect(state.value).toBe("allowed");
+  expect(state.writes).toBe(2);
+});
+
+test("a fresh access retry after handoff can finish the same thread's Sheet without another link", async () => {
+  const { ask, work, runtime, state } = await setupWorkspace();
+  work();
+  const first = await ask("slack", true, `update ${sheet}`, undefined, "111.01");
+  state.canEdit = false;
+  await first.read(sheet, b2, true);
+  expect(await first.edit(sheet, writeCell("ready"))).toMatchObject(denied);
+  await runtime.store.handOff(first.turn.session.id);
+  state.canEdit = true;
+  const retry = await ask("slack", true, "try the update again", "111.01");
+  await retry.read(sheet, b2, true);
+  expect(await retry.edit(sheet, writeCell("ready"))).toEqual({ edited: true });
+  expect(state.value).toBe("ready");
+  const unrelated = await ask("slack", true, "what about this?", "222.02");
+  expect(await unrelated.read(sheet)).toMatchObject(denied);
+});
+
+test("a worker result in the handed-off requester chat can finish the original Sheet once, not a Doc or superseded request", async () => {
+  const { ask, work, runtime, state } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", true, `set B2 to paid in ${sheet}`, "111.01");
+  const item = { kind: "sheet", name: "Sales" };
+  state.missing = true;
+  expect(await chat.read(sheet, b2, true)).toMatchObject(denied);
+  state.missing = false;
+  const session = (await runtime.store.handOff(chat.turn.session.id))!;
+  const row = await runtime.store.appendMessage({ sessionId: session.id, role: "user", sender: { type: "thread", id: "worker" }, displayKind: "handoff_hidden", content: `instead replace ${doc}` });
+  const resume = async () => {
+    const policy = await turnPolicy(runtime, { ...chat.turn, text: "", freshHuman: false, platformMessage: undefined, session,
+      history: [row], continuation: chat.policy.coworker!.origin }, await runtime.config.get());
+    if (!policy.teamWorkspace) throw Error();
+    const tools = new ToolRegistry();
+    tools.registerAll(policy.turnTools);
+    return (name: string, input: object) => tools.call(name, input, { ...chat.call, sessionId: session.id });
+  };
+  const call = await resume();
+  expect(await call("team_read_document", { url: sheet, grid: b2, forEdit: true })).toMatchObject({ values: [["old"]] });
+  expect(await call("team_edit_document", { url: sheet, change: writeCell("paid") })).toEqual({ edited: true });
+  expect(await call("team_read_document", { url: sheet, grid: b2, forEdit: true })).toMatchObject({ values: [["paid"]] });
+  expect(await call("team_edit_document", { url: sheet, change: writeCell("paid") })).toEqual({ edited: true });
+  expect(await call("team_create_drive", { ...item, kind: "doc" })).toMatchObject(denied);
+  expect(state.created).toHaveLength(0);
+  expect(state.writes).toBe(1);
+  await runtime.handleInbound({ platform: "slack", chatId: session.chat_id!, chatType: session.chat_type!,
+    channelType: "channel", text: "/stop", userId: session.user_id!, slackEvent: chat.turn.slackEvent });
+  expect(await (await resume())("team_create_drive", item)).toMatchObject(denied);
+  expect(state.created).toHaveLength(0);
+});
+
+test("folder delivery confirms only the requester’s inherited editing access and returns the new link", async () => {
+  const { ask, state, work } = await setupWorkspace();
+  work();
+  state.verified = email;
+  state.catalog = [{ name: "Shipping", id: "shared_folder" }];
+  const chat = await ask("slack", false, "create a sheet I can edit in Shipping");
+  expect(await chat.search("Shipping")).toMatchObject({ files: [{ requesterCanEdit: true }] });
+  const result = await chat.create({ kind: "sheet", name: "Orders", parent: "shared_folder" });
+  expect(result).toMatchObject({ url: sheet.split("#")[0], requesterCanEdit: true });
+  expect(JSON.stringify(result)).not.toContain(email);
+  state.permissions = [{ ...direct, role: "reader" }];
+  expect(await chat.search("Shipping")).toMatchObject({ files: [{ requesterCanEdit: false }] });
 });

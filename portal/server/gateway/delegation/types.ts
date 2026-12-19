@@ -6,6 +6,7 @@ export type Delegation = {
   teamWorkspace?: boolean;
   sessionId: string;
   eventId?: string;
+  financeMember?: (email: string, signal: AbortSignal) => Promise<boolean>;
   grant: { erp?: string[] };
   check: () => Promise<void>;
   checkWrite?: () => Promise<void>;

@@ -218,7 +218,8 @@ export type InboundMessage = {
   channelType?: string;
   slackEvent?: {
     team: string; bot: string; ts: string; length: number; internal?: boolean; fileCount?: number;
-    workspace?: { channel: string; user: string; linkedTurn?: string; verify: () => Promise<boolean> };
+    workspace?: { channel: string; user: string; linkedTurn?: string; verify: () => Promise<boolean>; confirmedEmail?: () => string | undefined };
+    correction?: boolean;
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;
       find: (query: string, candidates: Pick<LogRow, "message_id" | "thread_id">[]) => Promise<string[]>;
@@ -367,6 +368,7 @@ export class CoreRuntime {
   readonly #queues = new Map<string, Promise<unknown>>();
   readonly #asks = new Map<string, PendingAsk>();
   readonly #turns = new Map<string, ActiveTurn>();
+  readonly #followups = new Map<string, { session: string; controller: AbortController; count: number }>();
   #draining = false;
 
   constructor(options: CoreRuntimeOptions) {
@@ -510,6 +512,45 @@ export class CoreRuntime {
     };
   }
 
+  // A workspace request has its own verified event and reply sink. Steering keeps neither.
+  #workspaceFollowup(session: SessionRow, message: InboundMessage, sink: TurnSink) {
+    const { chatId, slackEvent } = message;
+    const workspace = slackEvent?.workspace;
+    if (!workspace || message.sender || message.text.trim() === "/stop") return;
+    const pending = this.#followups.get(chatId);
+    if (slackEvent.correction && this.#turns.has(session.id) && pending?.count === 1) return;
+    const group = pending ?? { session: session.id, controller: new AbortController(), count: 0 };
+    group.count++;
+    this.#followups.set(chatId, group);
+    const done = this.#enqueue(group.session, () => this.#followup(group.session, message, sink, group.controller.signal))
+      .finally(() => {
+        if (!--group.count && this.#followups.get(chatId) === group) this.#followups.delete(chatId);
+      });
+    const accepted: InboundAccepted = { sessionId: session.id, delivery: "started", id: message.platformMessage?.id ?? "", timestamp: Date.now() / 1000 };
+    return { accepted, done };
+  }
+
+  async #followup(origin: string, message: InboundMessage, sink: TurnSink, signal: AbortSignal): Promise<TurnOutput> {
+    const live = await this.store.liveSession(origin);
+    if (!live || live.ended_at !== null || signal.aborted) return { outcome: "cancelled", text: "" };
+    if (live.id !== origin) return this.#enqueue(live.id, () => this.#followup(live.id, message, sink, signal));
+    const { id: sessionId, account_id: accountId, source } = live;
+    checkSession(live, accountId, message);
+    if (!await message.slackEvent!.workspace!.verify() || signal.aborted) return { outcome: "cancelled", text: "" };
+    const entry = this.#openTurn(live, message);
+    this.#turns.set(sessionId, entry);
+    const trace = new TurnTrace();
+    return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, accountId, source, trigger: "message" }, async () => {
+      try {
+        const saved = await this.#saveUserMessage(sessionId, message, entry.uploads);
+        return this.#runTurn(sessionId, accountId, message, sink, saved.input, entry);
+      } catch (error) {
+        this.#discardTurn(sessionId, entry, false);
+        throw error;
+      }
+    }));
+  }
+
   /** Accepts one inbound message, reports whether it started a turn or queued into one, and returns the turn promise. */
   async acceptInbound(message: InboundMessage, sink: TurnSink = {}): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
     message = { ...message };
@@ -517,8 +558,19 @@ export class CoreRuntime {
     const session = await this.#inboundSession(message, accountId);
     const relayed = this.#turns.has(session.id) ? null : await this.relay?.(session.id, message);
     if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
+    const followup = this.#workspaceFollowup(session, message, sink);
+    if (followup) return followup;
     const joined = this.#joinTurn(session.id, message);
+    if (joined?.delivery === "stopped" && message.slackEvent?.workspace) {
+      // A late worker return must not revive the request that the human cancelled.
+      await this.store.appendMessage({ sessionId: session.id, role: "user", content: "stop", sender: senderOf(message), displayKind: "steer" });
+    }
     if (joined) return { accepted: joined, done: Promise.resolve({ text: "", outcome: joined.delivery === "stopped" ? "cancelled" : "success", persisted: true }) };
+    return this.#startInbound(session, message, sink);
+  }
+
+  async #startInbound(session: SessionRow, message: InboundMessage, sink: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }> {
+    const accountId = session.account_id;
     const entry = this.#openTurn(session, message);
     this.#turns.set(session.id, entry);
     const trace = new TurnTrace();
@@ -571,6 +623,8 @@ export class CoreRuntime {
     if (active && !sameRequester(active.platform, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
     if (message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
+      this.#followups.get(message.chatId)?.controller.abort();
+      this.#followups.delete(message.chatId);
       active?.controller.abort();
       return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
     }

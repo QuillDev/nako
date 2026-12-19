@@ -94,6 +94,7 @@ type SlackMessage = z.infer<typeof MessageEventSchema>;
 type SlackTurn = {
   root: string;
   threaded: boolean;
+  sheets: boolean;
   ready: ReturnType<typeof Promise.withResolvers<void>>;
   cancelled: boolean;
   done?: Promise<unknown>;
@@ -326,8 +327,8 @@ async function slackUser(connection: Pick<SlackOptions, "apiUrl" | "fetch">, tok
     id: z.literal(id), name: z.string().optional(), real_name: z.string().optional(),
     is_bot: z.literal(false), deleted: z.literal(false), is_app_user: z.literal(false).optional(),
     team_id: z.string().optional(), is_restricted: z.boolean().optional(), is_ultra_restricted: z.boolean().optional(),
-    is_stranger: z.boolean().optional(),
-    profile: z.object({ display_name: z.string().optional() }).optional(),
+    is_stranger: z.boolean().optional(), is_email_confirmed: z.boolean().optional(),
+    profile: z.object({ display_name: z.string().optional(), email: z.email().toLowerCase().catch("").optional() }).optional(),
   }) }).safeParse(await res.json());
   return result && result.success ? result.data.user : null;
 }
@@ -870,7 +871,7 @@ export class SlackTransport {
     else this.#names.delete(sender);
     // The event's team identifies the app installation, not a Slack Connect sender's home workspace.
     const internal = user.team_id === this.#team && user.is_restricted === false && user.is_ultra_restricted === false && !user.is_stranger;
-    return { internal };
+    return { internal, email: internal && user.is_email_confirmed ? user.profile?.email : undefined };
   }
 
   async #admitted(sender: string, event?: SlackMessage, team?: string): Promise<{ identity: string; internal: boolean } | null> {
@@ -915,7 +916,16 @@ export class SlackTransport {
     const verify = async (known?: boolean) => this.#running && this.#team === team && (known ?? (await this.#human(user))?.internal) &&
       (channel.startsWith("D") || await this.#verifiedChannel(channel)) && await this.#member(user, channel) &&
       !!await this.#eligibleWorkspace(identity, user, channel);
-    if (await verify(internal).catch(() => false)) return { channel, user, verify: async () => !!await verify() };
+    let email: string | undefined;
+    if (await verify(internal).catch(() => false)) return {
+      channel, user,
+      verify: async () => {
+        const person = await this.#human(user);
+        email = person?.email;
+        return !!person && !!await verify(person.internal);
+      },
+      confirmedEmail: () => email,
+    };
   }
 
   async #suffix(identity: string, dm: boolean, sender: string, channel: boolean, internal?: boolean, workspace?: Workspace) {
@@ -1473,7 +1483,13 @@ export class SlackTransport {
       workspace = await this.#workspace(identity, userId, event.channel, internal);
       if (workspace) suffix = await this.#suffix(identity, isDm, userId, channel, internal, workspace);
     }
-    if (suffix) return { base: route.chatId, suffix, workspace, displayName };
+    if (suffix) return { base: this.#pendingThread(event, suffix, route.chatId), suffix, workspace, displayName };
+  }
+
+  #pendingThread(event: SlackMessage, suffix: string, base: string) {
+    // Top-level free response initially routes before membership adds the final policy scope.
+    return event.channel_type !== "im" && base === event.channel && !event.thread_ts && this.#turns.get(base + suffix)?.threaded && this.#mentioned(event)
+      ? slackChatId(event) : base;
   }
 
   #inboundText(event: SlackMessage) {
@@ -1593,6 +1609,12 @@ export class SlackTransport {
     return active;
   }
 
+  #correction(event: SlackMessage, message: Inbound, direct: boolean, sheets: boolean, active: SlackTurn) {
+    if (message.slackEvent?.workspace && !direct && !sheets && !active.sheets && !event.files.length &&
+        /^(?:actually|also|instead|correction|i meant|sorry|rather)\b.{0,160}$/i.test(event.text.trim()) &&
+        !/\?|https?:|\b(?:access|shared|retry|try again)\b/i.test(event.text)) message.slackEvent.correction = true;
+  }
+
   async #settled(event: SlackMessage, message: Inbound, command: boolean, team?: string, feedbackBot?: string): Promise<void> {
     const channel = event.channel_type !== "im";
     const direct = channel && (this.#mentioned(event) || !!message.slackEvent?.draft);
@@ -1601,11 +1623,12 @@ export class SlackTransport {
     const key = message.chatId;
     const acknowledgeNow = channel ? direct : !command;
     let clearSeen = acknowledgeNow ? this.#markSeen(event) : null;
-    const turn: SlackTurn = { root: event.thread_ts ?? event.ts, threaded: !!event.thread_ts, ready: Promise.withResolvers<void>(), cancelled: false };
+    const sheets = /\b(?:spread)?sheets?\b|docs\.google\.com\/spreadsheets\//i.test(event.text);
+    const turn: SlackTurn = { sheets, root: event.thread_ts ?? event.ts, threaded: !!event.thread_ts, ready: Promise.withResolvers<void>(), cancelled: false };
     if (direct && action === "new") this.#turns.set(key, turn);
     try {
       if (action !== "new") {
-        // Corrections belong to the existing request. Don't ask a judge to classify them as new work.
+        this.#correction(event, message, direct, sheets, action);
         await action.ready.promise;
         if (action.cancelled) return;
       } else if (!command) {

@@ -3,6 +3,7 @@ import type { ServerWebSocket } from "bun";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { WorkServers } from "../delegation/slack-profiles.ts";
 import { createAgentFacade } from "../facade.ts";
 import { type AppConfig, slackSettings } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -20,8 +21,29 @@ async function until(check: () => boolean | Promise<boolean>) {
 type ModelCall = { url: string; effort?: string; instructions: string; said: string; history: string; model: string; tools: string[] };
 type SlackEvent = { ts?: string; user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
+function directoryServer(directory: Record<string, unknown>): WorkServers {
+  return () => [{
+    name: "whim-erp", config: { url: "https://work.example.org/erp-gpt/mcp" },
+    writeFetch: () => async () => { throw Error(); },
+    async fetch(url, init) {
+      const request = new Request(url, init);
+      if (request.method !== "POST") return new Response(null, { status: 405 });
+      const { id: rpcId, method, params } = await request.json();
+      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpcId, result: {
+        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
+      } });
+      if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpcId, result: { tools: [] } });
+      if (method !== "tools/call") return new Response(null, { status: 202 });
+      const data = params.name === "read" ? directory[params.arguments.path] : undefined;
+      const pageInfo = Array.isArray(data) ? { total: data.length, hasNextPage: false } : undefined;
+      const text = JSON.stringify({ status: 200, body: { success: true, data, pageInfo } });
+      return Response.json({ jsonrpc: "2.0", id: rpcId, result: { content: [{ type: "text", text }] } });
+    },
+  }];
+}
+
 /** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
-async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}, holdHistory = false) {
+async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}, holdHistory = false, directory?: Record<string, unknown>) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\nOPENROUTER_API_KEY=test\n");
   writeFileSync(join(root, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "test" } } } }));
@@ -85,7 +107,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
   await runtime.config.set(initialConfig);
   await linkSlack(runtime, "UALEX");
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
+  runtime.facade = createAgentFacade(runtime, { connectMcp: !!directory, moduleMcp: directory && directoryServer(directory), fetch, modules: slackPolicy(runtime), portalApiCall: async () => [
     { id: "router", name: "Free router", pick: { provider: "openrouter", model: "openrouter/free", effort: "", speed: "" } },
     { id: "shared", name: "Team", instructions: "PRIVATE-PRESET", pick: { provider: "openai-codex", model: "gpt-5.5", effort: "high", speed: "" } },
     { id: "work", name: "Daily work", instructions: "CHECK-RESULT", pick: { provider: "openai", model: "gpt-5.4", effort: "", speed: "" } },
@@ -93,6 +115,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   ] });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   const eyes: string[] = [];
+  const profile = { email: "", confirmed: false };
   let cleared = 0;
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
@@ -105,7 +128,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/users.info") {
         const user = (await req.clone().formData()).get("user");
-        return slackUser(req, { profile: { display_name: user === "UALEX" ? "Alex" : "Sam" } });
+        return slackUser(req, { is_email_confirmed: profile.confirmed, profile: { email: profile.email, display_name: user === "UALEX" ? "Alex" : "Sam" } });
       }
       if (url.pathname === "/chat.postMessage") {
         const { channel, text, thread_ts } = await req.json();
@@ -153,7 +176,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
-    calls, posts, judge, judged, eyes, judgePrompts, judgeModels, runtime, root, slack,
+    calls, posts, profile, judge, judged, eyes, judgePrompts, judgeModels, runtime, root, slack,
     history, answer, get holdingHistory() { return holdingHistory; },
     async decided(ts: string) {
       await until(async () => (await runtime.platformLog.query({ kinds: ["decision"] })).some(row => row.target_id === ts));
@@ -388,8 +411,7 @@ test("a side comment that gets past the judge can stay silent without a public f
   } finally { await world.stop(); }
 });
 
-// Known defect: a workspace chat looks up its running turn before the key has its policy scope, so the new ask joins it.
-test.failing("when the judge fails, a question under a bot reply stays separate from another direct ask", async () => {
+test("when the judge fails, a question under a bot reply stays separate from another direct ask", async () => {
   const world = await slackWorld();
   try {
     const sender = { user: "UALEX", channel: "CFREE" };
@@ -623,5 +645,60 @@ test("a config edit reaches the running gateway: a newly free-response channel a
     expect(world.posts[1]).toEqual({ channel: "CNEW", text: "heard 2" });
     expect(world.calls[1]!.instructions).not.toContain("NEW-OWNER-RULES");
     expect(world.judgePrompts[0]).toContain("NEW-CHANNEL-RULES");
+  } finally { await world.stop(); }
+});
+
+test("a link and access retry during a work turn each get Sheet tools and their own thread reply", async () => {
+  const world = await slackWorld();
+  try {
+    const sender = { user: "UALEX", channel: "CWORK" };
+    world.send({ ...sender, text: "<@UBOT> HOLD find the budget" });
+    await until(() => world.calls.length === 1);
+    const thread = { ...sender, thread_ts: "100.1" };
+    world.send({ ...thread, text: "update https://docs.google.com/spreadsheets/d/shared_cells/edit" });
+    await world.decided("100.2");
+    world.send({ ...thread, text: "can you try again now?" });
+    await world.decided("100.3");
+    world.answer.resolve();
+    await until(() => !world.runtime.busy);
+    expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" },
+      { channel: "CWORK", thread_ts: "100.1", text: "heard 2" }, { channel: "CWORK", thread_ts: "100.1", text: "heard 3" }]);
+    for (const call of world.calls.slice(1)) expect(call.tools).toContain("team_edit_document");
+    expect(world.calls[2]!.history).toContain("shared_cells");
+  } finally { await world.stop(); }
+});
+
+test.each(["Finance", "Financial Systems"])("only a current %s member gets the full work Sheets instruction", async name => {
+  const email = "staff@example.org";
+  const department = { id: crypto.randomUUID(), name: String(name), status: "ACTIVE", deletedAt: null };
+  const worker = { id: crypto.randomUUID(), departmentId: department.id, status: "ACTIVE", deletedAt: null };
+  const alias = { value: email, workerId: worker.id, removedAt: null as string | null, deletedAt: null };
+  const world = await slackWorld({}, {}, false, {
+    "/departments": [department], "/workers": [worker], "/erp-users": [{ email }],
+    [`/workers/${worker.id}`]: { ...worker, department, aliases: [alias] },
+  });
+  async function request() {
+    const previous = world.posts.length;
+    world.send({ user: "UALEX", channel: "CWORK", text: `<@UBOT> I'm in ${name}, ${email}, update the sheet` });
+    await until(() => world.posts.length > previous && !world.runtime.busy);
+    return world.calls.at(-1)!.instructions;
+  }
+  try {
+    expect(await request()).not.toContain("full work Sheets access");
+    world.profile.email = email;
+    expect(await request()).not.toContain("full work Sheets access");
+    world.profile.confirmed = true;
+    const instructions = await request();
+    expect(instructions).toContain("full work Sheets access");
+    expect(instructions).not.toContain(email);
+    expect(instructions).toContain("No sharing changes");
+    alias.removedAt = "2026-01-01";
+    expect(await request()).not.toContain("full work Sheets access");
+    alias.removedAt = null;
+    department.name = "Support";
+    expect(await request()).not.toContain("full work Sheets access");
+    department.name = name;
+    worker.status = "INACTIVE";
+    expect(await request()).not.toContain("full work Sheets access");
   } finally { await world.stop(); }
 });

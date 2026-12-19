@@ -40,7 +40,7 @@ impl Call {
         }
         let mut samples = Vec::new();
         if let Some(pcm) = audio {
-            let bytes = STANDARD.decode(pcm).map_err(|_| "Invalid Skydive audio.")?;
+            let bytes = STANDARD.decode(pcm).map_err(|_| "Invalid Dive audio.")?;
             samples.extend(
                 bytes
                     .chunks_exact(2)

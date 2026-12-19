@@ -67,7 +67,7 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest, c
     const guidance = await modules?.prompt(config, { session, source, chatId, userId });
     return {
       guest: false, onlyTools: new Set(["skydive_control", "skill_view", "skills_list", "search_context"]),
-      turnInstructions: guidance || "Skydive is disconnected. Ask the owner to start again from the desktop viewer.",
+      turnInstructions: guidance || "Dive is disconnected. Ask the owner to start again from the desktop viewer.",
     };
   }
 }

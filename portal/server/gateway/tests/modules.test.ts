@@ -616,11 +616,11 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   });
   const manager = desktopManager({}, rootHome);
   manager.status = async desk => ({ ...desk, state: "running", instance: manager.viewerInstance(desk), since: 1, viewer: "", cdp: "" });
-  async function open(name: string) {
-    const instance = crypto.randomUUID();
+  async function open(name: string, settings = `KIND=wayland\nDESK_ID=${crypto.randomUUID()}`) {
     const dir = join(manager.root, name);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "env"), `KIND=wayland\nVIEWER_PORT=${seat.port}\nDESK_ID=${instance}\n`);
+    writeFileSync(join(dir, "env"), `${settings}\nVIEWER_PORT=${seat.port}\n`);
+    const instance = manager.viewerInstance(manager.read(name)!);
     return viewDesktop(manager, name, { action: "open", instance });
   }
   async function close() {
@@ -630,6 +630,30 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   }
   return { host, runtime, open, manager, sent, tools, rootHome, thread, close };
 }
+
+test("a pinned main desktop offers Skydive but shares only on request and keeps private login off", async () => {
+  const { host, open, manager, sent, close } = await skydiveWorld();
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket, skydive } = await open("main", "KIND=hypr\nPINNED=1");
+    expect(skydive?.active).toBe(false);
+    expect(sent).toEqual([]);
+    const send = (text: string) => viewDesktop(manager, "main", {
+      action: "input", ticket, events: [], skydive: { kind: "direct", text },
+    });
+    const denied = (await send("Log me in")).skydive;
+    expect(denied?.active).toBe(false);
+    expect(denied?.message).toMatch(/private sign-in/i);
+    expect(sent).toEqual([]);
+    expect((await send("Pick mint")).skydive?.active).toBe(true);
+    expect((await send("Log me in")).skydive?.message).toBe(denied!.message);
+    await viewDesktop(manager, "main", { action: "close", ticket });
+    expect(sent).toEqual(["share main", "Pick mint", "stop"]);
+  } finally {
+    await close();
+  }
+});
 
 test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, thread, close } = await skydiveWorld();
@@ -642,9 +666,6 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     const direct = { kind: "direct", text: "Pick mint" };
     expect((await input(direct)).skydive).toBeUndefined();
     await host.set("skydive", { enabled: true });
-    const main = await open("main");
-    expect((await viewDesktop(manager, "main", { action: "input", ticket: main.ticket, events: [], skydive: direct })).skydive).toBeUndefined();
-    await viewDesktop(manager, "main", { action: "close", ticket: main.ticket });
     for (const text of ["  ", " /allow", "Y", "a".repeat(4001)]) {
       expect((await input({ kind: "direct", text })).skydive?.active).toBe(false);
     }

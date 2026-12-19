@@ -2,24 +2,30 @@ package bot.nako.rune
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.os.Bundle
 import android.os.FileObserver
 import android.system.Os
 import dev.rune.RuneActivity
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class NakoActivity : RuneActivity() {
     private var audioBridge: AndroidAudioBridge? = null
@@ -60,6 +66,11 @@ class NakoActivity : RuneActivity() {
         super.onPause()
     }
 
+    override fun onStop() {
+        audioBridge?.stopCall()
+        super.onStop()
+    }
+
     @Suppress("DEPRECATION")
     override fun onRequestPermissionsResult(
         requestCode: Int,
@@ -90,10 +101,11 @@ class NakoActivity : RuneActivity() {
 
     /**
      * Authenticated localhost bridge that handles Android runtime RECORD_AUDIO permission and
-     * streams 16 kHz mono PCM16 audio from [AudioRecord] to the Rust dictation recorder.
+     * supports 16 kHz dictation and duplex 48 kHz Skydive calls.
      */
     private class AndroidAudioBridge(private val activity: NakoActivity) {
         private val closed = AtomicBoolean(false)
+        private val callSocket = AtomicReference<Socket?>()
         private val recordingLock = Any()
         private val permissionLock = Any()
 
@@ -123,8 +135,13 @@ class NakoActivity : RuneActivity() {
             }
         }
 
+        fun stopCall() {
+            runCatching { callSocket.getAndSet(null)?.close() }
+        }
+
         fun close() {
             if (!closed.compareAndSet(false, true)) return
+            stopCall()
             activeStop?.set(true)
             synchronized(permissionLock) {
                 pendingPermission?.resolve(false)
@@ -158,12 +175,19 @@ class NakoActivity : RuneActivity() {
                 val output = socket.getOutputStream()
 
                 val authLine = readLineBounded(input, 256) ?: return
-                if (!MessageDigest.isEqual(authLine.toByteArray(Charsets.UTF_8), tokenBytes)) {
+                val authToken = authLine.removePrefix("CALL ")
+                val call = authToken != authLine
+                if (!MessageDigest.isEqual(authToken.toByteArray(Charsets.UTF_8), tokenBytes)) {
                     return
                 }
-                socket.soTimeout = 0
+                if (call) {
+                    callSocket.getAndSet(socket)?.close()
+                    socket.soTimeout = 100
+                } else {
+                    socket.soTimeout = 0
+                }
 
-                if (!ensureMicrophonePermission()) {
+                if (!ensureMicrophonePermission(if (call) input else null)) {
                     writeLine(output, "ERR Microphone permission was denied")
                     return
                 }
@@ -172,8 +196,8 @@ class NakoActivity : RuneActivity() {
                 activeStop?.set(true)
 
                 synchronized(recordingLock) {
-                    if (closed.get()) return
-                    val recorderResult = openRecorder()
+                    if (closed.get() || socket.isClosed) return
+                    val recorderResult = openRecorder(call)
                     val recorder = recorderResult.getOrElse { err ->
                         writeLine(output, "ERR ${err.message ?: "Could not open microphone"}")
                         return
@@ -182,6 +206,12 @@ class NakoActivity : RuneActivity() {
                     val stopFlag = AtomicBoolean(false)
                     activeStop = stopFlag
                     try {
+                        if (call) {
+                            socket.soTimeout = 3_000
+                            runCatching { runCall(input, output, recorder, stopFlag) }
+                                .onFailure { writeLine(output, "ERR Could not open Android audio") }
+                            return
+                        }
                         writeLine(output, "OK")
 
                         val watcher = Thread(
@@ -227,11 +257,53 @@ class NakoActivity : RuneActivity() {
             } catch (_: IOException) {
                 // Socket closed early.
             } finally {
+                callSocket.compareAndSet(socket, null)
                 runCatching { socket.close() }
             }
         }
 
-        private fun ensureMicrophonePermission(): Boolean {
+        private fun runCall(
+            input: InputStream,
+            output: OutputStream,
+            recorder: AudioRecord,
+            stop: AtomicBoolean,
+        ) {
+            val speaker = AudioTrack.Builder()
+                .setAudioAttributes(AudioAttributes.Builder()
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .build())
+                .setAudioFormat(AudioFormat.Builder()
+                    .setSampleRate(CALL_RATE)
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                    .build())
+                .setBufferSizeInBytes(CALL_BYTES)
+                .build()
+            try {
+                speaker.play()
+                writeLine(output, "OK")
+                val source = DataInputStream(input)
+                val sink = DataOutputStream(output)
+                val pcm = ByteArray(CALL_BYTES)
+                while (!closed.get() && !stop.get()) {
+                    val size = source.readUnsignedShort()
+                    if (size > pcm.size || size % 2 != 0) return
+                    if (size > 0) {
+                        source.readFully(pcm, 0, size)
+                        if (speaker.write(pcm, 0, size, AudioTrack.WRITE_NON_BLOCKING) < 0) return
+                    }
+                    val n = recorder.read(pcm, 0, pcm.size, AudioRecord.READ_NON_BLOCKING)
+                    if (n < 0) return
+                    sink.writeShort(n)
+                    sink.write(pcm, 0, n)
+                }
+            } finally {
+                speaker.release()
+            }
+        }
+
+        private fun ensureMicrophonePermission(call: InputStream?): Boolean {
             if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
             ) {
@@ -257,18 +329,35 @@ class NakoActivity : RuneActivity() {
                     onPermissionResult(false)
                 }
             }
-            pending.latch.await(120, TimeUnit.SECONDS)
-            synchronized(permissionLock) {
-                if (pendingPermission === pending) pendingPermission = null
+            try {
+                if (call == null) {
+                    pending.latch.await(120, TimeUnit.SECONDS)
+                } else {
+                    // The call peer waits for OK. EOF while the permission sheet is up cancels it.
+                    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(120)
+                    while (pending.latch.count > 0 && System.nanoTime() < deadline) {
+                        try {
+                            call.read()
+                            return false
+                        } catch (_: SocketTimeoutException) {
+                            // Check for a permission result.
+                        }
+                    }
+                }
+            } finally {
+                synchronized(permissionLock) {
+                    if (pendingPermission === pending) pendingPermission = null
+                }
             }
             return pending.granted.get() ||
                 activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
                 PackageManager.PERMISSION_GRANTED
         }
 
-        private fun openRecorder(): Result<AudioRecord> {
+        private fun openRecorder(call: Boolean): Result<AudioRecord> {
+            val rate = if (call) CALL_RATE else SAMPLE_RATE
             val minBuf = AudioRecord.getMinBufferSize(
-                SAMPLE_RATE,
+                rate,
                 AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT,
             )
@@ -277,9 +366,9 @@ class NakoActivity : RuneActivity() {
                     IllegalStateException("Microphone audio format is not supported on this device"),
                 )
             }
-            val bufferSize = maxOf(minBuf * 2, 6400)
+            val bufferSize = if (call) CALL_BYTES else maxOf(minBuf * 2, 6400)
             val sources = intArrayOf(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                if (call) MediaRecorder.AudioSource.VOICE_COMMUNICATION else MediaRecorder.AudioSource.VOICE_RECOGNITION,
                 MediaRecorder.AudioSource.MIC,
             )
             var lastError = "Could not open microphone"
@@ -288,7 +377,7 @@ class NakoActivity : RuneActivity() {
                 try {
                     candidate = AudioRecord(
                         source,
-                        SAMPLE_RATE,
+                        rate,
                         AudioFormat.CHANNEL_IN_MONO,
                         AudioFormat.ENCODING_PCM_16BIT,
                         bufferSize,
@@ -328,6 +417,8 @@ class NakoActivity : RuneActivity() {
 
         companion object {
             private const val SAMPLE_RATE = 16_000
+            private const val CALL_RATE = 48_000
+            private const val CALL_BYTES = 33_600 // 350 ms of mono PCM16
 
             private fun generateToken(): String {
                 val bytes = ByteArray(32)

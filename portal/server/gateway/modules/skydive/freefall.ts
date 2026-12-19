@@ -3,6 +3,7 @@ import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
+import { voicePipes } from "./audio.ts";
 import { waylandEnv, type DesktopLease } from "../api.ts";
 
 // Waydesk publishes a link to the display and a short alias for Hyprland's
@@ -32,12 +33,13 @@ export function instruction(text: string) {
   return line;
 }
 
-export function freefall(lease: DesktopLease, prefix: string, ended: (message: string) => void) {
+export function freefall(lease: DesktopLease, prefix: string, ended: (message: string) => void, voice = false) {
   const local = join(homedir(), ".local/share/nako/skydive");
   const binary = Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
   if (!binary) throw new Error("Install Freefall on the desktop host first.");
   const seat = display(lease.desk, prefix);
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
+  let pipes: ReturnType<typeof voicePipes> | undefined;
   try {
     // No shared Freefall config, actions, alternate accounts, launcher or
     // global input fallback. Freefall handles the existing Codex login itself.
@@ -46,7 +48,9 @@ export function freefall(lease: DesktopLease, prefix: string, ended: (message: s
       if (executable) symlinkSync(executable, join(home, name));
       else if (name !== "node" && name !== "codex") throw new Error(`Install ${name} on the desktop host first.`);
     }
-    const child = spawn(binary, ["--mode", "linux", "--interactive", "--no-mic", "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"], {
+    if (voice) pipes = voicePipes(home, () => ended("Skydive audio disconnected."));
+    const audio = voice ? ["--mic", "--play-audio"] : ["--no-mic"];
+    const child = spawn(binary, ["--mode", "linux", "--interactive", ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"], {
       cwd: home, env: { ...seat, HOME: home, PATH: home, CODEX_HOME: process.env.CODEX_HOME || join(homedir(), ".codex") },
       stdio: ["pipe", "pipe", "ignore"],
     });
@@ -56,6 +60,7 @@ export function freefall(lease: DesktopLease, prefix: string, ended: (message: s
     const stop = () => {
       if (closed) return;
       closed = true;
+      pipes?.close();
       child.stdin.end();
       child.kill("SIGINT");
       setTimeout(() => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); }, 2000).unref();
@@ -73,11 +78,15 @@ export function freefall(lease: DesktopLease, prefix: string, ended: (message: s
     });
     const lines = createInterface({ input: child.stdout });
     lines.on("line", line => {
+      if (closed) return;
       if (line.startsWith("[READY]")) {
         ready = true;
         message = "Sharing this desktop with Skydive";
       } else if (line.startsWith("[SKYDIVE TEXT] ")) {
         message = line.slice("[SKYDIVE TEXT] ".length, 515);
+        pipes?.speak(message);
+      } else if (line.startsWith("[SKYDIVE CLEAR]")) {
+        pipes?.interrupt();
       } else if (line.startsWith("[CONFIRM]")) {
         stop();
         ended("Skydive needs confirmation. Take over manually.");
@@ -86,13 +95,16 @@ export function freefall(lease: DesktopLease, prefix: string, ended: (message: s
     return {
       stop,
       status: () => message,
+      audio: voice ? (pcm?: string) => ready && !closed ? pipes?.exchange(pcm) : undefined : undefined,
       send(text: string) {
         if (closed || !child.stdin.writable) throw new Error("Skydive disconnected.");
+        pipes?.interrupt();
         child.stdin.write(`${instruction(text)}\n`);
         if (ready) message = "Sent to Skydive";
       },
     };
   } catch (error) {
+    pipes?.close();
     rmSync(home, { recursive: true, force: true });
     throw error;
   }

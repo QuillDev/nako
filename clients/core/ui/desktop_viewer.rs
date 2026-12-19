@@ -168,12 +168,12 @@ impl AppState {
         let renew = v.stream.is_some() && tx.clock() >= v.next;
         if !v.sending && (renew || !v.pending.is_empty() || v.skydive.pending.is_some()) {
             if v.stream.is_some() {
-                v.next = tx.clock() + 2.;
+                v.next = tx.clock() + v.skydive.interval();
                 tx.wake_at(v.next);
             }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
-            let skydive = v.skydive.pending.take();
+            let skydive = v.skydive.next_command(tx.clock());
             v.awaiting_focus = std::mem::take(&mut v.check_focus);
             let cmd = v.command(Request::Input {
                 check_focus: v.awaiting_focus.then_some(true),
@@ -337,7 +337,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let header = if phone { 54. } else { 44. };
     let inset = if full { 0. } else { 10. };
     let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
-    let h = (available - header - v.skydive.height() - if full { 0. } else { 64. }).max(1.);
+    let h = (available - header - v.skydive.height(w < 550.) - if full { 0. } else { 64. }).max(1.);
     let (iw, ih) = v.frame.as_ref().map(Pixels::size).unwrap_or((16, 9));
     let aspect = iw as f32 / ih as f32;
     let w = if full {

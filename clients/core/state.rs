@@ -271,6 +271,8 @@ pub enum ActivePopover {
         point: PointerPress,
     },
     ModelPicker,
+    #[cfg(target_os = "ios")]
+    AttachPicker,
     ChatActions,
     Processes,
     DefaultModelPicker,
@@ -1619,16 +1621,39 @@ impl AppState {
             return;
         }
         let form = self.settings.custom_form;
-        let opts = FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
-        tx.pick_file(opts, move |s: &mut AppState, res, _| match res {
-            _ if s.settings.custom_form != form => {}
-            Ok(Some(handle)) => {
-                s.settings.custom_icon_loading = true;
-                s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
-            }
-            Ok(None) => {}
-            Err(err) => s.settings.custom_error = Some(format!("Could not open file picker: {err}")),
-        });
+        #[cfg(target_os = "ios")]
+        {
+            let opts = rune::PhotoPickerOptions::new().filter(rune::PhotoFilter::Images);
+            tx.pick_photos(opts, move |s: &mut AppState, res, _| match res {
+                _ if s.settings.custom_form != form => {}
+                Ok(Some(mut handles)) => {
+                    if let Some(handle) = handles.drain(..).next() {
+                        s.settings.custom_icon_loading = true;
+                        s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.settings.custom_error = Some(format!("Could not open photo picker: {err}"));
+                }
+            });
+        }
+        #[cfg(not(target_os = "ios"))]
+        {
+            let opts =
+                FileDialogOptions::new().filter("Images", &["png", "jpg", "jpeg", "gif", "webp"]);
+            tx.pick_file(opts, move |s: &mut AppState, res, _| match res {
+                _ if s.settings.custom_form != form => {}
+                Ok(Some(handle)) => {
+                    s.settings.custom_icon_loading = true;
+                    s.send_cmd(BackendCmd::LoadProviderIcon { form, handle });
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    s.settings.custom_error = Some(format!("Could not open file picker: {err}"));
+                }
+            });
+        }
     }
 
     /// Decodes the icons that provider and model rows carry so marks can draw them.

@@ -29,6 +29,8 @@ pub(crate) struct Viewer {
     zoom: f32,
     pan: [f32; 2],
     keyboard: Option<TextEdit>,
+    check_focus: bool,
+    awaiting_focus: bool,
 }
 
 impl Viewer {
@@ -53,6 +55,21 @@ impl Viewer {
     fn tap_key(&mut self, code: u32) {
         self.push(Input::Key { code, down: true });
         self.push(Input::Key { code, down: false });
+    }
+
+    fn cancel_focus_check(&mut self) {
+        self.check_focus = false;
+        self.awaiting_focus = false;
+    }
+
+    fn set_keyboard(&mut self, show: bool, tx: &mut Tx) {
+        self.cancel_focus_check();
+        if show {
+            self.keyboard.get_or_insert_with(|| TextEdit::new(" "));
+            tx.focus_when_shown("desktop-keyboard", false);
+        } else {
+            self.keyboard = None;
+        }
     }
 
     fn key(&mut self, ev: &KeyEvent) {
@@ -153,7 +170,9 @@ impl AppState {
             }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
+            v.awaiting_focus = std::mem::take(&mut v.check_focus);
             let cmd = v.command(Request::Input {
+                check_focus: v.awaiting_focus.then_some(true),
                 ticket: ticket.clone(),
                 events,
             });
@@ -231,6 +250,9 @@ impl AppState {
                     }
                 } else {
                     v.sending = false;
+                    if v.awaiting_focus {
+                        v.set_keyboard(reply.editable.unwrap_or(false), tx);
+                    }
                 }
                 tx.request_poll();
             }
@@ -331,16 +353,14 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                 .min_w(0.)
                 .truncate(),
         );
-    if phone {
+    if phone || (full && cx.touch_controls()) {
+        let show = cx.keyboard_inset() <= 0.;
         bar = bar.child(
             button(&icons::DESKTOP_KEYBOARD, "Keyboard", true)
-                .on_press(|s: &mut AppState, tx: &mut Tx| {
-                    s.remote(tx, |v| {
-                        if v.keyboard.take().is_none() {
-                            v.keyboard = Some(TextEdit::new(" "));
-                        }
-                    });
-                    tx.focus_when_shown("desktop-keyboard", false);
+                .on_press(move |s: &mut AppState, tx: &mut Tx| {
+                    if let Some(v) = &mut s.desktops.viewer {
+                        v.set_keyboard(show, tx);
+                    }
                 })
                 .build(k),
         );
@@ -367,6 +387,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
             )
             .on_press(move |s: &mut AppState| {
                 if let Some(v) = &mut s.desktops.viewer {
+                    v.cancel_focus_check();
                     if phone {
                         v.zoom = if zoomed { 1. } else { 3. };
                     } else {
@@ -386,7 +407,11 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if let Some(error) = &v.error {
         viewport = viewport.child(text(error).font(k.ty.ui).color(k.c.text_muted).wrap());
     } else if let Some(frame) = &v.frame {
-        viewport = viewport.child(screen(v, frame, w, h, aspect, phone));
+        // Don't dismiss and reopen the IME when switching fields. After Android Back,
+        // let the press blur the hidden editor so a new tap can request focus again.
+        viewport = viewport.child(
+            screen(v, frame, w, h, aspect, phone).preserve_focus_on_press(cx.keyboard_inset() > 0.),
+        );
     } else {
         viewport = viewport.child(Loader::new().size(24.).color(k.c.icon_muted).build(k));
     }
@@ -402,8 +427,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if let Some(edit) = &v.keyboard {
         // Keep an editable sentinel for IMEs that report Backspace only as a deletion.
         let keyboard = TextInput::new("desktop-keyboard", edit)
-            .width(Some(2.))
-            .height(2.)
+            .width(Some(64.))
             .plain()
             .secure()
             .label("Desktop keyboard")
@@ -431,9 +455,9 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
             })
             .on_submit(|s: &mut AppState, tx| s.remote(tx, |v| v.tap_key(28)))
             .build(k)
-            .absolute(0., 0.)
-            .opacity(0.);
-        panel = panel.child(keyboard);
+            .absolute(0., 0.);
+        // A transparent or zero-width editor cannot receive focus. Clip its paint instead.
+        panel = panel.child(el().absolute(0., 0.).size(0., 0.).clip_rounded(0.).child(keyboard));
     }
     layer.push(
         col()
@@ -472,6 +496,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
         .pixels_fit(frame, SurfaceFit::Fit)
         .on_magnify(|s: &mut AppState, e, tx| {
             s.remote(tx, |v| {
+                v.cancel_focus_check();
                 v.zoom = (v.zoom * (1. + e.delta)).clamp(1., 5.);
                 if v.zoom == 1. {
                     v.pan = [0., 0.];
@@ -517,6 +542,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                 let point = motion(d.x, d.y, d.w, d.h);
                 if phone || d.touch() {
                     if matches!(d.phase, Phase::Down) {
+                        v.cancel_focus_check();
                         d.set_data_xy([x, y]);
                     }
                     if d.dx.hypot(d.dy) > 5. {
@@ -535,6 +561,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                             d.set_data_xy([0., d.dy]);
                         }
                     } else if matches!(d.phase, Phase::Up) {
+                        v.check_focus = (phone || v.maximized) && d.touch();
                         v.push(point);
                         v.push(Input::Button {
                             right: false,

@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { DesktopRequest, type DesktopInput, type DesktopReply } from "./request.ts";
 import { type Desktop, type DesktopManager, waylandEnv } from "./manager.ts";
+import { editableFocus } from "./focus.ts";
 import { DesktopVideo } from "./video.ts";
 
 // Only the loopback Portal link reads individual video packets.
@@ -153,6 +154,10 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     if (request.action === "input") {
       if (request.events.length > 256) throw new Error("Too many desktop events");
       for (const event of request.events) viewer.send(event);
+      if (request.checkFocus && request.events.some(e => e.kind === "button" && !e.right && !e.down)) {
+        const editable = await editableFocus(desk.cdpPort);
+        return { ticket, editable };
+      }
       return { ticket };
     }
     if (viewer.capturing) throw new Error("Desktop capture already in progress");

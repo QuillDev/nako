@@ -88,6 +88,7 @@ pub struct AccessState {
     pub link_code: TextEdit,
     pub external_id: TextEdit,
     pub users: Option<PortalUsers>,
+    pub users_filter: TextEdit,
     pub invite_name: TextEdit,
     pub role_picker: ComboboxState,
     pub busy: bool,

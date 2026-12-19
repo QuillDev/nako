@@ -10,6 +10,8 @@ import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type ModuleContext } from "../modules/api.ts";
 import { desktops } from "../modules/desktops/index.ts";
+import { createSkydive } from "../modules/skydive/index.ts";
+import { viewDesktop } from "../desktops/viewer.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
@@ -590,4 +592,78 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
   await w.host.set("hint", { enabled: false });
   expect(await prompt("slack")).toBe("");
   w.host.stop();
+});
+
+test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
+  const sent: string[] = [];
+  const module = createSkydive(({ desk }) => {
+    sent.push(`share ${desk.name}`);
+    return { send: text => { sent.push(text); }, stop: () => { sent.push("stop"); }, status: () => "sharing" };
+  });
+  const { host, runtime, rootHome, tools, thread } = await world([desktops, module]);
+  const seat = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: (req, server) => server.upgrade(req) ? undefined : new Response("ok"),
+    websocket: { message(socket, data) {
+      if (data === "acquire") socket.send(JSON.stringify({ type: "control-state", state: "active" }));
+    } },
+  });
+  const manager = desktopManager({}, rootHome);
+  manager.status = async desk => ({ ...desk, state: "running", instance: manager.viewerInstance(desk), since: 1, viewer: "", cdp: "" });
+  async function open(name: string) {
+    const instance = crypto.randomUUID();
+    const dir = join(manager.root, name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "env"), `KIND=wayland\nVIEWER_PORT=${seat.port}\nDESK_ID=${instance}\n`);
+    return viewDesktop(manager, name, { action: "open", instance });
+  }
+  try {
+    expect((await host.view()).find(m => m.name === "skydive")?.enabled).toBe(false);
+    await expect(host.set("skydive", { enabled: true })).rejects.toThrow("Desktops first");
+    await host.set("desktops", { enabled: true });
+    const viewer = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket: viewer.ticket, events: [], skydive });
+    const direct = { kind: "direct", text: "Pick mint" };
+    expect((await input(direct)).skydive).toBeUndefined();
+    await host.set("skydive", { enabled: true });
+    const main = await open("main");
+    expect((await viewDesktop(manager, "main", { action: "input", ticket: main.ticket, events: [], skydive: direct })).skydive).toBeUndefined();
+    await viewDesktop(manager, "main", { action: "close", ticket: main.ticket });
+    for (const text of ["  ", " /allow", "Y", "a".repeat(4001)]) {
+      expect((await input({ kind: "direct", text })).skydive?.active).toBe(false);
+    }
+    expect(sent).toEqual([]);
+    expect((await input(direct)).skydive?.active).toBe(true);
+    await input({ kind: "direct", text: "Click\n/allow" });
+    await input({ kind: "stop" });
+    expect(sent).toEqual(["share studio", "Pick mint", "Click /allow", "stop"]);
+
+    const turn = Promise.withResolvers<string>();
+    runtime.facade.runTurn = async request => {
+      turn.resolve(request.session.id);
+      return { outcome: "success", text: "ready" };
+    };
+    await input({ kind: "nako", text: "Choose another sky" });
+    const sessionId = await turn.promise;
+    const chatId = (await runtime.store.getSession(sessionId))!.chat_id!;
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    const change = { instruction: "Pick coral" };
+    expect(await control.execute(change, { ...ctx, sessionId: (await thread()).id })).toHaveProperty("error");
+    expect(await control.execute(change, { ...ctx, accountId: "member" })).toHaveProperty("error");
+    expect(sent).not.toContain("Pick coral");
+    await host.set("skydive", { enabled: false });
+    expect(sent.at(-1)).toBe("stop");
+    expect(await control.execute(change, ctx)).toHaveProperty("error");
+    expect((await input(direct)).skydive).toBeUndefined();
+    await host.set("skydive", { enabled: true });
+    await input(direct);
+    await viewDesktop(manager, "studio", { action: "close", ticket: viewer.ticket });
+    expect(sent.slice(-3)).toEqual(["share studio", "Pick mint", "stop"]);
+    await expect(input(direct)).rejects.toThrow("expired");
+  } finally {
+    host.stop();
+    seat.stop(true);
+    await runtime.close();
+  }
 });

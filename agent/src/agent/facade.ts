@@ -403,10 +403,10 @@ export class CoreAgent implements CoreFacade {
     } catch { /* A missing or inaccessible file still needs a decision. */ }
   }
 
-  #agyHost(request: TurnRequest, ctx: AgentContext, registry: ToolRegistry, cwd: string, callbacks: TurnCallbacks, disabledTools?: ReadonlySet<string>): AgentToolHost {
+  #agyHost(request: TurnRequest, ctx: AgentContext, registry: ToolRegistry, cwd: string, callbacks: TurnCallbacks, disabledTools?: ReadonlySet<string>, onlyTools = false): AgentToolHost {
     // A restricted turn runs its selected tools through MCP. The ordinary coding turn
     // gives the provider its workspace and only publishes Nako capabilities over MCP.
-    const nativeTools = request.enabledToolsets == null;
+    const nativeTools = request.enabledToolsets == null && !onlyTools;
     const { source, user_id } = request.session;
     const ownerChat = nativeTools && source === "portal" && (user_id === null || user_id === "owner");
     const providerTools = new ToolRegistry();
@@ -591,14 +591,23 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs, files, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: await this.#handoffFor(request, ctx, policy),
+      handoff: !policy.teamWorkspace && policy.onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
-      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools) : undefined,
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools, !policy.teamWorkspace && !!policy.onlyTools) : undefined,
     };
   }
 
   #turnTools(ctx: AgentContext, request: TurnRequest, policy: TeamPolicy | OwnerPolicy) {
     const base = ctx.tools.registry;
+    if ("onlyTools" in policy && policy.onlyTools) {
+      // Limit the actual registry, including nested tool_call, not just the advertised schemas.
+      const tools = new ToolRegistry();
+      const allowed = policy.onlyTools;
+      for (const tool of base.list().filter(t => allowed.has(t.name) && !policy.disabledTools?.has(t.name))) {
+        tools.register({ ...tool, deferred: false });
+      }
+      return { tools };
+    }
     if (!policy.turnTools?.length && !policy.disabledTools && !policy.teamWorkspace) return { tools: base };
     const tools = new ToolRegistry();
     // Replace only the services that switched. The normal host tools and other logins stay in place.

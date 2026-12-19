@@ -642,6 +642,8 @@ pub struct DesktopLinkRequest {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DesktopReply {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub skydive: Option<SkydiveStatus>,
     pub ticket: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub editable: Option<bool>,
@@ -671,6 +673,8 @@ pub enum DesktopRequest {
         events: Vec<DesktopInput>,
         #[serde(rename = "checkFocus", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         check_focus: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        skydive: Option<SkydiveCommand>,
     },
     #[serde(rename = "close")]
     Close {
@@ -3107,6 +3111,27 @@ pub struct SetOwnerName {
 pub struct SetSessionGroup {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind")]
+pub enum SkydiveCommand {
+    #[serde(rename = "direct")]
+    Direct {
+        text: String,
+    },
+    #[serde(rename = "nako")]
+    Nako {
+        text: String,
+    },
+    #[serde(rename = "stop")]
+    Stop,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveStatus {
+    pub active: bool,
+    pub message: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

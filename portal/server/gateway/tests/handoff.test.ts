@@ -266,3 +266,13 @@ test("helpers for archived chats or Slack requests start archived unless explici
   await spawn.execute({ ...task, title: "visible", archived: false }, ctx);
   expect((await runtime.store.listSessions({ source: "portal" })).map(s => s.title).toSorted()).toEqual(["ordinary", "request", "visible"]);
 });
+
+test("a detached Skydive chat keeps knowledge access without inheriting normal desktop or shell tools", async () => {
+  const { runtime, wires } = await setup();
+  const send = async (chatId: string) => {
+    await runtime.handleInbound({ platform: "portal", userId: "owner", chatId, text: "What can you help with?" });
+    return JSON.parse(wires.at(-1)!).tools.map((t: { name: string }) => t.name).toSorted();
+  };
+  expect(await send(`skydive-${crypto.randomUUID()}`)).toEqual(["search_context", "skill_view", "skills_list"]);
+  expect(await send("chat-1")).toContain("terminal");
+});

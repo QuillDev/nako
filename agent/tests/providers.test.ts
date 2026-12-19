@@ -14,7 +14,7 @@ import { ProviderSignIns } from "../src/providers/signin.ts";
 import { AuthLoader } from "../src/providers/auth.ts";
 import { type FetchLike, PromptByteLimitError } from "../src/providers/http.ts";
 import { AntigravityClient } from "../src/providers/gemini.ts";
-import { OpenAIChatClient } from "../src/providers/openai.ts";
+import { OpenAIChatClient, toResponsesInput } from "../src/providers/openai.ts";
 import { ProviderRegistry } from "../src/providers/registry.ts";
 import type { ChatMessage, StreamEvent, ToolSchemaSpec } from "../src/providers/types.ts";
 
@@ -863,4 +863,11 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
       ["openrouter", "anthropic/claude-sonnet-5", "openrouter"],
     ]);
   });
+});
+
+
+test("Codex receives the desktop image when a Skydive guide checks its work", () => {
+  const frame = { type: "image" as const, mimeType: "image/jpeg", base64: "YWJj" };
+  const { input } = toResponsesInput([{ role: "tool", toolName: "skydive_control", toolCallId: "shot", content: [frame] }]);
+  expect(input).toEqual([{ type: "function_call_output", call_id: "shot", output: [{ type: "input_image", image_url: "data:image/jpeg;base64,YWJj" }] }]);
 });

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { DesktopRequest, type DesktopInput, type DesktopReply } from "./request.ts";
+import { DesktopRequest, type DesktopInput, type DesktopReply, type SkydiveCommand, type SkydiveStatus } from "./request.ts";
 import { type Desktop, type DesktopManager, waylandEnv } from "./manager.ts";
 import { editableFocus } from "./focus.ts";
 import { DesktopVideo } from "./video.ts";
@@ -7,10 +7,20 @@ import { DesktopVideo } from "./video.ts";
 // Only the loopback Portal link reads individual video packets.
 const ViewerRequest = z.union([DesktopRequest, z.object({ action: z.literal("video"), ticket: z.string() })]);
 
+export type DesktopLease = { desk: Desktop; signal: AbortSignal; capture: () => Promise<string> };
+type Control = (lease: DesktopLease, command?: z.infer<typeof SkydiveCommand>) => z.infer<typeof SkydiveStatus> | undefined;
+const controls = new Map<string, Control>();
+
+export function registerSkydive(manager: DesktopManager, control: Control) {
+  controls.set(manager.root, control);
+  return () => controls.delete(manager.root);
+}
+
 // One Waymote control socket per open viewer, never one per click. Only the
 // gateway resolves ports and display sockets. Losing the client releases input.
 const viewers = new Map<string, Viewer>();
 class Viewer {
+  readonly lifetime = new AbortController();
   readonly ticket = crypto.randomUUID();
   readonly socket: WebSocket;
   readonly instance: string;
@@ -61,6 +71,7 @@ class Viewer {
 
   close() {
     clearTimeout(this.timeout);
+    this.lifetime.abort();
     viewers.delete(this.ticket);
     this.video?.close();
     if (this.socket.readyState === WebSocket.OPEN) {
@@ -134,12 +145,24 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     if (!desk || manager.viewerInstance(desk) !== instance) throw new Error("Desktop changed or closed");
     return desk;
   };
+  const status = (viewer: Viewer, desk: Desktop, command?: z.infer<typeof SkydiveCommand>) => {
+    const signal = viewer.lifetime.signal;
+    const capture = async () => {
+      signal.throwIfAborted();
+      const { jpeg } = await frame(current(viewer.instance), manager.prefix, "");
+      signal.throwIfAborted();
+      current(viewer.instance);
+      return jpeg!;
+    };
+    const skydive = controls.get(manager.root)?.({ desk, signal, capture }, command);
+    return skydive ? { skydive } : {};
+  };
   if (request.action === "open") {
     const desk = current(request.instance);
     if ((await manager.status(desk)).state !== "running") throw new Error("Desktop is not running");
     const viewer = new Viewer(manager, current(request.instance));
     await viewer.acquire();
-    return { ticket: viewer.ticket, stream: true };
+    return { ticket: viewer.ticket, stream: true, ...status(viewer, desk) };
   }
   const { ticket } = request;
   const viewer = viewers.get(ticket);
@@ -154,11 +177,12 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     if (request.action === "input") {
       if (request.events.length > 256) throw new Error("Too many desktop events");
       for (const event of request.events) viewer.send(event);
+      const reply = { ticket, ...status(viewer, desk, request.skydive) };
       if (request.checkFocus && request.events.some(e => e.kind === "button" && !e.right && !e.down)) {
         const editable = await editableFocus(desk.cdpPort);
-        return { ticket, editable };
+        return { ...reply, editable };
       }
-      return { ticket };
+      return reply;
     }
     if (viewer.capturing) throw new Error("Desktop capture already in progress");
     viewer.capturing = true;

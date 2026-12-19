@@ -11,8 +11,8 @@ import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
 
-export { viewDesktop } from "../desktops/viewer.ts";
-export { reapDesktops } from "../desktops/manager.ts";
+export { viewDesktop, registerSkydive, type DesktopLease } from "../desktops/viewer.ts";
+export { reapDesktops, waylandEnv } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
@@ -81,7 +81,7 @@ export type ChatConnector = {
 /** Chats on a platform, for a module that brings messages in. */
 export type ModuleChats = {
   /** Starts a turn for the message, or joins the one running in its chat. */
-  accept(message: Omit<InboundMessage, "accountId">, sink: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
+  accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
   record(message: Omit<InboundMessage, "accountId">): Promise<void>;
   find(platform: string, chatId: string): Promise<{ id: string } | null>;

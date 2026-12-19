@@ -501,7 +501,7 @@ export class ModuleHost {
       },
       inbound: (inbound, sink) => this.#deps.runtime.handleInbound(inbound, sink),
       chats: {
-        accept: (inbound, sink) => this.#deps.runtime.acceptInbound(inbound, sink),
+        accept: (inbound, sink) => runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {}),
         record: (inbound) => this.#deps.runtime.recordInbound(inbound),
         find: (platform, chatId) => this.#deps.runtime.findChat(platform, chatId),
         ensure: (platform, chatId, options) => this.#deps.runtime.ensureChat(platform, chatId, options),

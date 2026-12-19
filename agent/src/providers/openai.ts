@@ -129,14 +129,15 @@ export function toResponsesInput(messages: ChatMessage[]): { instructions: strin
   for (const msg of messages) {
     if (msg.role === "system") {
       instructions.push(messageText(msg.content));
-    } else if (msg.role === "user") {
+    } else if (msg.role === "user" || (msg.role === "tool" && msg.toolName === "skydive_control" && Array.isArray(msg.content))) {
       const parts =
         typeof msg.content === "string"
           ? [{ type: "input_text", text: msg.content }]
           : msg.content.map((p) =>
               p.type === "text" ? { type: "input_text", text: p.text } : { type: "input_image", image_url: `data:${p.mimeType};base64,${p.base64}` },
             );
-      input.push({ role: "user", content: parts });
+      if (msg.role === "tool") input.push({ type: "function_call_output", call_id: msg.toolCallId ?? "", output: parts });
+      else input.push({ role: "user", content: parts });
     } else if (msg.role === "assistant") {
       const text = messageText(msg.content);
       if (text) input.push({ role: "assistant", content: [{ type: "output_text", text }] });

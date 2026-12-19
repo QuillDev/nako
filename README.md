@@ -154,6 +154,14 @@ before upgrading, finish or stop older turns and review existing automation. if 
 
 automatic reviews cover PRs opened or marked ready by their authors in eligible repositories. GitHub must identify the author as a repository owner, member or collaborator, or the configured human owner. set the owner's numeric GitHub ID in review settings to let only that person request a review by tag. watched automatic reviews re-review new heads. comments, Slack replies and CI results can send notifications but never start a turn on their own.
 
+## skydive (experimental)
+
+Off by default. On a Linux Waydesk host, install [Freefall](https://github.com/colonelpanic8/freefall) (tested with 0.13.1) with its sibling Wayland and RTC binaries, `hyprctl`, `wtype` and `grim` with JPEG support. Use the gateway user’s PATH or `~/.local/share/nako/skydive/`. Freefall is an unofficial client. It uses the host’s existing Codex CLI login (`CODEX_HOME` or `~/.codex`), which needs Skydive access. No key goes in module settings.
+
+In Settings → Modules, enable Desktops, then Skydive. Open a headless Waydesk desktop (not main or pinned) and choose Skydive. Sending the first instruction starts sharing the entire selected desktop with OpenAI for viewing and control, without microphone input. Keep private windows and secrets off that desktop.
+
+Direct sends instructions to Skydive. Nako starts a private Portal chat using your configured model, skills and context search. That model receives desktop snapshots and the chat retains them in history. It can give Skydive instructions but has no shell or other desktop controls. Use Stop Skydive before taking over or switching modes. Closing the viewer, losing its control lease or disabling either module ends sharing. A Freefall confirmation stops the connection for manual takeover.
+
 ## contributing
 
 never hardcode personal names, email addresses, account ids or channel details in code, prompts or defaults. read them from instance or module settings. use fictional data in tests, demos and examples.

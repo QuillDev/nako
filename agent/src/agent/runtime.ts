@@ -1,4 +1,4 @@
-import { TeamUploads } from "./team-uploads.ts";
+import { teamUploadRoot, TeamUploads } from "./team-uploads.ts";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
@@ -488,14 +488,14 @@ export class CoreRuntime {
     return session;
   }
 
-  #discardTurn(id: string, entry: ActiveTurn) {
+  #discardTurn(id: string, entry: ActiveTurn, saved: boolean) {
     if (this.#turns.get(id) === entry) this.#turns.delete(id);
-    entry.uploads?.cleanup();
+    if (!saved || entry.platform !== "portal") entry.uploads?.cleanup();
   }
 
   #openTurn(session: SessionRow, message: InboundMessage): ActiveTurn {
     return {
-      uploads: usesTeamUploads(message) ? new TeamUploads(this.rootHome, session.id) : undefined,
+      uploads: usesTeamUploads(message) ? new TeamUploads(teamUploadRoot(this.rootHome, session)) : undefined,
       accountId: session.account_id,
       requesterId: message.userId ?? null,
       sender: freshSender(message),
@@ -526,7 +526,7 @@ export class CoreRuntime {
     try {
       saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, message, entry.uploads)));
     } catch (error) {
-      this.#discardTurn(session.id, entry);
+      this.#discardTurn(session.id, entry, false);
       throw error;
     }
     const policy = this.sourcePolicy(message.platform);
@@ -678,7 +678,7 @@ export class CoreRuntime {
       const history = await span("load session", () => this.store.getMessages(sessionId, { activeOnly: true }));
       return await this.#executeTurn(session, history, accountId, settings, sink, input, existing);
     } finally {
-      if (existing) this.#discardTurn(sessionId, existing);
+      if (existing) this.#discardTurn(sessionId, existing, true);
     }
   }
 

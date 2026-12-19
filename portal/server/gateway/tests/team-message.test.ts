@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
@@ -59,7 +59,7 @@ async function setup(access: { coworker_access?: boolean } = { coworker_access: 
     await runtime.handleInbound(message);
     const policy = await turnPolicy(runtime, turn, config);
     if (!policy.teamWorkspace) throw Error("Missing team workspace");
-    return { turn, call: tools(turn, policy.checkAccess) };
+    return { turn, instructions: policy.instructions, call: tools(turn, policy.checkAccess) };
   }
   function portal(text: string, files?: InboundMessage["files"]) {
     return inbound({ platform: "portal", userId: "member", accountId: "writer", chatId: "notes", text, files });
@@ -76,7 +76,7 @@ async function setup(access: { coworker_access?: boolean } = { coworker_access: 
     });
     return call;
   }
-  return { runtime, inbox, delivery, portal, dm };
+  return { runtime, inbox, delivery, portal, dm, inbound };
 }
 
 const command = "send slack:USECOND: Lunch at noon?";
@@ -87,6 +87,31 @@ test("a work profile and allowlist alone do not authorize coworker requests", as
   await expect(dm("slack", command)).rejects.toThrow("Chat unavailable");
   await expect(dm("discord", command)).rejects.toThrow("Chat unavailable");
   expect(inbox).toEqual([]);
+});
+
+test("a reopened Portal chat can read its own uploads without attaching them to a later DM", async () => {
+  const { runtime, portal, inbound, inbox } = await setup();
+  const file = { filename: "stock.csv", data: Buffer.from("depot,units\nwest,12") };
+  const { turn } = await portal("Count these", [file]);
+  const folder = dirname(dirname(turn.attachments[0]!));
+  await runtime.store.setArchived(turn.session.id, true);
+  await runtime.store.setArchived(turn.session.id, false);
+  const followup = await portal("Read the original again");
+  expect(followup.instructions).toContain(folder);
+  const reference = followup.turn.history.find(row => row.content?.includes("/inputs/"))!.content!;
+  const relative = reference.match(/\[uploaded: \/inputs\/(.+)\]/)![1]!;
+  expect(await Bun.file(join(folder, relative)).text()).toBe("depot,units\nwest,12");
+  await runtime.store.handOff(turn.session.id);
+  const next = await portal(command);
+  expect(next.instructions).toContain(folder);
+  expect(await next.call()).toEqual({ status: "sent" });
+  expect(inbox).toHaveLength(1);
+
+  await runtime.store.setKv("portal:role:other", "user");
+  for (const [accountId, chatId] of [["writer", "elsewhere"], ["other", "notes"]]) {
+    const other = await inbound({ platform: "portal", userId: "member", accountId, chatId, text: "Any files?" });
+    expect(other.instructions).not.toContain(folder);
+  }
 });
 
 test("a private member can relay only their exact current words once, never history or model arguments", async () => {

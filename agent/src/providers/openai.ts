@@ -256,7 +256,7 @@ class ResponsesStreamDecoder {
   readonly #pending = new Map<string, { callId: string; name: string; args: string }>();
   readonly #emitted = new Set<string>();
   #usage: UsageStats | null = null;
-  #finishReason = "stop";
+  #finishReason = "";
 
   constructor(provider: string) {
     this.#provider = provider;
@@ -323,6 +323,7 @@ class ResponsesStreamDecoder {
   #completed(type: string, response: Json): StreamEvent[] {
     const out = this.#callEvents((response.output as Json[] | undefined) ?? []);
     if (type === "response.incomplete") this.#finishReason = "length";
+    else this.#finishReason ||= "stop";
     const u = (response.usage ?? {}) as Json;
     const inDetails = (u.input_tokens_details ?? {}) as Json;
     const outDetails = (u.output_tokens_details ?? {}) as Json;

@@ -46,7 +46,7 @@ export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved"
 export type ThreadEventInfo = { session: string; to?: string; outcome?: string };
 
 /** The chat a turn runs in, as a module's prompt hint sees it. */
-export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null };
+export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null; allowSilent?: () => void };
 
 export type { LogRow };
 export type LogEvent = PlatformEvent & { channelName?: string };

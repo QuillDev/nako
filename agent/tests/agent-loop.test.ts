@@ -64,6 +64,31 @@ function tools(impl: Record<string, (args: Record<string, unknown>, signal?: Abo
   };
 }
 
+test("a silent listener still answers a queued follow-up without saving an empty reply", async () => {
+  const { store, sessionId } = await freshStore();
+  await store.appendMessage({ sessionId, role: "user", content: "Open settings" });
+  const steering = new SteeringQueue();
+  const model = new ScriptedModel([
+    async function* () {
+      steering.push("Which theme is selected?");
+      yield done();
+    },
+    [text("Mint"), done()],
+  ]);
+  const result = await runAgentTurn({ store, sessionId, toolContext, systemPrompt: "", routes: [route(model)], steering, allowSilent: true });
+  expect(result.text).toBe("Mint");
+  expect((await store.getMessages(sessionId)).map(m => m.content)).toEqual(["Open settings", "Which theme is selected?", "Mint"]);
+});
+
+test("ordinary chats reject empty replies and even silent listeners reject incomplete streams", async () => {
+  const { store, sessionId } = await freshStore();
+  for (const [allowSilent, reply] of [[false, [done()]], [true, []], [true, [done("length")]]] as const) {
+    const model = new ScriptedModel([[...reply]]);
+    const result = await runAgentTurn({ store, sessionId, toolContext, systemPrompt: "", routes: [route(model)], allowSilent });
+    expect(result.error).toContain("no answer or tool call");
+  }
+});
+
 test("replays signed thinking identically in tool rounds and later user turns", async () => {
   const { store, sessionId } = await freshStore();
   const model = new ScriptedModel([

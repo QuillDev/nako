@@ -803,6 +803,47 @@ test("Dive shows only ready actions once, without typed text, and retires batche
   expect(actions.rows()).toEqual([{ label: "Move pointer", state: "recent" }]);
 });
 
+test("an explicit spoken question reaches Nako even when the speech judge would skip it", async () => {
+  const question = "Could you ask Nako which theme is selected?";
+  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
+    lines: [question], judge: async () => ({ respond: false, reason: "" }),
+  });
+  const heard = Promise.withResolvers<string>();
+  const answer = Promise.withResolvers<void>();
+  const finished = Promise.withResolvers<void>();
+  runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
+  runtime.facade.runTurn = async ({ session, text, signal }) => {
+    heard.resolve(text);
+    await answer.promise;
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    await control.execute({ request: 1, instruction: "Mint is selected." }, {
+      sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal,
+    });
+    return { outcome: "success", text: "private notes" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = async (skydive?: unknown) => (await viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive })).skydive;
+    await input({ kind: "call" });
+    for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    expect(await heard.promise).toContain(question);
+    const pending = await input({ kind: "audio", pcm: "" });
+    expect(pending?.message).toBe("Asking Nako…");
+    expect(pending?.audio).toBe("");
+    answer.resolve();
+    await finished.promise;
+    expect((await input())?.message).toBe("Nako: Mint is selected.");
+    expect(sent.join(" ")).not.toContain("private notes");
+    expect((await input({ kind: "audio", text: "Open settings", pcm: "" }))?.audio).toBe("AQI=");
+    expect(sent).toContain("Open settings");
+  } finally {
+    answer.resolve();
+    await close();
+  }
+});
+
 test("Dive keeps driving during a lookup, gets advice but never the private chat reply", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, question, close } = await skydiveWorld();
   const turns: string[] = [];

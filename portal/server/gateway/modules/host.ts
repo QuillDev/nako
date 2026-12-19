@@ -9,7 +9,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { type AppConfig, loadEnv } from "../../../../agent/src/config/index.ts";
 import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
-import { chatLiveness } from "../desktops/reaper.ts";
+import { SignIns } from "../desktops/sign-in.ts";
+import { chatLiveness, desktopManager } from "../desktops/reaper.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
@@ -213,6 +214,15 @@ export class ModuleHost {
     this.#running.set(id, next);
     if (error === null) {
       try {
+        if (id === "desktops") {
+          const { runtime } = this.#deps;
+          const manager = desktopManager(config, runtime.rootHome);
+          const logins = new SignIns(manager, name => runtime.vault().get(name), async () => {
+            const current = await runtime.config.get();
+            return !!current.modules?.desktops?.enabled && desktopManager(current, runtime.rootHome).root === manager.root;
+          });
+          next.stops.push(() => logins.stop());
+        }
         next.module = await module.start(this.#context(module, settings, next));
         // Stopped while it was starting.
         if (this.#running.get(id) !== next) this.#release(next);

@@ -3,8 +3,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { isRecord } from "../../../../agent/src/errors.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
-import { CodeWorker, CodeWorkerPool } from "../../../../agent/src/tools/execute_code.ts";
+import { CodeWorker, CodeWorkerPool, type ToolHandler } from "../../../../agent/src/tools/execute_code.ts";
 import type { ContentPart, ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { headTail, watchJob, which } from "../../../../agent/src/tools/shared.ts";
@@ -20,6 +21,8 @@ export class CdpBrowser {
   readonly #profileDir: string;
   readonly #chromePath: string | undefined;
   #ws: WebSocket | null = null;
+  readonly #closed = new AbortController();
+  readonly #sockets = new Set<WebSocket>();
   #targetId: string | null = null;
   #seq = 0;
   readonly #pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
@@ -36,7 +39,7 @@ export class CdpBrowser {
   }
 
   async #http<T>(path: string, method = "GET"): Promise<T> {
-    const res = await fetch(`${this.#endpoint}${path}`, { method });
+    const res = await fetch(`${this.#endpoint}${path}`, { method, signal: this.#closed.signal });
     if (!res.ok) throw new Error(`CDP ${path}: HTTP ${res.status}`);
     return (await res.json()) as T;
   }
@@ -96,9 +99,13 @@ export class CdpBrowser {
 
   async #attach(target: Target): Promise<void> {
     this.#ws?.close();
+    this.#closed.signal.throwIfAborted();
     const ws = new WebSocket(target.webSocketDebuggerUrl);
+    this.#sockets.add(ws);
+    ws.addEventListener("close", () => this.#sockets.delete(ws));
     await new Promise<void>((resolve, reject) => {
       ws.addEventListener("open", () => resolve(), { once: true });
+      ws.addEventListener("close", () => reject(new Error("CDP connection closed")), { once: true });
       ws.addEventListener("error", () => reject(new Error("CDP websocket failed to open")), { once: true });
     });
     ws.addEventListener("message", (ev) => {
@@ -133,6 +140,7 @@ export class CdpBrowser {
 
   async cdp(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
     await this.#ensurePage();
+    this.#closed.signal.throwIfAborted();
     const id = ++this.#seq;
     const ws = this.#ws!;
     return new Promise((resolve, reject) => {
@@ -184,7 +192,7 @@ export class CdpBrowser {
 
   async waitForLoad(timeoutS = 15): Promise<boolean> {
     const deadline = Date.now() + timeoutS * 1000;
-    while (Date.now() < deadline) {
+    while (!this.#closed.signal.aborted && Date.now() < deadline) {
       try {
         if ((await this.js("document.readyState")) === "complete") return true;
       } catch {
@@ -219,7 +227,8 @@ export class CdpBrowser {
   }
 
   close(): void {
-    this.#ws?.close();
+    this.#closed.abort();
+    for (const socket of this.#sockets) socket.close();
     this.#ws = null;
     this.#launched?.kill();
   }
@@ -244,7 +253,7 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string } | null>;
+  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string; acquire?: () => (() => void) | undefined } | null>;
 };
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
@@ -291,11 +300,13 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       const { env, secrets, fingerprint } = await workEnvironment(ctx);
       const prefix = ctx.work ? `${ctx.work.scope}.` : "";
       let session = prefix + named;
+      let acquire;
       let endpoint: string | undefined;
       if (desktop) {
         const found = await deps.desktopEndpoint?.(desktop, ctx);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
         // Names and ports can both be reused after deletion. Keep workers only for this allocation.
+        acquire = found.acquire;
         endpoint = found.endpoint;
         session = `${prefix}desktop.${desktop}-${new URL(endpoint).port}-${found.instance}`;
         const previous = desktopSessions.get(prefix + desktop);
@@ -328,47 +339,57 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
           params: HELPER_PARAMS,
           globals: Object.keys(HELPER_PARAMS),
           fingerprint, env: { ...env, NAKO_BROWSER_WORKSPACE: dir },
-          handler: async (name, args) => {
-            switch (name) {
-              case "new_tab":
-                return browser.newTab(typeof args.url === "string" ? args.url : undefined);
-              case "goto_url":
-                return browser.gotoUrl(String(args.url));
-              case "wait_for_load":
-                return browser.waitForLoad(typeof args.timeout_s === "number" ? args.timeout_s : undefined);
-              case "page_info":
-                return browser.pageInfo();
-              case "js":
-                return browser.js(String(args.expr));
-              case "cdp": {
-                const { method, params, ...rest } = args;
-                return browser.cdp(String(method), (params as Record<string, unknown> | undefined) ?? rest);
-              }
-              case "click_at_xy":
-                await browser.clickAt(Number(args.x), Number(args.y));
-                return true;
-              case "fill_input":
-                await browser.fill(String(args.selector), String(args.text));
-                return true;
-              case "capture_screenshot": {
-                const png = await browser.screenshot(Boolean(args.full_page));
-                const path = join(dir, `screenshot-${Date.now()}.png`);
-                writeFileSync(path, png);
-                taken.push(path);
-                return path;
-              }
-              case "ensure_real_tab":
-                return browser.pageInfo();
-              default:
-                return { error: `Unknown browser helper ${name}` };
-            }
-          },
         });
         pool.set(key, worker);
       }
-      const pending = worker.exec(code, { timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
-      watchJob(ctx.checkJob, () => worker.kill(), pending);
-      const outcome = await pending;
+      const handler: ToolHandler = async (name, args) => {
+        switch (name) {
+          case "new_tab":
+            return browser.newTab(typeof args.url === "string" ? args.url : undefined);
+          case "goto_url":
+            return browser.gotoUrl(String(args.url));
+          case "wait_for_load":
+            return browser.waitForLoad(typeof args.timeout_s === "number" ? args.timeout_s : undefined);
+          case "page_info":
+            return browser.pageInfo();
+          case "js":
+            return browser.js(String(args.expr));
+          case "cdp": {
+            const { method, params, ...rest } = args;
+            return browser.cdp(String(method), isRecord(params) ? params : rest);
+          }
+          case "click_at_xy":
+            await browser.clickAt(Number(args.x), Number(args.y));
+            return true;
+          case "fill_input":
+            await browser.fill(String(args.selector), String(args.text));
+            return true;
+          case "capture_screenshot": {
+            const png = await browser.screenshot(Boolean(args.full_page));
+            const path = join(dir, `screenshot-${Date.now()}.png`);
+            writeFileSync(path, png);
+            taken.push(path);
+            return path;
+          }
+          case "ensure_real_tab":
+            return browser.pageInfo();
+          default:
+            return { error: `Unknown browser helper ${name}` };
+        }
+      };
+      const release = acquire?.();
+      let outcome;
+      try {
+        const pending = worker.exec(code, { handler, timeoutMs: timeout_s * 1000, maxToolCalls: 500, signal: ctx.signal });
+        watchJob(ctx.checkJob, () => worker.kill(), pending);
+        outcome = await pending;
+      } finally {
+        if (release) {
+          browser.close();
+          browsers.delete(`desktop:${session}`);
+          release();
+        }
+      }
       const vault = deps.vault;
       const redact = (t: string) => redactLogin(vault ? vault.redact(t) : t, secrets);
       const text = JSON.stringify({

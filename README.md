@@ -166,6 +166,20 @@ For a hands-free Nako call, enable local dictation in Settings → Models and wa
 
 Direct sends instructions to Skydive. Nako starts a private Portal chat using your configured model, skills and context search. That model receives desktop snapshots and the chat retains them in history. It can give Skydive instructions but has no shell or other desktop controls. Use Stop Skydive before taking over or switching modes. Closing the viewer, losing its control lease or disabling either module ends sharing. A Freefall confirmation stops the connection for manual takeover.
 
+### private Bitwarden sign-in
+
+On a supported Linux host, open a new task desktop and focus the trusted sign-in page in Chrome. Say or type “log me in” in either Skydive mode. In your own Portal chat, you can say “sign me in with Bitwarden on studio” (replace `studio` with the desktop name). This submits the form without a confirmation step. Existing desktops, main and pinned desktops don't gain Bitwarden access.
+
+Direct calls still send your mic to OpenAI. Enable local dictation in Settings → Models for voice handoffs. The host also transcribes Direct speech locally to recognize requests. Skydive can ask Nako for help with a recent typed instruction, or you can say “ask Nako” followed by your request. This uses the same private chat and tools as Nako mode. Skydive, page contents and chat history can't authorize a login.
+
+Nako pauses managed sharing before unlocking the vault. It uses a unique match, an account you named (like “my work account”) or your previous choice on this site and desktop in the same conversation. If asked which account, say “the work one”, point and say “this one”, or tap it in the viewer. Account choices stay in the viewer and on the host. Never put passwords in chat or speech.
+
+Only standard, visible, empty username/email and current-password fields on one same-origin HTTPS POST form are supported. The saved login must match the exact site and port. Sharing resumes automatically after cleanup, reconnecting an active Skydive session. Submission doesn't prove you’re signed in. Check the result and handle any extra verification manually. If cleanup couldn't be confirmed, stop and restart the desktop first.
+
+This requires the default Waydesk configuration with the separate `nako-private@` and `nako-share@` systemd user services and the matching `privacy` and `capture` helpers in `~/.local/share/nako-waydesk/`. The host needs Node, `~/.local/bin/bw` linked to `~/.local/share/bw-cli/node_modules/@bitwarden/cli/build/bw.js`, a dedicated authenticated but locked CLI profile in `~/.config/nako-bitwarden`, and matching `BW_CLIENTID` and `BW_PASSWORD` in the agent vault.
+
+Use only trusted desktops and sites. This stops managed sharing, not other processes running as the same OS user. The site controls scripts and redirects. Chrome can retain history, form submissions and cookies. Resuming exposes the signed-in desktop to the viewer and desktop tools.
+
 ## contributing
 
 never hardcode personal names, email addresses, account ids or channel details in code, prompts or defaults. read them from instance or module settings. use fictional data in tests, demos and examples.

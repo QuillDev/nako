@@ -3,20 +3,20 @@ import { readFileSync, rmSync } from "node:fs";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { assertDesktopAccess, type ChatLiveness, desktopLabels, DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
+import { sharedGeneration } from "../desktops/privacy.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
 import { defineTool, type ContentResult, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { scratchDir } from "../../../../agent/src/tools/shared.ts";
 
-const shown = (s: DesktopStatus) => ({
-  name: s.name,
-  state: s.state,
-  viewer: s.viewer,
-  cdp: s.cdp,
-  owner: s.owner,
-  task: s.task,
-  stack: s.stack,
-  since: s.since,
-});
+function shown(s: DesktopStatus) {
+  const { name, state, owner, task, stack, since } = s;
+  const details = { name, state, owner, task, stack, since };
+  try { sharedGeneration(s); }
+  catch {
+    return { ...details, privacy: "Sharing paused. Wait for sign-in to finish. Never use a direct browser connection." };
+  }
+  return { ...details, viewer: s.viewer, cdp: s.cdp };
+}
 
 export function createDesktopTools(deps: {
   rootHome: string;

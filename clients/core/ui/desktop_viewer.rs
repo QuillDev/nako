@@ -1,3 +1,4 @@
+mod sign_in;
 mod skydive;
 
 use super::{is_phone, sidebar};
@@ -18,6 +19,7 @@ use std::sync::Arc;
 pub(crate) struct Viewer {
     id: Arc<()>,
     name: String,
+    login: sign_in::Login,
     ticket: Option<String>,
     hash: String,
     frame: Option<Pixels>,
@@ -46,6 +48,7 @@ impl Viewer {
     }
 
     fn push(&mut self, event: Input) {
+        if self.login.visible() { return; }
         // Collapse pointer travel, never a button transition or a keystroke.
         if matches!(event, Input::Motion { .. })
             && matches!(self.pending.last(), Some(Input::Motion { .. }))
@@ -166,16 +169,19 @@ impl AppState {
         // An idle stream still needs to renew the control lease. Video alone
         // must never keep a disconnected client's keyboard or mouse held.
         let renew = v.stream.is_some() && tx.clock() >= v.next;
-        if !v.sending && (renew || !v.pending.is_empty() || v.skydive.pending.is_some()) {
+        if !v.sending && (renew || v.login.pointer.is_some() || !v.pending.is_empty() || v.skydive.pending.is_some()) {
             if v.stream.is_some() {
-                v.next = tx.clock() + v.skydive.interval();
+                v.next = tx.clock() + if v.login.visible() { 0.06 } else { v.skydive.interval() };
                 tx.wake_at(v.next);
             }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
             let skydive = v.skydive.next_command(tx.clock());
             v.awaiting_focus = std::mem::take(&mut v.check_focus);
+            let pointer = v.login.pointer.take();
             let cmd = v.command(Request::Input {
+                pointer,
+                revision: v.login.revision,
                 check_focus: v.awaiting_focus.then_some(true),
                 skydive,
                 ticket: ticket.clone(),
@@ -225,6 +231,7 @@ impl AppState {
             Err(error) => {
                 v.skydive = Default::default();
                 v.stream = None;
+                v.login = Default::default();
                 v.error = Some(error);
                 v.pending.clear();
                 if let Some(ticket) = v.ticket.take() {
@@ -234,6 +241,7 @@ impl AppState {
             }
             Ok(reply) if v.error.is_none() => {
                 if reply.hash.is_none() {
+                    v.receive_login(&reply, tx);
                     v.skydive.receive(reply.skydive);
                 }
                 if let Some(hash) = reply.hash {
@@ -296,6 +304,7 @@ impl AppState {
         if let Some(v) = &mut self.desktops.viewer
             && v.frame.is_some()
             && v.error.is_none()
+            && (!v.login.visible() || v.skydive.open)
         {
             f(v);
             if v.pending.len() > 256 {
@@ -307,7 +316,10 @@ impl AppState {
     }
 
     pub(super) fn viewer_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open) {
+        if self.desktops.viewer.as_ref().is_some_and(|v| v.login.visible()) {
+            if ev.key != Key::Escape { return false; }
+            self.close_modal();
+        } else if self.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open) {
             if ev.key != Key::Escape { return false; }
             skydive::toggle(self, tx);
         } else if ev.key == Key::Escape {
@@ -337,15 +349,19 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let header = if phone { 54. } else { 44. };
     let inset = if full { 0. } else { 10. };
     let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
-    let h = (available - header - v.skydive.height(w < 550.) - if full { 0. } else { 64. }).max(1.);
+    let prompt = v.login.visible();
+    let composer = v.skydive.height(w < 550.);
+    let h = (available - header - composer - if full { 0. } else { 64. }).max(1.);
     let (iw, ih) = v.frame.as_ref().map(Pixels::size).unwrap_or((16, 9));
     let aspect = iw as f32 / ih as f32;
     let w = if full {
         w
+    } else if prompt {
+        w.min(620.)
     } else {
         w.min(1228.).min(h * aspect)
     };
-    let h = if full { h } else { w / aspect };
+    let h = if full { h } else if prompt { h.min(380.) } else { w / aspect };
     let mut bar = row()
         .w_full()
         .h(header)
@@ -365,10 +381,10 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                 .min_w(0.)
                 .truncate(),
         );
-    if v.skydive.status.is_some() {
+    if v.skydive.status.is_some() && (!prompt || v.skydive.open) {
         bar = bar.child(v.skydive.button(k).key("skydive-toggle"));
     }
-    if !v.skydive.open && (phone || (full && cx.touch_controls())) {
+    if !prompt && !v.skydive.open && (phone || (full && cx.touch_controls())) {
         let show = cx.keyboard_inset() <= 0.;
         bar = bar.child(
             button(&icons::DESKTOP_KEYBOARD, "Keyboard", true)
@@ -381,8 +397,8 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
         );
     }
     let zoomed = v.zoom > 1.;
-    bar = bar
-        .child(
+    if !prompt {
+        bar = bar.child(
             button(
                 if phone {
                     &icons::SEARCH
@@ -412,15 +428,18 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                 }
             })
             .build(k),
-        )
-        .child(
-            button(&icons::CLOSE, "Close desktop", phone)
-                .on_press(AppState::close_modal)
-                .build(k),
         );
+    }
+    bar = bar.child(
+        button(&icons::CLOSE, "Close desktop", phone)
+            .on_press(AppState::close_modal)
+            .build(k),
+    );
     let mut viewport = el().size(w, h).clip_rounded(inset).center();
     if let Some(error) = &v.error {
         viewport = viewport.child(text(error).font(k.ty.ui).color(k.c.text_muted).wrap());
+    } else if prompt {
+        viewport = viewport.child(v.login.panel(k, w, h));
     } else if let Some(frame) = &v.frame {
         // Don't dismiss and reopen the IME when switching fields. After Android Back,
         // let the press blur the hidden editor so a new tap can request focus again.
@@ -440,9 +459,9 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
         .child(bar)
         .child(viewport);
     if v.skydive.open {
-        panel = panel.child(v.skydive.composer(k, w));
+        panel = panel.child(v.skydive.composer(k, w, prompt));
     }
-    if let Some(edit) = &v.keyboard {
+    if !prompt && let Some(edit) = &v.keyboard {
         // Keep an editable sentinel for IMEs that report Backspace only as a deletion.
         let keyboard = TextInput::new("desktop-keyboard", edit)
             .width(Some(64.))

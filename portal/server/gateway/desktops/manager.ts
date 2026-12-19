@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { run } from "../../../../agent/src/tools/shared.ts";
+import { captureCommand, lockSeat, privacy, privateHost, resume, sharedGeneration } from "./privacy.ts";
 
 export type DesktopsConfig = {
   root?: string;
@@ -137,10 +138,15 @@ export function waylandEnv(d: Desktop, prefix: string) {
   return { WAYLAND_DISPLAY: socket, WAYLAND_SOCKET: undefined };
 }
 
+export function grim(d: Desktop, prefix: string, ...args: string[]) {
+  const env = { XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR, ...waylandEnv(d, prefix) };
+  return captureCommand(d, ["grim", ...args], env);
+}
+
 async function capturePreview(d: Desktop, prefix: string): Promise<string | null> {
-  const env = { ...process.env, ...waylandEnv(d, prefix) };
+  const generation = sharedGeneration(d);
   // Some distros build grim without JPEG support.
-  const cmd = ["grim", "-s", "0.25", "-t", "png", "-"];
+  const { cmd, env } = grim(d, prefix, "-s", "0.25", "-t", "png", "-");
   const maxBuffer = 1024 * 1024;
   const proc = Bun.spawn(cmd, { env, stdout: "pipe", stderr: "ignore", timeout: 2_000, killSignal: "SIGKILL", maxBuffer });
   const [bytes, code] = await Promise.all([Bun.readableStreamToBytes(proc.stdout), proc.exited]);
@@ -149,7 +155,7 @@ async function capturePreview(d: Desktop, prefix: string): Promise<string | null
   const { width, height } = await image.metadata();
   const thumbnail = width <= 480 && height <= 480 ? image : image.resize(480, 480, { fit: "inside" });
   const resized = await thumbnail.jpeg({ quality: 65 }).buffer();
-  return resized.length <= 128 * 1024 ? resized.toString("base64") : null;
+  return generation === sharedGeneration(d) && resized.length <= 128 * 1024 ? resized.toString("base64") : null;
 }
 
 export class DesktopManager {
@@ -303,11 +309,13 @@ export class DesktopManager {
       const dir = this.#dir(name);
       mkdirSync(dir, { mode: 0o700 });
       const now = String(Math.floor(Date.now() / 1000));
+      const guarded = name !== "main" && privateHost(this);
+      if (guarded) writeFileSync(join(dir, "private-seat"), "", { mode: 0o600 });
       this.#update(name, {
         DESK_NAME: name,
         DESK_ID: crypto.randomUUID(),
         KIND: "wayland",
-        TARGET: `${this.service}@${name}.service`,
+        TARGET: `${guarded ? "nako-private" : this.service}@${name}.service`,
         STREAM_PORT: String(stream),
         VIEWER_PORT: String(viewer),
         CDP_PORT: String(cdp),
@@ -352,7 +360,12 @@ export class DesktopManager {
   async open(name: string, owner: string | null, options: OpenOptions = {}): Promise<DesktopStatus> {
     desktopName(name);
     const d = await this.#locked(() => this.#resolve(name, owner, options));
-    await this.#systemctl("start", d.target);
+    const release = lockSeat(this, d);
+    try {
+      await this.#systemctl("start", d.target);
+      const state = privacy(d);
+      if (state && !state.shared) await resume(d, state.generation);
+    } finally { release?.(); }
     this.touch(name, options.use);
     const ownViewer = Boolean(parseEnv(readFileSync(this.#envPath(name), "utf8")).VIEWER_URL);
     if (this.config.expose_command && !ownViewer) await run(fill(this.config.expose_command, d).split(/\s+/).filter(Boolean), { timeoutMs: 30_000 }).catch(() => null);
@@ -405,7 +418,9 @@ export class DesktopManager {
   async stop(name: string): Promise<void> {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
-    await this.#systemctl("stop", d.target);
+    const release = lockSeat(this, d);
+    try { await this.#systemctl("stop", d.target); }
+    finally { release?.(); }
     for (const file of readdirSync(this.#dir(name))) if (file.startsWith("chat-")) writeFileSync(join(this.#dir(name), file), "");
   }
 
@@ -426,7 +441,9 @@ export class DesktopManager {
   async preview(name: string): Promise<string | null> {
     const d = this.read(name);
     if (!d) return null;
-    const key = `${this.#envPath(name)}:${d.instance ?? "legacy"}`;
+    let generation;
+    try { generation = sharedGeneration(d); } catch { return null; }
+    const key = `${this.#envPath(name)}:${d.instance ?? "legacy"}:${generation}`;
     const pending = previews.get(key);
     if (pending) return pending;
     const frame = capturePreview(d, this.prefix).catch(() => null).finally(() => previews.delete(key));
@@ -437,9 +454,10 @@ export class DesktopManager {
   async screenshot(name: string, out: string): Promise<string> {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
-    const env = { ...process.env, ...waylandEnv(d, this.prefix) };
-    const res = await run(["grim", "-t", "png", out], { env, timeoutMs: 30_000 });
-    if (res.exitCode !== 0) throw new Error(res.stderr.trim() || "grim failed");
+    const generation = sharedGeneration(d);
+    const { cmd, env } = grim(d, this.prefix, "-t", "png", out);
+    const res = await run(cmd, { env, timeoutMs: 30_000 });
+    if (res.exitCode !== 0 || generation !== sharedGeneration(d)) throw new Error("Desktop capture unavailable");
     return out;
   }
 }

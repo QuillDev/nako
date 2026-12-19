@@ -1,7 +1,7 @@
 /** Workspace JSON shared with Rune: chat search, desktops, environments, machine load, release updates and docs. */
 import { z } from "zod";
 import { DesktopReply, DesktopRequest } from "../gateway/desktops/request.ts";
-export { DesktopInput, DesktopReply, DesktopRequest, SkydiveCommand, SkydiveStatus } from "../gateway/desktops/request.ts";
+export { AccountChoice, AccountPointer, DesktopInput, DesktopReply, DesktopRequest, SkydiveCommand, SkydiveStatus } from "../gateway/desktops/request.ts";
 
 const text = z.string();
 const flag = z.boolean();

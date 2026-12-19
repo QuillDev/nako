@@ -43,7 +43,8 @@ export class GuidedCall {
   private generation = 0;
   private working = false;
 
-  constructor(private ctx: ModuleContext, private session: () => Promise<string>, private submit: (text: string) => void) {}
+  constructor(private ctx: ModuleContext, private session: (() => Promise<string>) | undefined, private submit: (text: string) => void,
+    private onSpeech?: () => void) {}
 
   // Mute, typed instructions and hangup also invalidate outstanding decisions.
   reset() {
@@ -77,6 +78,7 @@ export class GuidedCall {
     }
     this.frames.push(chunk);
     if (speaking) {
+      if (!this.voiced) this.onSpeech?.();
       this.voiced++;
       this.quiet = 0;
       if (this.voiced >= 4) this.notice = "Listening…";
@@ -122,6 +124,14 @@ export class GuidedCall {
     if (this.voiced >= 4) return;
     if (!this.draft) {
       this.notice = "";
+      return;
+    }
+    if (!this.session) {
+      // Private turn: no transcript history or model. The host understands only
+      // a login request or an answer to its own account question.
+      const text = this.draft;
+      this.draft = this.notice = "";
+      this.submit(instruction(text));
       return;
     }
     this.notice = `Heard: ${this.draft}`;

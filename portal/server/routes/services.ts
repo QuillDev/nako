@@ -190,7 +190,7 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     }),
     "POST /api/me/services/start": member(async request => {
       const { service } = await readBody(request, SelectService);
-      if (service !== "erp") throw httpError(400, "GitHub requires a fine-grained personal access token.");
+      if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
       const flow = await begin(request, service);
       flow.launch = randomUUID();
       return json({ url: `${callback}?launch=${flow.launch}` });

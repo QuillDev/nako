@@ -246,8 +246,9 @@ pub(super) fn slack_form(s: &AppState, k: &Kit) -> El {
 }
 
 pub(super) fn github_form(s: &AppState, k: &Kit) -> El {
-    const CREATE: &str = "https://github.com/settings/personal-access-tokens/new?name=Nako&expires_in=90&contents=write&pull_requests=write&issues=write&actions=read&statuses=read";
-    const GUIDE: &str = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens#creating-a-fine-grained-personal-access-token";
+    const FINE_GRAINED: &str = "https://github.com/settings/personal-access-tokens/new?name=Nako&expires_in=90&contents=write&pull_requests=write&issues=write&actions=read&statuses=read";
+    const CLASSIC: &str = "https://github.com/settings/tokens/new?description=Nako&scopes=repo";
+    const GUIDE: &str = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens";
     let link = |label: &str, url: &'static str, variant| {
         Button::new(label)
             .variant(variant)
@@ -258,8 +259,8 @@ pub(super) fn github_form(s: &AppState, k: &Kit) -> El {
             .build(k)
     };
     let input = TextInput::new("github-token", &s.access.github_token)
-        .label("Fine-grained personal access token")
-        .placeholder("github_pat_…")
+        .label("GitHub personal access token")
+        .placeholder("Paste github_pat_… or ghp_…")
         .secure()
         .large()
         .width(None)
@@ -271,20 +272,23 @@ pub(super) fn github_form(s: &AppState, k: &Kit) -> El {
         .gap(14.0)
         .child(
             row()
+                .w_full()
+                .flex_wrap()
                 .center_y()
                 .gap(8.0)
-                .child(link("Create token", CREATE, ButtonVariant::Outline))
-                .child(link("GitHub guide", GUIDE, ButtonVariant::Ghost)),
+                .child(link("Fine-grained", FINE_GRAINED, ButtonVariant::Outline))
+                .child(link("Classic", CLASSIC, ButtonVariant::Outline))
+                .child(link("Guide", GUIDE, ButtonVariant::Ghost)),
         )
         .child(
             note(
-                "Set Resource owner to your organization or account. Select the repositories Nako can use, click Generate token, then paste it here.",
+                "Choose repositories with a fine-grained token. A classic token with the repo scope can access all your private repositories.",
                 k,
             )
             .font(k.ty.ui),
         )
         .child(input)
-        .child(note("Your organization may need to approve the token.", k))
+        .child(note("Fine-grained tokens may need approval. For classic tokens, use Configure SSO if required.", k))
 }
 
 pub(super) fn application_form(s: &AppState, k: &Kit) -> El {

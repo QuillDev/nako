@@ -36,7 +36,7 @@ function post(url: string, data: unknown) {
 }
 
 export async function githubLogin(access: string): Promise<WorkLogin> {
-  if (access.length > 255 || !/^github_pat_[A-Za-z0-9_]+$/.test(access)) throw new LoginRefused();
+  if (access.length > 255 || !/^(?:github_pat_[A-Za-z0-9_]+|ghp_[A-Za-z0-9]+)$/.test(access)) throw new LoginRefused();
   const reply = await send("https://api.github.com/user", { headers: { Authorization: `Bearer ${access}` } });
   const { id, login } = z.object({ id: positive, login: z.string().min(1) }).parse(await reply.json());
   const expiration = reply.headers.get("github-authentication-token-expiration");

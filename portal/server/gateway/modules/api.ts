@@ -11,6 +11,9 @@ import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
 
+export type { ToolContext } from "../../../../agent/src/providers/types.ts";
+export { loginCommand, requestSignIn, loginAnswer } from "../desktops/sign-in.ts";
+export { captureCommand } from "../desktops/privacy.ts";
 export { viewDesktop, registerSkydive, type DesktopLease } from "../desktops/viewer.ts";
 export { reapDesktops, waylandEnv } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";

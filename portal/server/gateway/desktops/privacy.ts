@@ -1,0 +1,124 @@
+import { Database } from "bun:sqlite";
+import { accessSync, constants, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { Desktop, DesktopManager } from "./manager.ts";
+
+const helper = (name: string) => join(homedir(), ".local/share/nako-waydesk", name);
+const unavailable = () => new Error("Desktop privacy unavailable. Stop and restart this desktop.");
+
+export function privateHost(manager: DesktopManager) {
+  if (manager.service !== "nako-waydesk" || manager.prefix !== "nako-desk" || manager.root !== join(homedir(), ".local/share/nako-desks")) return false;
+  try {
+    for (const file of ["privacy", "capture"]) accessSync(helper(file), constants.X_OK);
+    return ["private", "share"].every(unit => existsSync(join(homedir(), `.config/systemd/user/nako-${unit}@.service`)));
+  } catch { return false; }
+}
+
+function runtime(d: Desktop) {
+  const base = process.env.XDG_RUNTIME_DIR;
+  if (!base) throw unavailable();
+  return join(base, `nako-waydesk-${d.name}`);
+}
+
+export function protectedSeat(d: Desktop) {
+  return d.target === `nako-private@${d.name}.service`;
+}
+
+// Only a legacy seat may skip generation checks. Missing or malformed state
+// during a restart, capture failure or sharing transition means no access.
+export function privacy(d: Desktop) {
+  if (!protectedSeat(d)) return;
+  if (!d.instance || d.pinned || d.kind !== "wayland" || d.name === "main") throw unavailable();
+  try {
+    const dir = runtime(d);
+    const match = /^(\S+) (private|shared) ([a-f0-9]{32})\n?$/.exec(readFileSync(join(dir, "privacy"), "utf8"));
+    const [id, , stream, viewer, cdp] = readFileSync(join(dir, "identity"), "utf8").trim().split(" ");
+    if (match?.[1] === d.instance && id === d.instance && Number(stream) === d.streamPort && Number(viewer) === d.viewerPort && Number(cdp) === d.cdpPort) {
+      return { shared: match[2] === "shared", generation: match[3]!, blocked: existsSync(join(dir, "nako-cleanup")) };
+    }
+  } catch { /* fail closed */ }
+  throw unavailable();
+}
+
+export function sharedGeneration(d: Desktop) {
+  const state = privacy(d);
+  if (state && (!state.shared || state.blocked)) throw new Error("Desktop is private. Wait for sign-in to finish or restart the desktop.");
+  return state?.generation;
+}
+
+function hostEnv() {
+  const { XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS } = process.env;
+  return { HOME: homedir(), PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS };
+}
+
+// Scope the entire capture tree, not just the launcher. Don't forward gateway
+// credentials or the host service environment to the child.
+export function captureCommand(d: Desktop, cmd: string[], env: Record<string, string | undefined>) {
+  const generation = sharedGeneration(d);
+  if (!generation) return { cmd, env };
+  const binary = Bun.which(cmd[0]!);
+  if (!binary) throw new Error("Desktop capture unavailable");
+  const vars = Object.entries(env).flatMap(([key, value]) => value === undefined ? [] : [`${key}=${value}`]);
+  return { cmd: [helper("capture"), d.name, d.instance!, generation, "--", "/usr/bin/env", "-i", ...vars, binary, ...cmd.slice(1)], env: hostEnv() };
+}
+
+// A lock released by the kernel even when an agent dies during handover.
+// A retiring gateway can still be running a browser tool on this allocation.
+export function lockSeat(manager: DesktopManager, d: Desktop) {
+  if (!protectedSeat(d)) return;
+  const db = new Database(join(manager.root, d.name, "desktop.lock"), { create: true });
+  try {
+    db.run("BEGIN EXCLUSIVE");
+    if (manager.read(d.name)?.instance !== d.instance) throw unavailable();
+    return () => db.close();
+  } catch {
+    db.close();
+    throw new Error("Desktop busy or changed. Try again.");
+  }
+}
+
+// Call only while holding the allocation lock. Recheck the specific private
+// generation so a delayed operation cannot share a replacement desktop.
+export async function resume(d: Desktop, expected: string) {
+  const state = privacy(d);
+  if (!state || state.shared || state.blocked || state.generation !== expected) throw unavailable();
+  const child = Bun.spawn([helper("privacy"), "resume", d.name, d.instance!, expected], {
+    env: hostEnv(), stdin: "ignore", stdout: "ignore", stderr: "ignore", timeout: 25_000,
+  });
+  if (await child.exited !== 0 || sharedGeneration(d) === expected) throw unavailable();
+}
+
+export async function hold(d: Desktop, expected: string, run: (signal: AbortSignal, check: () => boolean, generation: string) => Promise<boolean>) {
+  const child = Bun.spawn([helper("privacy"), "hold", d.name, d.instance!, expected], {
+    env: hostEnv(), stdin: "pipe", stdout: "pipe", stderr: "ignore",
+  });
+  const lost = new AbortController();
+  void child.exited.then(() => lost.abort());
+  let code;
+  const timer = setTimeout(() => child.kill(), 25_000);
+  try {
+    const { value } = await child.stdout.getReader().read();
+    if (!value || new TextDecoder().decode(value) !== "private\n") throw unavailable();
+    clearTimeout(timer);
+    const state = privacy(d);
+    if (!state || state.shared || state.blocked || state.generation === expected || lost.signal.aborted) throw unavailable();
+    // A crashed gateway must not leave the desktop resumable with a partially filled form.
+    const flag = join(runtime(d), "nako-cleanup");
+    writeFileSync(flag, "", { flag: "wx", mode: 0o600 });
+    const check = () => {
+      const current = privacy(d);
+      return !lost.signal.aborted && child.exitCode === null && current?.generation === state.generation && !current.shared && current.blocked;
+    };
+    if (await run(lost.signal, check, state.generation) && check()) unlinkSync(flag);
+  } finally {
+    clearTimeout(timer);
+    const reap = setTimeout(() => child.kill(), 3000);
+    try { await child.stdin.end(); }
+    finally {
+      code = await child.exited;
+      clearTimeout(reap);
+    }
+  }
+  if (code !== 0) throw unavailable();
+}

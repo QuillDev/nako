@@ -3,6 +3,19 @@ use crate::wire::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AccountChoice {
+    pub id: String,
+    pub accounts: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AccountPointer {
+    pub id: String,
+    pub index: u32,
+    pub select: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct AccountSigninCode {
     pub code: String,
 }
@@ -643,6 +656,12 @@ pub struct DesktopLinkRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DesktopReply {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub revision: Option<u32>,
+    #[serde(rename = "signingIn", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub signing_in: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub choice: Option<AccountChoice>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub skydive: Option<SkydiveStatus>,
     pub ticket: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
@@ -671,6 +690,10 @@ pub enum DesktopRequest {
     Input {
         ticket: String,
         events: Vec<DesktopInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        revision: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        pointer: Option<AccountPointer>,
         #[serde(rename = "checkFocus", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         check_focus: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

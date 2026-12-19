@@ -245,6 +245,29 @@ test("after a handover each message is answered once by the new Nako, the old on
   expect(slack.opened()).toBe(2);
 });
 
+test("a teammate's turn rechecks channel access and replies in its original thread after handover", async () => {
+  const { runtime, slack, host } = await setup();
+  await runtime.config.set({ modules: { slack: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
+  await runtime.access.add("slack-users", ["U123"]);
+  const old = host();
+  const checks: boolean[] = [];
+  runtime.facade.runTurn = async request => {
+    old.suspend();
+    const workspace = request.slackEvent!.workspace!;
+    checks.push(await workspace.verify());
+    slack.channel.is_shared = true;
+    checks.push(await workspace.verify());
+    slack.channel.is_shared = false;
+    return { text: "finished", outcome: "success" };
+  };
+  old.start();
+  await until(() => slack.sockets.length === 1);
+  slack.say("C1", "10.0", "<@UBOT> update the sheet", "9.0");
+  await until(() => !slack.sockets.length && !runtime.busy && slack.posts.length === 1);
+  expect(checks).toEqual([true, false]);
+  expect(slack.posts).toEqual([{ channel: "C1", text: "finished", thread_ts: "9.0" }]);
+});
+
 test("my Slack account comes from owner chats, and a failed lookup leaves DM me pointed at the saved user", async () => {
   const { runtime, slack, host } = await setup();
   const live = host();

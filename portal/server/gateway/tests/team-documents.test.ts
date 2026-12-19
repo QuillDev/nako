@@ -701,6 +701,21 @@ test("Slack adds adjacent columns and a row in place on a full sheet and can ver
   expect(state.writes).toBe(2);
 });
 
+test("a wide Sheet update fits in one edit and an oversized replacement leaves the rows intact", async () => {
+  const { ask, work } = await setupWorkspace();
+  work();
+  const chat = await ask("slack", true, `add the review rows to ${sheet}`);
+  const grid = { sheetId: 4, start: "H1", rows: 100, columns: 19 };
+  const values = Array.from({ length: grid.rows }, (_, i) => Array.from({ length: grid.columns }, (_cell, j) => `Review item ${i}, field ${j}`));
+  const change = { sheetId: 4, start: grid.start, values };
+  await chat.read(sheet, grid, true);
+  expect(await chat.edit(sheet, change)).toEqual({ edited: true });
+  expect(await chat.read(sheet, grid, true)).toMatchObject({ values });
+  const larger = values.map(row => row.map(value => value.repeat(3)));
+  expect(await chat.edit(sheet, { ...change, values: larger })).toMatchObject({ error: expect.stringContaining("fewer rows") });
+  expect(await chat.read(sheet, grid)).toMatchObject({ values });
+});
+
 test("Slack can extend a partially filled read but cannot grow a protected, stale or distant grid", async () => {
   const { ask, work, state } = await setupWorkspace();
   work();

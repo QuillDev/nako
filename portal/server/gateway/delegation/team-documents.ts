@@ -200,8 +200,10 @@ function editorFor(live: Awaited<ReturnType<typeof metadata>>, email?: string) {
 }
 
 class OutsideGrid extends Error {}
+class OversizedDocument extends Error {}
 
 function documentError(error: unknown, editing: boolean) {
+  if (error instanceof OversizedDocument) return { error: "Document data exceeds 80,000 characters. No write sent. For Sheets, read and edit fewer rows or columns at a time." };
   if (error instanceof OutsideGrid) return { error: "Outside the grid. To add data, read with forEdit starting at the first new column or row, without gaps." };
   if (editing) return { error: "Edit not confirmed. Find the file again and read back this range before proceeding. Check protections and the last forEdit range. Never resend an uncertain write or assume a permissions issue." };
   return { error: "Document unavailable. Check the target and range. Narrow an ambiguous name." };
@@ -283,8 +285,9 @@ function safe(ctx: Delegation, data: object) {
     if (typeof value === "string") strings.push(value);
     return value;
   });
+  if (json.length > 80_000) throw new OversizedDocument();
   const plain = strings.join("\n");
-  if (json.length > 80_000 || privateContent.test(plain) || ctx.runtime.vault().redact(plain) !== plain) throw Error();
+  if (privateContent.test(plain) || ctx.runtime.vault().redact(plain) !== plain) throw Error();
 }
 
 async function conversationTarget(ctx: Delegation, request: TurnRequest, message: number, files: Map<string, File>, discovered: Map<string, Target>) {
@@ -368,7 +371,8 @@ export async function teamDocumentTools(ctx: Delegation, request: TurnRequest, c
         if (!seen) throw Error();
         const { change } = input;
         const batch = seen.batch(change);
-        await safeResult(batch);
+        // Screen the actual cells, not the per-cell wrappers added by the Sheets API.
+        await safeResult("values" in change ? change.values : batch);
         await authorize();
         const tabs = "sheetId" in change ? await visibleSheets(api, file.id, signal) : undefined;
         const live = await verify(connection, seen.target, true);

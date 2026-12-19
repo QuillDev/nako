@@ -6,6 +6,7 @@ import { createPortal } from "../app.ts";
 import { Store } from "../store/store.ts";
 
 const FAKE_HEX_SCRIPT = `
+let busy = false;
 const installed = new Set(["parakeet_unified_en"]);
 const token = "hex_test_token";
 const server = Bun.serve({
@@ -64,6 +65,10 @@ const server = Bun.serve({
         return Response.json({ code: "model-not-installed" }, { status: 404 });
       }
       const bytes = new Uint8Array(await req.arrayBuffer());
+      if (busy) return Response.json({ code: "queue-full" }, { status: 429 });
+      busy = true;
+      await Bun.sleep(25);
+      busy = false;
       return Response.json({
         transcript: "heard " + model + "/" + language + " (" + bytes.byteLength + "B)",
         durationMs: 1200,
@@ -122,19 +127,19 @@ function setup(withFakeHex: boolean) {
     { data: dir, origin: ORIGIN, contact: "mailto:test@example.test", home: dir, webRoot: dir, hexCommand },
     store,
   );
-  const req = (method: string, path: string, body?: BodyInit, contentType?: string) =>
+  const as = (login: string) => (method: string, path: string, body?: BodyInit, contentType?: string) =>
     app.handler(
       new Request(`${ORIGIN}${path}`, {
         method,
         headers: {
-          Cookie: `portal=${token}`,
+          Cookie: `portal=${login}`,
           Origin: ORIGIN,
           ...(contentType ? { "Content-Type": contentType } : {}),
         },
         body,
       }),
     );
-  return { dir, store, app, req };
+  return { dir, store, app, req: as(token), as };
 }
 
 afterEach(() => {
@@ -199,6 +204,42 @@ describe("Hex dictation routes", () => {
       } finally {
         await reloaded.dictation.close();
       }
+    } finally {
+      await app.dictation.close();
+      app.close();
+      store.close();
+    }
+  });
+
+  test("members and the owner get separate transcripts when they finish together, but only the owner controls dictation", async () => {
+    const { store, app, req, as } = setup(true);
+    try {
+      const { accountId } = store.invite("Alex", "user");
+      const key = Buffer.from("member");
+      store.addCredential(key, key, 0, "Alex", accountId);
+      await (await app.stateDb.sessions()).setKv(`portal:role:${accountId}`, "user");
+      const member = as(store.startLogin(key));
+      const wav = Buffer.from(makeWav());
+      const dictate = () => member("POST", "/api/dictation/transcribe", wav, "audio/wav");
+      await req("POST", "/api/dictation", JSON.stringify({ enabled: true, model: "parakeet_unified_en" }), "application/json");
+      const state = await member("GET", "/api/dictation?models=1");
+      expect(state.status).toBe(200);
+      const settings = await state.json();
+      expect(settings.enabled).toBe(true);
+      expect(settings.models).toBeUndefined();
+      const update = await member("POST", "/api/dictation", JSON.stringify({ enabled: false }), "application/json");
+      expect(update.status).toBe(403);
+
+      const ownerWav = Buffer.from(makeWav(320));
+      const [mine, theirs] = await Promise.all([
+        req("POST", "/api/dictation/transcribe", ownerWav, "audio/wav"),
+        dictate(),
+      ]);
+      expect(await mine.json()).toMatchObject({ transcript: `heard parakeet_unified_en/en (${ownerWav.length}B)` });
+      expect(await theirs.json()).toMatchObject({ transcript: `heard parakeet_unified_en/en (${wav.length}B)` });
+
+      await req("POST", "/api/dictation", JSON.stringify({ enabled: false }), "application/json");
+      expect((await dictate()).status).toBe(400);
     } finally {
       await app.dictation.close();
       app.close();

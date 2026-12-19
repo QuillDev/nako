@@ -1,3 +1,8 @@
+#[cfg(target_os = "android")]
+mod android_html;
+#[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+mod html;
+
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -34,6 +39,8 @@ pub struct Preview {
 enum Content {
     Loading,
     Image(Image),
+    #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+    Html(html::View),
     Table(Table),
     Text(String),
     Error(&'static str),
@@ -97,6 +104,14 @@ impl AppState {
 
     pub fn preview_chat_file(&mut self, url: String, name: String) {
         let preview = Preview::new(name, Some(url.clone()));
+        #[cfg(target_arch = "wasm32")]
+        if crate::model::is_html_path(&preview.name) && crate::api::is_file(&url) {
+            let mut preview = preview;
+            preview.loading = false;
+            preview.content = Content::Html(html::View::new(url.into()));
+            self.modal = ActiveModal::Attachment(Box::new(preview));
+            return;
+        }
         self.send_cmd(crate::backend::BackendCmd::FetchPreview {
             url,
             thumbnail: false,
@@ -114,6 +129,22 @@ impl AppState {
             return;
         }
         if let Some(bytes) = bytes {
+            #[cfg(target_os = "android")]
+            if crate::model::is_html_path(&p.name) {
+                if android_html::show(&bytes, &p.name) {
+                    self.close_modal();
+                } else {
+                    p.loading = false;
+                    p.content = Content::Error(UNAVAILABLE);
+                }
+                return;
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            if crate::model::is_html_path(&p.name) {
+                p.loading = false;
+                p.content = Content::Html(html::View::new(String::from_utf8_lossy(&bytes).into()));
+                return;
+            }
             p.bytes = Some(Arc::new(bytes));
             p.load(None, 0);
         } else {
@@ -138,6 +169,11 @@ impl AppState {
         let ActiveModal::Attachment(p) = &mut self.modal else {
             return false;
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Content::Html(view) = &p.content && !view.mount(false) {
+            p.content = Content::Error(UNAVAILABLE);
+            return true;
+        }
         let Some(img) = p.decoding.take_if(|img| img.is_ready()) else {
             return false;
         };
@@ -284,6 +320,11 @@ impl Preview {
         let mut footer = row().w_full().center_y().gap(8.0);
         let mut has_footer = false;
         let body = match &self.content {
+            #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+            Content::Html(view) => {
+                layer.push(view.fullscreen(&self.name, k, cx));
+                return;
+            }
             Content::Image(_) => {
                 return lightbox::build_lightbox(s, k, cx, layer);
             }
@@ -542,6 +583,8 @@ impl Table {
 }
 
 pub(super) enum Thumbnail {
+    #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+    Html([html::View; 2]),
     Video(Option<Image>),
     Page(Image, f32),
     Lines(Vec<Vec<String>>),
@@ -549,9 +592,17 @@ pub(super) enum Thumbnail {
 }
 
 impl Thumbnail {
-    pub(super) fn render(&self, k: &Kit, w: f32, h: f32) -> El {
+    #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+    pub(super) fn html(source: std::rc::Rc<str>) -> Self {
+        // A docked files grid and an inline tile can be visible at the same time.
+        Self::Html(std::array::from_fn(|_| html::View::new(source.clone())))
+    }
+
+    pub(super) fn render(&self, k: &Kit, w: f32, h: f32, _grid: bool) -> El {
         let base = col().size(w, h).clip_rounded(8.0).fill(k.c.layer_01);
         match self {
+            #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
+            Self::Html(views) => views[usize::from(_grid)].thumbnail(w, h),
             Self::Video(Some(frame)) => base.pixels_fit(frame.pixels(), rune::SurfaceFit::Fit),
             Self::Video(None) => base,
             Self::Page(page, ratio) => base.child(
@@ -603,13 +654,27 @@ impl AppState {
             self.finish_thumbnail(request, url, Thumbnail::Unavailable);
             return;
         };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if crate::model::is_html_path(&name) {
+            let thumb = Thumbnail::html(String::from_utf8_lossy(&bytes).into());
+            self.finish_thumbnail(request, url, thumb);
+            return;
+        }
         let done = request.clone();
         let target = url.clone();
         let decode = move || {
-            let page = std::panic::catch_unwind(|| parse(&name, &Arc::new(bytes), 0, 320.0));
+            let page = std::panic::catch_unwind(|| {
+                #[cfg(target_os = "android")]
+                if crate::model::is_html_path(&name) {
+                    return android_html::thumbnail(&bytes).map(Page::Image).ok_or(UNAVAILABLE);
+                }
+                parse(&name, &Arc::new(bytes), 0, 320.0)
+            });
             if let Some(app) = crate::WAKE_SLOT.get() {
                 app.update(move |s, _| {
                     let thumb = match page {
+                        #[cfg(target_os = "android")]
+                        Ok(Ok(Page::Image(png))) => Thumbnail::Page(s.image_cache.load(png), 2.0 / 3.0),
                         Ok(Ok(Page::Pdf(page, _))) => Thumbnail::Page(
                             s.image_cache.rgba(
                                 page.width().into(),

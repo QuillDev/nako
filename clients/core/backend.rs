@@ -874,15 +874,24 @@ async fn fetch_chat_file(
         return Some(resp.bytes().await.ok()?.to_vec());
     }
     // A proxy can stream a small preview without sending Content-Length.
-    const LIMIT: usize = 2 * 1024 * 1024;
-    if resp.content_length().is_some_and(|n| n > LIMIT as u64) {
+    let limit = if resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|kind| kind.starts_with("text/html"))
+    {
+        8 * 1024 * 1024
+    } else {
+        2 * 1024 * 1024
+    };
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
         return None;
     }
     let mut bytes = Vec::new();
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.ok()?;
-        if chunk.len() > LIMIT - bytes.len() {
+        if chunk.len() > limit - bytes.len() {
             return None;
         }
         bytes.extend_from_slice(&chunk);

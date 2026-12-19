@@ -171,7 +171,9 @@ test("chat files serve shown uploads from the original chat but not other histor
     writeFileSync(archive, "report");
     const size = 26 * 1024 * 1024;
     truncateSync(archive, size);
-    const messages = [{ role: "user", text }, { role: "assistant", text: `MEDIA:${archive}` }];
+    const page = join(root, "story.html");
+    writeFileSync(page, "<canvas></canvas>");
+    const messages = [{ role: "user", text }, { role: "assistant", text: `MEDIA:${archive}\nMEDIA:${page}` }];
     const hub = { connected: true, openPage: async () => ({ messages }) };
     const origin = portalOrigin("https://portal.example.test");
     const app = portal(origin, fileRoutes(store, origin, hub, new ShownFiles(() => 100, () => dir, id => state.sessions.legacyUploads(id, root))));
@@ -179,6 +181,11 @@ test("chat files serve shown uploads from the original chat but not other histor
     store.addCredential(key, new Uint8Array([2]), 0, "dev");
     const headers = { Host: "portal.example.test", Cookie: `__Host-portal=${store.startLogin(key)}` };
     const get = (path: string, query = "", session = "chat") => app(new Request(`${origin.origin}/api/file?session=${session}&path=${encodeURIComponent(path)}${query}`, { headers }));
+    const thumbnail = await get(page, "&thumbnail=1");
+    expect(thumbnail.headers.get("Content-Type")).toContain("text/html");
+    expect(thumbnail.headers.get("Content-Security-Policy")).toContain("sandbox allow-scripts;");
+    expect(thumbnail.headers.get("Content-Security-Policy")).toContain("default-src 'none'");
+    expect(await thumbnail.text()).toBe("<canvas></canvas>");
     expect((await get(archive)).status).toBe(404);
     expect((await get(unlisted, "&download=1")).status).toBe(404);
     const download = await get(archive, "&download=1");

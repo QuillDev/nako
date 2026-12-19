@@ -1,0 +1,227 @@
+use crate::icons;
+use crate::state::AppState;
+use rune::{Cx, El, NativeView, Tx, col, el, text};
+use rune_kit::{IconButton, IconButtonVariant, Kit, WindowTitlebar};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+#[cfg(target_arch = "wasm32")]
+type Page = web_sys::Element;
+#[cfg(not(target_arch = "wasm32"))]
+type Page = wry::WebView;
+
+#[derive(Clone)]
+pub(in crate::ui) struct View {
+    source: Rc<str>,
+    page: Rc<RefCell<Option<Page>>>,
+    slot: NativeView,
+    #[cfg(not(target_arch = "wasm32"))]
+    bounds: Rc<std::cell::Cell<Option<wry::Rect>>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    visible: Rc<std::cell::Cell<bool>>,
+}
+
+impl std::fmt::Debug for View {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        self.slot.fmt(f)
+    }
+}
+
+impl View {
+    pub(super) fn new(source: Rc<str>) -> Self {
+        Self {
+            source,
+            page: Default::default(),
+            slot: NativeView::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            bounds: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            visible: Default::default(),
+        }
+    }
+
+    fn clear(&self) {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(page) = self.page.take() {
+            self.slot.detach_element(&page);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.visible.set(false);
+            self.page.take();
+        }
+    }
+
+    fn host(&self, body: El, thumbnail: bool) -> El {
+        let view = self.clone();
+        let body = body
+            .native_view(&self.slot)
+            .on_unmount_any(move |_| view.clear());
+        let view = self.clone();
+        #[cfg(target_arch = "wasm32")]
+        return body.on_visible_any(move |visible, _| {
+            if !visible {
+                view.clear();
+            } else if view.page.borrow().is_none() {
+                view.page.replace(view.frame(thumbnail));
+            }
+        });
+        #[cfg(not(target_arch = "wasm32"))]
+        body.on_layout_any(move |[_, _, w, h], tx| {
+            let bounds = wry::Rect {
+                size: wry::dpi::LogicalSize::new(w, h).into(),
+                ..Default::default()
+            };
+            view.bounds.set(Some(bounds));
+            if view.slot.in_window()
+                && let Some(page) = view.page.borrow().as_ref()
+            {
+                let _ = page.set_bounds(bounds);
+            }
+            tx.live_only();
+        })
+        .on_visible_any({
+            let view = self.clone();
+            move |visible, tx| {
+                if visible {
+                    view.visible.set(true);
+                    tx.wake_after(std::time::Duration::from_millis(16));
+                } else if thumbnail {
+                    view.clear();
+                }
+            }
+        })
+    }
+
+    pub(in crate::ui) fn thumbnail(&self, w: f32, h: f32) -> El {
+        self.host(el().size(w, h).inert(), true)
+    }
+
+    pub(super) fn fullscreen(&self, name: &str, k: &Kit, cx: &Cx<AppState>) -> El {
+        let [top, right, bottom, left] = cx.safe_area();
+        let chrome = cx.chrome_insets();
+        let header = WindowTitlebar::from_insets(chrome)
+            .key("html-header")
+            .height(chrome.height.max(40.))
+            .trailing_padding(5.)
+            .gap(0.)
+            .fill(k.c.bg_base)
+            .tabs(
+                text(name)
+                    .pl(10.)
+                    .grow(1.)
+                    .font(k.ty.text_small)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .min_w(0.),
+            )
+            .trailing(
+                IconButton::new(&icons::ARROW_DOWN_TO_LINE)
+                    .variant(IconButtonVariant::Ghost)
+                    .side(40.)
+                    .label("Download")
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.save_preview(tx))
+                    .build(k),
+            )
+            .trailing(
+                IconButton::new(&icons::CLOSE)
+                    .variant(IconButtonVariant::Ghost)
+                    .side(40.)
+                    .label("Close preview")
+                    .on_press(|s: &mut AppState| s.close_modal())
+                    .build(k),
+            )
+            .build(k);
+        col()
+            .key("html-viewer")
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_base)
+            .pt(top.max(chrome.top))
+            .pr(right)
+            .pb(bottom)
+            .pl(left)
+            .focusable(true)
+            .autofocus()
+            .no_focus_ring()
+            .modal_tx(false, |s: &mut AppState, _| s.close_modal())
+            .child(header)
+            .child(self.host(el().w_full().grow(1.), false))
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn frame(&self, thumbnail: bool) -> Option<Page> {
+        let doc = web_sys::window()?.document()?;
+        let frame = doc.create_element("iframe").ok()?;
+        frame.set_attribute("referrerpolicy", "no-referrer").ok()?;
+        frame.set_attribute("sandbox", "allow-scripts").ok()?;
+        let style = if thumbnail {
+            frame.set_attribute("scrolling", "no").ok()?;
+            frame.set_attribute("tabindex", "-1").ok()?;
+            frame.set_attribute("allow", "autoplay 'none'").ok()?;
+            "display:block;border:0;width:400%;height:400%;transform:scale(.25);transform-origin:0 0;pointer-events:none;background:white"
+        } else {
+            "display:block;border:0;width:100%;height:100%;background:white"
+        };
+        frame.set_attribute("style", style).ok()?;
+        // Use the authenticated, sandboxed document response. A srcdoc would
+        // inherit the app's script policy, blocking interactive attachments.
+        frame.set_attribute("src", &self.source).ok()?;
+        let wrapper = doc.create_element("div").ok()?;
+        wrapper.append_child(&frame).ok()?;
+        self.slot.attach_element(&wrapper).then_some(wrapper)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl View {
+    // Rune attaches the slot at presentation. WKWebView needs its parent NSWindow
+    // already present, so wait for the next poll rather than building during layout.
+    pub(in crate::ui) fn mount(&self, thumbnail: bool) -> bool {
+        let Some(bounds) = self.bounds.get() else {
+            return true;
+        };
+        if !self.visible.get() || self.page.borrow().is_some() || !self.slot.in_window() {
+            return true;
+        }
+        // A fixed, tiny host also avoids WebView2's 2 MB NavigateToString limit.
+        // Never interpolate the attachment into the host's HTML or give it a bridge.
+        let sandbox = if thumbnail {
+            r#"<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; frame-src 'self' about:">"#
+        } else {
+            ""
+        };
+        let style = if thumbnail {
+            "width:400%;height:400%;transform:scale(.25);transform-origin:0 0;pointer-events:none"
+        } else {
+            "width:100%;height:100%"
+        };
+        let host = format!(
+            r#"<!DOCTYPE html>{sandbox}<style>body{{margin:0;overflow:hidden}}iframe{{border:0;position:absolute;{style}}}</style><body>"#
+        );
+        let source = serde_json::to_string(&*self.source).unwrap();
+        let script = format!(
+            r#"if (window === top) addEventListener('DOMContentLoaded', () => {{
+            const frame = document.createElement('iframe');
+            frame.setAttribute('sandbox', 'allow-scripts');
+            frame.srcdoc = {source};
+            document.body.append(frame);
+        }}, {{once:true}});"#
+        );
+        let page = wry::WebViewBuilder::new()
+            .with_incognito(true)
+            .with_devtools(false)
+            .with_autoplay(false)
+            .with_focused(false)
+            .with_download_started_handler(|_, _| false)
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_navigation_handler(|url| matches!(url.as_str(), "about:blank" | "about:srcdoc"))
+            .with_bounds(bounds)
+            .with_html(host)
+            .with_initialization_script_for_main_only(script, true)
+            .build_as_child(&self.slot);
+        self.page.replace(page.ok());
+        self.page.borrow().is_some()
+    }
+}

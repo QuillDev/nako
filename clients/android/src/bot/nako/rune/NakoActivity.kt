@@ -25,6 +25,7 @@ class NakoActivity : RuneActivity() {
     private var audioBridge: AndroidAudioBridge? = null
     private var settings: FileObserver? = null
     private var updates: AppUpdate? = null
+    private lateinit var html: HtmlPreview
 
     override fun onCreate(savedInstanceState: Bundle?) {
         // Point Rust config/temp lookups at Android's private app storage before Rune loads the cdylib.
@@ -35,6 +36,7 @@ class NakoActivity : RuneActivity() {
             Os.setenv("NAKO_ANDROID_AUDIO_TOKEN", bridge.token, true)
         }
         super.onCreate(savedInstanceState)
+        html = HtmlPreview(this)
         updates = AppUpdate(this).apply { startWatching() }
     }
 
@@ -74,6 +76,7 @@ class NakoActivity : RuneActivity() {
     }
 
     override fun onDestroy() {
+        html.close()
         updates?.stopWatching()
         updates = null
         audioBridge?.close()

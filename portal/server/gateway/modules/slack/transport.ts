@@ -411,25 +411,34 @@ export class SlackTransport {
   }
 
   /** Uploads the files and shares them as one message, with `comment` (mrkdwn) above them when given. */
-  async #uploadFiles(channel: string, filePaths: (string | { filename: string; bytes: Buffer<ArrayBuffer> })[], threadTs?: string | null, comment?: string, chatId?: string, linkedTurn?: string): Promise<string[]> {
+  async #uploadFiles(channel: string, filePaths: (string | { filename: string; bytes: Buffer<ArrayBuffer> })[], threadTs?: string | null, comment?: string,
+    { chatId, linkedTurn, verifyDM }: { chatId?: string; linkedTurn?: string; verifyDM?: () => Promise<void> } = {}): Promise<string[]> {
+    // Like direct text, a relay makes one attempt. Never retry the share or fall back to a separate post.
+    const options = { chatId, linkedTurn, read: !!verifyDM };
     const files: Array<{ id: string; title: string }> = [];
     for (const filePath of filePaths) {
       const { bytes, filename } = typeof filePath === "string" ? { bytes: readFileSync(filePath), filename: basename(filePath) } : filePath;
-      const start = await this.#call("files.getUploadURLExternal", { filename, length: bytes.byteLength }, { chatId, linkedTurn });
-      const uploadUrl = String(start.upload_url ?? "");
-      const fileId = String(start.file_id ?? "");
-      if (!uploadUrl || !fileId) throw new Error("Slack files.getUploadURLExternal returned no upload_url");
-      if (typeof filePath !== "string" && (!chatId || !await this.#current(chatId, linkedTurn))) throw new Error("Slack chat unavailable");
+      const start = await this.#call("files.getUploadURLExternal", { filename, length: bytes.byteLength }, options);
+      const { upload_url: uploadUrl, file_id: fileId } = z.object({ upload_url: z.url(), file_id: z.string().min(1) }).parse(start);
+      if (verifyDM) {
+        if (new URL(uploadUrl).origin !== FILES_ORIGIN) throw new Error("Slack upload unavailable");
+        await verifyDM();
+      } else if (typeof filePath !== "string" && (!chatId || !await this.#current(chatId, linkedTurn))) throw new Error("Slack chat unavailable");
       const up = await this.#fetch(uploadUrl, { method: "POST", body: bytes, ...(typeof filePath !== "string" && { redirect: "error" as const }) });
       if (!up.ok) throw new Error(`Slack file upload failed: HTTP ${up.status}`);
       files.push({ id: fileId, title: filename });
     }
-    await this.#call("files.completeUploadExternal", {
+    await verifyDM?.();
+    const shared = await this.#call("files.completeUploadExternal", {
       files,
       channel_id: channel,
       ...(threadTs ? { thread_ts: threadTs } : {}),
       ...(comment ? { initial_comment: comment } : {}),
-    }, { chatId, linkedTurn });
+    }, options);
+    if (verifyDM) {
+      if (shared.rateLimited) throw new Error("Slack upload rate limited");
+      return [];
+    }
     // Slack shares the files a moment after the upload completes; the share carries the message ts.
     for (let attempt = 0; attempt < 10; attempt += 1) {
       const ts = sharedTs(await this.#call("files.info", { file: files[0]!.id }), channel);
@@ -452,7 +461,7 @@ export class SlackTransport {
     // Text that fits one plain message rides on the files as their comment, so they post as one message.
     const comment = media.length && messages.length === 1 && !("blocks" in messages[0]!) ? messages[0]!.text : undefined;
     if (comment !== undefined) {
-      const shared = await this.#uploadFiles(channel, media, threadTs, comment, chatId, linkedTurn);
+      const shared = await this.#uploadFiles(channel, media, threadTs, comment, { chatId, linkedTurn });
       for (const ts of shared) await this.#logSent(channel, ts, threadTs, rawText);
       return shared;
     }
@@ -464,7 +473,7 @@ export class SlackTransport {
       await this.#logSent(channel, String(sent.ts), threadTs, message.text);
     }
     if (media.length) {
-      const shared = await this.#uploadFiles(channel, media, threadTs, undefined, chatId, linkedTurn);
+      const shared = await this.#uploadFiles(channel, media, threadTs, undefined, { chatId, linkedTurn });
       for (const ts of shared) await this.#logSent(channel, ts, threadTs, media.map(m => `MEDIA:${typeof m === "string" ? m : m.filename}`).join("\n"));
       if (exports) ids.push(...shared);
     }
@@ -571,13 +580,20 @@ export class SlackTransport {
     return match;
   }
 
-  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay = false) {
+  async sendDirectText(user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay = false, jpeg?: Buffer<ArrayBuffer>) {
     if (!this.#running || !this.#team || ownerRelay !== (user === this.#options.myAccount) || !(await this.#human(user))?.internal) {
       throw new Error("Slack recipient unavailable");
     }
     const channel = await this.directMessage(user);
-    await this.#checkRecipient(user, ownerRelay);
-    if (!await verify()) throw new Error("Slack recipient unavailable");
+    const check = async () => {
+      await this.#checkRecipient(user, ownerRelay);
+      if (!this.#running || !await verify()) throw new Error("Slack recipient unavailable");
+    };
+    await check();
+    if (jpeg) {
+      await this.#uploadFiles(channel, [{ filename: "image.jpg", bytes: jpeg }], null, text, { verifyDM: check });
+      return;
+    }
     const sent = await this.#call("chat.postMessage", { channel, client_msg_id: id, ...plain(text) }, { read: true });
     if (sent.rateLimited) throw new Error("Slack admission notice rate limited");
     const ts = timestamp.safeParse(sent.ts);
@@ -690,7 +706,7 @@ export class SlackTransport {
     const channel = chat.split(":")[0];
     if (!this.#running || !await reply.claim()) return "queued" as const;
     if (files?.length) {
-      await this.#uploadFiles(channel, files, thread, text, chat, reply.external?.linkedTurn);
+      await this.#uploadFiles(channel, files, thread, text, { chatId: chat, linkedTurn: reply.external?.linkedTurn });
       return "sent" as const;
     }
     const sent = await this.#call("chat.postMessage", { channel, thread_ts: thread ?? undefined, client_msg_id: id, ...plain(text) }, { read: true });
@@ -1420,7 +1436,7 @@ export class SlackTransport {
     const threadLinks = internal ? this.#threadLinks(event, team, slack) : undefined;
     if (![threadLinks, draft, profiled].some(Boolean)) return { feedbackBot };
     if (!workspace && (profiled || event.channel_type === "im") && !await this.#member(event.user!, event.channel)) throw new Error("Unexpected Slack audience");
-    return { feedbackBot, slackEvent: { team, bot: this.#botUserId, ts: event.ts, length, internal, draft, threadLinks, workspace } };
+    return { feedbackBot, slackEvent: { team, bot: this.#botUserId, ts: event.ts, length, internal, draft, threadLinks, workspace, fileCount: event.files.length } };
   }
 
   async #command(event: SlackMessage, said: string, owner: boolean) {

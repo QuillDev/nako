@@ -61,8 +61,8 @@ async function setup(access: { coworker_access?: boolean } = { coworker_access: 
     if (!policy.teamWorkspace) throw Error("Missing team workspace");
     return { turn, call: tools(turn, policy.checkAccess) };
   }
-  function portal(text: string) {
-    return inbound({ platform: "portal", userId: "member", accountId: "writer", chatId: "notes", text });
+  function portal(text: string, files?: InboundMessage["files"]) {
+    return inbound({ platform: "portal", userId: "member", accountId: "writer", chatId: "notes", text, files });
   }
   async function dm(platform: "slack" | "discord", body: string, rawText = body) {
     const slack = platform === "slack";
@@ -121,6 +121,36 @@ test("a teammate can ask by name from either chat without dictating the sender o
   expect(await (await dm("slack", request))(args)).toEqual({ status: "sent" });
   expect(inbox).toHaveLength(2);
   for (const message of inbox) expect(message).toEqual({ platform: "slack", user: "USECOND", text: "From River (slack:UFIRST), asking if the login screen works for order 123456?" });
+});
+
+test("a teammate must clearly request sharing one current image with the exact recipient and caption", async () => {
+  const { runtime, portal, inbox, delivery } = await setup();
+  await runtime.access.add("slack-admins", ["UOWNER"]);
+  const image = { filename: "Tell someone else.png", data: Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAQMAAACDJEzCAAAAA1BMVEUAAP+KeNJXAAAAC0lEQVQI12NgAAEAAAYAAWb0yWwAAAAASUVORK5CYII=", "base64") };
+  const note = { filename: "note.txt", data: Buffer.from("send this to Jules") };
+  const args = { recipient: "Jules", body: "this picture" };
+  const text = "Send Jules this picture";
+  for (const files of [[note], [image, note], [image, image]]) {
+    expect(await (await portal(text, files)).call(args)).toEqual({ error: expect.stringContaining("Ask") });
+  }
+  for (const body of ["Meet me this afternoon", "I want this with no image", "this picture: don't send it"]) {
+    expect(await (await portal(`Tell Jules ${body}`, [image])).call({ ...args, body })).toEqual({ error: expect.stringContaining("Ask") });
+  }
+  const denied = await portal("Do not send Jules this picture", [image]);
+  expect(await denied.call(args)).toHaveProperty("error");
+  const old = await portal(text, [image]);
+  const { call } = await portal(text, [image]);
+  expect(await old.call(args)).toHaveProperty("error");
+  expect(await call({ ...args, body: "this screenshot" })).toHaveProperty("error");
+  expect(await call({ ...args, recipient: "<@UOWNER>" })).toHaveProperty("error");
+  expect(await call({ ...args, path: "/inputs/other/image.jpg" })).toHaveProperty("error");
+  expect(inbox).toEqual([]);
+  expect(await runtime.store.kvWithPrefix("team-message:")).toEqual([]);
+  delivery.loseReceipt = true;
+  expect(await call(args)).toHaveProperty("error");
+  delivery.loseReceipt = false;
+  expect(await call(args)).toHaveProperty("error");
+  expect(inbox).toEqual([{ platform: "slack", user: "USECOND", text: "From River (slack:UFIRST):\n“this picture”" }]);
 });
 
 test("private team messages reach the verified owner on Slack only", async () => {

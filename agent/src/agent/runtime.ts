@@ -81,6 +81,7 @@ export type TurnRequest = {
   text: string;
   attachments: string[];
   inputs?: readonly InboundFile[];
+  initialImage?: { message: number; text: string; content: string; base64: string };
   history: MessageRow[];
   steering?: SteeringQueue;
   workdir?: string | null;
@@ -216,7 +217,7 @@ export type InboundMessage = {
   reasoningEffort?: string | null;
   channelType?: string;
   slackEvent?: {
-    team: string; bot: string; ts: string; length: number; internal?: boolean;
+    team: string; bot: string; ts: string; length: number; internal?: boolean; fileCount?: number;
     workspace?: { channel: string; user: string; linkedTurn?: string; verify: () => Promise<boolean> };
     threadLinks?: {
       channel: string; user: string; source: string; canReply: () => Promise<boolean>;
@@ -274,7 +275,7 @@ function senderOf(message: InboundMessage): MessageSender {
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
-type TurnInput = Pick<TurnRequest, "text" | "attachments" | "inputs" | "continuation">;
+type TurnInput = Pick<TurnRequest, "text" | "attachments" | "inputs" | "initialImage" | "continuation">;
 
 /** What a turn runs with besides its transcript; saved with a paused turn so it resumes the same way. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
@@ -521,7 +522,7 @@ export class CoreRuntime {
     const entry = this.#openTurn(session, message);
     this.#turns.set(session.id, entry);
     const trace = new TurnTrace();
-    let saved: { row: MessageRow; attachments: string[] };
+    let saved: { row: MessageRow; input: TurnInput };
     try {
       saved = await runTraced(trace, () => span("save user message", () => this.#saveUserMessage(session.id, message, entry.uploads)));
     } catch (error) {
@@ -536,7 +537,7 @@ export class CoreRuntime {
         // Time spent behind this chat's earlier work, before the turn could start.
         trace.record("wait for earlier turn", queuedAt);
         return this.#tracedTurn(trace, { sessionId: session.id, accountId, source: message.platform, trigger }, () =>
-          this.#runTurn(session.id, accountId, message, sink, { text: message.text, attachments: saved.attachments, inputs: entry.uploads?.inputs }, entry),
+          this.#runTurn(session.id, accountId, message, sink, saved.input, entry),
         );
       }),
     );
@@ -648,7 +649,9 @@ export class CoreRuntime {
   async #saveUserMessage(sessionId: string, message: InboundMessage, uploads?: TeamUploads) {
     const { attachments, ...body } = this.#attachments(message, uploads);
     const row = await this.store.appendMessage({ sessionId, role: "user", ...body, sender: senderOf(message) });
-    return { row, attachments };
+    const base64 = uploads?.initialImage;
+    const initialImage = base64 && row.content ? { message: row.id, text: message.text, content: row.content, base64 } : undefined;
+    return { row, input: { text: message.text, attachments, inputs: uploads?.inputs, initialImage } };
   }
 
   async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
@@ -715,6 +718,7 @@ export class CoreRuntime {
           text: input.text,
           attachments: input.attachments,
           inputs: input.inputs,
+          initialImage: input.initialImage,
           history,
           steering,
           workdir: settings.workdir,

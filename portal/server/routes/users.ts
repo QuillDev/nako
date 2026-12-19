@@ -28,6 +28,7 @@ const sharedRoutes = new Set([
   "GET /api/me/services", "POST /api/me/services/start", "POST /api/me/services/disconnect", "POST /api/me/services/application",
   "POST /api/me/services/github",
   "GET /api/me/connections", "POST /api/me/connections", "POST /api/me/disconnect",
+  "GET /api/dictation", "POST /api/dictation/transcribe",
   "GET /api/model-picks", "POST /api/model-picks/presets", "POST /api/model-picks/presets/{id}/remove", "POST /api/model-picks/favorites",
 ]);
 

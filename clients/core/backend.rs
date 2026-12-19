@@ -3785,25 +3785,23 @@ fn spawn_initial_loads(
 
     spawn_default_model_load(c.clone(), emit.clone(), false);
     spawn_model_picks_load(c.clone(), emit.clone());
-    if !owner {
-        return;
+    if owner {
+        let c2 = c.clone();
+        let e2 = emit.clone();
+        spawn_task(async move {
+            if let Ok(cmds) = c2.call(api::list_commands()).await {
+                e2(BackendEvent::CommandsLoaded(cmds));
+            }
+        });
+
+        let c5 = c.clone();
+        let e5 = emit.clone();
+        spawn_task(async move {
+            if let Ok(groups) = c5.call(api::list_groups()).await {
+                e5(BackendEvent::GroupsLoaded(groups.into_iter().map(ChatGroup::from).collect()));
+            }
+        });
     }
-
-    let c2 = c.clone();
-    let e2 = emit.clone();
-    spawn_task(async move {
-        if let Ok(cmds) = c2.call(api::list_commands()).await {
-            e2(BackendEvent::CommandsLoaded(cmds));
-        }
-    });
-
-    let c5 = c.clone();
-    let e5 = emit.clone();
-    spawn_task(async move {
-        if let Ok(groups) = c5.call(api::list_groups()).await {
-            e5(BackendEvent::GroupsLoaded(groups.into_iter().map(ChatGroup::from).collect()));
-        }
-    });
 
     spawn_task(async move {
         match c.call_status(api::get_dictation(contracts::DictationQuery { models: None })).await {

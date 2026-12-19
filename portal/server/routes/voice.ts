@@ -9,6 +9,7 @@ import type { Store } from "../store/store.ts";
 import { Dictation, MAX_AUDIO_BYTES } from "../voice/dictation.ts";
 import { ClipMissing, kinds, Voice } from "../voice/voice.ts";
 
+const MAX_PENDING_CLIPS = 8;
 const WAV_TYPES = new Set(["audio/wav", "audio/wave", "audio/x-wav"]);
 
 export function voiceRoutes(
@@ -20,6 +21,9 @@ export function voiceRoutes(
 ): Record<string, Handler> {
   const voice = new Voice(store, join(data, "voice"));
   const stt = dictation ?? new Dictation(store);
+  // Embedded Hex accepts one clip at a time. Bound the audio waiting in memory.
+  let pending = Promise.resolve();
+  let clips = 0;
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const signedIn = (request: Request) => requireLogin(store, request, cookie);
   const settings: Handler = async (request) => {
@@ -71,8 +75,8 @@ export function voiceRoutes(
       return fileReply(request, path, new Headers({ "Content-Type": "audio/mpeg", "Cache-Control": "private, max-age=31536000, immutable" }));
     },
     "GET /api/dictation": async (request) => {
-      signedIn(request);
-      const includeModels = readQuery(request, DictationQuery).models === "1";
+      const credential = signedIn(request);
+      const includeModels = readQuery(request, DictationQuery).models === "1" && store.account(credential).role === "owner";
       return json(await stt.state({ includeModels }));
     },
     "POST /api/dictation": async (request) => {
@@ -87,7 +91,19 @@ export function voiceRoutes(
       if (lengthHeader && Number(lengthHeader) > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
       const bytes = new Uint8Array(await request.arrayBuffer());
       if (bytes.byteLength > MAX_AUDIO_BYTES) throw httpError(413, "Recording is too large");
-      return json(await stt.transcribe(bytes));
+      if (clips >= MAX_PENDING_CLIPS) throw httpError(429, "Dictation is busy. Try again in a moment.");
+      clips++;
+      const result = pending.then(() => {
+        request.signal.throwIfAborted();
+        signedIn(request);
+        return stt.transcribe(bytes);
+      });
+      pending = result.then(() => {}, () => {});
+      try {
+        return json(await result);
+      } finally {
+        clips--;
+      }
     },
   };
 }

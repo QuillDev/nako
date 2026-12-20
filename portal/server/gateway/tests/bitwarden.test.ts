@@ -221,16 +221,20 @@ test("only stopped desktops upgrade; sign-in follows the owner’s voice, pointe
   expect(desk.state.attempts).toEqual(["second", "second", "other", "second", "other"]);
 }, 10_000);
 
-test("Dive resumes only after private Google approval and verification of the requested YouTube account", async () => {
+test("Dive uses the requested YouTube email, not another account’s label, and resumes only after Google approval", async () => {
   using desk = chrome();
-  const items = [account("work@example.test", google), account("personal@example.test", google)];
+  const work = account("work@example.test", google);
+  const items = [
+    { ...work, name: "personal@example.test", login: { ...work.login, password: null, fido2Credentials: [{ rpId: "google.com" }] } },
+    account("personal@example.test", google),
+  ];
   const script = `import { exercise } from ${JSON.stringify(import.meta.resolve("./private-seat.ts"))}; await exercise(${desk.port}, true);`;
   await isolated(items, script);
   expect(desk.state.attempts).toEqual(["personal"]);
   expect(desk.state.url).toBe(`${youtube}/`);
 }, 10_000);
 
-test("YouTube verifies existing accounts, refuses unexpected redirects and uses a saved authenticator for a fresh login", async () => {
+test("YouTube verifies existing accounts, stops on redirects or passkey-only logins and can use a saved authenticator", async () => {
   using desk = chrome();
   const script = `
     import { youtubeSignIn } from ${JSON.stringify(import.meta.resolve("../desktops/youtube.ts"))};
@@ -248,14 +252,19 @@ test("YouTube verifies existing accounts, refuses unexpected redirects and uses 
   expect(desk.state.attempts).toEqual([]);
   expect(redirect).toContain("left the supported Google flow");
   expect(desk.state.targets).toEqual([first]);
-  desk.state.active = login.login.username;
-  expect(await isolated([login], script)).toContain("Signed in to YouTube");
-  expect(desk.state.attempts).toEqual([]);
   desk.state.redirect = google;
+  const key = { ...login, login: { ...login.login, password: null, fido2Credentials: [{ rpId: "google.com" }] } };
+  desk.state.active = login.login.username;
+  expect(await isolated([key], script)).toContain("Signed in to YouTube");
+  expect(desk.state.attempts).toEqual([]);
+  desk.state.active = "";
+  expect(await isolated([key], script)).toContain("passkey");
+  expect(desk.state.url).toBe(youtube);
+  expect(desk.state.attempts).toEqual([]);
+  expect(desk.state.targets).toEqual([first]);
   desk.state.navigating = true;
   desk.state.totp = true;
-  desk.state.active = "";
-  const saved = { ...login, id: crypto.randomUUID(), login: { ...login.login, totp: "fixture" } };
+  const saved = { ...login, id: crypto.randomUUID(), login: { ...key.login, password: login.login.password, totp: "fixture" } };
   expect(await isolated([saved], script)).toContain("Signed in to YouTube");
   expect(desk.state.attempts).toEqual(["personal"]);
   desk.state.active = "work@example.test";

@@ -1109,6 +1109,28 @@ test("a shared computer call waits for video before going live and accepts speec
   } finally { dive.stop(); }
 });
 
+test("a shared call survives speech notifications and clearing the last reply before a transcript", async () => {
+  const { dive, event, inputs, replies, packets, ended } = await localDive({ call: true });
+  try {
+    event({ type: "input_audio_buffer.speech_started" });
+    event({ type: "computer.commands", updates: [ready("clear", { type: "annotations.clear" })] });
+    dive.speech();
+    event({ type: "input_audio_buffer.speech_stopped" });
+    event({ type: "computer.commands", updates: [ready("reply", { type: "computer.ink", tool: "text1", text: "Blue" })] });
+    await Bun.sleep(0);
+    expect(ended).toEqual([]);
+    expect(inputs).toEqual([]);
+    expect(replies).toEqual(["Blue"]);
+    expect(packets().flatMap(p => p.event?.results ?? [])).toMatchObject([
+      { command_id: "clear", status: "succeeded" }, { command_id: "reply", status: "succeeded" },
+    ]);
+    dive.speech();
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+  } finally { dive.stop(); }
+});
+
 test("local Dive keeps a safety check and a text reply out of desktop input, then shows completed actions", async () => {
   const { dive, inputs, event, replies, actions, labels } = await localDive();
   try {
@@ -1116,8 +1138,8 @@ test("local Dive keeps a safety check and a text reply out of desktop input, the
     event({ type: "computer.safety.finished", outcome: "allowed" });
     event({ type: "computer.commands", updates: [ready("reply", { type: "computer.ink", tool: "text1", text: "Found it" })] });
     await Bun.sleep(0);
-    event({ type: "computer.label.updated", title: "NAKO_HELP: which menu?" });
-    expect(labels).toContain("NAKO_HELP: which menu?");
+    event({ type: "computer.label.updated", title: "NAKO_HELP: which approval menu?" });
+    expect(labels).toContain("NAKO_HELP: which approval menu?");
     expect(replies).toEqual(["Found it"]);
     expect(inputs).toEqual([]);
     event({ type: "computer.commands", updates: [clickMenu] });
@@ -1172,6 +1194,7 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
 
 test.each([
   ["approval", { ...ready("prompt", { type: "computer.confirm" }), op: "begin" }],
+  ["streamed approval", { op: "begin", command_id: "check", command_type: "computer.confirm" }],
   ["unsupported action", ready("bad", { type: "computer.shell", command: "blocked" })],
   ["offscreen click", ready("bad", { type: "computer.click", x: 800, y: 0 })],
   ["unknown key", ready("bad", { type: "computer.press", key: "unknown" })],
@@ -1209,6 +1232,7 @@ test("local Dive drops queued input and late receipts when a handoff interrupts 
 test.each(["goal", "frame"] as const)("local Dive blocks input without a %s", async omit => {
   const { dive, event, inputs, packets, ended } = await localDive({ omit });
   try {
+    event({ type: "input_audio_buffer.speech_started" });
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(ended).toHaveLength(1);

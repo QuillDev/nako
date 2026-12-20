@@ -69,7 +69,7 @@ export class MachineDive {
     // Safety or the frame age may have changed while this batch waited for the publisher.
     try { this.#pending.check(); } catch {
       this.stop();
-      return { status: { active: false, message: "Dive stopped. Take over manually." } };
+      return { status: { active: false, message: "Dive stopped because the pending input was no longer valid." } };
     }
     this.#pending.sent = true;
     return { status, events: this.#pending.events };

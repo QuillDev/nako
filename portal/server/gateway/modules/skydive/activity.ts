@@ -11,6 +11,8 @@ const labels = new Map(Object.entries({
   "computer.move": "Move pointer", "computer.click": "Click", "computer.scroll": "Scroll",
   "computer.text": "Type text", "computer.press": "Press key", "computer.hotkey": "Press key", "computer.hold": "Hold key",
   "computer.drag": "Drag", "computer.release": "Release", "computer.ink": "Annotate",
+  "annotations.clear": "Clear annotation", "computer.annotations.clear": "Clear annotation", "drawing.clear": "Clear annotation",
+  "text1": "Annotate", "computer.text1": "Annotate", "drawing.text1": "Annotate", "computer.confirm.cancel": "Cancel prompt",
   "computer.wait": "Wait", "computer.sleep": "Wait",
 }));
 

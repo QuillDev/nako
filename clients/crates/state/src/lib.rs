@@ -8,7 +8,10 @@ pub mod viewer;
 
 pub use files::{ChatFiles, Content as PreviewContent, Playback as VideoPlayback, Preview, Thumbnail, Video, chat_file_item, inline_key};
 pub use nako_client_links::{ActiveRoute, SettingsPage};
-pub use viewer::{Login, Prompt, SkydiveControls, Viewer, login_point, skydive_open, skydive_send, skydive_stop, skydive_voice};
+pub use viewer::{
+    Login, Prompt, SkydiveControls, Viewer, ViewerChat, login_point, skydive_cancel_task,
+    skydive_send, skydive_set_mode, skydive_stop, skydive_voice,
+};
 
 pub const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../../../assets/provider-marks/antigravity-color.svg");
 

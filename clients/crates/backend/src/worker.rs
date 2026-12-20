@@ -1239,6 +1239,31 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadViewerChat { session, since } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let since = since.filter(|&s| s > 0);
+                        match fetch_session_page(&c, &session, since).await {
+                            Ok(opened) => {
+                                let target = opened
+                                    .moved_to
+                                    .clone()
+                                    .filter(|to| !to.is_empty())
+                                    .unwrap_or(session);
+                                emit(BackendEvent::ViewerChatLoaded {
+                                    session: target,
+                                    opened: Box::new(opened),
+                                    since,
+                                });
+                            }
+                            Err(e) if e == "401" => emit(BackendEvent::SignedOut),
+                            Err(error) => emit(BackendEvent::ViewerChatFailed { session, error }),
+                        }
+                    });
+                }
+            }
+
             BackendCmd::SendMiniMessage {
                 session,
                 group,

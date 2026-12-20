@@ -214,16 +214,34 @@ export class CdpBrowser {
     return Buffer.from(res.data, "base64");
   }
 
+  async viewportFrame(): Promise<{ width: number; height: number; top: number } | null> {
+    try {
+      const info = await this.js("({ w: outerWidth || innerWidth, h: outerHeight || innerHeight, top: Math.max(0, (outerHeight || innerHeight) - innerHeight) })");
+      if (info && typeof info === "object") {
+        const { w, h, top } = info as Record<string, unknown>;
+        if (typeof w === "number" && typeof h === "number" && typeof top === "number" && w >= 2 && h >= 2) {
+          return { width: w, height: h, top };
+        }
+      }
+    } catch { /* ignore when page is navigating */ }
+    return null;
+  }
+
   async clickAt(x: number, y: number): Promise<void> {
     for (const type of ["mousePressed", "mouseReleased"]) {
       await this.cdp("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
     }
   }
 
-  async fill(selector: string, text: string): Promise<void> {
-    const found = await this.js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.focus(); if ('value' in el) el.value = ''; return true; })()`);
-    if (!found) throw new Error(`No element matches ${selector}`);
+  async fill(selector: string, text: string): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    const found = await this.js(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return null; el.focus(); if ('value' in el) el.value = ''; const r = el.getBoundingClientRect(); const top = Math.max(0, (outerHeight || innerHeight) - innerHeight); return { x: r.left + r.width / 2, y: r.top + r.height / 2 + top, width: outerWidth || innerWidth, height: outerHeight || innerHeight }; })()`);
+    if (!found || typeof found !== "object") throw new Error(`No element matches ${selector}`);
     await this.cdp("Input.insertText", { text });
+    const pt = found as Record<string, unknown>;
+    if (typeof pt.x === "number" && typeof pt.y === "number" && typeof pt.width === "number" && typeof pt.height === "number") {
+      return { x: pt.x, y: pt.y, width: pt.width, height: pt.height };
+    }
+    return null;
   }
 
   close(): void {
@@ -253,8 +271,24 @@ export type BrowserDeps = {
   endpoint?: string;
   chromePath?: string;
   /** The CDP url of a Nako desktop by name (and marks it used), or null when there is none. */
-  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{ endpoint: string; instance: string; acquire?: () => { release: () => void; disconnect: boolean } | undefined } | null>;
+  desktopEndpoint?: (name: string, ctx: ToolContext) => Promise<{
+    endpoint: string;
+    instance: string;
+    acquire?: () => { release: () => void; disconnect: boolean } | undefined;
+    reportPointer?: (x: number, y: number, width: number, height: number) => void;
+  } | null>;
 };
+
+async function trackBrowserPointer(
+  browser: CdpBrowser,
+  reportPointer: ((x: number, y: number, width: number, height: number) => void) | undefined,
+  x: unknown,
+  y: unknown,
+) {
+  if (!reportPointer || typeof x !== "number" || typeof y !== "number") return;
+  const frame = await browser.viewportFrame();
+  if (frame) reportPointer(x, y + frame.top, frame.width, frame.height);
+}
 
 /** Live browser connections and their code workers, so the host can close them on exit. */
 export class BrowserSessions {
@@ -302,12 +336,14 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
       let session = prefix + named;
       let acquire;
       let endpoint: string | undefined;
+      let reportPointer: ((x: number, y: number, width: number, height: number) => void) | undefined;
       if (desktop) {
         const found = await deps.desktopEndpoint?.(desktop, ctx);
         if (!found) return { error: `no desktop ${desktop}; open it with the desktop tool first` };
         // Names and ports can both be reused after deletion. Keep workers only for this allocation.
         acquire = found.acquire;
         endpoint = found.endpoint;
+        reportPointer = found.reportPointer;
         session = `${prefix}desktop.${desktop}-${new URL(endpoint).port}-${found.instance}`;
         const previous = desktopSessions.get(prefix + desktop);
         if (previous && previous !== session) {
@@ -356,14 +392,22 @@ export function createBrowserTools(deps: BrowserDeps & { sessions?: BrowserSessi
             return browser.js(String(args.expr));
           case "cdp": {
             const { method, params, ...rest } = args;
-            return browser.cdp(String(method), isRecord(params) ? params : rest);
+            const cdpParams = isRecord(params) ? params : rest;
+            const res = await browser.cdp(String(method), cdpParams);
+            if (method === "Input.dispatchMouseEvent") await trackBrowserPointer(browser, reportPointer, cdpParams.x, cdpParams.y);
+            return res;
           }
-          case "click_at_xy":
-            await browser.clickAt(Number(args.x), Number(args.y));
+          case "click_at_xy": {
+            const x = Number(args.x), y = Number(args.y);
+            await browser.clickAt(x, y);
+            await trackBrowserPointer(browser, reportPointer, x, y);
             return true;
-          case "fill_input":
-            await browser.fill(String(args.selector), String(args.text));
+          }
+          case "fill_input": {
+            const pt = await browser.fill(String(args.selector), String(args.text));
+            if (reportPointer && pt) reportPointer(pt.x, pt.y, pt.width, pt.height);
             return true;
+          }
           case "capture_screenshot": {
             const png = await browser.screenshot(Boolean(args.full_page));
             const path = join(dir, `screenshot-${Date.now()}.png`);

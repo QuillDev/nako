@@ -607,15 +607,19 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
   let ask: ((kind: "login" | "task" | "help", detail?: string) => void) | undefined;
-  const module = createSkydive((lease, _prefix, _ended, voice, report) => {
+  let replyCb: ((text: string) => void) | undefined;
+  let currentCursor: { driver: "skydive"; x: number; y: number; width: number; height: number } | undefined;
+  const module = createSkydive((lease, _prefix, _ended, voice, report, onReply) => {
     ask = report;
+    replyCb = onReply;
     sent.push(`share ${lease.desk ? lease.desk.name : lease.display.platform}`);
     return {
       send: text => { sent.push(text); },
-      stop: () => { sent.push("stop"); },
+      stop: () => { currentCursor = undefined; sent.push("stop"); },
       status: () => "sharing",
       activity: () => [],
       annotations: () => undefined,
+      cursor: () => currentCursor,
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
   });
@@ -647,6 +651,8 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
     host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close,
     question: (text: string) => ask?.("help", text),
     signal: (kind: "login" | "task" | "help", detail?: string) => ask?.(kind, detail),
+    reply: (text: string) => replyCb?.(text),
+    setCursor: (x: number, y: number, width = 1280, height = 720) => { currentCursor = { driver: "skydive", x, y, width, height }; },
   };
 }
 
@@ -675,15 +681,21 @@ test("a pinned main desktop offers Skydive, shares only on request, and hands of
     expect(started?.active).toBe(true);
     expect(sent).toEqual([]);
     const turn = await handoff.promise;
-    expect(turn.chatId).toMatch(/^dive-desk-/);
-    expect(turn.text).toContain("main");
-    expect(turn.text).toContain("computer_use");
-    expect(turn.text).toContain("login");
+    expect(turn.chatId).toMatch(/^skydive-desk-/);
+    expect(turn.text).toBe("login");
+    const prompt = await host.prompt(await runtime.config.get(), { session: turn.sessionId, source: "portal", chatId: turn.chatId, userId: "owner" });
+    expect(prompt).toContain("main");
+    expect(prompt).toContain("computer_use");
     const deadline = Date.now() + 2000;
     while (Date.now() < deadline && !sent.some(line => line.includes("Signed in to Google Docs."))) await Bun.sleep(10);
     expect(sent).toEqual(["share main", "[Nako] Signed in to Google Docs. Do not retry sign-in or repeat earlier actions. Wait for the owner."]);
     expect((await send()).skydive?.message).toBe("Nako: Signed in to Google Docs.");
     await viewDesktop(manager, "main", { action: "close", ticket });
+    // Reopening the desktop preserves the same persistent session ID while Dive starts off.
+    const reopened = await open("main", "KIND=hypr\nPINNED=1");
+    expect(reopened.skydive?.active).toBe(false);
+    expect(reopened.skydive?.session).toBe(turn.sessionId);
+    await viewDesktop(manager, "main", { action: "close", ticket: reopened.ticket });
   } finally {
     await close();
   }
@@ -698,27 +710,37 @@ async function waitFor(pred: () => Promise<boolean> | boolean) {
   throw new Error("Timed out waiting for Dive handoff state");
 }
 
-test("Dive takeover keeps the live viewer and activity visible, accepts verbal and typed confirmations, and delegates contextual follow-ups without a blind judge", async () => {
-  const { host, runtime, open, manager, sent, tools, rootHome, signal, close } = await skydiveWorld({
+test("Dive takeover stays in the single persistent desktop chat, accepts verbal and typed confirmations, and hands off in-place without deadlocking", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, signal, reply, close } = await skydiveWorld({
     lines: ["sign into google docs", "yes"],
     judge: async () => ({ respond: true, reason: "DRIVE" }),
   });
-  const turns: Array<{ sessionId: string; chatId: string; text: string }> = [];
+  const turns: Array<{ sessionId: string; chatId: string; text: string; history: string[] }> = [];
   let holdSecondTurn: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   runtime.facade.runTurn = async request => {
-    const entry = { sessionId: request.session.id, chatId: request.session.chat_id!, text: request.text };
+    const entry = {
+      sessionId: request.session.id,
+      chatId: request.session.chat_id!,
+      text: request.text,
+      history: request.history.map(m => `${m.role}:${m.sender_id ?? ""}:${m.content ?? ""}`),
+    };
     turns.push(entry);
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const ctx = { sessionId: entry.sessionId, chatId: entry.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-    if (entry.chatId.startsWith("dive-desk-") && request.text.includes('Owner request: "sign into google docs"')) {
+    if (request.text === "sign into google docs") {
       await report.execute({ message: "Use your work account?", need_input: true }, ctx);
       return { outcome: "success", text: "Use your work account?" };
     }
-    if (entry.chatId.startsWith("dive-desk-") && request.text === "yes") {
+    if (request.text === "yes") {
       await report.execute({ message: "Signed in with work account." }, ctx);
       return { outcome: "success", text: "Done" };
     }
-    if (entry.chatId.startsWith("dive-desk-") && request.text.includes("Switch YouTube to Quill's personal account")) {
+    if (request.text.includes("Switch YouTube to Quill's personal account")) {
+      const delegated = await control.execute({
+        request: 3, delegate: true, mode: "private", task: "Switch YouTube to Quill's personal account",
+      }, ctx);
+      expect(delegated).toMatchObject({ status: expect.stringMatching(/took over/i) });
       holdSecondTurn = Promise.withResolvers<void>();
       await holdSecondTurn.promise;
       return { outcome: "cancelled", text: "" };
@@ -735,14 +757,14 @@ test("Dive takeover keeps the live viewer and activity visible, accepts verbal a
       for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
     };
 
-    // 1. Voice sign-in starts visible takeover (no signingIn cover), keeps activity live, accepts spoken "yes", and resumes Dive.
+    // 1. Voice sign-in starts visible takeover in the shared session, waits for spoken "yes", and resumes Dive.
     await input({ kind: "call" });
     await speak();
     await waitFor(async () => (await input()).skydive?.message === "Nako: Use your work account?");
     const during = await input();
     expect(during.signingIn).toBeUndefined();
     expect(during.skydive?.takeover).toBe(true);
-    expect(during.skydive?.activity?.some(row => row.label.includes("sign into google docs"))).toBe(true);
+    expect(during.skydive?.waitingInput).toBe(true);
     expect(sent).toContain("stop");
     // Muting mic during takeover does not cancel Nako.
     await input({ kind: "audio" });
@@ -751,32 +773,35 @@ test("Dive takeover keeps the live viewer and activity visible, accepts verbal a
     await waitFor(() => sent.some(line => line.includes("Signed in with work account.")));
     const after = (await input()).skydive;
     expect(after?.takeover).toBeUndefined();
+    expect(after?.waitingInput).toBeUndefined();
     expect(after?.message).toBe("Nako: Signed in with work account.");
-    const privateChat = turns.find(t => t.text.includes("sign into google docs"))!.chatId;
-    expect(turns.find(t => t.text === "yes")?.chatId).toBe(privateChat);
+    const sharedChat = turns.find(t => t.text === "sign into google docs")!.chatId;
+    const sharedSession = turns.find(t => t.text === "sign into google docs")!.sessionId;
+    expect(sharedChat).toMatch(/^skydive-desk-/);
+    expect(turns.find(t => t.text === "yes")?.chatId).toBe(sharedChat);
 
-    // 2. Short follow-ups ("yes please") and Dive NAKO_TASK signals reach the co-driver and delegate with full context without any judge gate.
+    // 2. Normal Dive instructions and Skydive replies save passively WITHOUT waking Nako; explicit NAKO_TASK wakes Nako once with full history and takes over in-place.
+    const turnsBefore = turns.length;
     await input({ kind: "audio", text: "open youtube" });
-    await waitFor(() => turns.some(t => t.text.includes("open youtube")));
+    reply("opened youtube.");
     await input({ kind: "audio", text: "yes please" });
-    await waitFor(() => turns.some(t => t.text.includes("yes please")));
+    await Bun.sleep(30);
+    expect(turns).toHaveLength(turnsBefore);
+
     signal("task", "Switch YouTube to Quill's personal account");
-    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("Switch YouTube")));
-    const guide = turns.find(t => t.chatId.startsWith("skydive-"))!;
-    const control = (await tools()).find(t => t.name === "skydive_control")!;
-    const delegated = await control.execute({
-      request: 3, delegate: true, mode: "private", task: "Switch YouTube to Quill's personal account",
-    }, {
-      sessionId: guide.sessionId, chatId: guide.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
-    });
-    expect(delegated).toMatchObject({ status: expect.stringMatching(/took over/i) });
     await waitFor(() => !!holdSecondTurn);
-    const secondTurn = turns.find(t => t.chatId.startsWith("dive-desk-") && t.text.includes("Switch YouTube to Quill's personal account"))!;
-    expect(secondTurn.text).toContain("open youtube");
+    const secondTurn = turns.at(-1)!;
+    expect(secondTurn.chatId).toBe(sharedChat);
+    expect(secondTurn.sessionId).toBe(sharedSession);
+    expect(secondTurn.history.some(h => h.includes("user:owner:open youtube"))).toBe(true);
+    expect(secondTurn.history.some(h => h.includes("assistant:dive:opened youtube."))).toBe(true);
     expect((await input()).skydive?.takeover).toBe(true);
-    await input({ kind: "audio", text: "cancel" });
+    // Cancel task stops Nako takeover and resumes Dive without stopping Dive.
+    await input({ kind: "cancel_task" });
     holdSecondTurn!.resolve();
     await waitFor(() => sent.some(line => line.includes("Handoff cancelled.")));
+    expect((await input()).skydive?.active).toBe(true);
+    expect((await input()).skydive?.takeover).toBeUndefined();
 
     // 3. Private hold and desktop grants authorize only the owning session (and follow thread handoffs), blocking others.
     const desk = manager.read("studio")!;
@@ -828,7 +853,7 @@ test("Dive voice calls keep interrupted commands, surface speech feedback, flush
     turns.push(entry);
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const ctx = { sessionId: entry.sessionId, chatId: entry.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-    if (entry.chatId.startsWith("dive-desk-") && request.text.includes("login w/ my personal account")) {
+    if (request.text.includes("login w/ my personal account")) {
       await report.execute({ message: "Signed in." }, ctx);
       return { outcome: "success", text: "Done" };
     }
@@ -859,31 +884,29 @@ test("Dive voice calls keep interrupted commands, surface speech feedback, flush
     await sendFrame(0);
     await sendFrame(0);
     await waitFor(() => sent.some(line => line.includes("Signed in.")));
-    expect(turns.some(t => t.chatId.startsWith("dive-desk-") && t.text.includes("login w/ my personal account"))).toBe(true);
+    expect(turns.some(t => t.chatId.startsWith("skydive-desk-") && t.text.includes("login w/ my personal account"))).toBe(true);
 
     // 2. A Dive NAKO_LOGIN signal parked during transcription still fires when speech transcribes empty.
     await speak();
     await emptyStarted.promise;
     signal("login", "Google sign-in on YouTube");
     emptyRelease.resolve("");
-    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("Google sign-in on YouTube")));
+    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-desk-") && t.text.includes("Google sign-in on YouTube")));
 
-    // 3. Muting the mic keeps a spoken desktop task attached just like a typed request.
+    // 3. Muting the mic keeps a spoken request attached and ready for in-place takeover.
     await speak();
-    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("summarize the comments")));
-    const guide = turns.find(t => t.chatId.startsWith("skydive-"))!;
+    const guide = turns.find(t => t.chatId.startsWith("skydive-desk-"))!;
+    await waitFor(async () => (await runtime.store.getMessages(guide.sessionId)).some(m => m.content === "summarize the comments"));
+    signal("task", "Summarize comments");
+    await waitFor(() => turns.some(t => t.text.includes("Summarize comments")));
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const guideCtx = { sessionId: guide.sessionId, chatId: guide.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-    const reqNum = Number(turns.findLast(t => t.chatId.startsWith("skydive-") && t.text.includes("summarize the comments"))!.text.match(/\[Owner request (\d+)\]/)?.[1]);
-    expect(await control.execute({ request: reqNum, delegate: true, mode: "desktop", task: "Summarize comments" }, guideCtx)).toMatchObject({ status: expect.stringMatching(/Queued/i) });
-    await waitFor(async () => (await runtime.store.listSessions({ source: "portal" })).some(s => s.chat_id?.startsWith("dive-desk-") && s.title === "Dive: desktop task"));
-    const job = (await runtime.store.listSessions({ source: "portal" })).find(s => s.chat_id?.startsWith("dive-desk-") && s.title === "Dive: desktop task")!;
-    const workerCtx = { sessionId: job.id, chatId: job.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-    // Mute the mic while the spoken desktop task is running.
+    const reqNum = Number(turns.findLast(t => t.text.includes("Summarize comments"))!.text.match(/request (\d+)/)?.[1]);
+    // Mute the mic while taking over the desktop in-place.
     await input({ kind: "audio" });
-    expect(await control.execute({ instruction: "Scroll down to comments" }, workerCtx)).toEqual({ sent: true });
-    expect(await report.execute({ message: "Summarized top comments." }, workerCtx)).toEqual({ sent: true });
+    expect(await control.execute({ request: reqNum, delegate: true, mode: "desktop", task: "Summarize comments" }, guideCtx)).toMatchObject({ status: expect.stringMatching(/took over/i) });
+    expect(await report.execute({ message: "Summarized top comments." }, guideCtx)).toEqual({ sent: true });
   } finally {
     loginRelease.resolve("");
     emptyRelease.resolve("");
@@ -916,7 +939,7 @@ test("Skydive voice adapts its noise floor to steady fan noise and recovers from
   runtime.facade.runTurn = async request => {
     const chatId = request.session.chat_id ?? "";
     turns.push({ chatId, text: request.text });
-    if (chatId.startsWith("dive-desk-")) {
+    if (request.text.includes("sign back into my account")) {
       const report = (await tools()).find(t => t.name === "skydive_report")!;
       await report.execute({ message: "Signed back in." }, {
         sessionId: request.session.id, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
@@ -949,7 +972,7 @@ test("Skydive voice adapts its noise floor to steady fan noise and recovers from
     await send(750);
     await waitFor(() => sent.some(line => line.includes("Signed back in.")));
     expect(transcriptions).toBe(1);
-    expect(turns.some(t => t.chatId.startsWith("dive-desk-") && t.text.includes("sign back into my account"))).toBe(true);
+    expect(turns.some(t => t.chatId.startsWith("skydive-desk-") && t.text.includes("sign back into my account"))).toBe(true);
 
     // 3. Genuine >20s continuous speech still triggers the too-long warning, and clears once back at fan level.
     let warned = false;
@@ -1162,12 +1185,12 @@ test.each([
 });
 
 test("Dive shows a contextual follow-up answer without sending the private conversation to the driver", async () => {
-  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld();
+  const { host, runtime, open, manager, sent, tools, rootHome, question, close } = await skydiveWorld();
   const finished = Promise.withResolvers<void>();
   const followUp = Promise.withResolvers<void>();
   runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
-  runtime.facade.runTurn = async ({ session, text, signal }) => {
-    if (text.includes("And the other one?")) {
+  runtime.facade.runTurn = async ({ session, text, history, signal }) => {
+    if (text.includes("other one") || history.some(m => m.content === "And the other one?")) {
       const control = (await tools()).find(t => t.name === "skydive_control")!;
       await control.execute({ request: 2, answer: true, instruction: "The second file is read-only." }, {
         sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal,
@@ -1186,6 +1209,7 @@ test("Dive shows a contextual follow-up answer without sending the private conve
     expect((await input("Can you look into that warning?"))?.message).toBe("Asking Nako…");
     await finished.promise;
     await input("And the other one?");
+    question("Which file is the other one?");
     await followUp.promise;
     await runtime.drain(1000);
     expect((await input())?.message).toBe("Nako: The second file is read-only.");
@@ -1196,21 +1220,13 @@ test("Dive shows a contextual follow-up answer without sending the private conve
   }
 });
 
-test.each(["Which color?", ""])("Dive gets advice once for a blocker ‘%s’ but never the private chat reply", async blocker => {
-  const { host, runtime, open, manager, sent, tools, rootHome, question, close } = await skydiveWorld();
-  const turns: string[] = [];
-  const ready = Promise.withResolvers<string>();
-  const answer = Promise.withResolvers<void>();
+test.each(["Which color?", ""])("Dive records normal requests passively and gets advice once for a blocker ‘%s’ without leaking private replies", async blocker => {
+  const { host, runtime, open, manager, sent, tools, rootHome, question, reply, close } = await skydiveWorld();
+  const turns: Array<{ text: string; history: string[] }> = [];
   const finished = Promise.withResolvers<void>();
   runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
-  runtime.facade.runTurn = async ({ session, text, steering, signal }) => {
-    turns.push(text);
-    ready.resolve(session.id);
-    await answer.promise;
-    for (const item of steering!.drain()) {
-      if (item.sender?.type === "agent") turns.push(item.content);
-    }
-    if (turns.length < 2) return { outcome: "failure", text: "Missing question" };
+  runtime.facade.runTurn = async ({ session, text, history, signal }) => {
+    turns.push({ text, history: history.map(m => `${m.role}:${m.sender_id ?? ""}:${m.content ?? ""}`) });
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     await control.execute({ request: 1, instruction: "Use mint" }, { sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal });
     return { outcome: "success", text: "private history" };
@@ -1221,31 +1237,30 @@ test.each(["Which color?", ""])("Dive gets advice once for a blocker ‘%s’ bu
     const { ticket } = await open("studio");
     const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
     await input({ kind: "direct", text: "Pick my usual theme" });
+    reply("opening theme settings.");
+    await Bun.sleep(20);
+    // Passive recording: Nako was NOT triggered yet.
+    expect(turns).toHaveLength(0);
     expect(sent).toEqual(["share studio", "Pick my usual theme"]);
-    const thread = await ready.promise;
+    // Duplicate blocker signals trigger Nako only once, with the prior conversation already in history.
     question(blocker);
     question(blocker);
-    const queued = () => runtime.activeTurnsFor("portal").some(turn => turn.queued.length);
-    for (let i = 0; i < 100 && !queued(); i++) await Bun.sleep(1);
-    expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "running", session: thread }]);
-    answer.resolve();
     await finished.promise;
     await runtime.drain(1000);
-    expect(turns).toHaveLength(2);
-    expect(turns[1]).toContain(blocker || "blocked");
+    expect(turns).toHaveLength(1);
+    expect(turns[0]!.text).toContain(blocker || "blocked");
+    expect(turns[0]!.history.some(h => h.includes("user:owner:Pick my usual theme"))).toBe(true);
+    expect(turns[0]!.history.some(h => h.includes("assistant:dive:opening theme settings."))).toBe(true);
     expect(sent).toEqual(["share studio", "Pick my usual theme", "[Nako] Use mint"]);
-    expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "recent", session: thread }]);
   } finally {
-    answer.resolve();
     await close();
   }
 });
 
-test("a delegated desktop task drives the screen once and detaches on correction, completion, interruption, or pause", async () => {
+test("in-place desktop takeover grants desktop access only while active and releases on report, cancel, or stop", async () => {
   const goal = "Check the chart warning and switch to the right scale";
-  const { host, runtime, manager, sent, tools, rootHome, messages, close } = await skydiveWorld();
+  const { host, runtime, manager, sent, tools, rootHome, signal, close } = await skydiveWorld();
   let guide: { sessionId: string; chatId: string } | undefined;
-  let seq = 0;
   runtime.facade.runTurn = async ({ session }) => {
     if (session.chat_id?.startsWith("skydive-")) guide = { sessionId: session.id, chatId: session.chat_id };
     return { outcome: "success", text: "" };
@@ -1257,66 +1272,28 @@ test("a delegated desktop task drives the screen once and detaches on correction
     const dir = join(manager.root, "studio");
     mkdirSync(dir, { recursive: true });
     writeFileSync(join(dir, "env"), `KIND=wayland\nDESK_ID=${crypto.randomUUID()}\nTARGET=nako-private@studio.service\n`);
-    const lease: DesktopLease = { desk: manager.read("studio")!, signal: lifetime.signal, capture: async () => "studio-frame", handoff: {} };
+    const desk = manager.read("studio")!;
+    const lease: DesktopLease = { desk, signal: lifetime.signal, capture: async () => "studio-frame", handoff: {} };
     const dive = skydiveControl(manager)!;
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
-    const jobs = async () => (await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-desk-"));
-    const seen = new Set<string>();
-    async function delegateDesktop() {
-      seq++;
-      dive(lease, { kind: "direct", text: goal });
-      await waitFor(() => !!guide);
-      const ctx = { ...guide!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-      await Promise.all([
-        control.execute({ request: seq, delegate: true, mode: "desktop", task: goal }, ctx),
-        control.execute({ request: seq, delegate: true, mode: "desktop", task: goal }, ctx),
-      ]);
-      const deadline = Date.now() + 2000;
-      while (Date.now() < deadline) {
-        const queued = await jobs();
-        const job = queued.find(j => !seen.has(j.id));
-        if (job && (await messages(job.id)).length) {
-          seen.add(job.id);
-          expect(queued).toHaveLength(seen.size);
-          return { sessionId: job.id, chatId: job.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-        }
-        await Bun.sleep(5);
-      }
-      throw new Error("No desktop task delivered");
-    }
-    const worker = await delegateDesktop();
-    const brief = await messages(worker.sessionId);
-    expect(brief).toHaveLength(1);
-    expect(brief[0]).toContain(goal);
-    expect(await control.execute({}, worker)).toMatchObject({ content: [{ base64: "studio-frame" }] });
-    const step = { instruction: "Select log scale" };
-    expect(await control.execute(step, { ...worker, accountId: "member" })).toHaveProperty("error");
-    expect(await control.execute(step, worker)).toEqual({ sent: true });
-    seq++;
-    dive(lease, { kind: "direct", text: "Open the table instead" });
-    expect(await control.execute(step, worker)).toHaveProperty("error");
-    const active = await delegateDesktop();
-    expect(await report.execute({ message: "The scale is correct" }, active)).toEqual({ sent: true });
-    expect(await control.execute(step, active)).toHaveProperty("error");
-    expect(sent.filter(t => t.includes(step.instruction))).toHaveLength(1);
+
+    dive(lease, { kind: "direct", text: goal });
+    signal("task", goal);
+    await waitFor(() => !!guide);
+    const ctx = { ...guide!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    expect(hasDesktopGrant(manager, desk, ctx.sessionId)).toBe(false);
+    expect(await control.execute({ request: 1, delegate: true, mode: "desktop", task: goal }, { ...ctx, accountId: "member" })).toHaveProperty("error");
+    const taken = await control.execute({ request: 1, delegate: true, mode: "desktop", task: goal }, ctx);
+    expect(taken).toMatchObject({ status: expect.stringMatching(/took over/i) });
+    expect(dive(lease)?.takeover).toBe(true);
+    expect(hasDesktopGrant(manager, desk, ctx.sessionId)).toBe(true);
+    expect(await report.execute({ message: "The scale is correct" }, ctx)).toEqual({ sent: true });
+    expect(dive(lease)?.takeover).toBeUndefined();
+    expect(hasDesktopGrant(manager, desk, ctx.sessionId)).toBe(false);
     expect(sent.at(-1)).toContain("The scale is correct");
-    const interrupted = await delegateDesktop();
-    await report.execute({ message: "Reading chart", progress: true }, interrupted);
-    runtime.emitThread({ event: "turn_finished", accountId: "default", session: interrupted.sessionId, outcome: "success" });
-    expect(sent.at(-1)).toMatch(/stopped/i);
-    expect(dive(lease)?.message).not.toContain("Reading chart");
-    const last = await delegateDesktop();
-    const capturing = Promise.withResolvers<void>();
-    const frame = Promise.withResolvers<string>();
-    lease.capture = () => { capturing.resolve(); return frame.promise; };
-    const pending = control.execute({}, last);
-    await capturing.promise;
-    lease.handoff.pause!();
-    frame.resolve("late-frame");
-    expect(await pending).toHaveProperty("error");
-    expect(await control.execute(step, last)).toHaveProperty("error");
-    expect(sent.at(-1)).toBe("stop");
+    // Historical session has no lingering desktop grant or report privilege once takeover ends.
+    expect(await report.execute({ message: "Late update" }, ctx)).toHaveProperty("error");
   } finally {
     lifetime.abort();
     await close();
@@ -1325,7 +1302,7 @@ test("a delegated desktop task drives the screen once and detaches on correction
 
 test("Dive delegates a background task once per request, and only the linked job can report back", async () => {
   const goal = "Pull yesterday's sample totals";
-  const { host, runtime, open, manager, sent, tools, rootHome, messages, portal, close } = await skydiveWorld();
+  const { host, runtime, open, manager, sent, tools, rootHome, messages, portal, signal, close } = await skydiveWorld();
   const ready = Promise.withResolvers<{ sessionId: string; chatId: string }>();
   runtime.facade.runTurn = async ({ session }) => {
     ready.resolve({ sessionId: session.id, chatId: session.chat_id! });
@@ -1338,12 +1315,13 @@ test("Dive delegates a background task once per request, and only the linked job
     const input = (text: string) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive: { kind: "direct", text } });
     const jobs = async () => (await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-work-"));
     await input("Open settings");
+    await input(goal);
+    signal("task", goal);
     const guide = { ...await ready.promise, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const delegate = (request: number) => control.execute({ request, delegate: true, mode: "work", task: goal }, guide);
 
-    await input(goal);
     expect(await delegate(1)).toHaveProperty("error");
     expect(await control.execute({ request: 1, instruction: "Use the old settings" }, guide)).toHaveProperty("error");
     expect(sent).toEqual(["share studio", "Open settings", goal]);
@@ -1603,15 +1581,17 @@ test("local Dive renders pen drawings and positioned text annotations, erases an
   } finally { dive.stop(); }
 });
 
-test("hosted Freefall trace applies only succeeded drawings, ignores failed commands, and hides internal control labels", () => {
+test("hosted Freefall trace applies only succeeded drawings and real pointer events, ignores failed commands, and hides internal control labels", () => {
   const annotations = new DiveAnnotations(1280, 720);
   const actions = new DiveActions();
   const routedLabels: string[] = [];
+  const pointers: Array<{ x: number; y: number }> = [];
   const trace = new FreefallTrace({
     annotations,
     onLabel: text => routedLabels.push(text),
     onCommands: updates => actions.begin(updates),
     onResults: count => actions.complete(count),
+    onPointer: (x, y) => pointers.push({ x, y }),
   });
   const line = (dir: string, event: object) => trace.readLine(JSON.stringify({ ts: 1, dir, event }));
 
@@ -1626,8 +1606,9 @@ test("hosted Freefall trace applies only succeeded drawings, ignores failed comm
       ready("login-leak", { type: "computer.ink", tool: "text1", points: [[50, 50]], text: "NAKO_LOGIN personal account" }),
     ],
   });
-  // Before results arrive, nothing is drawn yet.
+  // Before results arrive, nothing is drawn and no pointer has moved yet.
   expect(annotations.snapshot()).toBeUndefined();
+  expect(pointers).toEqual([]);
 
   line("out", {
     type: "computer.command.results",
@@ -1645,6 +1626,24 @@ test("hosted Freefall trace applies only succeeded drawings, ignores failed comm
   expect(snap?.items[1]).toEqual({ kind: "label", color: "#40bffff2", size: 26, x: 300, y: 320, text: "Start here" });
   expect(JSON.stringify(snap)).not.toContain("NAKO_LOGIN");
   expect(actions.rows().filter(r => r.label === "Annotate")).toHaveLength(3);
+
+  // Only succeeded pointer commands emit real cursor coordinates.
+  line("in", {
+    type: "computer.commands",
+    updates: [
+      ready("click-ok", { type: "computer.click", x: 512, y: 288 }),
+      ready("move-fail", { type: "computer.move", x: 900, y: 100 }),
+    ],
+  });
+  expect(pointers).toEqual([]);
+  line("out", {
+    type: "computer.command.results",
+    results: [
+      { command_id: "click-ok", status: "succeeded" },
+      { command_id: "move-fail", status: "failed" },
+    ],
+  });
+  expect(pointers).toEqual([{ x: 512, y: 288 }]);
 
   line("in", { type: "computer.label.updated", title: "NAKO_TASK: fetch report" });
   expect(routedLabels).toEqual(["NAKO_TASK: fetch report"]);

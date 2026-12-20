@@ -8,7 +8,7 @@ import { ValueError } from "../../protocol/portal-peer.ts";
 
 type Input = z.infer<typeof DesktopInput>;
 export type Display = MachineLease["display"];
-export type Command = Extract<z.infer<typeof SkydiveCommand>, { kind: "direct" | "call" | "audio" }>;
+export type Command = Extract<z.infer<typeof SkydiveCommand>, { kind: "direct" | "call" | "audio" | "cancel_task" }>;
 type Control = NonNullable<ReturnType<typeof skydiveControl>>;
 
 export async function machineControl(runtime: NakoRuntime, account: string) {
@@ -28,9 +28,9 @@ export class MachineDive {
   #latest?: { image: string; at: number };
   #pending?: { events: Input[]; check: () => void; sent: boolean; resolve: () => void; reject: () => void };
 
-  constructor(display: Display, readonly control: Control) {
+  constructor(display: Display, readonly control: Control, scope?: { account: string; id: string }) {
     this.#lease = {
-      display, signal: this.#controller.signal,
+      display, scope, signal: this.#controller.signal,
       capture: async () => {
         if (!this.#latest) await this.#first.promise;
         if (!this.#latest || performance.now() - this.#latest.at > 5000) throw new ValueError("No recent desktop frame");

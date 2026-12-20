@@ -248,6 +248,10 @@ export type InboundMessage = {
   trigger?: TurnTrigger;
   /** Who sent it, saved on its row; a person (`userId`) when unset. */
   sender?: MessageSender;
+  /** Optional stored display kind for internal/hidden prompts (trusted callers only). */
+  displayKind?: string;
+  /** Optional role override for passive `recordInbound` (trusted callers only). */
+  role?: "user" | "assistant";
 };
 
 function checkSender(accountId: string, platform: string, userId?: string | null): void {
@@ -652,8 +656,8 @@ export class CoreRuntime {
     const id = message.id || randomUUID();
     const timestamp = Date.now() / 1000;
     if (steered.content.trim()) {
-      active.queued.push({ id, text: steered.content, timestamp });
-      active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message));
+      if (message.displayKind !== HANDOFF_HIDDEN) active.queued.push({ id, text: steered.content, timestamp });
+      active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message), message.displayKind);
     }
     return { sessionId, delivery: "queued", id, timestamp, text: steered.content };
   }
@@ -668,11 +672,25 @@ export class CoreRuntime {
   }
 
   /** Saves a message to its chat without a turn, after whatever that chat is already running. */
-  async recordInbound(message: InboundMessage): Promise<void> {
+  async recordInbound(message: InboundMessage): Promise<{ sessionId: string; rowId: number }> {
     message = { ...message };
     const accountId = message.accountId ?? "default";
     const session = await this.#inboundSession(message, accountId);
-    await this.#enqueue(session.id, () => this.#saveUserMessage(session.id, message));
+    return this.#enqueue(session.id, async () => {
+      if (message.role === "assistant") {
+        const row = await this.store.appendMessage({
+          sessionId: session.id,
+          role: "assistant",
+          content: message.text,
+          sender: senderOf(message),
+          finishReason: "stop",
+          displayKind: message.displayKind ?? null,
+        });
+        return { sessionId: session.id, rowId: row.id };
+      }
+      const { row } = await this.#saveUserMessage(session.id, message);
+      return { sessionId: session.id, rowId: row.id };
+    });
   }
 
   /** Runs one message through the agent, one turn at a time per session. */
@@ -724,7 +742,13 @@ export class CoreRuntime {
 
   async #saveUserMessage(sessionId: string, message: InboundMessage, uploads?: TeamUploads) {
     const { attachments, ...body } = this.#attachments(message, uploads);
-    const row = await this.store.appendMessage({ sessionId, role: "user", ...body, sender: senderOf(message) });
+    const row = await this.store.appendMessage({
+      sessionId,
+      role: "user",
+      ...body,
+      sender: senderOf(message),
+      displayKind: message.displayKind ?? null,
+    });
     const base64 = uploads?.initialImage;
     const initialImage = base64 && row.content ? { message: row.id, text: message.text, content: row.content, base64 } : undefined;
     return { row, input: { text: message.text, attachments, inputs: uploads?.inputs, initialImage } };

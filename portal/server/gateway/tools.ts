@@ -2,6 +2,7 @@ import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { ToolContext } from "../../../agent/src/providers/types.ts";
 import { lockSeat, privateAccess, sharedGeneration } from "./desktops/privacy.ts";
+import { reportDesktopPointer } from "./desktops/pointer.ts";
 import { assertDesktopAccess } from "./desktops/manager.ts";
 import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
@@ -68,6 +69,9 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions, 
     if (!desk) return null;
     await assertDesktopAccess(desk, ctx.sessionId, chats, manager);
     manager.touch(name, ctx);
+    const reportPointer = (x: number, y: number, width: number, height: number) => {
+      reportDesktopPointer(manager.root, desk.name, manager.viewerInstance(desk), x, y, width, height);
+    };
     const held = privateAccess(manager, desk, ctx.sessionId);
     if (held) {
       const acquire = () => {
@@ -75,7 +79,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions, 
         if (!now || now.instance !== desk.instance || !held.check()) throw new Error("Desktop changed");
         return { release: () => {}, disconnect: true };
       };
-      return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance: `${desk.instance}-private-${held.generation}`, acquire };
+      return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance: `${desk.instance}-private-${held.generation}`, acquire, reportPointer };
     }
     const generation = sharedGeneration(desk);
     const instance = generation ? `${desk.instance}-${generation}` : desk.instance ?? "legacy";
@@ -87,7 +91,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions, 
         return release && { release, disconnect: !!generation };
       } catch (error) { release?.(); throw error; }
     };
-    return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance, acquire };
+    return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance, acquire, reportPointer };
   };
   return [
     ...createBrowserTools({

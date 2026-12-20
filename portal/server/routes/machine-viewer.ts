@@ -225,7 +225,7 @@ export class MachineViewer {
   async input({ events, skydive: cmd, pointer }: Request) {
     if (this.#busy) throw httpError(409);
     if (pointer || cmd?.kind === "guided_call") throw httpError(400);
-    if (cmd && cmd.kind !== "nako" && cmd.kind !== "stop" && !this.localDive) throw httpError(403);
+    if (cmd && cmd.kind !== "nako" && cmd.kind !== "stop" && cmd.kind !== "cancel_task" && !this.localDive) throw httpError(403);
     validate(events);
     this.#busy = true;
     this.#expires = Date.now() + 8000;
@@ -237,7 +237,20 @@ export class MachineViewer {
         this.#status = inactive();
       }
       let audio: string | undefined;
-      if (cmd && cmd.kind !== "stop" && !manual) {
+      if (cmd?.kind === "cancel_task" && !manual) {
+        if (this.#mode?.kind === "nako") {
+          await this.hub.backend("machine_cancel", this.account, this.id, this.#mode.lease);
+        } else if (this.#mode && this.#screen) {
+          const display = { platform: this.platform, ...this.#screen };
+          const result = await this.hub.backend("machine_dive", this.account, this.id, this.grant, this.#mode.lease, display, cmd);
+          if (this.#mode && this.live()) {
+            const { audio: playback, ...status } = SkydiveStatus.parse(result);
+            this.#status = status;
+            if (!status.active) await this.#finish(this.#mode);
+            else audio = playback;
+          }
+        }
+      } else if (cmd && cmd.kind !== "stop" && cmd.kind !== "cancel_task" && !manual) {
         if (cmd.kind === "audio" && this.#mode?.kind !== "call") return this.reply();
         if (!this.#screen || !this.#peer || !this.#stream) throw httpError(409);
         const text = "text" in cmd ? cmd.text?.trim() : undefined;

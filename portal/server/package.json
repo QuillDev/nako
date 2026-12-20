@@ -3,8 +3,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "typecheck": "tsc --noEmit",
     "lint": "cd ../.. && oxlint --deny-warnings agent/bin portal/server/gateway portal/server/contracts.ts portal/server/contracts portal/server/generate-contracts.ts",
-    "check": "bun generate-contracts.ts --check && tsc --noEmit && bun run lint && bun test"
+    "check": "bun generate-contracts.ts --check && bun run typecheck && bun run lint && bun test"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.2",

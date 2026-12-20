@@ -830,6 +830,10 @@ export class CoreAgent implements CoreFacade {
     return [...BUILTIN_COMMANDS, ...skillCommands];
   }
 
+  hasRunningProcesses(): boolean {
+    return this.#context?.tools.terminal.list().some(proc => proc.exitCode === null) ?? false;
+  }
+
   async processes(sessionId: string): Promise<unknown[]> {
     const ctx = await this.getContext();
     return ctx.tools.terminal

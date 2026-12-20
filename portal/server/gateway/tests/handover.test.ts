@@ -221,19 +221,15 @@ test("a background job an older release started reports its exit to the newest r
   await until(() => portal.hub.some((c) => c.call === "release_queued"));
   await portal.call("inbound", "chat-job", "bg job", [], "m1");
   await until(() => portal.replies("chat-job").length > 0);
-  // Another chat's turn keeps the old release alive after the handover.
-  await portal.call("inbound", "chat-long", "gate long", [], "m2");
-  await until(() => existsSync(join(root, "long.started")));
   expect((await handoff(release("2.0"))).code).toBe(0);
-
+  // The job alone must survive the retiring worker's idle check.
+  await Bun.sleep(1500);
   writeFileSync(join(root, "job.release"), "");
   const db = new Database(join(home, "state.db"), { readonly: true });
   cleanups.push(() => db.close());
   const noticeTurns = () => db.query("select version from turn_traces where started_by = 'process'").all() as { version: string }[];
-  await until(() => noticeTurns().length > 0);
+  await until(() => !alive(first.pid!) && noticeTurns().length > 0);
   expect(noticeTurns()).toEqual([{ version: "2.0" }]);
-  expect(alive(first.pid!)).toBe(true);
-  writeFileSync(join(root, "long.release"), "");
 }, 60_000);
 
 test("a release that fails after taking over gives ingress back to the one still serving", async () => {
@@ -268,6 +264,30 @@ class TestHub {
       websocket: this.link.websocket });
   }
 }
+
+test("a routed update waits for desktop sharing to end and never reuses its grant", async () => {
+  const { home, portal: { link }, serve, release, handoff } = await setup(() => new TestHub(), true);
+  const router = serve(release("1.0"));
+  await until(() => link.build?.version === "1.0" && existsSync(join(home, "gateway-control.json")));
+  const id = crypto.randomUUID();
+  const poll = (body: { challenge?: string; grant?: string } = {}) =>
+    link.call("machine_poll", "default", id, { terminal: false, ...body }, "login") as Promise<{ challenge: string; sharing: boolean }>;
+  const grant = "a".repeat(64);
+  const share = await poll({ grant, challenge: (await poll()).challenge });
+  expect(share.sharing).toBe(true);
+  const waiting = Promise.withResolvers<void>();
+  router.stdout!.on("data", data => { if (String(data).includes("waiting for desktop sharing")) waiting.resolve(); });
+  const update = handoff(release("2.0"));
+  await waiting.promise;
+  const active = await poll({ grant, challenge: share.challenge });
+  expect(active.sharing).toBe(true);
+  expect(link.build?.version).toBe("1.0");
+  const online = await poll();
+  expect(online.sharing).toBe(false);
+  expect((await update).code).toBe(0);
+  expect(link.build?.version).toBe("2.0");
+  expect((await poll({ grant, challenge: online.challenge })).sharing).toBe(false);
+}, 30_000);
 
 test("the portal keeps streaming and accepting messages through failed and successive cutovers", async () => {
   const { root, portal, serve, release, handoff, newest, listener } = await setup(() => new TestHub(), true);

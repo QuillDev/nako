@@ -45,6 +45,9 @@ function fakeSlack() {
   const sockets: ServerWebSocket<undefined>[] = [];
   const channelInfo = { is_channel: true, is_private: true, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false };
   let opened = 0;
+  const handshake = { automatic: true };
+  const acks: string[] = [];
+  const cleared: string[] = [];
   const history = { broken: false, pages: new Map<string, object[]>() };
   const source = { members: ["U123", "U456", "USTAFF", "ULOCAL"],
     reply: { ts: "12.123456", thread_ts: "10.000000", user: "U456", text: "blue posters for a surprise" } };
@@ -117,19 +120,20 @@ function fakeSlack() {
       if (url.pathname === "/auth.test") return Response.json({ ok: true, user_id: "UBOT", bot_id: "BSELF", team_id: "TTEST" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/chat.postMessage") return postMessage(req);
+      if (url.pathname === "/reactions.remove") cleared.push((await req.json()).timestamp);
       return Response.json({ ok: true });
     },
     websocket: {
-      open(ws) { opened += 1; sockets.push(ws); ws.send(JSON.stringify({ type: "hello" })); },
-      message() {},
+      open(ws) { opened += 1; sockets.push(ws); if (handshake.automatic) ws.send(JSON.stringify({ type: "hello" })); },
+      message(_ws, data) { acks.push(JSON.parse(String(data)).envelope_id); },
       close(ws) { sockets.splice(sockets.indexOf(ws), 1); },
     },
   });
   cleanups.push(() => void server.stop(true));
   let n = 0;
-  const event = (body: Record<string, unknown>, teamId = "TTEST") => {
-    expect(sockets).toHaveLength(1);
-    sockets[0]!.send(JSON.stringify({ type: "events_api", envelope_id: `e${++n}`, payload: { team_id: teamId, event: body } }));
+  const event = (body: Record<string, unknown>, teamId = "TTEST", socket?: ServerWebSocket<undefined>) => {
+    if (!socket) expect(sockets).toHaveLength(1);
+    (socket ?? sockets[0]!).send(JSON.stringify({ type: "events_api", envelope_id: `e${++n}`, payload: { team_id: teamId, event: body } }));
   };
   const say = (channel: string, ts: string, text: string, thread?: string, user = "U123") => {
     event({ type: "message", user, channel, channel_type: channel.startsWith("D") ? "im" : "channel", text, ts, thread_ts: thread });
@@ -146,7 +150,7 @@ function fakeSlack() {
     if (url.pathname.endsWith("redirect.csv") && init?.redirect === "error") return Response.redirect("https://other.invalid/");
     return new Response("x,42");
   }) as typeof fetch;
-  return { uploads, shares, history, source, channel: channelInfo, failures, sockets, event, opened: () => opened, posts, say, downloads, connection: { apiUrl, fetch: slackFetch } };
+  return { uploads, shares, history, source, channel: channelInfo, failures, sockets, handshake, acks, cleared, event, opened: () => opened, posts, say, downloads, connection: { apiUrl, fetch: slackFetch } };
 }
 
 async function setup() {
@@ -224,12 +228,18 @@ test("after a handover each message is answered once by the new Nako, the old on
   const chats = await runtime.store.db.selectFrom("sessions").select("chat_id").where("user_id", "=", "U123").execute();
   expect(chats.map(chat => chat.chat_id)).toEqual([expect.stringMatching(new RegExp(`^C1:8\\.0:${token}:p[a-f0-9]{32}:team:U123$`))]);
 
-  const handed = old.suspend();
-  await until(() => slack.sockets.length === 0);
   const next = host();
-  next.start(handed);
+  await next.prepareSlack();
+  const replacement = slack.sockets[1]!;
+  // A retry landing on the other socket must not start a second turn.
+  slack.event({ type: "message", user: "U123", channel: "C1", channel_type: "channel", text: "HELLO-WORLD", ts: "10.0", thread_ts: "9.0" }, "TTEST", replacement);
+  slack.event({ type: "message", user: "U123", channel: "D9", channel_type: "im", text: "during", ts: "11.0" }, "TTEST", replacement);
+  next.start(await old.suspend());
   await until(() => slack.sockets.length === 1);
-  slack.say("D9", "11.0", "after");
+  expect(slack.acks).toEqual(["e1"]);
+  next.activate();
+  await until(() => slack.acks.length === 3);
+  expect(slack.acks).toEqual(["e1", "e2", "e3"]);
   await until(() => slack.posts.length === 2);
 
   // send_message from a turn the old Nako is finishing, and a cron post from the new one.
@@ -245,6 +255,24 @@ test("after a handover each message is answered once by the new Nako, the old on
   expect(slack.opened()).toBe(2);
 });
 
+test("a replacement disconnected before Slack's hello leaves the old socket answering messages", async () => {
+  const { runtime, slack, host } = await setup();
+  await runtime.access.add("slack-admins", ["U123"]);
+  const old = host();
+  old.start();
+  await old.set("slack", { enabled: true, settings: { my_account: "U123" } });
+  await until(() => slack.sockets.length === 1);
+  slack.handshake.automatic = false;
+  const preparing = host().prepareSlack();
+  await until(() => slack.sockets.length === 2);
+  slack.sockets[1]!.close();
+  await expect(preparing).rejects.toThrow();
+  await until(() => slack.sockets.length === 1);
+  slack.say("D1", "1.0", "still here?");
+  await until(() => slack.cleared.includes("1.0"));
+  expect(slack.posts).toEqual([{ channel: "D1", text: "reply 1" }]);
+});
+
 test("a teammate's turn rechecks channel access and replies in its original thread after handover", async () => {
   const { runtime, slack, host } = await setup();
   await runtime.config.set({ modules: { slack: { enabled: true } }, slack: { coworker_access: true, default_profile: { team: "TTEST", permissions: "Help with ordinary work." } } });
@@ -252,7 +280,7 @@ test("a teammate's turn rechecks channel access and replies in its original thre
   const old = host();
   const checks: boolean[] = [];
   runtime.facade.runTurn = async request => {
-    old.suspend();
+    await old.suspend();
     const workspace = request.slackEvent!.workspace!;
     checks.push(await workspace.verify());
     slack.channel.is_shared = true;

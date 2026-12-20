@@ -1,5 +1,5 @@
 use nako_client_ui_common::icons;
-use nako_client_state::{AppState, Video, VideoPlayback as Playback};
+use nako_client_state::{AppState, Thumbnail, Video, VideoPlayback as Playback};
 use nako_rune_ui::lightbox::GalleryKind;
 use rune::{
     Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el,
@@ -19,6 +19,10 @@ fn button(glyph: &'static Icon, label: &str) -> IconButton {
 
 pub fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let Some(v) = &s.chat_files.video else { return };
+    if nako_client_model::audio_format(&v.file.name).is_some() {
+        audio_dialog(v, s.chat_files.thumbnails.get(&v.file.url), k, cx, layer);
+        return;
+    }
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();
     let mut menus = Vec::new();
@@ -46,9 +50,49 @@ pub fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>)
     layer.extend(menus);
 }
 
+fn download_button(v: &Video, k: &Kit) -> El {
+    let file = v.file.clone();
+    button(&icons::ARROW_DOWN_TO_LINE, "Download")
+        .on_press(move |s: &mut AppState, tx: &mut Tx| {
+            s.download_chat_file(file.url.clone(), file.name.clone(), tx);
+        })
+        .build(k)
+}
+
+fn audio_dialog(
+    v: &Video, thumb: Option<&Thumbnail>, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>,
+) {
+    let download = download_button(v, k);
+    let body = match &v.playback {
+        Playback::Loaded(p) if !matches!(p.state(), PlayerState::Failed(_)) => {
+            let timeline = seek_bar(p, k, thumb);
+            col().key("audio-controls").w_full().gap(4.)
+                .child(el().w_full().h(62.).center().child(timeline))
+                .child(controls(p, k, download, !nako_rune_ui::is_phone(cx), el().grow(1.)))
+        }
+        _ => {
+            let label = match &v.playback {
+                #[cfg(not(target_arch = "wasm32"))]
+                Playback::Fetching(_) => "Loading…",
+                _ => "Can’t play this audio. Try downloading it.",
+            };
+            row()
+                .key("audio-status")
+                .w_full()
+                .items_center()
+                .min_h(108.)
+                .child(text(label).font(k.ty.text_small).color(k.c.text_muted).grow(1.).wrap())
+                .child(download)
+        }
+    };
+    nako_rune_ui::modal::Modal::new("audio-player", &v.file.name)
+        .width(540.)
+        .child(body)
+        .build(k, cx, layer);
+}
+
 fn panel(k: &Kit, v: &Video, cx: &Cx<AppState>, menus: &mut Vec<El>) -> El {
     let chrome = cx.chrome_insets();
-    let download = v.file.clone();
     let header = WindowTitlebar::from_insets(chrome)
         .key("video-header")
         .height(chrome.height.max(40.))
@@ -65,13 +109,7 @@ fn panel(k: &Kit, v: &Video, cx: &Cx<AppState>, menus: &mut Vec<El>) -> El {
                 .truncate()
                 .min_w(0.),
         )
-        .trailing(
-            button(&icons::ARROW_DOWN_TO_LINE, "Download")
-                .on_press(move |s: &mut AppState, tx: &mut Tx| {
-                    s.download_chat_file(download.url.clone(), download.name.clone(), tx);
-                })
-                .build(k),
-        )
+        .trailing(download_button(v, k))
         .trailing(
             button(&icons::CLOSE, "Close video")
                 .on_press(|s: &mut AppState, _: &mut Tx| s.hide_video())
@@ -128,7 +166,7 @@ fn panel(k: &Kit, v: &Video, cx: &Cx<AppState>, menus: &mut Vec<El>) -> El {
         frame
     };
     let speed = speed_menu(p, k, v.speed_open, menus);
-    panel.items_center().child(frame).child(controls(p, k, speed))
+    panel.items_center().child(frame).child(controls(p, k, speed, true, seek_bar(p, k, None)))
 }
 
 fn toggle(p: &Player) {
@@ -183,9 +221,37 @@ fn speed_menu(p: &Player, k: &Kit, open: bool, menus: &mut Vec<El>) -> El {
     menu.build(k, menus)
 }
 
-fn controls(p: &Player, k: &Kit, speed: El) -> El {
+fn seek_bar(p: &Player, k: &Kit, thumb: Option<&Thumbnail>) -> El {
+    let duration = p.duration().unwrap_or_default();
+    let progress = if duration > 0. { (p.time() / duration) as f32 } else { 0. };
+    let player = p.clone();
+    let seek = move |_: &mut AppState, value: f32, done: bool| {
+        let time = value as f64 * duration;
+        if done {
+            player.seek(time)
+        } else {
+            player.seek_fast(time)
+        }
+    };
+    if let Some(Thumbnail::Audio(levels)) = thumb {
+        let wave = crate::attachment_preview::waveform(levels, progress, k);
+        return rune_kit::headless::Slider::new("audio-seek", progress)
+            .label("Seek")
+            .knobless(true)
+            .content(wave.w_full().h_full().cursor(Cursor::Pointer))
+            .on_change(seek)
+            .build();
+    }
+    Slider::new("video-seek", progress)
+        .label("Seek")
+        .hide_label()
+        .fill()
+        .on_change(seek)
+        .build(k)
+}
+
+fn controls(p: &Player, k: &Kit, action: El, show_volume: bool, middle: El) -> El {
     let play = p.clone();
-    let seek = p.clone();
     let mute = p.clone();
     let volume = p.clone();
     let duration = p.duration().unwrap_or_default();
@@ -201,7 +267,7 @@ fn controls(p: &Player, k: &Kit, speed: El) -> El {
     } else {
         button(&icons::SOUND, "Mute")
     };
-    row()
+    let bar = row()
         .w_full()
         .items_center()
         .gap(4.)
@@ -221,29 +287,8 @@ fn controls(p: &Player, k: &Kit, speed: El) -> El {
             .font(k.ty.small)
             .color(k.c.text_muted),
         )
-        .child(
-            Slider::new(
-                "video-seek",
-                if duration > 0. {
-                    (pos / duration) as f32
-                } else {
-                    0.
-                },
-            )
-            .label("Seek")
-            .hide_label()
-            .fill()
-            .on_change(move |_: &mut AppState, value, done| {
-                let time = value as f64 * duration;
-                if done {
-                    seek.seek(time)
-                } else {
-                    seek.seek_fast(time)
-                }
-            })
-            .build(k),
-        )
-        .child(speed)
+        .child(middle)
+        .child(action)
         .child(
             sound_button
                 .on_press(move |_: &mut AppState, _: &mut Tx| {
@@ -253,16 +298,19 @@ fn controls(p: &Player, k: &Kit, speed: El) -> El {
                     mute.set_muted(!silent);
                 })
                 .build(k),
-        )
-        .child(
-            Slider::new("video-volume", if silent { 0. } else { p.volume() })
-                .label("Volume")
-                .hide_label()
-                .width(60.)
-                .on_change(move |_: &mut AppState, value, _| {
-                    volume.set_muted(false);
-                    volume.set_volume(value)
-                })
-                .build(k),
-        )
+        );
+    if !show_volume {
+        return bar;
+    }
+    bar.child(
+        Slider::new("video-volume", if silent { 0. } else { p.volume() })
+            .label("Volume")
+            .hide_label()
+            .width(60.)
+            .on_change(move |_: &mut AppState, value, _| {
+                volume.set_muted(false);
+                volume.set_volume(value)
+            })
+            .build(k),
+    )
 }

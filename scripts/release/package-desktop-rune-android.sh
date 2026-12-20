@@ -10,6 +10,7 @@
 #   ABI                  Android ABI (default: arm64-v8a)
 #   ANDROID_TARGET       Rust target triple (default: aarch64-linux-android)
 #   ANDROID_API          NDK clang API level (default: 26)
+#   ANDROID_DEX_CACHE_DIR Directory to cache compiled Kotlin/d8 classes*.dex by input hash
 #   NAKO_RUNE_ANDROID_KEYSTORE           Base64-encoded JKS keystore for release signing
 #   NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD  Keystore password
 #   NAKO_RUNE_ANDROID_KEY_PASSWORD       Key password (defaults to keystore password)
@@ -109,14 +110,6 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/dex" "$WORK/apk/lib/$ABI"
 
-echo "Compiling Kotlin host..."
-kotlinc \
-  -cp "$ANDROID_JAR" \
-  -jvm-target 11 \
-  -d "$WORK/classes.jar" \
-  "$RUNE_CRATE_DIR"/android/src/main/java/dev/rune/*.kt \
-  "$ANDROID_DIR"/src/bot/nako/rune/*.kt
-
 KOTLINC_REAL="$(readlink -f "$(command -v kotlinc)")"
 KOTLIN_HOME="$(cd "$(dirname "$KOTLINC_REAL")/.." && pwd)"
 KOTLIN_STDLIB=""
@@ -130,17 +123,106 @@ for candidate in \
   fi
 done
 
-D8_INPUTS=("$WORK/classes.jar")
-if [ -n "$KOTLIN_STDLIB" ]; then
-  D8_INPUTS+=("$KOTLIN_STDLIB")
+KT_SOURCES=(
+  "$RUNE_CRATE_DIR"/android/src/main/java/dev/rune/*.kt
+  "$ANDROID_DIR"/src/bot/nako/rune/*.kt
+)
+
+DEX_CACHE_ENTRY=""
+if [ -n "${ANDROID_DEX_CACHE_DIR:-}" ]; then
+  DEX_CACHE_KEY="$(
+    python3 - "$ANDROID_API" "$ANDROID_JAR" "$KOTLIN_STDLIB" "$KOTLIN_HOME" "$BUILD_TOOLS" "${KT_SOURCES[@]}" <<'PY'
+import hashlib, os, sys
+
+api, android_jar, kotlin_stdlib, kotlin_home, build_tools = sys.argv[1:6]
+kt_sources = sorted(sys.argv[6:])
+h = hashlib.sha256()
+
+def hash_tag(tag, text):
+    h.update(tag.encode())
+    h.update(b"\0")
+    h.update(text.encode())
+    h.update(b"\0")
+
+def hash_file(tag, path):
+    if not path or not os.path.isfile(path):
+        hash_tag(tag, "")
+        return
+    h.update(tag.encode())
+    h.update(b"\0")
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    h.update(b"\0")
+
+hash_tag("schema", "v1")
+hash_tag("api", api)
+hash_file("android.jar", android_jar)
+hash_file("kotlin-stdlib", kotlin_stdlib)
+hash_file("kotlinc-build", os.path.join(kotlin_home, "build.txt"))
+hash_file("kotlin-compiler", os.path.join(kotlin_home, "lib", "kotlin-compiler.jar"))
+hash_file("d8-bin", os.path.join(build_tools, "d8"))
+hash_file("d8-jar", os.path.join(build_tools, "lib", "d8.jar"))
+for src in kt_sources:
+    hash_tag("kt-name", f"{os.path.basename(os.path.dirname(src))}/{os.path.basename(src)}")
+    hash_file("kt-body", src)
+print(h.hexdigest())
+PY
+  )"
+  DEX_CACHE_ENTRY="$ANDROID_DEX_CACHE_DIR/$DEX_CACHE_KEY"
 fi
 
-"$BUILD_TOOLS/d8" \
-  --release \
-  --lib "$ANDROID_JAR" \
-  --min-api "$ANDROID_API" \
-  --output "$WORK/dex" \
-  "${D8_INPUTS[@]}"
+if [ -n "$DEX_CACHE_ENTRY" ] && [ -f "$DEX_CACHE_ENTRY/.ready" ] && compgen -G "$DEX_CACHE_ENTRY/classes*.dex" >/dev/null; then
+  echo "Using cached Kotlin/dex host (${DEX_CACHE_KEY::12})..."
+  touch "$DEX_CACHE_ENTRY" 2>/dev/null || true
+  cp "$DEX_CACHE_ENTRY"/classes*.dex "$WORK/dex/"
+else
+  echo "Compiling Kotlin host..."
+  kotlinc \
+    -cp "$ANDROID_JAR" \
+    -jvm-target 11 \
+    -d "$WORK/classes.jar" \
+    "${KT_SOURCES[@]}"
+
+  D8_INPUTS=("$WORK/classes.jar")
+  if [ -n "$KOTLIN_STDLIB" ]; then
+    D8_INPUTS+=("$KOTLIN_STDLIB")
+  fi
+
+  "$BUILD_TOOLS/d8" \
+    --release \
+    --lib "$ANDROID_JAR" \
+    --min-api "$ANDROID_API" \
+    --output "$WORK/dex" \
+    "${D8_INPUTS[@]}"
+
+  if [ -n "$DEX_CACHE_ENTRY" ]; then
+    mkdir -p "$ANDROID_DEX_CACHE_DIR"
+    DEX_CACHE_TMP="$(mktemp -d "$ANDROID_DEX_CACHE_DIR/.tmp.XXXXXX")"
+    cp "$WORK"/dex/classes*.dex "$DEX_CACHE_TMP/"
+    touch "$DEX_CACHE_TMP/.ready"
+    if [ ! -e "$DEX_CACHE_ENTRY" ]; then
+      mv "$DEX_CACHE_TMP" "$DEX_CACHE_ENTRY" 2>/dev/null || rm -rf "$DEX_CACHE_TMP"
+    else
+      rm -rf "$DEX_CACHE_TMP"
+    fi
+    # Keep newest 4 cached dex directories so old Rune/Kotlin revisions don't pile up.
+    python3 - "$ANDROID_DEX_CACHE_DIR" <<'PY'
+import os, shutil, sys
+cache_dir = sys.argv[1]
+entries = []
+for name in os.listdir(cache_dir):
+    if name.startswith(".tmp."):
+        continue
+    path = os.path.join(cache_dir, name)
+    if os.path.isdir(path):
+        entries.append((os.path.getmtime(path), path))
+entries.sort(reverse=True)
+for _, old_path in entries[4:]:
+    shutil.rmtree(old_path, ignore_errors=True)
+PY
+  fi
+fi
 
 echo "Compiling Android resources and manifest..."
 sed \

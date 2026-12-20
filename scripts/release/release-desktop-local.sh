@@ -302,10 +302,17 @@ main() {
     NAKO_DESKTOP_VERSION="$VERSION" \
     cargo zigbuild --release --locked --target aarch64-apple-darwin --bin nako-desktop-rune
   )
+  macos_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-macos.sh")
+  if [ -z "${NAKO_MACOS_DEVELOPER_ID_KEY:-}" ]; then
+    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_KEY -- "${macos_pkg_cmd[@]}")
+  fi
+  if [ -z "${NAKO_MACOS_DEVELOPER_ID_CERT:-}" ]; then
+    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_CERT -- "${macos_pkg_cmd[@]}")
+  fi
   VERSION="$VERSION" \
   BIN_PATH="$TARGET_DIR/aarch64-apple-darwin/release/nako-desktop-rune" \
   OUT_ZIP="$MAC_ZIP" \
-  bash "$REPO_DIR/scripts/release/package-desktop-rune-macos.sh"
+  "${macos_pkg_cmd[@]}"
 
   # 3. Web (wasm32)
   log "Building web..."

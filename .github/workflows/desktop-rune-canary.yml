@@ -22,6 +22,10 @@ on:
         required: false
       NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:
         required: false
+      NAKO_MACOS_DEVELOPER_ID_CERT:
+        required: true
+      NAKO_MACOS_DEVELOPER_ID_KEY:
+        required: true
 
 permissions:
   contents: write
@@ -175,11 +179,13 @@ jobs:
         env:
           NAKO_DESKTOP_VERSION: ${{ needs.prepare.outputs.version }}
         run: cargo build --release --locked --bin nako-desktop-rune
-      - name: Package and ad-hoc sign macOS app bundle
+      - name: Package and sign macOS app bundle
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           BIN_PATH: clients/target/release/nako-desktop-rune
           OUT_ZIP: clients/target/release/dist/nako-desktop-rune-${{ needs.prepare.outputs.version }}-macos-arm64.zip
+          NAKO_MACOS_DEVELOPER_ID_CERT: ${{ secrets.NAKO_MACOS_DEVELOPER_ID_CERT }}
+          NAKO_MACOS_DEVELOPER_ID_KEY: ${{ secrets.NAKO_MACOS_DEVELOPER_ID_KEY }}
         run: bash scripts/release/package-desktop-rune-macos.sh
       - uses: actions/upload-artifact@v4
         with:

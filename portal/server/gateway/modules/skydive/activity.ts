@@ -9,7 +9,7 @@ const batch = z.object({
 });
 const labels = new Map(Object.entries({
   "computer.move": "Move pointer", "computer.click": "Click", "computer.scroll": "Scroll",
-  "computer.text": "Type text", "computer.press": "Press key", "computer.hold": "Hold key",
+  "computer.text": "Type text", "computer.press": "Press key", "computer.hotkey": "Press key", "computer.hold": "Hold key",
   "computer.drag": "Drag", "computer.release": "Release", "computer.ink": "Annotate",
   "computer.wait": "Wait", "computer.sleep": "Wait",
 }));
@@ -32,35 +32,45 @@ export class DiveActions {
       this.unsynced = false;
     }
     const result = /^\[ *[\d.]+s\] \[CLIENT -> SKYDIVE\] computer\.command\.results \((\d+) cmds\)$/.exec(line);
-    if (result) {
-      if (this.unsynced) {
-        this.unsynced = false;
-        return;
-      }
-      const done = this.pending.shift();
-      if (done?.length !== Number(result[1])) this.pending.length = 0;
-      else this.recent = [...done.toReversed().map(label => ({ label, until: now + recentMs })), ...this.recent].slice(0, 3);
-      return;
-    }
+    if (result) return this.complete(Number(result[1]));
     const event = /^\[ *[\d.]+s\] \[SKYDIVE -> CLIENT\] computer\.commands: (.+)$/.exec(line);
     if (!event || this.unsynced) return;
-    this.expires = now + 30000;
     try {
-      const commands: string[] = [];
-      for (const update of batch.parse(JSON.parse(event[1])).updates) {
-        if (update.op !== "ready" || this.seen.has(update.command_id)) continue;
-        this.seen.add(update.command_id);
-        if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
-        commands.push(labels.get(update.command?.type ?? "") ?? "Desktop action");
-      }
-      if (!commands.length) return;
-      if (this.pending.length < 32) {
-        this.pending.push(commands);
-        return;
-      }
+      this.begin(batch.parse(JSON.parse(event[1])).updates);
     } catch {
       // The interactive log truncates JSON at 500 characters.
+      this.discard();
     }
+  }
+
+  begin(updates: z.infer<typeof batch>["updates"]) {
+    this.expires = performance.now() + 30000;
+    const commands: string[] = [];
+    for (const update of updates) {
+      if (update.op !== "ready" || this.seen.has(update.command_id)) continue;
+      this.seen.add(update.command_id);
+      if (this.seen.size > 1024) this.seen.delete(this.seen.values().next().value!);
+      commands.push(labels.get(update.command?.type ?? "") ?? "Desktop action");
+    }
+    if (!commands.length) return;
+    if (this.pending.length < 32) this.pending.push(commands);
+    else this.discard();
+  }
+
+  complete(count: number) {
+    if (this.unsynced) {
+      this.unsynced = false;
+      return;
+    }
+    const done = this.pending.shift();
+    if (done?.length !== count) this.pending.length = 0;
+    else {
+      const until = performance.now() + recentMs;
+      this.recent = [...done.toReversed().map(label => ({ label, until })), ...this.recent].slice(0, 3);
+    }
+  }
+
+  private discard() {
     // A result for a discarded batch must not retire the next visible action.
     this.pending.length = 0;
     this.unsynced = true;

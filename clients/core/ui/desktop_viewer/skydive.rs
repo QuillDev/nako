@@ -2,53 +2,53 @@ use super::*;
 use crate::contracts::{SkydiveActivity, SkydiveCommand, SkydiveState, SkydiveStatus};
 use crate::skydive_audio::Call;
 use rune::{ScrollSpec, icon};
-use rune_kit::{Button, ButtonVariant, ControlSize, SegmentedControl};
+use rune_kit::{Button, ButtonVariant, ControlSize};
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Prompt {
+    Dive,
+    PrivateChat,
+}
 
 #[derive(Default)]
 pub(super) struct Controls {
     pub status: Option<SkydiveStatus>,
     pub pending: Option<SkydiveCommand>,
-    pub open: bool,
-    // None is a hosted viewer. Local devices never offer calls or private login.
-    pub local_dive: Option<bool>,
-    ask_nako: bool,
+    pub prompt: Option<Prompt>,
     input: TextEdit,
     waiting: bool,
     call: Option<Call>,
     error: Option<String>,
 }
 
-pub(super) fn toggle(s: &mut AppState, tx: &mut Tx) {
+pub(super) fn open(s: &mut AppState, prompt: Prompt, tx: &mut Tx) {
     s.remote(tx, |v| {
+        if v.skydive.open() || (prompt != v.primary_prompt() && !v.local_dive) {
+            return;
+        }
         v.cancel_focus_check();
         v.keyboard = None;
-        let c = &mut v.skydive;
-        c.open = !c.open;
-        c.error = None;
-        c.call = None;
-        if !c.open {
-            c.waiting = false;
-            c.pending = Some(SkydiveCommand::Stop);
-            c.input = TextEdit::default();
-        }
+        v.skydive.prompt = Some(prompt);
     });
-    if s.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open) {
-        tx.focus_when_shown("skydive-prompt", false);
-    }
+    tx.focus_when_shown("skydive-prompt", false);
+}
+
+pub(super) fn stop(s: &mut AppState, tx: &mut Tx) {
+    s.remote(tx, |v| v.skydive.stop());
 }
 
 fn send(s: &mut AppState, tx: &mut Tx) {
     s.remote(tx, |v| {
         let c = &mut v.skydive;
         let text = c.input.text.trim().to_owned();
-        if text.is_empty() || c.pending.is_some() || c.waiting || !c.open {
+        if text.is_empty() || c.pending.is_some() || c.waiting || !c.open() {
             return;
         }
         if c.call.as_ref().is_some_and(|call| !call.ready) {
             return;
         }
         c.error = None;
-        c.pending = Some(if c.nako() {
+        c.pending = Some(if c.private_chat() {
             SkydiveCommand::Nako { text }
         } else {
             SkydiveCommand::Direct { text }
@@ -66,7 +66,7 @@ fn voice(s: &mut AppState, tx: &mut Tx) {
             if let Err(error) = call.toggle_mute() {
                 c.failed(error);
             }
-        } else if c.open
+        } else if c.prompt == Some(Prompt::Dive)
             && !c.waiting
             && c.pending.is_none()
             && c.status.as_ref().is_some_and(|status| !status.active)
@@ -82,14 +82,21 @@ fn voice(s: &mut AppState, tx: &mut Tx) {
 }
 
 impl Controls {
-    fn nako(&self) -> bool {
-        self.local_dive == Some(false) || self.ask_nako
+    pub fn open(&self) -> bool {
+        self.prompt.is_some()
     }
 
-    pub(super) fn take_over(&mut self) {
-        // The first manual input ends automation on the server, too.
-        self.open = false;
-        self.handoff();
+    pub fn private_chat(&self) -> bool {
+        self.prompt == Some(Prompt::PrivateChat)
+    }
+
+    pub(super) fn stop(&mut self) {
+        self.call = None;
+        self.prompt = None;
+        self.error = None;
+        self.waiting = false;
+        self.input = TextEdit::default();
+        self.pending = Some(SkydiveCommand::Stop);
     }
 
     pub(super) fn handoff(&mut self) {
@@ -114,7 +121,7 @@ impl Controls {
     }
 
     pub fn interval(&self) -> f64 {
-        if self.call.is_some() { 0.06 } else if self.open { 0.3 } else { 2. }
+        if self.call.is_some() { 0.06 } else if self.open() { 0.3 } else { 2. }
     }
 
     pub fn next_command(&mut self, now: f64) -> Option<SkydiveCommand> {
@@ -162,12 +169,12 @@ impl Controls {
     }
 
     pub fn activity(&self) -> Option<&[SkydiveActivity]> {
-        let status = self.status.as_ref().filter(|s| self.open && s.active)?;
-        status.activity.as_deref().filter(|items| self.local_dive.is_none() || !items.is_empty())
+        let status = self.status.as_ref().filter(|s| self.open() && s.active)?;
+        status.activity.as_deref().filter(|items| !self.private_chat() || !items.is_empty())
     }
 
     pub fn height(&self, narrow: bool) -> f32 {
-        if !self.open {
+        if !self.open() {
             0.
         } else if narrow {
             138.
@@ -176,22 +183,26 @@ impl Controls {
         }
     }
 
-    pub fn button(&self, k: &Kit) -> El {
+    pub fn button(&self, k: &Kit, entry: Prompt) -> El {
         let live = self.call.is_some() || self.waiting
-            || ((self.local_dive.is_none() || self.open) && self.status.as_ref().is_some_and(|s| s.active));
+            || (self.open() && self.status.as_ref().is_some_and(|s| s.active));
         let mut button = Button::new(if self.call.is_some() {
             "Hang up"
         } else if live {
-            if self.nako() { "Stop Nako" } else { "Stop Dive" }
-        } else if self.open {
+            if self.private_chat() { "Stop Nako" } else { "Stop Dive" }
+        } else if self.open() {
             "Cancel"
-        } else if self.nako() {
+        } else if entry == Prompt::PrivateChat {
             "Ask Nako"
         } else {
             "Dive"
         })
-        .variant(ButtonVariant::Outline)
-        .on_press(toggle);
+        .variant(ButtonVariant::Outline);
+        button = if self.open() {
+            button.on_press(stop)
+        } else {
+            button.on_press(move |s: &mut AppState, tx: &mut Tx| open(s, entry, tx))
+        };
         if live {
             button = button.leading(icon(&icons::STOP_SQUARE, 12.).color(k.c.danger.fg));
         }
@@ -202,21 +213,7 @@ impl Controls {
         let status = self.status.as_ref().unwrap();
         let connecting = self.call.as_ref().is_some_and(|call| !call.ready);
         let mut options = row().gap(4.).center_y().w_full();
-        if self.local_dive == Some(true) && !status.active && !self.waiting {
-            options = options.child(
-                SegmentedControl::new(&["Dive", "Ask Nako"], Some(self.ask_nako as usize))
-                    .fit()
-                    .label("Computer control")
-                    .on_pick(|s: &mut AppState, i, tx| {
-                        if let Some(v) = s.desktops.viewer.as_mut() {
-                            v.skydive.ask_nako = i == 1;
-                            tx.focus_when_shown("skydive-prompt", false);
-                        }
-                    })
-                    .build(k)
-                    .key("machine-agent"),
-            );
-        } else if self.local_dive.is_none() && (self.call.is_some() || !status.active) {
+        if !self.private_chat() && (self.call.is_some() || !status.active) {
             let label = match &self.call {
                 None => "Call",
                 Some(call) if call.muted => "Unmute",
@@ -250,12 +247,8 @@ impl Controls {
             } else {
                 "Sharing paused · Only Nako handles the login"
             }
-        } else if self.local_dive.is_some() && status.message.is_empty() {
-            if self.nako() {
-                "Start a private chat with access to this computer."
-            } else {
-                "Dive can see and control this computer."
-            }
+        } else if self.private_chat() && status.message.is_empty() {
+            "Start a private chat with access to this computer."
         } else if connecting {
             "Connecting…"
         } else if self.call.as_ref().is_some_and(|c| c.muted) {
@@ -264,7 +257,7 @@ impl Controls {
             guided = format!("Mic live · OpenAI · {}", status.message);
             &guided
         } else if status.message.is_empty() {
-            "OpenAI controls this desktop. Call shares your mic. Nako chat can save screenshots."
+            "Dive shares your screen with OpenAI for control. Call adds your mic. Chats can save screenshots."
         } else {
             &status.message
         };
@@ -290,10 +283,10 @@ impl Controls {
         let field = TextInput::new("skydive-prompt", &self.input)
             .width(Some(width))
             .height(44.)
-            .label(if self.nako() { "Nako instruction" } else { "Dive instruction" })
+            .label(if self.private_chat() { "Nako instruction" } else { "Dive instruction" })
             .placeholder(if private {
                 "Answer Nako"
-            } else if self.nako() {
+            } else if self.private_chat() {
                 "Ask Nako to do something"
             } else {
                 "Tell Dive what to do"
@@ -317,7 +310,7 @@ pub(super) fn activity_panel(
     width: f32,
     height: f32,
     compact: bool,
-    local: bool,
+    private_chat: bool,
 ) -> El {
     let mut body = col().w_full().pt(if compact { 4. } else { 12. });
     for (threads, heading, empty) in [
@@ -328,10 +321,10 @@ pub(super) fn activity_panel(
             .iter()
             .filter(|item| item.session.is_some() == threads)
             .peekable();
-        if local && items.peek().is_none() {
+        if private_chat && !threads {
             continue;
         }
-        if threads && (!local || rows.iter().any(|item| item.session.is_none())) {
+        if threads && !private_chat {
             body = body.child(
                 el().w_full()
                     .h(1.)

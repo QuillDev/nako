@@ -1,37 +1,53 @@
 import type { z } from "zod";
-import type { DesktopInput } from "./desktops/request.ts";
-import { hasLocalDive, signalingHelper, signalOffer, startLocalDive, type LocalDive } from "./modules/index.ts";
+import type { DesktopInput, SkydiveCommand } from "./desktops/request.ts";
+import { desktopManager } from "./desktops/reaper.ts";
+import { skydiveControl, type MachineLease } from "./desktops/viewer.ts";
+import { hasLocalDive, signalingHelper } from "./modules/index.ts";
 import type { NakoRuntime } from "./runtime.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 
 type Input = z.infer<typeof DesktopInput>;
-export type Display = { platform: "windows" | "macos"; width: number; height: number };
+export type Display = MachineLease["display"];
+export type Command = Extract<z.infer<typeof SkydiveCommand>, { kind: "direct" | "call" | "audio" }>;
+type Control = NonNullable<ReturnType<typeof skydiveControl>>;
 
-export async function canDive(runtime: NakoRuntime, account: string) {
-  if (account !== "default") return false;
-  const { modules } = await runtime.config.get();
-  return !!(modules?.desktops?.enabled && modules.skydive?.enabled && hasLocalDive() && signalingHelper());
+export async function machineControl(runtime: NakoRuntime, account: string) {
+  if (account !== "default") return;
+  const config = await runtime.config.get();
+  if (config.modules?.desktops?.enabled && config.modules.skydive?.enabled && hasLocalDive() && signalingHelper()) {
+    return skydiveControl(desktopManager(config, runtime.rootHome));
+  }
 }
 
 // The Portal sends one frame at a time. The response may carry one batch of input;
 // never report success to the model until the native app has applied it.
 export class MachineDive {
   readonly #controller = new AbortController();
-  readonly #engine: LocalDive;
-  #pending?: { events: Input[]; sent: boolean; resolve: () => void; reject: () => void };
+  readonly #lease: MachineLease;
+  readonly #first = Promise.withResolvers<void>();
+  #latest?: { image: string; at: number };
+  #pending?: { events: Input[]; check: () => void; sent: boolean; resolve: () => void; reject: () => void };
 
-  constructor(display: Display) {
-    this.#engine = startLocalDive({
-      ...display, signal: this.#controller.signal, signalOffer,
-      input: events => new Promise<void>((resolve, reject) => {
+  constructor(display: Display, readonly control: Control) {
+    this.#lease = {
+      display, signal: this.#controller.signal,
+      capture: async () => {
+        if (!this.#latest) await this.#first.promise;
+        if (!this.#latest || performance.now() - this.#latest.at > 5000) throw new ValueError("No recent desktop frame");
+        return this.#latest.image;
+      },
+      input: (events, check) => new Promise<void>((resolve, reject) => {
         if (this.#controller.signal.aborted || this.#pending) return reject();
-        this.#pending = { events, sent: false, resolve, reject };
+        this.#pending = { events, check, sent: false, resolve, reject };
       }),
-      ended: () => this.stop(),
-    });
+    };
   }
 
-  send(text: string) { this.#engine.send(text); }
+  update(command?: Command) {
+    const status = this.control(this.#lease, command);
+    if (!status?.active) this.stop();
+    return status ?? { active: false, message: "Dive stopped." };
+  }
 
   frame(image: string, receipt?: boolean) {
     const pending = this.#pending;
@@ -43,14 +59,25 @@ export class MachineDive {
         this.stop();
       }
     } else if (receipt !== undefined && !this.#controller.signal.aborted) throw new ValueError("Unexpected Dive receipt");
-    this.#engine.frame(Buffer.from(image, "base64"));
-    const status = this.#engine.status();
+    if (!this.#controller.signal.aborted) {
+      this.#latest = { image, at: performance.now() };
+      this.#first.resolve();
+      this.#lease.frame?.(Buffer.from(image, "base64"));
+    }
+    const status = this.update();
     if (!status.active || !this.#pending) return { status };
+    // Safety or the frame age may have changed while this batch waited for the publisher.
+    try { this.#pending.check(); } catch {
+      this.stop();
+      return { status: { active: false, message: "Dive stopped. Take over manually." } };
+    }
     this.#pending.sent = true;
     return { status, events: this.#pending.events };
   }
 
   stop() {
+    this.#latest = undefined;
+    this.#first.resolve();
     this.#controller.abort();
     this.#pending?.reject();
     this.#pending = undefined;

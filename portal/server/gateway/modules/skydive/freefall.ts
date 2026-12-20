@@ -4,9 +4,11 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { z } from "zod";
+import { loginEnv } from "./local-signal.ts";
+import { openMachineRtc } from "./local.ts";
 import { DiveActions } from "./activity.ts";
 import { voicePipes } from "./audio.ts";
-import { captureCommand, waylandEnv, type DesktopLease } from "../api.ts";
+import { captureCommand, waylandEnv, type DesktopLease, type DiveLease } from "../api.ts";
 
 // Main publishes its display directly; Waydesk publishes a link into its own
 // runtime directory. Never fall back to the host if a Waydesk link is missing.
@@ -69,87 +71,58 @@ function route(text: string | undefined, handoff?: Handoff) {
   return true;
 }
 
-export function freefall(lease: DesktopLease, prefix: string, ended: (message: string) => void, voice = false,
+export type DriverEvents = {
+  context: string;
+  actions: DiveActions;
+  ready(): void;
+  reply(text: string): void;
+  label(text?: string): void;
+  clear(): void;
+  ended(message: string): void;
+};
+
+export function freefall(lease: DiveLease, prefix: string, ended: (message: string) => void, voice = false,
   handoff?: Handoff) {
-  const local = join(homedir(), ".local/share/nako/skydive");
-  const binary = Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
-  if (!binary) throw new Error("Install Freefall on the desktop host first.");
-  const seat = display(lease.desk, prefix);
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
   let pipes: ReturnType<typeof voicePipes> | undefined;
   try {
-    // No shared Freefall config, actions, alternate accounts, launcher or
-    // global input fallback. Freefall handles the existing Codex login itself.
-    for (const name of ["grim", "hyprctl", "wtype", "codex", "node"]) {
-      const executable = Bun.which(name, { PATH: local }) ?? Bun.which(name);
-      if (executable) symlinkSync(executable, join(home, name));
-      else if (name !== "node" && name !== "codex") throw new Error(`Install ${name} on the desktop host first.`);
-    }
     if (voice) pipes = voicePipes(home, () => ended("Dive audio disconnected."));
-    const audio = voice ? ["--mic", "--play-audio"] : ["--no-mic"];
-    const { cmd, env } = captureCommand(lease.desk,
-      [binary, "--mode", "linux", "--interactive", "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
-      { ...seat, HOME: home, PATH: home, CODEX_HOME: process.env.CODEX_HOME || join(homedir(), ".codex") });
-    const child = spawn(cmd[0]!, cmd.slice(1), {
-      cwd: home, env,
-      stdio: ["pipe", "pipe", "ignore"],
-    });
     let closed = false;
     let ready = false;
     let message = "Connecting to Dive…";
-    const stop = () => {
-      if (closed) return;
-      closed = true;
-      pipes?.close();
-      child.stdin.end();
-      child.kill("SIGINT");
-      setTimeout(() => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); }, 2000).unref();
-    };
-    const fail = () => {
-      if (closed) return;
-      stop();
-      ended(ready ? "Dive disconnected." : "Couldn’t connect. Check the Codex login and Skydive access on the host.");
-    };
-    child.on("error", fail);
-    child.stdin.on("error", fail);
-    // Hide ink before the first instruction. --no-overlay removes Freefall's
-    // renderer entirely, including the text replies we need for voice and status.
-    child.stdin.write("/overlay off\n");
-    child.once("close", () => {
-      rmSync(home, { recursive: true, force: true });
-      fail();
-    });
     const actions = new DiveActions();
-    const lines = createInterface({ input: child.stdout });
-    lines.on("line", line => {
-      if (closed) return;
-      if (line.startsWith("[READY]")) {
+    const events: DriverEvents = {
+      context, actions, ended,
+      ready() {
         ready = true;
         message = "Sharing this desktop with Dive";
-      } else if (line.startsWith("[SKYDIVE TEXT] ")) {
-        if (route(line.slice("[SKYDIVE TEXT] ".length), handoff)) return;
-        message = line.slice("[SKYDIVE TEXT] ".length, 515);
+      },
+      reply(text) {
+        if (route(text, handoff)) return;
+        message = text.slice(0, 500);
         // Never read back a phrase that could itself start a private action.
         if (!/\b(?:log|login|sign|signin|ask nako)\b/i.test(message)) pipes?.speak(message);
-      } else if (line.startsWith("[SKYDIVE CLEAR]")) {
-        pipes?.interrupt();
-      } else if (line.startsWith("[CONFIRM]")) {
-        stop();
-        ended("Dive needs confirmation. Take over manually.");
-      } else {
-        actions.read(line);
-        route(statusLabel(line), handoff);
-      }
-    });
+      },
+      clear: () => pipes?.interrupt(),
+      label: text => route(text, handoff),
+    };
+    const driver = lease.desk ? hosted(lease, prefix, events, home, voice) : openMachineRtc(lease, events, voice ? home : undefined);
     return {
-      stop,
+      stop() {
+        if (closed) return;
+        closed = true;
+        pipes?.close();
+        driver.stop();
+        if (!lease.desk) rmSync(home, { recursive: true, force: true });
+      },
       status: () => message,
       activity: () => actions.rows(),
+      ...("speech" in driver ? { speech: driver.speech } : {}),
       audio: voice ? (pcm?: string) => ready && !closed ? pipes?.exchange(pcm) : undefined : undefined,
       send(text: string, advice = false) {
-        if (closed || !child.stdin.writable) throw new Error("Dive disconnected.");
+        if (closed) throw new Error("Dive disconnected.");
         if (!advice) pipes?.interrupt();
-        child.stdin.write(`${instruction(text)}\n`);
+        driver.send(instruction(text), advice);
         if (ready && !advice) message = "Sent to Dive";
       },
     };
@@ -158,4 +131,72 @@ export function freefall(lease: DesktopLease, prefix: string, ended: (message: s
     rmSync(home, { recursive: true, force: true });
     throw error;
   }
+}
+
+function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home: string, voice: boolean) {
+  const local = join(homedir(), ".local/share/nako/skydive");
+  const binary = Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
+  if (!binary) throw new Error("Install Freefall on the desktop host first.");
+  const seat = display(lease.desk, prefix);
+  // No shared Freefall config, actions, alternate accounts, launcher or
+  // global input fallback. Freefall handles the existing Codex login itself.
+  for (const name of ["grim", "hyprctl", "wtype"]) {
+    const executable = Bun.which(name, { PATH: local }) ?? Bun.which(name);
+    if (!executable) throw new Error(`Install ${name} on the desktop host first.`);
+    symlinkSync(executable, join(home, name));
+  }
+  const audio = voice ? ["--mic", "--play-audio"] : ["--no-mic"];
+  const { cmd, env } = captureCommand(lease.desk,
+    [binary, "--mode", "linux", "--interactive", "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
+    { ...seat, ...loginEnv(home) });
+  const child = spawn(cmd[0]!, cmd.slice(1), {
+    cwd: home, env,
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+  let closed = false;
+  let ready = false;
+  const stop = () => {
+    if (closed) return;
+    closed = true;
+    child.stdin.end();
+    child.kill("SIGINT");
+    setTimeout(() => { if (child.exitCode === null && !child.signalCode) child.kill("SIGKILL"); }, 2000).unref();
+  };
+  const fail = () => {
+    if (closed) return;
+    stop();
+    events.ended(ready ? "Dive disconnected." : "Couldn’t connect. Check the Codex login and Skydive access on the host.");
+  };
+  child.on("error", fail);
+  child.stdin.on("error", fail);
+  // Hide ink before the first instruction. --no-overlay removes Freefall's
+  // renderer entirely, including the text replies we need for voice and status.
+  child.stdin.write("/overlay off\n");
+  child.once("close", () => {
+    rmSync(home, { recursive: true, force: true });
+    fail();
+  });
+  const lines = createInterface({ input: child.stdout });
+  lines.on("line", line => {
+    if (closed) return;
+    if (line.startsWith("[READY]")) {
+      ready = true;
+      events.ready();
+    } else if (line.startsWith("[SKYDIVE TEXT] ")) events.reply(line.slice("[SKYDIVE TEXT] ".length));
+    else if (line.startsWith("[SKYDIVE CLEAR]")) events.clear();
+    else if (line.startsWith("[CONFIRM]")) {
+      stop();
+      events.ended("Dive needs confirmation. Take over manually.");
+    } else {
+      events.actions.read(line);
+      events.label(statusLabel(line));
+    }
+  });
+  return {
+    stop,
+    send(text: string) {
+      if (closed || !child.stdin.writable) throw new Error("Dive disconnected.");
+      child.stdin.write(`${text}\n`);
+    },
+  };
 }

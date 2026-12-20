@@ -1,9 +1,9 @@
 import { z } from "zod";
-import type { DesktopInput } from "../api.ts";
+import type { DesktopInput, MachineLease } from "../api.ts";
 
 export type Input = z.infer<typeof DesktopInput>;
-export type Display = { width: number; height: number; platform: "macos" | "windows" };
-export type Step = { label: string; events: Input[]; delay?: number };
+type Display = MachineLease["display"];
+export type Step = { reply?: string; events: Input[]; delay?: number };
 
 const pixel = z.int().min(0).max(1599);
 const point = { x: pixel, y: pixel };
@@ -14,6 +14,7 @@ const delta = z.number().min(-4096).max(4096).optional();
 const keyName = z.string().min(1).max(32);
 const seconds = z.number().min(0).max(2).optional();
 const command = z.discriminatedUnion("type", [
+  z.object({ type: z.literal("computer.ink"), tool: z.enum(["text1", "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "eraser"]), text: z.string().max(8192).optional() }),
   z.strictObject({ type: z.literal("computer.move"), ...point }),
   z.strictObject({ type: z.literal("computer.click"), ...target, button, count, clicks: count }),
   z.strictObject({ type: z.literal("computer.drag"), from: z.strictObject(point), to: z.strictObject(point), button }),
@@ -60,7 +61,7 @@ function chord(names: string[], platform: Display["platform"], held: Map<number,
   const code = keys.get(key.toLowerCase()) ?? (offset >= 0 ? offset + 2 : modifier(key, platform));
   if (held.has(code) || mods.includes(code) || new Set(mods).size !== mods.length) invalid();
   const codes = [...mods.filter(m => !held.has(m)), code];
-  return { label: "Press key", events: [...codes.map(c => edge(c, true)), ...codes.toReversed().map(c => edge(c, false))] };
+  return { events: [...codes.map(c => edge(c, true)), ...codes.toReversed().map(c => edge(c, false))] };
 }
 
 const scale = (value: number | undefined, size: number) => {
@@ -83,7 +84,7 @@ function scroll(display: Display, action: Extract<z.infer<typeof command>, { typ
   if (!horizontal && !vertical) invalid();
   const events = legacy ? [] : pointer(display, action);
   events.push({ kind: "scroll", dx: -horizontal || 0, dy: -vertical || 0 });
-  return { label: "Scroll", events };
+  return { events };
 }
 
 function click(display: Display, action: Extract<z.infer<typeof command>, { type: "computer.click" }>): Step {
@@ -92,7 +93,7 @@ function click(display: Display, action: Extract<z.infer<typeof command>, { type
   for (let i = 0; i < (action.count ?? action.clicks ?? 1); i++) {
     for (const down of [true, false]) events.push({ kind: "button", right: action.button === "right", down });
   }
-  return { label: "Click", events };
+  return { events };
 }
 
 /** Only individual evdev edges and literal text leave this adapter, never a shell action. */
@@ -100,15 +101,17 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
   const action = command.parse(raw);
   const { platform } = display;
   switch (action.type) {
-    case "computer.move": return { label: "Move pointer", events: pointer(display, action) };
+    // Ink is hidden on both desktop types. Text replies go to the viewer, never the keyboard.
+    case "computer.ink": return { events: [], reply: action.tool === "text1" ? action.text : undefined };
+    case "computer.move": return { events: pointer(display, action) };
     case "computer.click": return click(display, action);
     case "computer.drag": {
       const right = action.button === "right";
-      return { label: "Drag", events: [...pointer(display, action.from), { kind: "button", right, down: true },
+      return { events: [...pointer(display, action.from), { kind: "button", right, down: true },
         ...pointer(display, action.to), { kind: "button", right, down: false }] };
     }
     case "computer.scroll": return scroll(display, action);
-    case "computer.text": return { label: "Type text", events: [{ kind: "text", value: action.text }] };
+    case "computer.text": return { events: [{ kind: "text", value: action.text }] };
     case "computer.hold": case "computer.release": return hold(action.key, action.type === "computer.hold", platform, held);
     case "computer.press":
       if (!!action.key === !!action.character) invalid();
@@ -122,16 +125,16 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
 
 function waitStep({ ms, seconds: secs, duration, type }: Extract<z.infer<typeof command>, { ms?: number }>): Step {
   if ([ms, secs, duration].filter(v => v !== undefined).length > 1) invalid();
-  return { label: "Wait", events: [], delay: ms ?? 1000 * (secs ?? duration ?? (type === "computer.sleep" ? 0.1 : 0.25)) };
+  return { events: [], delay: ms ?? 1000 * (secs ?? duration ?? (type === "computer.sleep" ? 0.1 : 0.25)) };
 }
 
 function hold(key: string | undefined, down: boolean, platform: Display["platform"], held: Map<number, string>): Step {
   if (!key) {
     held.clear();
-    return { label: "Release", events: [{ kind: "release" }] };
+    return { events: [{ kind: "release" }] };
   }
   const code = modifier(key, platform);
   if (down) held.set(code, key);
   else held.delete(code);
-  return { label: down ? "Hold key" : "Release", events: [{ kind: "key", code, down }] };
+  return { events: [{ kind: "key", code, down }] };
 }

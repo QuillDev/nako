@@ -11,10 +11,11 @@ import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { defineModule, defineTool, type DesktopInput, type ModuleContext } from "../modules/api.ts";
 import { desktops } from "../modules/desktops/index.ts";
-import { startLocalDive } from "../modules/skydive/local.ts";
+import { openMachineRtc } from "../modules/skydive/local.ts";
 import { DiveActions } from "../modules/skydive/activity.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
-import { viewDesktop } from "../desktops/viewer.ts";
+import { MachineDive } from "../machine-dive.ts";
+import { viewDesktop, skydiveControl, type MachineLease } from "../desktops/viewer.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
@@ -601,9 +602,9 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
   let ask: ((kind: "login" | "help", question?: string) => void) | undefined;
-  const module = createSkydive(({ desk }, _prefix, _ended, voice, report) => {
+  const module = createSkydive((lease, _prefix, _ended, voice, report) => {
     ask = report;
-    sent.push(`share ${desk.name}`);
+    sent.push(`share ${lease.desk ? lease.desk.name : lease.display.platform}`);
     return {
       send: text => { sent.push(text); },
       stop: () => { sent.push("stop"); },
@@ -1006,9 +1007,44 @@ test("Dive can delegate only the owner's own task once, and only the linked job 
   }
 });
 
+test("a shared computer call answers about its screen and ends control and mic access on a sign-in request", async () => {
+  const { host, manager, runtime, rootHome, sent, tools, close } = await skydiveWorld();
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const display = { platform: "macos" as const, width: 800, height: 600 };
+    const control = skydiveControl(manager)!;
+    const login = { kind: "direct" as const, text: "Log me in" };
+    expect(new MachineDive(display, control).update(login).active).toBe(false);
+    expect(sent).toEqual([]);
+    const session = Promise.withResolvers<string>();
+    runtime.facade.runTurn = async request => {
+      session.resolve(request.session.id);
+      return { outcome: "success", text: "" };
+    };
+    const dive = new MachineDive(display, control);
+    expect(dive.update({ kind: "call" }).active).toBe(true);
+    expect(dive.update({ kind: "audio", pcm: "AwQ=" }).audio).toBe("AQI=");
+    const frame = "/9j/2Q==";
+    expect(dive.frame(frame).status.audio).toBeUndefined();
+    expect(dive.update({ kind: "audio", text: "What color is this?" }).active).toBe(true);
+    const sessionId = await session.promise;
+    const chatId = (await runtime.store.getSession(sessionId))!.chat_id!;
+    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    const tool = (await tools()).find(t => t.name === "skydive_control")!;
+    expect(await tool.execute({ request: 1 }, ctx)).toMatchObject({ content: [{ type: "image", base64: frame }] });
+    await tool.execute({ request: 1, answer: true, instruction: "Coral" }, ctx);
+    expect(dive.frame(frame).status.message).toContain("Coral");
+    expect(dive.update({ kind: "audio", text: login.text }).active).toBe(false);
+    expect(dive.update({ kind: "audio", pcm: "AwQ=", text: "Click" }).active).toBe(false);
+    expect(await tool.execute({ request: 1 }, ctx)).toHaveProperty("error");
+    expect(sent).toEqual(["share macos", "AwQ=", "[Nako] Coral", "stop"]);
+  } finally { await close(); }
+});
+
 // The RTC boundary speaks length-prefixed packets in, one JSON line per event out.
-async function localDive({ receipt, platform = "macos", omit }: {
-  receipt?: Promise<void>; platform?: "macos" | "windows"; omit?: "frame" | "goal";
+async function localDive({ receipt, platform = "macos", omit, call }: {
+  call?: boolean; receipt?: Promise<void>; platform?: "macos" | "windows"; omit?: "frame" | "goal";
 } = {}) {
   const stdout = new PassThrough();
   const stdin = new PassThrough();
@@ -1018,13 +1054,19 @@ async function localDive({ receipt, platform = "macos", omit }: {
   const ended: string[] = [];
   const offers: unknown[] = [];
   stdin.on("data", bytes => wire.push(bytes));
-  const dive = startLocalDive({
-    platform, width: 800, height: 600, signal: controller.signal,
-    signalOffer: async offer => { offers.push(offer); return "answer"; },
+  const lease: MachineLease = {
+    display: { platform, width: 800, height: 600 }, signal: controller.signal,
     input: async events => { inputs.push(events); await receipt; },
-    ended: message => ended.push(message),
-    peer: () => ({ stdin, stdout, kill: () => stdout.destroy() }),
-  });
+    capture: async () => "",
+  };
+  const actions = new DiveActions();
+  const replies: string[] = [];
+  const labels: string[] = [];
+  let live = false;
+  const dive = openMachineRtc(lease, {
+    context: "", actions, ready() { live = true; }, clear() {}, reply: text => replies.push(text),
+    label: text => { if (text) labels.push(text); }, ended: message => ended.push(message),
+  }, call ? "/test" : undefined, () => ({ stdin, stdout, kill: () => stdout.destroy() }), async offer => { offers.push(offer); return "answer"; });
   const packet = (value: object) => stdout.write(`${JSON.stringify(value)}\n`);
   const event = (value: object) => packet({ kind: "dc_recv", raw: JSON.stringify(value) });
   const packets = () => {
@@ -1039,31 +1081,73 @@ async function localDive({ receipt, platform = "macos", omit }: {
     return result;
   };
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
-  if (omit !== "goal") dive.send("check the menu");
+  if (!call && omit !== "goal") dive.send("check the menu");
   packet({ kind: "offer", sdp: "offer" });
   await Bun.sleep(0);
-  if (omit !== "frame") dive.frame(jpeg);
+  if (omit !== "frame") lease.frame?.(jpeg);
   await Bun.sleep(0);
   const beforeReady = packets();
   event({ type: "session.created" });
   await Bun.sleep(0);
-  expect(dive.status().active).toBe(true);
-  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout };
+  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout, lease, replies, actions, labels, live: () => live };
 }
 
 const ready = (command_id: string, command: object) => ({ op: "ready", command_id, command });
 const clickMenu = ready("menu", { type: "computer.click", x: 799, y: 0 });
 
+test("a shared computer call waits for video before going live and accepts speech instead of a typed goal", async () => {
+  const { dive, inputs, event, live, lease, jpeg } = await localDive({ call: true, omit: "frame" });
+  try {
+    expect(live()).toBe(false);
+    lease.frame?.(jpeg);
+    await Bun.sleep(0);
+    expect(live()).toBe(true);
+    dive.speech();
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+  } finally { dive.stop(); }
+});
+
+test("local Dive keeps a safety check and a text reply out of desktop input, then shows completed actions", async () => {
+  const { dive, inputs, event, replies, actions, labels } = await localDive();
+  try {
+    event({ type: "computer.safety.started" });
+    event({ type: "computer.safety.finished", outcome: "allowed" });
+    event({ type: "computer.commands", updates: [ready("reply", { type: "computer.ink", tool: "text1", text: "Found it" })] });
+    await Bun.sleep(0);
+    event({ type: "computer.label.updated", title: "NAKO_HELP: which menu?" });
+    expect(labels).toContain("NAKO_HELP: which menu?");
+    expect(replies).toEqual(["Found it"]);
+    expect(inputs).toEqual([]);
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(actions.rows()).toContainEqual({ label: "Click", state: "recent" });
+  } finally { dive.stop(); }
+});
+
+test("local Dive never sends desktop input on an unrecognized safety result", async () => {
+  const { dive, inputs, event, ended } = await localDive();
+  try {
+    event({ type: "computer.safety.started" });
+    event({ type: "computer.safety.finished", outcome: "unknown" });
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs).toEqual([]);
+    expect(ended).toHaveLength(1);
+  } finally { dive.stop(); }
+});
+
 test("local Dive sends silent video and typed goals, acknowledges each action only after receipt, and never repeats a click", async () => {
   const receipt = Promise.withResolvers<void>();
-  const { dive, inputs, offers, packets, beforeReady, event, jpeg, controller, stdout } = await localDive({ receipt: receipt.promise });
+  const { dive, inputs, offers, packets, beforeReady, event, jpeg, controller, stdout, actions, lease } = await localDive({ receipt: receipt.promise });
   try {
     expect(offers).toMatchObject([{ transport: { type: "webrtc", dcid: 0, sdp: "offer" } }]);
     expect(packets()[0]).toEqual({ mic: false, play: false, input: null, output: null });
     expect(packets()[1]).toEqual({ kind: "answer", sdp: "answer" });
     expect(beforeReady.slice(2)).toEqual([jpeg]);
     expect(packets().at(-1)).toMatchObject({ kind: "dc_send", event: { type: "input.text.append", text: "check the menu" } });
-    dive.frame(jpeg);
+    lease.frame?.(jpeg);
     await Bun.sleep(0);
     expect(packets().at(-1)).toEqual(jpeg);
     const commands = { type: "computer.commands", updates: [clickMenu, ready("paste", { type: "computer.text", text: "private text" })] };
@@ -1072,7 +1156,7 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
     expect(inputs.flat()).toEqual([
       { kind: "motion", x: 65535, y: 0 }, { kind: "button", right: false, down: true }, { kind: "button", right: false, down: false },
     ]);
-    expect(JSON.stringify(dive.status())).not.toContain("private text");
+    expect(JSON.stringify(actions.rows())).not.toContain("private text");
     expect(JSON.stringify(packets())).not.toContain("computer.command.results");
     receipt.resolve();
     await Bun.sleep(0);
@@ -1081,10 +1165,8 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
     expect(inputs.flat()).toHaveLength(4);
     expect(inputs.flat().at(-1)).toEqual({ kind: "text", value: "private text" });
     expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "succeeded" }, { command_id: "paste", status: "succeeded" }]);
-    expect(dive.status().active).toBe(true);
     controller.abort();
     expect(stdout.destroyed).toBe(true);
-    expect(dive.status().active).toBe(false);
   } finally { dive.stop(); }
 });
 
@@ -1100,7 +1182,6 @@ test.each([
   try {
     event({ type: "computer.commands", updates: [clickMenu, ...invalid] });
     await Bun.sleep(0);
-    expect(dive.status().active).toBe(false);
     expect(inputs).toEqual([]);
     expect(ended).toHaveLength(1);
     expect(stdout.destroyed).toBe(true);
@@ -1114,7 +1195,7 @@ test("local Dive drops queued input and late receipts when a handoff interrupts 
     event({ type: "computer.commands", updates: [ready("shortcut", { type: "computer.hotkey", keys: ["cmd", "a"] })] });
     await Bun.sleep(0);
     event({ type: "computer.commands", updates: [clickMenu] });
-    event({ type: "computer.label.updated", title: "NAKO_HELP: private request" });
+    event({ type: "computer.label.updated", title: "NAKO_LOGIN: private request" });
     await Bun.sleep(0);
     receipt.resolve();
     await Bun.sleep(0);
@@ -1126,27 +1207,27 @@ test("local Dive drops queued input and late receipts when a handoff interrupts 
 });
 
 test.each(["goal", "frame"] as const)("local Dive blocks input without a %s", async omit => {
-  const { dive, event, inputs, packets } = await localDive({ omit });
+  const { dive, event, inputs, packets, ended } = await localDive({ omit });
   try {
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
+    expect(ended).toHaveLength(1);
     expect(packets().some(p => p.kind === "dc_send")).toBe(false);
     expect(inputs).toEqual([]);
-    expect(dive.status().active).toBe(false);
   } finally { dive.stop(); }
 });
 
 test("local Dive stops on a rejected receipt without typing or reporting success", async () => {
   const receipt = Promise.withResolvers<void>();
-  const { dive, event, inputs, packets } = await localDive({ receipt: receipt.promise });
+  const { dive, event, inputs, packets, ended } = await localDive({ receipt: receipt.promise });
   try {
     event({ type: "computer.commands", updates: [clickMenu, ready("text", { type: "computer.text", text: "private" })] });
     await Bun.sleep(0);
     receipt.reject(new Error("blocked"));
     await Bun.sleep(0);
+    expect(ended).toHaveLength(1);
     expect(inputs).toHaveLength(1);
     expect(inputs.flat().some(e => e.kind === "text")).toBe(false);
-    expect(dive.status().active).toBe(false);
     expect(JSON.stringify(packets())).not.toContain("computer.command.results");
   } finally { dive.stop(); }
 });

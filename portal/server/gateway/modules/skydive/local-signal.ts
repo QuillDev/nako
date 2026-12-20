@@ -1,10 +1,20 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LocalDiveOffer } from "./local.ts";
 
+const local = join(homedir(), ".local/share/nako/skydive");
+
+// Freefall can use the existing Codex login or its CLI fallback. Never give the RTC worker this path.
+export function loginEnv(home: string) {
+  for (const name of ["codex", "node"]) {
+    const executable = Bun.which(name, { PATH: local }) ?? Bun.which(name);
+    if (executable) symlinkSync(executable, join(home, name));
+  }
+  return { HOME: home, PATH: home, CODEX_HOME: process.env.CODEX_HOME || join(homedir(), ".codex") };
+}
+
 export function signalingHelper() {
-  const local = join(homedir(), ".local/share/nako/skydive");
   return Bun.which("freefall-signal", { PATH: local }) ?? Bun.which("freefall-signal");
 }
 
@@ -16,7 +26,7 @@ export async function signalOffer(offer: LocalDiveOffer, signal: AbortSignal) {
   const home = mkdtempSync(join(tmpdir(), "nako-dive-"));
   try {
     const child = Bun.spawn([file], {
-      cwd: home, env: { HOME: home, PATH: home, CODEX_HOME: process.env.CODEX_HOME || join(homedir(), ".codex") },
+      cwd: home, env: loginEnv(home),
       stdin: new Blob([JSON.stringify(offer)]), stdout: "pipe", stderr: "ignore", signal, timeout: 15_000,
     });
     const answer = await new Response(child.stdout).text();

@@ -3379,6 +3379,32 @@ pub struct SkydiveActivity {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind")]
+pub enum SkydiveAnnotation {
+    #[serde(rename = "stroke")]
+    Stroke {
+        color: String,
+        width: f64,
+        points: Vec<SkydivePoint>,
+    },
+    #[serde(rename = "label")]
+    Label {
+        color: String,
+        size: f64,
+        x: f64,
+        y: f64,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveAnnotations {
+    pub width: u32,
+    pub height: u32,
+    pub items: Vec<SkydiveAnnotation>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "kind")]
 pub enum SkydiveCommand {
     #[serde(rename = "direct")]
     Direct {
@@ -3401,6 +3427,12 @@ pub enum SkydiveCommand {
     },
     #[serde(rename = "stop")]
     Stop,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydivePoint {
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
@@ -3436,6 +3468,8 @@ pub struct SkydiveStatus {
     pub audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub activity: Option<Vec<SkydiveActivity>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub annotations: Option<SkydiveAnnotations>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

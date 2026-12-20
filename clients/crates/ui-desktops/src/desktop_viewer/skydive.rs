@@ -1,11 +1,13 @@
-use nako_client_contracts::{SkydiveActivity, SkydiveState};
+use std::cell::RefCell;
+
+use nako_client_contracts::{SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveState};
 use nako_client_ui_common::icons;
 use nako_client_state::{
     AppState, Prompt, SkydiveControls, skydive_open, skydive_send, skydive_stop, skydive_voice,
 };
 use nako_client_ui_common::layout as sidebar;
 use nako_rune_ui::TextInput;
-use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune::{BackdropBlur, Color, El, Pixels, ScrollSpec, Shape, Tx, canvas, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 
 pub fn button(c: &SkydiveControls, k: &Kit, entry: Prompt) -> El {
@@ -271,4 +273,284 @@ fn activity_row(k: &Kit, item: &SkydiveActivity, compact: bool) -> El {
             });
     }
     line
+}
+
+fn parse_hex_color(raw: &str) -> Color {
+    let hex = raw.trim().strip_prefix('#').unwrap_or("");
+    if !hex.is_ascii() {
+        return Color::srgba_u8(38, 224, 242, 235);
+    }
+    let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+    if hex.len() == 8
+        && let (Some(r), Some(g), Some(b), Some(a)) = (byte(0), byte(2), byte(4), byte(6))
+    {
+        return Color::srgba_u8(r, g, b, a);
+    }
+    if hex.len() == 6
+        && let (Some(r), Some(g), Some(b)) = (byte(0), byte(2), byte(4))
+    {
+        return Color::srgba_u8(r, g, b, 235);
+    }
+    Color::srgba_u8(38, 224, 242, 235)
+}
+
+const LUMA_GRID_W: usize = 32;
+const LUMA_GRID_H: usize = 18;
+type LumaGrid = [u8; LUMA_GRID_W * LUMA_GRID_H];
+
+thread_local! {
+    static SNAPSHOT_LUMA: RefCell<Option<((u64, u64), LumaGrid)>> = const { RefCell::new(None) };
+}
+
+fn srgb_luma(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.
+}
+
+fn sample_rgba_luma(w: u32, h: u32, rgba: &[u8], u0: f32, v0: f32, u1: f32, v1: f32) -> Option<f32> {
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    const COLS: usize = 5;
+    const ROWS: usize = 3;
+    let mut sum = 0.0f32;
+    for r in 0..ROWS {
+        let tv = (r as f32 + 0.5) / ROWS as f32;
+        let v = (v0 + (v1 - v0) * tv).clamp(0., 1.);
+        let py = ((v * (h - 1) as f32).round() as usize).min(h - 1);
+        for c in 0..COLS {
+            let tu = (c as f32 + 0.5) / COLS as f32;
+            let u = (u0 + (u1 - u0) * tu).clamp(0., 1.);
+            let px = ((u * (w - 1) as f32).round() as usize).min(w - 1);
+            let idx = (py * w + px) * 4;
+            sum += srgb_luma(rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+        }
+    }
+    Some(sum / (COLS * ROWS) as f32)
+}
+
+fn sample_grid_luma(grid: &LumaGrid, u0: f32, v0: f32, u1: f32, v1: f32) -> f32 {
+    const COLS: usize = 5;
+    const ROWS: usize = 3;
+    let mut sum = 0.0f32;
+    for r in 0..ROWS {
+        let tv = (r as f32 + 0.5) / ROWS as f32;
+        let v = (v0 + (v1 - v0) * tv).clamp(0., 1.);
+        let py = ((v * (LUMA_GRID_H - 1) as f32).round() as usize).min(LUMA_GRID_H - 1);
+        for c in 0..COLS {
+            let tu = (c as f32 + 0.5) / COLS as f32;
+            let u = (u0 + (u1 - u0) * tu).clamp(0., 1.);
+            let px = ((u * (LUMA_GRID_W - 1) as f32).round() as usize).min(LUMA_GRID_W - 1);
+            sum += grid[py * LUMA_GRID_W + px] as f32 / 255.;
+        }
+    }
+    sum / (COLS * ROWS) as f32
+}
+
+fn snapshot_luma_grid(frame: &Pixels) -> Option<LumaGrid> {
+    let sig = frame.signature();
+    if let Some(grid) = SNAPSHOT_LUMA.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .filter(|(cached, _)| *cached == sig)
+            .map(|(_, grid)| *grid)
+    }) {
+        return Some(grid);
+    }
+    let (w, h, rgba) = frame.to_rgba()?;
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || rgba.len() < w.checked_mul(h)?.checked_mul(4)? {
+        return None;
+    }
+    let mut grid = [0u8; LUMA_GRID_W * LUMA_GRID_H];
+    for gy in 0..LUMA_GRID_H {
+        let v = (gy as f32 + 0.5) / LUMA_GRID_H as f32;
+        let py = ((v * (h - 1) as f32).round() as usize).min(h - 1);
+        for gx in 0..LUMA_GRID_W {
+            let u = (gx as f32 + 0.5) / LUMA_GRID_W as f32;
+            let px = ((u * (w - 1) as f32).round() as usize).min(w - 1);
+            let idx = (py * w + px) * 4;
+            grid[gy * LUMA_GRID_W + gx] =
+                (srgb_luma(rgba[idx], rgba[idx + 1], rgba[idx + 2]) * 255.)
+                    .round()
+                    .clamp(0., 255.) as u8;
+        }
+    }
+    SNAPSHOT_LUMA.with(|cell| {
+        *cell.borrow_mut() = Some((sig, grid));
+    });
+    Some(grid)
+}
+
+fn backdrop_is_dark(frame: &Pixels, u0: f32, v0: f32, u1: f32, v1: f32, fallback_dark: bool) -> bool {
+    let luma = frame
+        .with_rgba(|w, h, rgba| sample_rgba_luma(w, h, rgba, u0, v0, u1, v1))
+        .flatten()
+        .or_else(|| snapshot_luma_grid(frame).map(|grid| sample_grid_luma(&grid, u0, v0, u1, v1)));
+    match luma {
+        Some(l) => l < 0.50,
+        None => fallback_dark,
+    }
+}
+
+pub(super) fn annotations_overlay(
+    ann: &SkydiveAnnotations,
+    frame: &Pixels,
+    k: &Kit,
+    width: f32,
+    height: f32,
+) -> El {
+    let sx = width / ann.width.max(1) as f32;
+    let sy = height / ann.height.max(1) as f32;
+    let scale = sx.min(sy);
+    let mut shape = Shape::new();
+    let mut labels = Vec::new();
+    for (idx, item) in ann.items.iter().enumerate() {
+        match item {
+            SkydiveAnnotation::Stroke {
+                color,
+                width: stroke_w,
+                points,
+            } => {
+                if points.is_empty() {
+                    continue;
+                }
+                let mut pts: Vec<[f32; 2]> = points
+                    .iter()
+                    .map(|p| [p.x as f32 * sx, p.y as f32 * sy])
+                    .collect();
+                if pts.len() == 1 {
+                    let [x, y] = pts[0];
+                    pts.push([x + 0.01, y]);
+                }
+                let stroke = (*stroke_w as f32 * scale * 0.82).clamp(1.5, 64.);
+                shape = shape.stroke(pts, stroke, parse_hex_color(color).alpha(0.92));
+            }
+            SkydiveAnnotation::Label {
+                color,
+                size,
+                x,
+                y,
+                text: label_text,
+            } => {
+                if label_text.trim().is_empty() {
+                    continue;
+                }
+                let accent = parse_hex_color(color);
+                let font_size = (*size as f32 * scale).clamp(11., 22.);
+                let line_height = (font_size * 1.32).ceil();
+                let pad_l = (font_size * 0.72).clamp(9., 16.);
+                let pad_r = (font_size * 0.92).clamp(11., 20.);
+                let pad_y = (font_size * 0.48).clamp(5., 10.);
+                let dot_size = (font_size * 0.55).clamp(6., 9.);
+                let dot_gap = (font_size * 0.58).clamp(6., 10.);
+                let radius = (font_size * 0.80).clamp(9., 14.);
+                let max_w = (width * 0.46).max(140.).min((width - 8.).max(1.));
+                let max_text_w = (max_w - pad_l - pad_r - dot_size - dot_gap).max(24.);
+                let raw_w = label_text.chars().count() as f32 * font_size * 0.56;
+                let inner_w = raw_w.min(max_text_w).max(24.);
+                let est_w = (inner_w + pad_l + pad_r + dot_size + dot_gap).min(max_w);
+                let lines = (raw_w / inner_w).ceil().clamp(1., 6.);
+                let est_h = lines * line_height + 2. * pad_y;
+                let left = (*x as f32 * sx - pad_l).clamp(4., (width - est_w - 4.).max(4.));
+                let top = (*y as f32 * sy).clamp(4., (height - est_h - 4.).max(4.));
+
+                let inv_w = 1. / width.max(1.);
+                let inv_h = 1. / height.max(1.);
+                let dark_glass = backdrop_is_dark(
+                    frame,
+                    left * inv_w,
+                    top * inv_h,
+                    (left + est_w) * inv_w,
+                    (top + est_h) * inv_h,
+                    k.dark,
+                );
+                let (blur, bg, border_top, border_bottom, shadow, text_color, dot_ring) =
+                    if dark_glass {
+                        (
+                            BackdropBlur::new(14.).saturate(1.9).brightness(0.82),
+                            Color::srgba_u8(16, 20, 30, 133),
+                            Color::WHITE.alpha(0.32),
+                            Color::WHITE.alpha(0.12),
+                            Color::BLACK.alpha(0.24),
+                            Color::WHITE.alpha(0.96),
+                            Color::WHITE.alpha(0.22),
+                        )
+                    } else {
+                        (
+                            BackdropBlur::new(14.).saturate(1.9).brightness(1.06),
+                            Color::srgba_u8(255, 255, 255, 117),
+                            Color::WHITE.alpha(0.82),
+                            Color::srgba_u8(15, 23, 42, 41),
+                            Color::srgba_u8(15, 23, 42, 36),
+                            Color::srgba_u8(15, 23, 42, 240),
+                            Color::srgba_u8(15, 23, 42, 31),
+                        )
+                    };
+                let accent_lum = accent.luminance();
+                let dot_color = if dark_glass && accent_lum < 0.04 {
+                    Color::srgba_u8(226, 232, 240, 245)
+                } else if !dark_glass && accent_lum > 0.85 {
+                    Color::srgba_u8(100, 116, 139, 240)
+                } else {
+                    accent.alpha(0.98)
+                };
+
+                let mut font = k.ty.ui;
+                font.size = font_size;
+                font.weight = 500.;
+                font.line_height = line_height;
+                let dot = el()
+                    .h(line_height)
+                    .center_y()
+                    .child(
+                        el().size(dot_size, dot_size)
+                            .radius(dot_size / 2.)
+                            .fill(dot_color)
+                            .border(1., dot_ring),
+                    );
+                labels.push(
+                    row()
+                        .key(format!("dive-label-{idx}"))
+                        .absolute(left, top)
+                        .max_w(max_w)
+                        .pl(pad_l)
+                        .pr(pad_r)
+                        .py(pad_y)
+                        .gap(dot_gap)
+                        .radius(radius)
+                        .continuous_corners()
+                        .backdrop_blur(blur)
+                        .fill(bg)
+                        .border_gradient(1., border_top, border_bottom)
+                        .shadow(6., 20., shadow)
+                        .child(dot)
+                        .child(
+                            text(label_text)
+                                .font(font)
+                                .color(text_color)
+                                .max_w(max_text_w)
+                                .wrap()
+                                .max_lines(6),
+                        ),
+                );
+            }
+        }
+    }
+    let mut layer = el()
+        .key("dive-annotations")
+        .absolute(0., 0.)
+        .size(width, height);
+    if !shape.is_empty() {
+        layer = layer.child(
+            canvas(shape)
+                .key("dive-strokes")
+                .absolute(0., 0.)
+                .size(width, height),
+        );
+    }
+    for label in labels {
+        layer = layer.child(label);
+    }
+    layer
 }

@@ -45,7 +45,7 @@ function initialText(kind: Mode, text?: string) {
 }
 
 function idleClient(): ReturnType<typeof freefall> {
-  return { send() {}, status: () => "Handing off to Nako…", activity: () => [], stop() {}, audio: undefined };
+  return { send() {}, status: () => "Handing off to Nako…", activity: () => [], annotations: () => undefined, stop() {}, audio: undefined };
 }
 
 class Session {
@@ -488,6 +488,11 @@ class Session {
     return { sent: true };
   }
 
+  annotations() {
+    if (this.stopped || this.paused || this.privateTask) return;
+    return this.client.annotations();
+  }
+
   status() {
     if (this.speech?.notice.startsWith("Couldn’t")) return this.speech.notice;
     return this.speech?.notice || this.message || this.client.status();
@@ -579,6 +584,7 @@ export function createSkydive(connect = freefall) {
           active: !!session,
           takeover: session?.takeover || undefined,
           activity: session?.activity(),
+          annotations: session?.annotations(),
           message: errors.get(signal) ?? session?.status() ?? "",
         };
       }

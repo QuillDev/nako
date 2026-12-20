@@ -3,7 +3,7 @@ import type { DesktopInput, MachineLease } from "../api.ts";
 
 export type Input = z.infer<typeof DesktopInput>;
 type Display = MachineLease["display"];
-export type Step = { clear?: boolean; reply?: string; events: Input[]; delay?: number };
+export type Step = { clear?: boolean; reply?: string; draw?: unknown; events: Input[]; delay?: number };
 
 const pixel = z.int().min(0).max(1599);
 const point = { x: pixel, y: pixel };
@@ -13,11 +13,15 @@ const count = z.int().min(1).max(3).optional();
 const delta = z.number().min(-4096).max(4096).optional();
 const keyName = z.string().min(1).max(32);
 const waitTime = z.number().nonnegative().optional();
+const inkColor = z.string().max(64).optional();
+const inkPoints = z.array(z.unknown()).max(4096).optional();
+const inkFields = { points: inkPoints, color: inkColor, size: z.number().finite().optional(), x: z.unknown().optional(), y: z.unknown().optional(), at: z.unknown().optional(), origin: z.unknown().optional() };
 const overlay = z.discriminatedUnion("type", [
   z.object({ type: z.literal(["annotations.clear", "computer.annotations.clear", "drawing.clear"]) }),
   z.object({ type: z.literal("computer.confirm.cancel") }),
-  z.object({ type: z.literal(["text1", "computer.text1", "drawing.text1"]), text: z.string().max(8192) }),
-  z.object({ type: z.literal("computer.ink"), tool: z.enum(["text1", "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "eraser"]), text: z.string().max(8192).optional() }),
+  z.object({ type: z.literal(["text1", "computer.text1", "drawing.text1"]), text: z.string().max(8192), ...inkFields }),
+  z.object({ type: z.literal(["pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "eraser"]), ...inkFields }),
+  z.object({ type: z.literal("computer.ink"), tool: z.enum(["text1", "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "eraser"]), text: z.string().max(8192).optional(), ...inkFields }),
 ]);
 const command = z.discriminatedUnion("type", [
   ...overlay.options,
@@ -130,11 +134,14 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
 
 function overlayStep(action: z.infer<typeof overlay>): Step {
   switch (action.type) {
-    // Ink is hidden on both desktop types. Text replies go to the viewer, never the keyboard.
+    // Drawings and text replies render in the viewer overlay, never through keyboard input.
     case "annotations.clear": case "computer.annotations.clear": case "drawing.clear": return { events: [], clear: true };
     case "computer.confirm.cancel": return { events: [] };
-    case "text1": case "computer.text1": case "drawing.text1": return { events: [], reply: action.text };
-    case "computer.ink": return { events: [], reply: action.tool === "text1" ? action.text : undefined };
+    case "text1": case "computer.text1": case "drawing.text1": return { events: [], reply: action.text, draw: action };
+    case "pen": case "pen2": case "pen3": case "pen4": case "pen5": case "pen6": case "pen7": case "eraser":
+      return { events: [], draw: action };
+    case "computer.ink":
+      return { events: [], reply: action.tool === "text1" ? action.text : undefined, draw: action };
   }
 }
 

@@ -19,8 +19,20 @@ export const SkydiveCommand = z.discriminatedUnion("kind", [
 export const SkydiveState = z.enum(["running", "queued", "waiting", "recent"]);
 export const SkydiveActivity = z.object({ label: z.string(), state: SkydiveState, session: z.string().optional() });
 export type SkydiveActivity = z.infer<typeof SkydiveActivity>;
+export const SkydivePoint = z.object({ x: z.number(), y: z.number() });
+export type SkydivePoint = z.infer<typeof SkydivePoint>;
+export const SkydiveAnnotation = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("stroke"), color: z.string(), width: z.number(), points: SkydivePoint.array() }),
+  z.object({ kind: z.literal("label"), color: z.string(), size: z.number(), x: z.number(), y: z.number(), text: z.string() }),
+]);
+export type SkydiveAnnotation = z.infer<typeof SkydiveAnnotation>;
+export const SkydiveAnnotations = z.object({
+  width: z.uint32(), height: z.uint32(), items: SkydiveAnnotation.array(),
+});
+export type SkydiveAnnotations = z.infer<typeof SkydiveAnnotations>;
 export const SkydiveStatus = z.object({
-  active: z.boolean(), takeover: z.boolean().optional(), message: z.string(), audio: z.string().optional(), activity: SkydiveActivity.array().optional(),
+  active: z.boolean(), takeover: z.boolean().optional(), message: z.string(), audio: z.string().optional(),
+  activity: SkydiveActivity.array().optional(), annotations: SkydiveAnnotations.optional(),
 });
 export const AccountChoice = z.object({ id: z.string(), accounts: z.string().array() });
 export const AccountPointer = z.object({ id: z.string(), index: z.uint32(), select: z.boolean() });

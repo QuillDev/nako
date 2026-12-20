@@ -3,7 +3,7 @@ import type { DesktopInput, MachineLease } from "../api.ts";
 
 export type Input = z.infer<typeof DesktopInput>;
 type Display = MachineLease["display"];
-export type Step = { reply?: string; events: Input[]; delay?: number };
+export type Step = { clear?: boolean; reply?: string; events: Input[]; delay?: number };
 
 const pixel = z.int().min(0).max(1599);
 const point = { x: pixel, y: pixel };
@@ -12,9 +12,15 @@ const button = z.enum(["left", "right"]).default("left");
 const count = z.int().min(1).max(3).optional();
 const delta = z.number().min(-4096).max(4096).optional();
 const keyName = z.string().min(1).max(32);
-const seconds = z.number().min(0).max(2).optional();
-const command = z.discriminatedUnion("type", [
+const waitTime = z.number().nonnegative().optional();
+const overlay = z.discriminatedUnion("type", [
+  z.object({ type: z.literal(["annotations.clear", "computer.annotations.clear", "drawing.clear"]) }),
+  z.object({ type: z.literal("computer.confirm.cancel") }),
+  z.object({ type: z.literal(["text1", "computer.text1", "drawing.text1"]), text: z.string().max(8192) }),
   z.object({ type: z.literal("computer.ink"), tool: z.enum(["text1", "pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7", "eraser"]), text: z.string().max(8192).optional() }),
+]);
+const command = z.discriminatedUnion("type", [
+  ...overlay.options,
   z.strictObject({ type: z.literal("computer.move"), ...point }),
   z.strictObject({ type: z.literal("computer.click"), ...target, button, count, clicks: count }),
   z.strictObject({ type: z.literal("computer.drag"), from: z.strictObject(point), to: z.strictObject(point), button }),
@@ -24,7 +30,7 @@ const command = z.discriminatedUnion("type", [
   z.strictObject({ type: z.literal("computer.hotkey"), keys: keyName.array().min(1).max(5).optional(), name: z.literal("spotlight").optional() }),
   z.strictObject({ type: z.literal("computer.hold"), key: keyName }),
   z.strictObject({ type: z.literal("computer.release"), key: keyName.optional() }),
-  z.strictObject({ type: z.literal(["computer.wait", "computer.sleep"]), ms: z.number().min(0).max(2000).optional(), seconds, duration: seconds }),
+  z.strictObject({ type: z.literal(["computer.wait", "computer.sleep"]), ms: waitTime, seconds: waitTime, duration: waitTime }),
 ]);
 
 // A partial update may omit the type. Stop on unsupported types as soon as
@@ -101,8 +107,6 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
   const action = command.parse(raw);
   const { platform } = display;
   switch (action.type) {
-    // Ink is hidden on both desktop types. Text replies go to the viewer, never the keyboard.
-    case "computer.ink": return { events: [], reply: action.tool === "text1" ? action.text : undefined };
     case "computer.move": return { events: pointer(display, action) };
     case "computer.click": return click(display, action);
     case "computer.drag": {
@@ -119,13 +123,26 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
     case "computer.hotkey":
       if (!!action.keys === !!action.name) invalid();
       return chord(action.keys ?? (platform === "macos" ? ["cmd", "space"] : ["win"]), platform, held);
-    default: return waitStep(action);
+    case "computer.wait": case "computer.sleep": return waitStep(action);
+    default: return overlayStep(action);
+  }
+}
+
+function overlayStep(action: z.infer<typeof overlay>): Step {
+  switch (action.type) {
+    // Ink is hidden on both desktop types. Text replies go to the viewer, never the keyboard.
+    case "annotations.clear": case "computer.annotations.clear": case "drawing.clear": return { events: [], clear: true };
+    case "computer.confirm.cancel": return { events: [] };
+    case "text1": case "computer.text1": case "drawing.text1": return { events: [], reply: action.text };
+    case "computer.ink": return { events: [], reply: action.tool === "text1" ? action.text : undefined };
   }
 }
 
 function waitStep({ ms, seconds: secs, duration, type }: Extract<z.infer<typeof command>, { ms?: number }>): Step {
   if ([ms, secs, duration].filter(v => v !== undefined).length > 1) invalid();
-  return { events: [], delay: ms ?? 1000 * (secs ?? duration ?? (type === "computer.sleep" ? 0.1 : 0.25)) };
+  const delay = ms ?? 1000 * (secs ?? duration ?? (type === "computer.sleep" ? 0.1 : 0.25));
+  // Match Freefall’s wait cap without relaxing input freshness.
+  return { events: [], delay: Math.min(2000, delay) };
 }
 
 function hold(key: string | undefined, down: boolean, platform: Display["platform"], held: Map<number, string>): Step {

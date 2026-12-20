@@ -11,14 +11,28 @@ export type LocalDiveOffer = { session: Record<string, unknown>; transport: { ty
 const maxAge = 5000;
 const mediaFailed = "Dive media connection failed.";
 const videoLost = "Dive stopped receiving video.";
-const takeover = "Dive stopped. Take over manually.";
+const limit = "Dive reached its action limit.";
+const stale = "Dive couldn’t verify desktop input.";
+const confirmation = "Dive needs confirmation. Take over manually.";
 const description = z.string().min(1).max(256 * 1024);
 const packet = z.object({ kind: z.string(), raw: z.string().optional(), state: z.string().optional(), sdp: description.optional() });
 const event = z.object({ type: z.string(), outcome: z.string().optional(), updates: z.unknown().optional(), title: z.string().optional(), text: z.string().optional(), label: z.string().optional() });
+const incoming = commandType.or(z.literal(["computer.confirm", "computer.stop", "computer.hangup"]));
 const updates = z.array(z.object({
-  op: z.enum(["begin", "delta", "ready"]), command_id: z.string().min(1).max(128), command: z.looseObject({ type: commandType.optional() }).optional(),
+  op: z.enum(["begin", "delta", "ready"]), command_id: z.string().min(1).max(128),
+  command_type: incoming.optional(), command: z.looseObject({ type: incoming.optional() }).optional(),
 })).max(64);
 const eventId = () => `evt_${randomUUID().replaceAll("-", "")}`;
+
+// A speech notification is not an instruction. Only local mic activity or a typed
+// goal may arm desktop input. Don't inspect or retain remote transcripts.
+const notification = /^(?:telemetry\.|input_audio_buffer\.|input\.(?:audio|speech)[._]|speech[._]|audio\.)/;
+
+function needsHandoff(text?: string) {
+  if (!text) return false;
+  if (/NAKO_LOGIN|handoff|take over/i.test(text)) return true;
+  return !text.trim().startsWith("NAKO_HELP:") && /approval|confirmation/i.test(text);
+}
 
 function offer({ platform, width, height }: MachineLease["display"], sdp: string, context: string): LocalDiveOffer {
   return {
@@ -48,6 +62,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   const lifetime = new AbortController();
   const { signal } = lifetime;
   const start = performance.now();
+  const staleInput = new Error(stale);
   let stage: "offer" | "signaling" | "connecting" | "connected" | "ready" = "offer";
   let checking = false;
   let frameAt = -Infinity;
@@ -74,7 +89,11 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     held.clear();
     seen.clear();
     rtc.close();
-    if (reason) driver.ended(reason);
+    if (reason) {
+      // Fixed local reasons only. Never log a provider payload, label or transcript.
+      console.warn("local Dive:", reason);
+      driver.ended(reason);
+    }
   }
 
   function sendEvent(data: object) {
@@ -113,7 +132,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   }
 
   function channel(data: z.infer<typeof event>) {
-    if (data.type === "telemetry.frame") return;
+    if (notification.test(data.type)) return;
     if (data.type === "session.created" && stage === "connecting") {
       stage = "connected";
       clearTimeout(timer);
@@ -123,26 +142,31 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     if (stage !== "ready" && stage !== "connected") return close("Unexpected Dive message during setup.");
     switch (data.type) {
       case "input.accepted": case "computer.confirm.cancel": return;
-      case "annotations.clear": return driver.clear();
+      case "annotations.clear": case "computer.annotations.clear": return driver.clear();
       case "computer.safety.started": checking = true; return;
       case "computer.safety.finished":
-        if (data.outcome !== "allowed") return close(takeover);
+        if (data.outcome !== "allowed") return close("Dive stopped at a safety check.");
         checking = false;
         return;
       case "computer.label.updated":
-        if ([data.title, data.text, data.label].some(s => s && /NAKO_LOGIN|handoff|take over|approval|confirmation/i.test(s))) return close(takeover);
+        if ([data.title, data.text, data.label].some(needsHandoff)) return close(confirmation);
         return driver.label(data.title ?? data.text ?? data.label);
-      case "computer.commands":
-        try { enqueue(data.updates); } catch { close(takeover); }
-        return;
+      case "computer.commands": return commands(data.updates);
       case "session.closed": return close("Dive ended the session.");
-      default: close(takeover);
+      case "error": return close("Dive reported a service error.");
+      default: close("Dive received an unexpected control message.");
+    }
+  }
+
+  function commands(raw: unknown) {
+    try { enqueue(raw); } catch (error) {
+      close(error === staleInput ? stale : "Dive received an unsupported desktop action.");
     }
   }
 
   function checkFresh(at: number, input: boolean) {
     const now = performance.now();
-    if (signal.aborted || now - at > maxAge || (input && (!requested || checking || now - frameAt > maxAge))) throw new Error("Stale desktop input");
+    if (signal.aborted || now - at > maxAge || (input && (!requested || checking || now - frameAt > maxAge))) throw staleInput;
   }
 
   function enqueue(raw: unknown) {
@@ -151,19 +175,23 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     let bytes = 0, events = 0;
     const batch = updates.parse(raw);
     for (const update of batch) {
+      for (const type of [update.command_type, update.command?.type]) {
+        if (type === "computer.confirm") return close(confirmation);
+        if (type === "computer.hangup" || type === "computer.stop") return close("Dive ended the session.");
+      }
       const id = update.command_id;
       if (update.op !== "ready" || seen.has(id)) continue;
-      if (seen.size >= 8192) return close(takeover);
+      if (seen.size >= 8192) return close(limit);
       seen.add(id);
       const step = desktopStep(lease.display, update.command, held);
       checkFresh(at, !!step.events.length);
       for (const e of step.events) if (e.kind === "text") bytes += Buffer.byteLength(e.value);
       events += step.events.length;
-      if (bytes > 8192 || events > 256) return close(takeover);
+      if (bytes > 8192 || events > 256) return close(limit);
       steps.push({ ...step, id });
     }
     if (!steps.length) return;
-    if ((backlog += steps.length) > 64) return close(takeover);
+    if ((backlog += steps.length) > 64) return close(limit);
     driver.actions.begin(batch);
     const modifiers = Array.from(held.values());
     driving = driving.then(async () => {
@@ -172,6 +200,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
         checkFresh(at, !!step.events.length);
         if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
         else if (step.events.length) await lease.input(step.events, () => checkFresh(at, true));
+        else if (step.clear) driver.clear();
         else if (step.reply) driver.reply(step.reply);
         checkFresh(at, !!step.events.length);
         results.push({ command_id: step.id, timestamp: Math.round((performance.now() - start) * 1000), status: "succeeded" });
@@ -179,7 +208,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       }
       driver.actions.complete(results.length);
       return sendEvent({ type: "computer.command.results", results, held_modifiers: modifiers });
-    }).catch(() => close(takeover));
+    }).catch(() => close(stale));
   }
 
   lease.frame = jpeg => {

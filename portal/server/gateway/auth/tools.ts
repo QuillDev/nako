@@ -5,7 +5,7 @@ import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { assertDesktopAccess, type ChatLiveness, type Desktop, type DesktopManager } from "../desktops/manager.ts";
-import { lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
+import { hasDesktopGrant, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { withPrivateDesktop } from "../desktops/viewer.ts";
 import { SignInCdp } from "./cdp.ts";
@@ -53,6 +53,12 @@ export type BrowserAuthDeps = {
 
 type DesktopRunOutcome<T> = T | { error: string };
 
+function assertDivePaused(manager: DesktopManager, desk: Desktop, call: ToolContext) {
+  if (call.platform === "portal" && call.chatId?.startsWith("skydive-") && !hasDesktopGrant(manager, desk, call.sessionId)) {
+    throw new Error("Pause Dive with skydive_control in private mode before using sign-in tools on this desktop.");
+  }
+}
+
 async function runOnDesktop<T>(opts: {
   manager: DesktopManager;
   desk: Desktop;
@@ -73,8 +79,12 @@ async function runOnDesktop<T>(opts: {
     const cdp = new SignInCdp(`http://127.0.0.1:${desk.cdpPort}`, signal);
     try {
       await cdp.waitUntilReachable(Math.min(10_000, timeoutMs));
-      assertHold();
-      return await run(cdp, assertHold);
+      const check = () => {
+        assertHold();
+        assertDivePaused(manager, desk, call);
+      };
+      check();
+      return await run(cdp, check);
     } finally {
       cdp.close();
     }
@@ -142,6 +152,7 @@ async function resolveDesktop(
   const desk = manager.read(desktop);
   if (!desk) return { error: `No desktop "${desktop}"; open it with the desktop tool first.` };
   await assertDesktopAccess(desk, call.sessionId, deps.chats, manager);
+  assertDivePaused(manager, desk, call);
   manager.touch(desktop, call);
   return { config, manager, desk };
 }

@@ -69,7 +69,7 @@ export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved"
 export type ThreadEventInfo = { session: string; to?: string; outcome?: string };
 
 /** The chat a turn runs in, as a module's prompt hint sees it. */
-export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null; allowSilent?: () => void };
+export type ModuleChat = { session: string; source: string; chatId: string | null; userId: string | null; dive?: (checkAccess: () => Promise<void>, allowSilent: boolean) => void };
 
 export type { LogRow };
 export type LogEvent = PlatformEvent & { channelName?: string };
@@ -112,7 +112,7 @@ export type ModuleChats = {
   accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink, options?: { steer?: boolean }): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
   record(message: Omit<InboundMessage, "accountId">): Promise<{ sessionId: string; rowId: number }>;
-  find(platform: string, chatId: string): Promise<{ id: string } | null>;
+  find(platform: string, chatId: string): Promise<{ id: string; hidden: number; archived: number; chat_type: string | null } | null>;
   ensure(platform: string, chatId: string, options?: { chatType?: string; title?: string }): Promise<{ id: string }>;
 };
 

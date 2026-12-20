@@ -11,7 +11,7 @@ use nako_client_model::{
 };
 use nako_client_state::{ActivePopover, ActiveRoute, AppState};
 use nako_rune_ui::theme::{group_color, user_bubble};
-use nako_client_ui_common::{page_header, skeleton};
+use nako_client_ui_common::{layout, page_header, skeleton};
 use nako_rune_ui::TextInput;
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, ScrollSpec, Span, TextStyle, col, el, icon,
@@ -780,6 +780,7 @@ fn render_block(
     k: &Kit,
 ) -> El {
     match block {
+        TranscriptBlock::DiveHandoff { key, text, at } => layout::dive_handoff(k, key, &text, at),
         TranscriptBlock::Day { key, label } => row()
             .key(key)
             .w_full()

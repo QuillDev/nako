@@ -671,26 +671,31 @@ export class CoreRuntime {
     return this.#joinTurn(sessionId, message);
   }
 
-  /** Saves a message to its chat without a turn, after whatever that chat is already running. */
+  /** Saves a message to its chat without starting a turn. */
   async recordInbound(message: InboundMessage): Promise<{ sessionId: string; rowId: number }> {
     message = { ...message };
     const accountId = message.accountId ?? "default";
     const session = await this.#inboundSession(message, accountId);
-    return this.#enqueue(session.id, async () => {
+    // A divider belongs at the control change, even mid-turn. Never replay it to the model.
+    const divider = message.role === "assistant" && message.displayKind === "dive_handoff";
+    const save = async () => {
       if (message.role === "assistant") {
         const row = await this.store.appendMessage({
           sessionId: session.id,
           role: "assistant",
           content: message.text,
           sender: senderOf(message),
-          finishReason: "stop",
+          active: !divider,
+          finishReason: divider ? null : "stop",
           displayKind: message.displayKind ?? null,
         });
+        if (divider) this.emit("sessions_changed");
         return { sessionId: session.id, rowId: row.id };
       }
       const { row } = await this.#saveUserMessage(session.id, message);
       return { sessionId: session.id, rowId: row.id };
-    });
+    };
+    return divider ? save() : this.#enqueue(session.id, save);
   }
 
   /** Runs one message through the agent, one turn at a time per session. */

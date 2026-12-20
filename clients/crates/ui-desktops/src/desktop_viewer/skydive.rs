@@ -276,7 +276,11 @@ fn transcript_area(v: &Viewer, k: &Kit, stacked: bool, idle: bool, mode: Prompt)
                     ),
                 );
             }
-            // Skip raw tool traces, reasoning, system notices and handoff markers in the compact viewer chat.
+            TranscriptBlock::DiveHandoff { key, text, at } => {
+                count += 1;
+                stream = stream.child(sidebar::dive_handoff(k, key, &text, at));
+            }
+            // Skip raw tool traces, reasoning, system notices and thread handoffs in the compact viewer chat.
             TranscriptBlock::Tools { .. }
             | TranscriptBlock::Day { .. }
             | TranscriptBlock::System { .. }

@@ -104,7 +104,7 @@ export type DriverEvents = {
 };
 
 export function freefall(lease: DiveLease, prefix: string, ended: (message: string) => void, voice = false,
-  handoff?: Handoff, onReply?: (text: string) => void) {
+  handoff?: Handoff, onReply?: (text: string) => void, onReady?: () => void) {
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
   let pipes: ReturnType<typeof voicePipes> | undefined;
   try {
@@ -121,7 +121,9 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
     const events: DriverEvents = {
       context, actions, annotations, ended,
       ready() {
+        if (closed || ready) return;
         ready = true;
+        onReady?.();
         message = "Sharing this desktop with Dive";
       },
       reply(text) {

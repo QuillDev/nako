@@ -95,7 +95,8 @@ class Session {
   private readonly recent = new Map<string, { label: string; until: number }>();
   private pendingHandoff?: { kind: DiveHandoffKind; detail?: string };
   private takeoverStartedAt = 0;
-  chatSeq = 0;
+  private nakoHasControl = false;
+  readonly chat = { seq: 0 };
   client: ReturnType<typeof freefall>;
 
   constructor(
@@ -104,7 +105,7 @@ class Session {
     readonly mode: Mode,
     readonly manager: ReturnType<typeof desktopManager>,
     readonly knownSessions: Map<string, string>,
-    private readonly connect: (onReply: (text: string) => void) => ReturnType<typeof freefall>,
+    private readonly connect: (onReply: (text: string) => void, onReady?: () => void) => ReturnType<typeof freefall>,
     private readonly end: (message: string) => void,
     deferConnect = false,
   ) {
@@ -135,6 +136,12 @@ class Session {
       this.speech?.reset();
       this.client.stop();
     };
+    lease.handoff.acquired = () => {
+      if (!this.privateTask) this.tookControl();
+    };
+    lease.handoff.failed = () => {
+      if (!this.privateTask) this.recordHandoff(this.nakoHasControl ? "Handoff to Dive failed" : "Handoff to Nako failed");
+    };
     lease.handoff.resume = notice => {
       this.message = notice.startsWith("Nako:") ? notice : `Nako: ${notice}`;
       // A Dive private takeover owns pausing/resuming the remote stream via finishTakeover.
@@ -142,8 +149,7 @@ class Session {
       this.paused = false;
       this.speech?.reset();
       if (this.stopped) return;
-      this.client = this.connect(text => this.onDiveReply(text));
-      this.client.send(`[Nako] ${notice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
+      this.resumeDive(notice);
     };
   }
 
@@ -178,16 +184,16 @@ class Session {
     return this.client.activity().map(a => a.label).slice(0, 4);
   }
 
-  private recordPassive(text: string, role: "user" | "assistant") {
+  private recordPassive(text: string, role: "user" | "assistant", displayKind?: "dive_handoff") {
     const clean = text.trim();
     if (!clean) return;
     const sender = role === "user"
       ? { type: "user" as const, id: "owner" }
       : { type: "agent" as const, id: "dive" };
-    void this.savePassive(clean, role, sender);
+    void this.savePassive(clean, role, sender, displayKind);
   }
 
-  private async savePassive(text: string, role: "user" | "assistant", sender: { type: "user" | "agent"; id: string }) {
+  private async savePassive(text: string, role: "user" | "assistant", sender: { type: "user" | "agent"; id: string }, displayKind?: string) {
     try {
       const res = await this.ctx.chats.record({
         platform: "portal",
@@ -197,13 +203,38 @@ class Session {
         text,
         role,
         sender,
+        displayKind,
       });
       if (res?.sessionId) {
         this.guide = res.sessionId;
         this.knownSessions.set(this.chatId, res.sessionId);
       }
-      this.chatSeq++;
+      this.chat.seq++;
     } catch { /* ignore passive recording errors */ }
+  }
+
+  private recordHandoff(text: "Dive → Nako" | "Nako → Dive" | "Handoff to Nako failed" | "Handoff to Dive failed") {
+    if (this.nako) return;
+    this.recordPassive(text, "assistant", "dive_handoff");
+  }
+
+  private tookControl() {
+    if (this.nakoHasControl) return;
+    this.nakoHasControl = true;
+    this.recordHandoff("Dive → Nako");
+  }
+
+  private resumeDive(notice: string) {
+    try {
+      this.client = this.connect(text => this.onDiveReply(text), () => {
+        if (!this.nakoHasControl || this.stopped || this.takeover) return;
+        this.nakoHasControl = false;
+        this.recordHandoff("Nako → Dive");
+      });
+      this.client.send(`[Nako] ${notice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
+    } catch {
+      this.end("Couldn’t reconnect to Dive.");
+    }
   }
 
   private onDiveReply(text: string) {
@@ -223,7 +254,7 @@ class Session {
     task.waitingForInput = false;
     task.askedOnTurn = false;
     this.message = steer ? "Sent to Nako…" : "Nako is working…";
-    this.chatSeq++;
+    this.chat.seq++;
     const promise = this.ctx.chats.accept({
       platform: "portal",
       chatId: this.chatId,
@@ -254,12 +285,14 @@ class Session {
         this.guide = info.sessionId;
         this.knownSessions.set(this.chatId, info.sessionId);
       }
-      this.chatSeq++;
+      if (this.privateTask === task) this.tookControl();
+      this.chat.seq++;
       const reply = await done;
-      this.chatSeq++;
+      this.chat.seq++;
       this.settleTakeoverReply(task, reply);
     } catch {
       if (this.privateTask === task && !task.finished) {
+        if (!this.nakoHasControl) this.recordHandoff("Handoff to Nako failed");
         this.finishTakeover(task, "Nako stopped. Check Portal.");
       }
     } finally {
@@ -281,15 +314,14 @@ class Session {
     if (this.request === task) this.request = undefined;
     this.takeoverStartedAt = 0;
     this.paused = false;
-    this.chatSeq++;
+    this.chat.seq++;
     const safeNotice = (() => {
       try { return advice(notice); }
       catch { return "Nako finished."; }
     })();
     this.message = safeNotice.startsWith("Nako:") ? safeNotice : `Nako: ${safeNotice}`;
     if (!this.stopped && !this.lease.signal.aborted) {
-      this.client = this.connect(text => this.onDiveReply(text));
-      this.client.send(`[Nako] ${safeNotice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
+      this.resumeDive(safeNotice);
     }
   }
 
@@ -314,7 +346,10 @@ class Session {
 
     try {
       const sessionId = callerSessionId ?? await this.ensureSessionId();
-      if (!await this.ctx.isThread(sessionId) || this.stopped || this.lease.signal.aborted) {
+      const valid = await this.ctx.isThread(sessionId);
+      if (this.privateTask !== request) return { error: "Handoff cancelled." };
+      if (!valid || this.stopped || this.lease.signal.aborted) {
+        if (!valid) this.recordHandoff("Handoff to Nako failed");
         this.finishTakeover(request, "Handoff cancelled.");
         return { error: "Dive stopped." };
       }
@@ -325,8 +360,10 @@ class Session {
         // In-place takeover: Nako is ALREADY executing a turn in this persistent session.
         // Never enqueue a nested prompt on the same session (would deadlock).
         request.inPlace = true;
-        this.chatSeq++;
+        this.chat.seq++;
         const providers = this.ctx.credentialProviderTitles?.(await this.ctx.config()) ?? [];
+        if (this.privateTask !== request) return { error: "Handoff cancelled." };
+        this.tookControl();
         const authHint = providers.length > 0
           ? `, browser_list_logins and browser_sign_in(desktop="${desk.name}") (providers: ${providers.join(", ")})`
           : `, browser_list_logins and browser_sign_in(desktop="${desk.name}")`;
@@ -346,6 +383,8 @@ class Session {
       void this.watchTakeoverTurn(request, turn);
       return { status: "Nako took over the desktop. Dive is paused until Nako finishes." };
     } catch {
+      if (this.privateTask !== request) return { error: "Handoff cancelled." };
+      this.recordHandoff("Handoff to Nako failed");
       this.finishTakeover(request, "Couldn’t hand off to Nako.");
       return { error: "Couldn’t hand off to Nako." };
     }
@@ -535,11 +574,11 @@ class Session {
         this.guide = accepted.sessionId;
         this.knownSessions.set(this.chatId, accepted.sessionId);
       }
-      this.chatSeq++;
+      this.chat.seq++;
       if (this.stopped || (!this.nako && !this.request && !this.privateTask)) await this.cancel();
       if (accepted.delivery === "queued") return this.trackQueued(request);
       const reply = await done;
-      this.chatSeq++;
+      this.chat.seq++;
       const activeTakeover = this.privateTask;
       if (activeTakeover?.inPlace && !activeTakeover.finished) {
         this.settleTakeoverReply(activeTakeover, reply);
@@ -598,7 +637,7 @@ class Session {
   }
 
   private finishGuide(id: string, outcome: "reported" | "failed" | "finished") {
-    this.chatSeq++;
+    this.chat.seq++;
     if (this.request?.queued && !this.ctx.threadStates(new Set([id])).has(id)) this.finishDirect(this.request);
     const task = this.privateTask;
     if (!task || task.job !== id || task.finished || task.watching || this.busy) return;
@@ -651,7 +690,7 @@ class Session {
 
   reportPrivate(request: DiveRequest, update: string, progress?: boolean, needInput?: boolean) {
     this.message = `Nako: ${update}`;
-    this.chatSeq++;
+    this.chat.seq++;
     if (needInput) {
       request.waitingForInput = true;
       request.askedOnTurn = true;
@@ -686,7 +725,8 @@ class Session {
     await this.ctx.chats.accept({ platform: "portal", chatId: this.chatId, userId: "owner", text: "/stop" }, {}).catch(() => undefined);
   }
 
-  stop() {
+  stop(failed = false) {
+    if (failed && this.nakoHasControl && !this.takeover) this.recordHandoff("Handoff to Dive failed");
     this.stopped = true;
     if (this.privateTask) {
       this.privateTask.releaseGrant();
@@ -697,7 +737,10 @@ class Session {
     for (const task of this.tasks.values()) task.releaseGrant();
     this.tasks.clear();
     this.speech?.reset();
-    if (this.lease.desk) this.lease.handoff.pause = this.lease.handoff.resume = undefined;
+    if (this.lease.desk) {
+      const { handoff } = this.lease;
+      handoff.pause = handoff.acquired = handoff.failed = handoff.resume = undefined;
+    }
     this.client.stop();
     if (this.busy || this.paused) void this.cancel();
     this.paused = false;
@@ -795,6 +838,8 @@ export function createSkydive(connect = freefall) {
       const manager = desktopManager(await ctx.config(), ctx.rootHome);
       const sessions = new Map<AbortSignal, Session>();
       const errors = new WeakMap<AbortSignal, string>();
+      // A final divider may finish saving after a failed reconnect removes the session.
+      const chats = new WeakMap<AbortSignal, { seq: number }>();
       const knownSessions = new Map<string, string>();
       const resolving = new Set<string>();
 
@@ -836,14 +881,14 @@ export function createSkydive(connect = freefall) {
         return undefined;
       }
 
-      function stop(signal: AbortSignal) {
+      function stop(signal: AbortSignal, failed = false) {
         errors.delete(signal);
         const session = sessions.get(signal);
         if (!session) return;
         sessions.delete(signal);
         if (agents.get(session.chatId) === session) agents.delete(session.chatId);
         signal.removeEventListener("abort", release);
-        session.stop();
+        session.stop(failed);
       }
       function release(this: AbortSignal) { stop(this); }
       function start(lease: DiveLease, mode: Mode, text?: string) {
@@ -853,7 +898,7 @@ export function createSkydive(connect = freefall) {
         const login = text !== undefined && isLoginRequest(text);
         if (login && !lease.desk) throw new Error("Sign in manually on this computer with Dive off.");
         const end = (message: string) => {
-          stop(signal);
+          stop(signal, true);
           errors.set(signal, message);
         };
         const session: Session = new Session(
@@ -862,11 +907,12 @@ export function createSkydive(connect = freefall) {
           mode,
           manager,
           knownSessions,
-          onReply => connect(lease, manager.prefix, end, mode === "call", (kind, question) => session.handoff(kind, question), onReply),
+          (onReply, onReady) => connect(lease, manager.prefix, end, mode === "call", (kind, question) => session.handoff(kind, question), onReply, onReady),
           end,
           login && !!lease.desk,
         );
         sessions.set(signal, session);
+        chats.set(signal, session.chat);
         signal.addEventListener("abort", release);
         agents.set(session.chatId, session);
         return session;
@@ -880,7 +926,7 @@ export function createSkydive(connect = freefall) {
           takeover: session?.takeover || undefined,
           waitingInput: session?.waitingInput || undefined,
           session: sessionId,
-          chatSeq: session?.chatSeq,
+          chatSeq: chats.get(signal)?.seq,
           activity: session?.activity(),
           annotations: session?.annotations(),
           cursor: session?.cursor(),

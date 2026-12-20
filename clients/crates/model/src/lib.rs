@@ -621,6 +621,11 @@ pub enum TranscriptBlock {
         rest: String,
         at: Option<f64>,
     },
+    DiveHandoff {
+        key: String,
+        text: String,
+        at: Option<f64>,
+    },
     Handoff {
         key: String,
         note: String,
@@ -1179,6 +1184,14 @@ pub fn build_transcript_blocks(
                     });
                 }
                 let origin_kind = origin.as_ref().map(|o| o.r#type.as_str()).unwrap_or("");
+                if origin_kind == "dive_handoff" {
+                    out.push(TranscriptBlock::DiveHandoff {
+                        key,
+                        text: text.clone(),
+                        at: *timestamp,
+                    });
+                    continue;
+                }
                 if origin_kind == "handoff" {
                     out.push(TranscriptBlock::Handoff {
                         key,
@@ -1266,6 +1279,7 @@ pub fn first_anchor_block_key(messages: &[HistoryMessage], notes: &[CommandNote]
             | TranscriptBlock::Assistant { key, .. }
             | TranscriptBlock::Tools { key, .. }
             | TranscriptBlock::System { key, .. }
+            | TranscriptBlock::DiveHandoff { key, .. }
             | TranscriptBlock::Handoff { key, .. }
             | TranscriptBlock::Note { key, .. } => Some(key),
         })
@@ -1314,7 +1328,10 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
 
     let turn_start = messages
         .iter()
-        .rposition(|m| matches!(m, HistoryMessage::User { steered, .. } if !steered.unwrap_or(false)))
+        .rposition(|m| {
+            matches!(m, HistoryMessage::User { steered, origin, .. }
+                if !steered.unwrap_or(false) && !origin.as_ref().is_some_and(|o| o.r#type == "dive_handoff"))
+        })
         .map(|idx| idx + 1)
         .unwrap_or(0);
     let saved_messages: HashSet<&str> = messages[turn_start..]

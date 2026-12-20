@@ -1024,7 +1024,7 @@ export class PortalLink {
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
       agent_passkeys: () => new PasskeyStore(rt.vault()).list(),
       save_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).saveFromApi(input)),
-      assert_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).assertFromApi(input)),
+      assert_agent_passkey: (input: unknown, verified = false) => refusing(() => new PasskeyStore(rt.vault()).assertFromApi(input, verified === true)),
       remove_agent_passkey: (name: string) => refusing(() => new PasskeyStore(rt.vault()).remove(String(name))),
       vault_logins: () => rt.logins().list(),
       save_vault_login: (input: unknown) => refusing(() => rt.logins().saveFromApi(input)),

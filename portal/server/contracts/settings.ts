@@ -1,5 +1,6 @@
 /** Settings > Secrets, Modules and MCP servers routes shared with Rune. */
 import { z } from "zod";
+import { LoginFinish, LoginOptions } from "./identity.ts";
 import { Acknowledged } from "../contracts.ts";
 
 const text = z.string();
@@ -19,6 +20,7 @@ export const AgentPasskeyInfo = z.object({
   label: id,
   sign_count: z.int(),
   is_resident: flag,
+  credential_digest: id.optional(),
   created_at: time,
   last_used_at: time.nullable(),
   note: text,
@@ -47,6 +49,12 @@ export const AgentPasskeyAssert = z.object({
   cross_origin: flag.optional(),
   allow_credentials: text.array().optional(),
 });
+export const PasskeyVerificationAction = z.enum(["save", "assert"]);
+export const PasskeyVerificationScope = z.object({
+  action: PasskeyVerificationAction, origin: id, rp_id: id, challenge: id, target: id,
+});
+export const VerifiedPasskeyWrite = z.object({ proof: LoginFinish, challenge: id, passkey: AgentPasskeyWrite });
+export const VerifiedPasskeyAssert = z.object({ proof: LoginFinish, assertion: AgentPasskeyAssert });
 export const AgentPasskeyAssertion = z.object({
   passkey: AgentPasskeyInfo,
   credential_id: id,
@@ -156,6 +164,9 @@ export const endpoints = {
   "POST /api/secrets/{name}/remove": { name: "remove_secret", response: SecretRemoval },
   "GET /api/agent-passkeys": { name: "list_agent_passkeys", response: AgentPasskeyInfo.array() },
   "POST /api/agent-passkeys": { name: "save_agent_passkey", body: AgentPasskeyWrite, response: AgentPasskeyInfo },
+  "POST /api/agent-passkeys/verify/options": { name: "agent_passkey_verification", body: PasskeyVerificationScope, response: LoginOptions },
+  "POST /api/agent-passkeys/verify/save": { name: "save_verified_passkey", body: VerifiedPasskeyWrite, response: AgentPasskeyInfo },
+  "POST /api/agent-passkeys/verify/assert": { name: "assert_verified_passkey", body: VerifiedPasskeyAssert, response: AgentPasskeyAssertion },
   "POST /api/agent-passkeys/assert": { name: "assert_agent_passkey", body: AgentPasskeyAssert, response: AgentPasskeyAssertion },
   "POST /api/agent-passkeys/{name}/remove": { name: "remove_agent_passkey", response: SecretRemoval },
   "GET /api/vault-logins": { name: "list_vault_logins", response: VaultLoginInfo.array() },

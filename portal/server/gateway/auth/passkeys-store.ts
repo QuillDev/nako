@@ -44,6 +44,7 @@ export type PasskeySummary = {
   label: string;
   sign_count: number;
   is_resident: boolean;
+  credential_digest: string;
   created_at: number;
   last_used_at: number | null;
   note: string;
@@ -153,6 +154,7 @@ export function toPasskeySummary(name: string, note: string, record: StoredPassk
     label: record.label,
     sign_count: record.signCount,
     is_resident: record.isResidentCredential,
+    credential_digest: createHash("sha256").update(Buffer.from(record.credentialId, "base64")).digest("base64url"),
     created_at: record.createdAt,
     last_used_at: record.lastUsedAt ?? null,
     note,
@@ -207,11 +209,11 @@ function signAssertionBytes(privateKeyBase64: string, authData: Buffer, clientDa
   }
 }
 
-function buildAssertionAuthData(rpId: string, record: StoredPasskey, nextSignCount: number): Buffer {
+function buildAssertionAuthData(rpId: string, record: StoredPasskey, nextSignCount: number, verified: boolean): Buffer {
   const be = record.backupEligibility === true;
   const bs = be && record.backupState === true;
   // The Portal session permits use of the vault, not a claim of WebAuthn user verification.
-  const flags = 0x01 | (be ? 0x08 : 0) | (bs ? 0x10 : 0);
+  const flags = 0x01 | (verified ? 0x04 : 0) | (be ? 0x08 : 0) | (bs ? 0x10 : 0);
   const authData = Buffer.alloc(37);
   createHash("sha256").update(rpId).digest().copy(authData, 0);
   authData[32] = flags;
@@ -411,7 +413,7 @@ export class PasskeyStore implements CredentialProvider {
     return this.#vault.remove(entry.name);
   }
 
-  assertFromApi(raw: unknown): PasskeyAssertion {
+  assertFromApi(raw: unknown, verified = false): PasskeyAssertion {
     const parsed = AgentPasskeyAssertSchema.safeParse(raw);
     if (!parsed.success) throw new Error("Invalid passkey assertion request");
     const d = parsed.data;
@@ -448,7 +450,7 @@ export class PasskeyStore implements CredentialProvider {
     }), "utf8");
 
     const nextSignCount = entry.record.signCount + 1;
-    const authData = buildAssertionAuthData(rpId, entry.record, nextSignCount);
+    const authData = buildAssertionAuthData(rpId, entry.record, nextSignCount, verified);
     const signature = signAssertionBytes(entry.record.privateKey, authData, clientDataJSON);
     const updated = this.updateSignCount(entry.name, nextSignCount) ?? toPasskeySummary(entry.name, entry.note, entry.record);
 

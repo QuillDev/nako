@@ -3,6 +3,7 @@ import { cleanupUnconfirmed, Tab, withLogin, type Choose, type Login, type Secre
 export const youtube = "https://www.youtube.com";
 const google = "https://accounts.google.com";
 export const verified = "Signed in to YouTube. Account verified.";
+export const passkeyRequired = "A new passkey sign-in needs you. Stop sharing before signing in manually.";
 const unverified = "Couldn’t verify the selected account in YouTube settings.";
 const wrong = "A different account is active. I didn’t switch accounts.";
 const interrupted = "Private YouTube sign-in stopped.";
@@ -150,7 +151,7 @@ async function follow(tab: Tab, login: Login, safe: () => Promise<boolean>, prom
     }
     if (!await safe()) return interrupted;
     if (step === "signIn" && phase === "start") {
-      if (!login.password) return "This account only has a passkey. Dive can’t use Bitwarden passkeys yet.";
+      if (!login.password) return passkeyRequired;
       if (await evaluate(page, service, login.username, "click") !== "sent") return interrupted;
       phase = "google";
     } else if (step === "settings" || (step === "verified" && phase === "verify")) {
@@ -196,7 +197,7 @@ async function follow(tab: Tab, login: Login, safe: () => Promise<boolean>, prom
 }
 
 export async function youtubeSignIn(port: number, secret: Secret, signal: AbortSignal, guard: () => Promise<boolean>,
-  choose: Choose, prompt: (message: string) => void) {
+  choose: Choose, prompt: (message: string) => void, passkeyOnly = false) {
   const stop = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
   const safe = async () => await guard() && !stop.aborted;
   if (!await safe()) return interrupted;
@@ -215,7 +216,8 @@ export async function youtubeSignIn(port: number, secret: Secret, signal: AbortS
       const page = await current.focused().catch(() => undefined);
       if (!page) { await Bun.sleep(200); continue; }
       if (page.origin !== youtube || !await ready()) break;
-      notice = await withLogin(google, secret, stop, ready, choose, login => follow(current, login, ready, prompt));
+      notice = await withLogin(google, secret, stop, ready, choose, login =>
+        follow(current, passkeyOnly ? { username: login.username } : login, ready, prompt));
       break;
     }
   } catch { notice = interrupted; }

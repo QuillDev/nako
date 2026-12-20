@@ -883,7 +883,7 @@ test("Dive shows a contextual follow-up answer without sending the private conve
   }
 });
 
-test("Dive keeps driving during a lookup, gets advice but never the private chat reply", async () => {
+test.each(["Which color?", ""])("Dive gets advice once for a blocker ‘%s’ but never the private chat reply", async blocker => {
   const { host, runtime, open, manager, sent, tools, rootHome, question, close } = await skydiveWorld();
   const turns: string[] = [];
   const ready = Promise.withResolvers<string>();
@@ -897,7 +897,7 @@ test("Dive keeps driving during a lookup, gets advice but never the private chat
     for (const item of steering!.drain()) {
       if (item.sender?.type === "agent") turns.push(item.content);
     }
-    if (!turns.some(t => t.includes("Which color?"))) return { outcome: "failure", text: "Missing question" };
+    if (turns.length < 2) return { outcome: "failure", text: "Missing question" };
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     await control.execute({ request: 1, instruction: "Use mint" }, { sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal });
     return { outcome: "success", text: "private history" };
@@ -910,15 +910,16 @@ test("Dive keeps driving during a lookup, gets advice but never the private chat
     await input({ kind: "direct", text: "Pick my usual theme" });
     expect(sent).toEqual(["share studio", "Pick my usual theme"]);
     const thread = await ready.promise;
-    question("Which color?");
-    question("Which color?");
+    question(blocker);
+    question(blocker);
     const queued = () => runtime.activeTurnsFor("portal").some(turn => turn.queued.length);
     for (let i = 0; i < 100 && !queued(); i++) await Bun.sleep(1);
     expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "running", session: thread }]);
     answer.resolve();
     await finished.promise;
     await runtime.drain(1000);
-    expect(turns.filter(t => t.includes("Which color?"))).toHaveLength(1);
+    expect(turns).toHaveLength(2);
+    expect(turns[1]).toContain(blocker || "blocked");
     expect(sent).toEqual(["share studio", "Pick my usual theme", "[Nako] Use mint"]);
     expect((await input()).skydive?.activity).toEqual([{ label: "Check context", state: "recent", session: thread }]);
   } finally {

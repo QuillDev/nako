@@ -3,8 +3,8 @@ import { configuredGoogle, googleAuthorization, googleLogin } from "../../../age
 import type { Hub } from "../hub/api.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
 import { ERP_ORIGIN, switchWork, workRevision, workStatus, type WorkService } from "../../../agent/src/providers/work.ts";
-import { applicationLogin, authorization, githubLogin, oauthLogin, registerErp, type GoogleProduct, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
-import { GithubToken, SelectService, ServiceApplication, WorkService as Services } from "../contracts/identity.ts";
+import { applicationLogin, authorization, githubLogin, oauthLogin, registerErp, type GoogleConsent, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
+import { GithubToken, GoogleAccess, SelectService, ServiceApplication, WorkService as Services } from "../contracts/identity.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import type { AgentCall } from "../agent-link.ts";
@@ -85,7 +85,7 @@ const FLOW_SECONDS = 600;
 type Attempt = {
   service: WorkService; account: string; root: string; home: string; previous: string | null;
   login: string; expires: number; launch: string;
-  products?: GoogleProduct[];
+  google?: GoogleConsent;
   browser?: { login: string; nonce: string; state: string; clientId: string; verifier: string };
 };
 
@@ -113,6 +113,11 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     // A newer attempt cancels even a callback already exchanging its code.
     attempts.set(attemptKey(flow), flow);
     return flow;
+  }
+
+  function launchLink(flow: Attempt) {
+    flow.launch = randomUUID();
+    return json({ url: `${callback(flow.service)}?launch=${flow.launch}` });
   }
 
   async function save(flow: Attempt, login: WorkLogin | null) {
@@ -146,7 +151,8 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     const clientId = google?.client_id ?? await erpClient();
     if (!valid(flow)) return failed();
     const state = randomUUID();
-    const { url, verifier } = google ? googleAuthorization(google, redirectUri, state, flow.products!)
+    if (google && !flow.google) return failed();
+    const { url, verifier } = google && flow.google ? googleAuthorization(google, redirectUri, state, flow.google.products)
       : authorization(clientId, redirectUri, state);
     const nonce = randomUUID();
     flow.browser = { login: browser, nonce, state, clientId, verifier };
@@ -176,8 +182,8 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     if (service === "google") {
       if (query.has("iss") && query.get("iss") !== "https://accounts.google.com") return failed();
       const client = await configuredGoogle(flow.root, await db.sessions(), exchange.redirect_uri);
-      if (client.client_id !== browser.clientId || !flow.products) return failed();
-      await save(flow, await googleLogin(client, flow.products, exchange));
+      if (client.client_id !== browser.clientId || !flow.google) return failed();
+      await save(flow, await googleLogin(client, flow.google, exchange));
     } else {
       if (query.get("iss") !== ERP_ORIGIN) return failed();
       await save(flow, await oauthLogin(browser.clientId, exchange));
@@ -204,16 +210,19 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       return json({ services: services.filter(item => item.service !== "google" || item.status !== "shared" || enabled) });
     }),
     "POST /api/me/services/start": member(async request => {
-      const { service, products } = await readBody(request, SelectService);
-      if (service === "google") {
-        if (!products?.length || new Set(products).size !== products.length) throw httpError(400, "Choose Google services");
-        try { await configuredGoogle(activeHome(), await db.sessions(), callback(service)); }
-        catch { throw httpError(400, "Google isn't configured for this Portal"); }
-      } else if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
-      const flow = await begin(request, service);
-      flow.products = products;
-      flow.launch = randomUUID();
-      return json({ url: `${callback(service)}?launch=${flow.launch}` });
+      const { service } = await readBody(request, SelectService);
+      if (service === "google") throw httpError(400, "Update your Portal client before connecting Google.");
+      if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
+      return launchLink(await begin(request, service));
+    }),
+    "POST /api/me/services/google/start": member(async request => {
+      const { products } = await readBody(request, GoogleAccess);
+      if (!products.length || new Set(products).size !== products.length) throw httpError(400, "Choose Google services");
+      try { await configuredGoogle(activeHome(), await db.sessions(), callback("google")); }
+      catch { throw httpError(400, "Google isn't configured for this Portal"); }
+      const flow = await begin(request, "google");
+      flow.google = { products, disclosure: 2 };
+      return launchLink(flow);
     }),
     "GET /api/me/services/callback/erp": async request => {
       try { return await finish(request, "erp"); }

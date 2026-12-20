@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { sql } from "kysely";
 import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
-import { GOOGLE_CHAT } from "./work.ts";
+import { GOOGLE_CHAT, GOOGLE_HISTORY } from "./work.ts";
 import { MACHINE_CHAT_PREFIX } from "./machine-chat.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
@@ -879,6 +879,8 @@ export class SessionStore {
     const accountFilter = sessionAccount(options?.accountId, "s");
     const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
     const privacyFilter = options?.excludeMachines ? sql`AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE ${MACHINE_CHAT_PREFIX + "%"})` : sql``;
+    const googleFilter = sql`(s.source <> 'portal' OR (COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`}
+      AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ${GOOGLE_HISTORY} || s.account_id || ':' || s.chat_id)))`;
     // What someone said, not tool output or injected context.
     const roleFilter = options?.spokenOnly ? sql`AND m.role IN ('user', 'assistant')` : sql``;
 
@@ -899,7 +901,7 @@ export class SessionStore {
           JOIN sessions s ON s.id = m.session_id
           WHERE messages_fts MATCH ${ftsQuery}
             AND ${listedSession("s")}
-            AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
+            AND ${googleFilter}
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}
@@ -919,7 +921,7 @@ export class SessionStore {
           JOIN sessions s ON s.id = m.session_id
           WHERE to_tsvector('english', COALESCE(m.content, '')) @@ websearch_to_tsquery('english', ${trimmed})
             AND ${listedSession("s")}
-            AND (s.source <> 'portal' OR COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`})
+            AND ${googleFilter}
             AND (${includeArchived ? 1 : 0} = 1 OR s.archived = 0)
             AND ${accountFilter}
             ${sourceFilter}

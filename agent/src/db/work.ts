@@ -4,6 +4,9 @@ import type { SessionStore } from "./sessions.ts";
 
 export type WorkService = "github" | "erp" | "google";
 export const GOOGLE_CHAT = "google-private-";
+// Never remove this marker on disconnect. The visible transcript spans handoffs.
+export const GOOGLE_HISTORY = "portal:google-history:";
+export const googleHistory = (account: string, chat: string) => `${GOOGLE_HISTORY}${account}:${chat}`;
 type Store = Pick<SessionStore, "getKv">;
 export const workKey = (accountId: string, service: WorkService) => `portal:work:${accountId}:${service}`;
 

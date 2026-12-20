@@ -10,7 +10,8 @@ use crate::ui::skeleton;
 use nako_rune_ui::TextInput;
 use rune::{El, Icon, Span, col, el, icon, rich, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, IconButton, Kit, Menu, MenuItem, Placement, Switch,
+    Button, ButtonVariant, Collapsible, ControlSize, IconButton, Kit, Menu, MenuItem, Placement,
+    Switch,
 };
 
 static GITHUB: Icon = Icon::svg(
@@ -76,6 +77,7 @@ fn action(label: &str, s: &AppState, phone: bool) -> Button {
 fn google_action(label: &str, s: &AppState, account: &WorkAccount, phone: bool, k: &Kit) -> El {
     let dialog = AccessDialog::Google {
         products: account.products.clone().unwrap_or_default(),
+        expanded: false,
     };
     action(label, s, phone)
         .on_press(move |s: &mut AppState| open(s, dialog.clone()))
@@ -191,7 +193,12 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
             k,
         ));
         if account.service == WorkService::Google && account.status == WorkStatus::Connected {
-            list = list.child(
+            let scope = if account.regular_chats == Some(true) {
+                "Read-only in 1:1 Portal chats and linked Slack."
+            } else {
+                "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack."
+            };
+            list = list.child(note(scope, k).pl(40.0).pb(6.0)).child(
                 row()
                     .w_full()
                     .flex_wrap()
@@ -269,7 +276,7 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
         )
 }
 
-pub(super) fn google_form(products: &[GoogleProduct], k: &Kit) -> El {
+pub(super) fn google_form(products: &[GoogleProduct], expanded: bool, k: &Kit) -> El {
     let mut choices = col().w_full().gap(4.0);
     for (product, label) in [
         (GoogleProduct::Drive, "Drive"),
@@ -280,7 +287,7 @@ pub(super) fn google_form(products: &[GoogleProduct], k: &Kit) -> El {
             .label(label)
             .hide_label()
             .on_toggle(move |s: &mut AppState| {
-                if let ActiveModal::Access(AccessDialog::Google { products }) = &mut s.modal {
+                if let ActiveModal::Access(AccessDialog::Google { products, .. }) = &mut s.modal {
                     if products.contains(&product) {
                         products.retain(|p| *p != product);
                     } else {
@@ -291,13 +298,38 @@ pub(super) fn google_form(products: &[GoogleProduct], k: &Kit) -> El {
             .build(k);
         choices = choices.child(setting_row(label, k, toggle));
     }
+    let drive = products.contains(&GoogleProduct::Drive);
+    let summary = if drive {
+        "Read-only in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers."
+    } else {
+        "Read-only in 1:1 Portal chats and linked Slack DMs."
+    };
+    let mut help = Collapsible::new("How it works", expanded)
+        .key("google-how-it-works")
+        .arrow_always()
+        .arrow_start()
+        .arrow_glyph(&icons::CHEVRON_RIGHT)
+        .on_toggle(|s: &mut AppState| {
+            if let ActiveModal::Access(AccessDialog::Google { expanded, .. }) = &mut s.modal {
+                *expanded = !*expanded;
+            }
+        });
+    if expanded {
+        let mut details = col().w_full().gap(8.0)
+            .child(note("Nako uses Google with shared work tools when you ask. Private Google chats have no work tools.", k));
+        if drive {
+            details = details.child(note("Ask in a Slack DM. In internal channels, @mention Nako for Drive files everyone there can access.", k));
+        }
+        help = help.child(details
+            .child(note("The model interprets requests and sees results. Host admins can read saved chats. No automatic sync or forwarding.", k))
+            .child(note("Changing access or disconnecting makes existing private Google chats read-only. Past messages stay.", k)));
+    }
     col()
         .w_full()
-        .gap(12.0)
-        .child(note("Choose at least one service for read-only access.", k).font(k.ty.ui))
+        .gap(8.0)
+        .child(note(summary, k))
         .child(choices)
-        .child(note("Only private Google chats use this account. Changing access or disconnecting makes existing private Google chats read-only.", k))
-        .child(note("The configured model sees results. Host admins can access stored chats.", k))
+        .child(help.build(k))
 }
 
 pub(super) fn slack_form(s: &AppState, k: &Kit) -> El {

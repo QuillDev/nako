@@ -3,7 +3,7 @@ import { z } from "zod";
 import { ConfigStore } from "../db/config.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { SecretsVault } from "../vault/vault.ts";
-import { type GoogleProduct, LoginRefused, request, WorkLogin } from "./work-oauth.ts";
+import { type GoogleConsent, type GoogleProduct, LoginRefused, request, WorkLogin } from "./work-oauth.ts";
 
 const scopes = {
   drive: "https://www.googleapis.com/auth/drive.readonly",
@@ -57,7 +57,7 @@ const grant = z.object({
 });
 const identity = z.object({ sub: z.string().min(1), email: z.email(), email_verified: z.literal(true), hd: domain });
 
-export async function googleLogin(client: Client, products: GoogleProduct[], exchange:
+export async function googleLogin(client: Client, { products, disclosure }: GoogleConsent, exchange:
   { code: string; redirect_uri: string; code_verifier: string } | { refresh_token: string },
 ): Promise<WorkLogin> {
   const refresh = "refresh_token" in exchange;
@@ -80,7 +80,8 @@ export async function googleLogin(client: Client, products: GoogleProduct[], exc
   }));
   if (!user.success || !client.domains.includes(user.data.hd)) throw new LoginRefused();
   return {
-    id: user.data.sub, label: user.data.email, clientId: client.client_id, google: { domain: user.data.hd, products },
+    id: user.data.sub, label: user.data.email, clientId: client.client_id,
+    google: { domain: user.data.hd, products, disclosure },
     access, refresh: offline, expires: now + expires_in * 1000,
   };
 }

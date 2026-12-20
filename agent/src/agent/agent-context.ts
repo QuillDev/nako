@@ -7,7 +7,7 @@ import type { ClaudeResets } from "../providers/claude-resets.ts";
 import type { FetchLike } from "../providers/http.ts";
 import type { ProviderRegistry } from "../providers/registry.ts";
 import type { ToolContext, ToolSchemaSpec } from "../providers/types.ts";
-import type { RunTurnOptions } from "./loop.ts";
+import type { PrivatePhase, RunTurnOptions } from "./loop.ts";
 import type { CommandInfo, TurnRequest } from "./runtime.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { RegisteredTool } from "../tools/registry.ts";
@@ -62,6 +62,8 @@ export type AgentContext = ModelContext & {
 export type TurnPolicy = {
   /** Use only these per-turn tools and keep their inputs and results out of storage. */
   machineTools?: RegisteredTool[];
+  /** These tools end the work phase. Never register them with nested or persistent work tools. */
+  privatePhase?: PrivatePhase<RegisteredTool>;
   work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>;
   instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void>;
 } & (

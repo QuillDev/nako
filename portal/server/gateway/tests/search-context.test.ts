@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { migrateSessionAccounts, openDatabase } from "../../../../agent/src/db/database.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { PlatformLog } from "../../../../agent/src/db/platform-log.ts";
+import { googleHistory } from "../../../../agent/src/db/work.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { createContextTools } from "../context.ts";
@@ -381,6 +382,11 @@ test("Portal admin status alone grants no host search; owner search includes spo
   await store.appendMessage({ sessionId: member.id, role: "user", content: "vintage notes" });
   const google = await store.createSession({ accountId: "research", chatId: `google-private-${crypto.randomUUID()}-${crypto.randomUUID()}`, source: "portal", userId: "member" });
   await store.appendMessage({ sessionId: google.id, role: "assistant", content: "vintage private mail" });
+  const mixed = await store.createSession({ accountId: "research", chatId: "mixed", source: "portal", userId: "member" });
+  await store.appendMessage({ sessionId: mixed.id, role: "assistant", content: "vintage regular mail", active: false });
+  await store.setKv(googleHistory("research", "mixed"), "1");
+  const later = (await store.handOff(mixed.id))!;
+  await store.appendMessage({ sessionId: later.id, role: "user", content: "vintage followup" });
   for (const accountId of ["default", "research"]) {
     const desktop = await store.createSession({ source: "portal", accountId, userId: accountId === "default" ? "owner" : "member", chatId: `machine-${crypto.randomUUID()}` });
     await store.appendMessage({ sessionId: desktop.id, role: "assistant", content: "vintage screen text" });

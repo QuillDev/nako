@@ -6,6 +6,7 @@
  * original time, marked backfilled. Anything the log already has is skipped, so it can run again.
  */
 import { z } from "zod";
+import { includesGoogleAnswer } from "../modules/api.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import type { Database } from "../../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
@@ -100,10 +101,9 @@ class SlackReader {
     do {
       const page = PageSchema.parse(await this.call(method, { ...params, limit: "200", ...(cursor ? { cursor } : {}) }));
       if (!page.ok) throw new Error(`Slack ${method} failed: ${page.error ?? "unknown"}`);
-      // Exclude authentication exchanges (including embedded quotes) before picking the first bot post.
+      // Exclude Google answers and authentication exchanges (including embedded quotes) before picking the first bot post.
       for (const message of page.messages) {
-        const raw = JSON.stringify(message);
-        if (!/!link\b/i.test(raw) && !await this.#bindings.containsCode(message)) out.push(message);
+        if (!includesGoogleAnswer(message) && !/!link\b/i.test(JSON.stringify(message)) && !await this.#bindings.containsCode(message)) out.push(message);
       }
       cursor = page.response_metadata?.next_cursor ?? "";
     } while (cursor);

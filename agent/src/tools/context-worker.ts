@@ -2,7 +2,7 @@
 import { randomBytes } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { ContextReader, ContextSource } from "./context-core.ts";
-import { GOOGLE_CHAT } from "../db/work.ts";
+import { GOOGLE_CHAT, GOOGLE_HISTORY } from "../db/work.ts";
 import { MACHINE_CHAT_PREFIX } from "../db/machine-chat.ts";
 import { escapeDocFtsQuery } from "../docs/index-reader.ts";
 
@@ -124,6 +124,7 @@ function visibleChat(schema: string, portal: ContextJob["portal"]): string {
     AND EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.account_id)`;
   const spoken = `${SEARCHABLE} AND s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
     AND s.chat_id NOT LIKE '${GOOGLE_CHAT}%'
+    AND NOT EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = '${GOOGLE_HISTORY}' || s.account_id || ':' || s.chat_id)
     AND (s.ended_at IS NULL OR s.end_reason = 'handoff') AND COALESCE(m.display_kind, '') IN ('', 'steer')
     AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL
     AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')

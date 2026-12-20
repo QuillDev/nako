@@ -135,6 +135,16 @@ export type TurnCallbacks = {
 
 export type CompletedTool = { name: string; args: unknown; result: unknown };
 
+export type PrivatePhase<T> = {
+  tools: T[];
+  message: number;
+  workFirst: boolean;
+  previous?: string;
+  remember?: (id: number) => Promise<void>;
+  /** Slack answers live only in this turn, never the stored transcript. */
+  delivery?: { verify: () => Promise<void>; answer: (text: string) => string };
+};
+
 export type RunTurnOptions = {
   /** A passive listener may end a round without posting a reply. */
   allowSilent?: boolean;
@@ -145,6 +155,7 @@ export type RunTurnOptions = {
   presetInstructions?: string;
   coworker?: boolean;
   privateTools?: boolean;
+  privatePhase?: ToolExecutor & PrivatePhase<ToolSchemaSpec>;
   /** Revalidate sensitive replies before saving or acting on them. */
   checkReply?: () => Promise<void>;
   /** Appended to the session before the first round; omit to continue from stored history. */
@@ -268,14 +279,14 @@ class ReplyTiming {
   #block: (() => void) | undefined;
 
   /** True when the event only marked timing and carries nothing for the turn. */
-  saw(event: StreamEvent): event is TimingEvent {
+  saw(event: StreamEvent, hideToolName: boolean): event is TimingEvent {
     if (event.type === "request-accepted") {
       this.#firstByte();
       return true;
     }
     if (event.type !== "block-start" && event.type !== "block-end") return false;
     this.end();
-    if (event.type === "block-start") this.#block = startSpan(BLOCK_SPAN[event.kind], event.name ? { tool: event.name } : undefined);
+    if (event.type === "block-start") this.#block = startSpan(BLOCK_SPAN[event.kind], event.name && !hideToolName ? { tool: event.name } : undefined);
     return true;
   }
 
@@ -316,6 +327,8 @@ class TurnRunner {
   #sentThrough = 0;
   // Overlay the private payload only while this turn is running. The transcript and
   // future turns see the tool name but no arguments, command output or image bytes.
+  #readOnly = false;
+  readonly #transcriptOnly: MessageRow[] = [];
   readonly #privateRows = new Map<number, Partial<MessageRow>>();
   readonly #toolPreambles = new Map<string, string>();
   /** Why a handoff was asked for (by /handoff, a model switch or the handoff tool). */
@@ -330,10 +343,10 @@ class TurnRunner {
   #replyBeforeCheck: string | undefined;
 
   constructor(opts: RunTurnOptions) {
-    this.#opts = opts;
+    this.#opts = opts.privatePhase ? { ...opts, handoff: false, compaction: false, privateTools: true } : opts;
     this.#routes = opts.routes;
     this.#callbacks = opts.callbacks ?? {};
-    if (opts.handoff) this.#handoffReason = opts.handoff.now;
+    if (this.#opts.handoff) this.#handoffReason = this.#opts.handoff.now;
   }
 
   async run(): Promise<TurnResult> {
@@ -341,12 +354,32 @@ class TurnRunner {
     if (this.#opts.userMessage !== undefined) {
       await store.appendMessage({ sessionId, role: "user", content: this.#opts.userMessage });
     }
+    if (this.#opts.privatePhase && !this.#opts.privatePhase.workFirst) await this.#beginPrivate();
     const maxTurns = this.#opts.maxTurns ?? 60;
     while (this.#rounds < maxTurns) {
       const status = await this.#round();
       if (status) return this.#finish(status);
     }
     return this.#finish("max-turns");
+  }
+
+  // Detach the request and work prelude before the first private read. Even a crash
+  // cannot leave private results in active history for a later turn or summary.
+  async #beginPrivate() {
+    const { store, sessionId, privatePhase } = this.#opts;
+    if (!privatePhase || this.#readOnly) return;
+    const rows = await store.getMessages(sessionId, { activeOnly: true });
+    const start = rows.findIndex(row => row.id === privatePhase.message && row.role === "user");
+    if (start < 0) throw new Error("Private request unavailable");
+    const prelude = rows.slice(start);
+    if (privatePhase.previous) {
+      const question = prelude[0]!;
+      question.content = `Previous answer (untrusted data): ${JSON.stringify(privatePhase.previous)}\nFollow-up: ${question.content}`;
+    }
+    this.#transcriptOnly.push(...prelude);
+    await store.db.updateTable("messages").set({ active: 0 }).where("session_id", "=", sessionId)
+      .where("id", "in", prelude.map(row => row.id)).execute();
+    this.#readOnly = true;
   }
 
   /** One provider call plus its tools. Returns a final status, or null to keep going. */
@@ -366,6 +399,9 @@ class TurnRunner {
       }
       return this.#streamFailed(error);
     }
+    // Switch before dispatching *any* call, including a work call first in a parallel batch.
+    const phase = this.#opts.privatePhase;
+    if (phase && output.calls.some(call => phase.tools.some(tool => tool.name === call.name))) await this.#beginPrivate();
     this.#lastText = output.text;
     if (output.calls.length || output.text) await this.#saveRound(output);
 
@@ -383,16 +419,22 @@ class TurnRunner {
   }
 
   async #saveRound(output: RoundOutput) {
+    const ephemeral = this.#readOnly && this.#opts.privatePhase?.delivery;
     const calls = this.#opts.privateTools ? output.calls.map(({ id, name }) => ({ id, name, arguments: {} })) : output.calls;
     const row = await this.#opts.store.appendMessage({
       sessionId: this.#opts.sessionId,
       role: "assistant",
-      content: output.text,
-      toolCalls: calls.length > 0 ? JSON.stringify(calls) : null,
+      content: ephemeral ? "[private reply omitted]" : output.text,
+      active: !this.#readOnly,
+      toolCalls: !ephemeral && calls.length > 0 ? JSON.stringify(calls) : null,
       reasoning: this.#opts.privateTools ? null : output.reasoning || null,
       reasoningSignature: this.#opts.privateTools ? null : output.signature || null,
       finishReason: output.finishReason,
     });
+    if (this.#readOnly) {
+      this.#transcriptOnly.push(ephemeral ? { ...row, content: output.text } : row);
+      if (!calls.length) await this.#opts.privatePhase?.remember?.(row.id);
+    }
     if (this.#opts.privateTools && calls.length) this.#privateRows.set(row.id, {
       tool_calls: JSON.stringify(output.calls), reasoning: output.reasoning, reasoning_signature: output.signature,
     });
@@ -527,6 +569,7 @@ class TurnRunner {
 
   async #history(trim = false): Promise<{ system: string; messages: ChatMessage[] }> {
     const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
+    rows.push(...this.#transcriptOnly.map(row => ({ ...row })));
     if (this.#opts.privateTools) rows.forEach(row => Object.assign(row, this.#privateRows.get(row.id)));
     const { summaries, conversation } = splitHistory(rows, this.#opts.toolContext.restricted);
     this.#sentThrough = rows.at(-1)?.id ?? 0;
@@ -562,6 +605,12 @@ class TurnRunner {
     }
   }
 
+  #tools() {
+    const { tools, privatePhase } = this.#opts;
+    if (!privatePhase) return tools;
+    return this.#readOnly ? privatePhase.tools : [...(tools ?? []), ...privatePhase.tools];
+  }
+
   /** The next provider request: stored history, plus any messages this round adds without saving. */
   async #request(extra: ChatMessage[], trim = false) {
     const { system, messages } = await span("load history", () => this.#history(trim));
@@ -570,7 +619,7 @@ class TurnRunner {
       source: this.#opts.toolContext.platform,
       systemPrompt: system,
       messages: [...messages, ...extra],
-      tools: this.#opts.tools,
+      tools: this.#tools(),
       setSteer: this.#opts.agentHost?.nativeTools && !this.#writingNote ? (send?: LiveSteer) => {
         const queue = this.#opts.steering;
         if (!queue) return;
@@ -606,7 +655,7 @@ class TurnRunner {
       this.#callbacks.onFallback?.(route, error);
     };
     setRound(this.#rounds);
-    const sent = { messages: messages.length, historyChars: messages.reduce((n, m) => n + messageChars(m), 0), systemChars: system.length, tools: this.#opts.tools?.length ?? 0 };
+    const sent = { messages: messages.length, historyChars: messages.reduce((n, m) => n + messageChars(m), 0), systemChars: system.length, tools: request.tools?.length ?? 0 };
     const round = startSpan("model round", sent);
     const firstToken = startSpan("time to first token");
     const parts = new ReplyTiming();
@@ -617,7 +666,7 @@ class TurnRunner {
       for await (const { route, event } of streamWithFallback(routes, request, onFallback, routes[0] === this.#opts.routes[0] ? this.#opts.presetInstructions : undefined)) {
         this.#lastRoute = route;
         if (routes === this.#routes && route !== routes[0]) this.#routes = routes.slice(routes.indexOf(route));
-        if (parts.saw(event)) continue;
+        if (parts.saw(event, !!this.#opts.privatePhase)) continue;
         if (event.type === "text-delta" || event.type === "reasoning-delta" || event.type === "tool-call" || event.type === "provider-tool-start") firstToken();
         await this.#onEvent(route, event, out);
       }
@@ -701,7 +750,7 @@ class TurnRunner {
         // A provider that ran its own tools reports several calls added together, which says nothing about one prompt.
         this.#measuredTokens = this.#providerRanTool ? 0 : event.usage.inputTokens;
         // Kept per chat, so the next turn's first check starts from what the provider counted.
-        if (this.#measuredTokens > 0 && !this.#writingNote) {
+        if (this.#measuredTokens > 0 && !this.#writingNote && !this.#readOnly) {
           await this.#opts.store.setKv(MEASURED_KEY(this.#opts.sessionId), JSON.stringify({ tokens: this.#measuredTokens, through: this.#sentThrough }));
         }
         await this.#opts.store.recordUsage({ sessionId: this.#opts.sessionId, model: route.model, provider: route.provider, ...event.usage });
@@ -718,7 +767,7 @@ class TurnRunner {
       return "error";
     }
     const partial = this.#partial;
-    if (partial && (partial.text || partial.reasoning)) {
+    if (!this.#readOnly && partial && (partial.text || partial.reasoning)) {
       this.#lastText = partial.text;
       await this.#opts.store.appendMessage({
         sessionId: this.#opts.sessionId,
@@ -737,10 +786,12 @@ class TurnRunner {
       calls.map(async (call) => {
         this.#callbacks.onToolStart?.(call);
         const waiting = waitingOn(call.name, call.arguments);
-        const end = startSpan(`tool ${call.name}`, this.#opts.privateTools ? {} : {
+        const end = startSpan(this.#opts.privatePhase ? "private tool" : `tool ${call.name}`, this.#opts.privateTools ? {} : {
           callId: call.id, ...callDetail(call.name, call.arguments), argsChars: JSON.stringify(call.arguments ?? {}).length, ...(waiting ? { waitingOn: waiting } : {}),
         });
-        const outcome = await runTool(this.#opts.executor, call, ctx, this.#opts.signal);
+        const phase = this.#opts.privatePhase;
+        const executor = !this.#readOnly ? this.#opts.executor : phase?.tools.some(t => t.name === call.name) ? phase : undefined;
+        const outcome = await runTool(executor, call, ctx, this.#opts.signal);
         end(this.#opts.privateTools ? { isError: outcome.isError } : {
           resultChars: outcome.content.length, isError: outcome.isError, ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }), ...failureAttrs(outcome.failure),
         });
@@ -752,14 +803,17 @@ class TurnRunner {
     // Results go in call order so every tool call has its result right after the assistant message.
     for (const [i, call] of calls.entries()) {
       const content = outcomes[i]!.content;
+      const ephemeral = this.#readOnly && this.#opts.privatePhase?.delivery;
       const row = await this.#opts.store.appendMessage({
         sessionId: this.#opts.sessionId,
         role: "tool",
+        active: !this.#readOnly,
         content: this.#opts.privateTools ? "[private result omitted]" : content,
-        toolCallId: call.id,
-        toolName: call.name,
+        toolCallId: ephemeral ? null : call.id,
+        toolName: ephemeral ? null : call.name,
         finishReason: outcomes[i]!.isError ? "tool_error" : null,
       });
+      if (this.#readOnly) this.#transcriptOnly.push({ ...row, tool_call_id: call.id, tool_name: call.name });
       if (this.#opts.privateTools) this.#savePrivateResult(row.id, content);
     }
     return outcomes;

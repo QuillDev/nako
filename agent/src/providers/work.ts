@@ -8,7 +8,7 @@ import { GOOGLE_CHAT, workKey, workRevision, type WorkService } from "../db/work
 import { SecretsVault } from "../vault/vault.ts";
 import { activeMemberHome, memberHome } from "./member.ts";
 import { configuredGoogle, googleLogin } from "./google-oauth.ts";
-import { type GoogleProduct, applicationLogin, LoginRefused, oauthLogin, WorkLogin } from "./work-oauth.ts";
+import { type GoogleConsent, type GoogleProduct, applicationLogin, LoginRefused, oauthLogin, WorkLogin } from "./work-oauth.ts";
 
 export { ERP_ORIGIN } from "./work-oauth.ts";
 export { workRevision, type WorkService };
@@ -74,7 +74,7 @@ async function checkGoogle(root: string, store: Store, login: WorkLogin) {
     throw new LoginRefused();
   }
   const { google, refresh } = login;
-  return () => googleLogin(client, google.products, { refresh_token: refresh });
+  return () => googleLogin(client, google, { refresh_token: refresh });
 }
 
 async function renew(service: WorkService, login: WorkLogin) {
@@ -115,12 +115,19 @@ async function activeLogin(root: string, store: Store, account: string, service:
   });
 }
 
+function googleAccess({ products, disclosure }: GoogleConsent) {
+  // Grants without the expanded disclosure remain private, even after token refresh.
+  return { products, regularChats: disclosure === 2 };
+}
+
 export async function workStatus(root: string, store: Store, account: string, service: WorkService) {
   try {
     const revision = await workRevision(store, account, service);
     if (revision === null) return { service, status: "shared" };
     const login = await activeLogin(root, store, account, service, revision);
-    if (login.google) return { service, status: "connected", label: login.label, revision, products: login.google.products };
+    if (login.google) {
+      return { service, status: "connected", label: login.label, revision, ...googleAccess(login.google) };
+    }
     return { service, status: "connected", label: login.label, application: !!login.application };
   } catch { return { service, status: "reconnect" }; }
 }
@@ -152,6 +159,30 @@ export async function rejectBearer(root: string, store: Store, account: string, 
   } catch { throw reconnect(service); }
 }
 
+/** Check the disclosure locally. An unrelated chat message must never renew a Google token. */
+export async function regularGoogle(root: string, store: Store, account: string, revision: string) {
+  try {
+    const home = await activeMemberHome(root, store, account);
+    if (!await current(root, store, account, "google", home, revision)) return false;
+    const google = secret(home, "google", revision)?.google;
+    return !!google && googleAccess(google).regularChats;
+  } catch { return false; }
+}
+
+/** The verified Google hosted domain, never inferred from an email suffix. No refresh on behalf of a viewer. */
+export async function googleViewerDomain(root: string, store: Store, account: string, email: string) {
+  try {
+    const home = await activeMemberHome(root, store, account);
+    const revision = await workRevision(store, account, "google");
+    if (!revision || !await current(root, store, account, "google", home, revision)) return;
+    const login = secret(home, "google", revision);
+    if (!login?.google || !googleAccess(login.google).regularChats || login.label.toLowerCase() !== email ||
+        !login.expires || login.expires <= Date.now()) return;
+    await checkGoogle(root, store, login);
+    return login.google.domain;
+  } catch { return; }
+}
+
 /** A chat keeps its original non-secret grant revision, even after disconnect or a new consent. */
 export async function googleGrant(root: string, store: Store, account: string, chatId?: string) {
   try {
@@ -159,7 +190,7 @@ export async function googleGrant(root: string, store: Store, account: string, c
     if (!revision || (chatId !== undefined && !chatId.startsWith(`${GOOGLE_CHAT}${revision}-`))) throw new LoginRefused();
     const login = await activeLogin(root, store, account, "google", revision);
     if (!login.google) throw new LoginRefused();
-    return { revision, products: login.google.products };
+    return { revision, ...googleAccess(login.google) };
   } catch { return null; }
 }
 

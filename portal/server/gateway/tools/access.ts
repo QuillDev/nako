@@ -20,6 +20,7 @@ const directory = z.array(z.strictObject({ account_id: account, name: z.string()
 const fields = { slack_id: "slack", discord_id: "discord", portal_account: "portal" } as const;
 const keys = Object.keys(fields) as (keyof typeof fields)[];
 const identityKeys = (person: Pick<Person, keyof typeof fields>) => keys.filter(key => person[key]);
+const profileFields = [...keys, "permissions", "context", "name", "google_email"] as const;
 const matches = (person: Person, target: Person) => identityKeys(target).some(key => person[key] === target[key]);
 const isConnection = (action: string) => action === "connect" || action === "disconnect";
 const command = z.strictObject({
@@ -100,6 +101,11 @@ async function listMembers(store: SessionStore, members: Identity[], team: strin
 }
 
 function savePerson(slack: Slack, person: Person) {
+  // A restored grant must not reopen an old conversation, even after a merge or split.
+  const prior = slack.people?.filter(p => matches(p, person)) ?? [];
+  const version = Math.max(0, ...prior.map(p => p.prompt_version ?? 0));
+  const unchanged = prior.length === 1 && profileFields.every(key => prior[0]![key] === person[key]);
+  person.prompt_version = unchanged ? prior[0]!.prompt_version : version + 1;
   slack.people = [...(slack.people ?? []).filter(p => !matches(p, person)), person];
 }
 
@@ -110,7 +116,7 @@ function merge(config: AppConfig, input: Input, instruction: string) {
   for (const key of identityKeys(input)) person[key] = input[key];
   for (const p of current) {
     if (!p) continue;
-    for (const k of [...keys, "permissions", "context", "name", "google_email"] as const) {
+    for (const k of profileFields) {
       if (p[k] === undefined) continue;
       if (person[k] !== undefined && person[k] !== p[k]) {
         if (k in fields) throw Error(`Conflicting ${k}. Unlink first.`);
@@ -149,7 +155,7 @@ async function grant(store: SessionStore, config: AppConfig, platform: "slack" |
   return result;
 }
 
-async function refuse(store: SessionStore, { action, slack_id, discord_id }: Input) {
+async function refuse(store: SessionStore, config: AppConfig, { action, slack_id, discord_id }: Input) {
   const platform = slack_id ? "slack" : "discord";
   const user = slack_id ?? discord_id!;
   if (action === "decline") {
@@ -158,6 +164,11 @@ async function refuse(store: SessionStore, { action, slack_id, discord_id }: Inp
     const access = new AccessStore(store);
     await access.remove(`${platform}-users`, [user]);
     if (slack_id) await access.add("slack-blocked", [slack_id]);
+    const person = personFor(config, platform, user);
+    if (person) {
+      person.prompt_version = (person.prompt_version ?? 0) + 1;
+      await new ConfigStore(store).set(config);
+    }
   }
   return { action, platform, user };
 }
@@ -178,8 +189,9 @@ async function updatePrompt(store: SessionStore, config: AppConfig, person: Pers
 
 async function unlink(store: SessionStore, config: AppConfig, person: Person, key: keyof typeof fields) {
   if (identityKeys(person).length < 2) throw Error("Not linked.");
-  const detached = { [key]: person[key], permissions: person.permissions };
   savePerson(config.slack!, person);
+  person.prompt_version = (person.prompt_version ?? 0) + 1;
+  const detached = { [key]: person[key], permissions: person.permissions, prompt_version: person.prompt_version };
   delete person[key];
   config.slack!.people!.push(detached);
   await new ConfigStore(store).set(config);
@@ -207,7 +219,7 @@ async function edit(store: SessionStore, config: AppConfig, input: Input, users:
   const target = { slack_id, discord_id, portal_account };
   if (!valid(target)) throw Error("Not a teammate in this workspace.");
   if (isConnection(action)) return editConnection(store, input, active.portal_account);
-  if (["decline", "revoke"].includes(action)) return refuse(store, input);
+  if (["decline", "revoke"].includes(action)) return refuse(store, config, input);
   const person = merge(config, input, instruction);
   if (!valid(person)) throw Error("Not a teammate in this workspace.");
   const key = identityKeys(target)[0];
@@ -266,8 +278,14 @@ export function accessTools(runtime: NakoRuntime, turn: TurnRequest, trusted: (s
         const { slack } = config;
         if (!slack?.default_profile) throw Error("Team workspace required.");
         if (input.action === "set_defaults") {
-          if (input.permissions) slack.default_profile.permissions = input.permissions;
-          if (input.instructions) slack.profile_instructions = input.instructions;
+          if (input.permissions && input.permissions !== slack.default_profile.permissions) {
+            slack.default_profile.permissions = input.permissions;
+            slack.default_permissions_version = (slack.default_permissions_version ?? 0) + 1;
+          }
+          if (input.instructions && input.instructions !== slack.profile_instructions) {
+            slack.profile_instructions = input.instructions;
+            slack.instructions_version = (slack.instructions_version ?? 0) + 1;
+          }
           await new ConfigStore(store).set(config);
         }
         return { permissions: slack.default_profile.permissions, instructions: slack.profile_instructions ?? null };

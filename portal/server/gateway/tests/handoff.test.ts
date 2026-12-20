@@ -279,3 +279,20 @@ test("a detached Skydive guide keeps knowledge access without desktop tools, whi
   expect(deskTools).toContain("browser_exec");
   expect(await send("chat-1")).toContain("terminal");
 });
+
+test("a legacy prompt forces one handoff even below the limit with automatic compression off", async () => {
+  const { runtime, first, wires } = await setup({ compression: { handoff: false } });
+  await runtime.store.setKv(`nako_prompt:${JSON.stringify(["default", first.id])}`, "retired tool rules");
+  const say = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "chat-1", text });
+  expect((await say("parse the rest")).text).toBe("picking up the CSV parser");
+  const next = await runtime.findChat("portal", "chat-1");
+  expect(next?.parent_session_id).toBe(first.id);
+  expect(wires[0]).toContain("use the vendor format");
+  expect(JSON.parse(wires[0]!).tools ?? []).toEqual([]);
+  expect(wires.join("")).not.toContain("retired tool rules");
+  expect(wires[1]).not.toContain("use the vendor format");
+  expect(wires[1]).toContain("NOTE: finish the importer");
+  expect(wires[1]!.match(/parse the rest/g)).toHaveLength(1);
+  await say("what remains?");
+  expect((await runtime.findChat("portal", "chat-1"))?.id).toBe(next!.id);
+});

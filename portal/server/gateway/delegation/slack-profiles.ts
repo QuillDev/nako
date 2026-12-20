@@ -10,7 +10,7 @@ import { slackSilenceHint } from "../transports/slack-silence.ts";
 import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { deliverErpWrite, isErpWrite } from "./erp-write.ts";
-import { personFor, personProfile, workSources } from "./people.ts";
+import { personFor, personProfile, sharedPromptVersions, workSources } from "./people.ts";
 import type { Delegation } from "./types.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
@@ -35,7 +35,7 @@ export function slackProfile(config: AppConfig, sender: string, useDefault: bool
 export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string; linkedTurn?: string }, sender?: string) {
   const slack = config.slack;
   if (!profile || !slack) return "";
-  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp];
+  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp, ...sharedPromptVersions(slack, profile)];
   const person = sender ? personFor(config, "slack", sender) : personFor(config, "portal", profile.portal_account ?? "");
   if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");
@@ -58,13 +58,17 @@ export function portalAssignment(config: AppConfig, account: string) {
   return { owner, profile: personProfile(config, "portal", account) ?? config.slack?.default_profile };
 }
 
-// Portal keeps its chat ID and visible transcript. Start fresh model context on any policy change,
-// including removal. Never resume an unfinished tool call under different permissions.
-export async function portalProfile(store: SessionStore, config: AppConfig, account: string, session: string, teamWorkspace: boolean, message?: number, accounts?: WorkAccounts) {
+export function portalScope(config: AppConfig, account: string, teamWorkspace: boolean, accounts: WorkAccounts) {
   const { owner, profile } = portalAssignment(config, account);
-  const key = `portal:work-scope:${session}`;
-  const services = workScope(accounts ?? await workAccounts(store, account));
+  const services = workScope(accounts);
   const scope = profile ? owner + profileScope(config, profile, teamWorkspace ? {} : undefined) + services : services || null;
+  return { profile, scope };
+}
+
+// Recheck at execution time too. Never resume an unfinished tool call under different permissions.
+export async function portalProfile(store: SessionStore, config: AppConfig, account: string, session: string, teamWorkspace: boolean, message?: number, accounts?: WorkAccounts) {
+  const key = `portal:work-scope:${session}`;
+  const { scope, profile } = portalScope(config, account, teamWorkspace, accounts ?? await workAccounts(store, account));
   if (await store.getKv(key) !== scope) {
     if (!message) throw new Error("Profile changed. Send a new message.");
     await store.db.transaction().execute(async trx => {

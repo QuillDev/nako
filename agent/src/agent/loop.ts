@@ -136,9 +136,13 @@ function parseResult(content: string): unknown {
 }
 
 /** What the next thread starts from: Nako's note, then the user's messages she hadn't answered yet. */
-export type Handoff = { note: string; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
+export type Handoff = { note: string; promptUpgrade?: boolean; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
+
+type HandoffSettings = { now?: string; noteRoutes?: ModelRoute[]; promptUpgrade?: boolean };
 
 const HANDOFF_COMMAND = /^\/handoff(?:\s|$)/;
+
+const UPGRADE_PROMPT = `[The system prompt changed. Write only a handoff note for the new thread. Keep task facts, decisions, work completed, unresolved requests, promises and relevant identifiers. Do not carry over tool or skill instructions, commands, prompt rules, permissions, grants or assumptions about access. The new thread will check current instructions and skills. Unanswered messages are copied separately; do not repeat or answer them. Do not call tools.]`;
 
 const HANDOFF_PROMPT = (reason: string) => `[This thread is being handed off to a fresh one: ${reason}. Don't call any tools. Write the handoff note the next thread will start from, as plain text addressed to yourself:
 - the task in progress right now and what the user wants from it
@@ -215,7 +219,7 @@ export type RunTurnOptions = {
    * Hand off to a new thread at the compaction line instead of compacting. \`now\` hands off on the
    * first round for that reason; \`noteRoutes\` writes the note on another model (the one a switch left).
    */
-  handoff?: false | { now?: string; noteRoutes?: ModelRoute[] };
+  handoff?: false | HandoffSettings;
   /** The application can request one private follow-up before ending the turn. */
   checkDelivery?: (tools: readonly CompletedTool[]) => Promise<string | null>;
   callbacks?: TurnCallbacks;
@@ -520,33 +524,46 @@ class TurnRunner {
     const lastReply = conversation.findLastIndex(row => row.role === "assistant");
     // A tool round counts as a reply, but the private worker still needs the approved input, including images.
     const human = this.#opts.coworker ? conversation.findLastIndex(row => row.role === "user" && row.sender_type === "user") : -1;
-    const pending = conversation.filter((row, index) => row.role === "user" && row.display_kind !== TURN_CONTEXT_KIND && row.content?.trim() &&
-      (index === human || requestInput(conversation, index) ||
-        (index > lastReply && !HANDOFF_COMMAND.test(row.content.trim()))));
-    const instruction = HANDOFF_PROMPT(reason);
-    let output: RoundOutput;
-    this.#writingNote = true;
-    this.#callbacks.onHandoffStart?.();
-    try {
-      // A chat already near its limit writes the note from a copy with long tool results cut, so the note itself fits.
-      const trim = tokens > modelWindow * NOTE_TRIM_RATIO;
-      output = await span("write handoff note", () => this.#stream([{ role: "user", content: instruction }], handoff.noteRoutes, trim));
-    } catch {
-      return false;
-    } finally {
-      this.#writingNote = false;
-    }
-    const note = output.text.trim();
+    const pending = conversation.filter((row, index) => {
+      if (row.role !== "user" || row.display_kind === TURN_CONTEXT_KIND || !row.content?.trim()) return false;
+      if (index === human || requestInput(conversation, index)) return true;
+      if (handoff.promptUpgrade && row.sender_type === "agent" && (row.display_kind === HANDOFF_KIND || row.display_kind === HANDOFF_HIDDEN)) return false;
+      return index > lastReply && !HANDOFF_COMMAND.test(row.content.trim());
+    });
+    const instruction = handoff.promptUpgrade ? UPGRADE_PROMPT : HANDOFF_PROMPT(reason);
+    const note = await this.#writeHandoffNote(instruction, handoff, tokens > modelWindow * NOTE_TRIM_RATIO);
     if (!note) return false;
     // Kept for the record but not drawn: the next thread shows the note where the two meet.
     await store.appendMessage({ sessionId, role: "user", content: instruction, sender: { type: "agent", id: null }, displayKind: HANDOFF_HIDDEN });
     await store.appendMessage({ sessionId, role: "assistant", content: note, finishReason: "handoff", displayKind: HANDOFF_HIDDEN });
     this.#lastText = note;
     this.#handoff = {
-      note,
+      note, promptUpgrade: handoff.promptUpgrade,
       pending: pending.map(row => ({ content: row.content!, promptImages: row.prompt_images ?? null, sender: { type: (row.sender_type ?? "user") as MessageSender["type"], id: row.sender_id ?? null } })),
     };
     return true;
+  }
+
+  async #writeHandoffNote(instruction: string, handoff: HandoffSettings, trim: boolean) {
+    let note = "";
+    this.#writingNote = true;
+    this.#callbacks.onHandoffStart?.();
+    try {
+      // A chat already near its limit writes the note from a copy with long tool results cut, so the note itself fits.
+      const output = await span("write handoff note", () => this.#stream([{ role: "user", content: instruction }], handoff.noteRoutes, trim));
+      if (!handoff.promptUpgrade || !output.calls.length) note = output.text.trim();
+    } catch (error) {
+      if (!handoff.promptUpgrade) return "";
+      if (this.#opts.signal?.aborted || error instanceof ProviderTurnPaused) throw error;
+    } finally {
+      this.#writingNote = false;
+    }
+    if (handoff.promptUpgrade) {
+      // A failed summary must never let an outdated chat answer the request.
+      await this.#opts.checkReply?.();
+      note ||= "No summary available. Continue from the unanswered request or ask for missing details.";
+    }
+    return note;
   }
 
   /**
@@ -636,12 +653,13 @@ class TurnRunner {
   /** The next provider request: stored history, plus any messages this round adds without saving. */
   async #request(extra: ChatMessage[], trim = false) {
     const { system, messages } = await span("load history", () => this.#history(trim));
+    const summaryOnly = this.#writingNote && this.#opts.handoff && this.#opts.handoff.promptUpgrade;
     return {
       sessionId: this.#opts.sessionId,
       source: this.#opts.toolContext.platform,
       systemPrompt: system,
       messages: [...messages, ...extra],
-      tools: this.#opts.tools,
+      tools: summaryOnly ? [] : this.#opts.tools,
       setSteer: this.#opts.agentHost?.nativeTools && !this.#writingNote ? (send?: LiveSteer) => {
         const queue = this.#opts.steering;
         if (!queue) return;
@@ -655,7 +673,7 @@ class TurnRunner {
           });
         });
       } : undefined,
-      agentHost: this.#opts.agentHost,
+      agentHost: summaryOnly ? undefined : this.#opts.agentHost,
       maxTokens: this.#opts.maxTokens,
       reasoningEffort: this.#opts.reasoningEffort,
       signal: this.#opts.signal,

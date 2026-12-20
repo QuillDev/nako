@@ -256,8 +256,8 @@ test("private owner permission changes preserve linked context and parallel edit
   expect(edit).toMatchObject({ original: "check stock", effective: "prepare counts" });
   const saved = (await runtime.config.get()).slack!;
   expect(saved.people).toEqual(expect.arrayContaining([
-    { slack_id: "UKAI", portal_account: linked, context: "warehouse", permissions: "prepare counts" },
-    { portal_account: solo, permissions: "check receipts" },
+    expect.objectContaining({ slack_id: "UKAI", portal_account: linked, context: "warehouse", permissions: "prepare counts" }),
+    expect.objectContaining({ portal_account: solo, permissions: "check receipts" }),
   ]));
   const [casey] = await ask([{ action: "show", slack_id: "UCASEY" }]);
   expect(casey).toMatchObject({ effective: "read samples", inherits_default: false });

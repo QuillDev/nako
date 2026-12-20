@@ -6,6 +6,8 @@ import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
+import { teamDiscordToken } from "../delegation/people.ts";
+import { profileScope, slackProfile } from "../delegation/slack-profiles.ts";
 import { createAgentFacade } from "../facade.ts";
 import { type InboundMessage, NakoRuntime } from "../runtime.ts";
 
@@ -188,4 +190,30 @@ test("the owner can change the team fallback and shared instructions without adm
   expect(await ask({ action: "show", ...slack })).toMatchObject({ effective: "inventory only", inherits_default: false });
   expect(await ask({ action: "list" })).toEqual(members);
   expect((await runtime.config.get()).slack?.default_profile?.team).toBe("T1");
+});
+
+test("restoring a grant never reopens the previous Slack or Discord conversation", async () => {
+  const { ask, runtime } = await ownerChat();
+  const keys = async () => {
+    const config = await runtime.config.get();
+    const scope = (id: string) => profileScope(config, slackProfile(config, id, true), {}, id);
+    return { slack: scope(slack.slack_id), discord: teamDiscordToken(config, discord.discord_id), other: scope("UOTHER") };
+  };
+  await ask({ action: "create", ...slack, ...discord, permissions: "check stock" });
+  const original = await keys();
+  await ask({ action: "set", ...discord, permissions: "check stock" });
+  expect(await keys()).toEqual(original);
+  await ask({ action: "clear", ...slack });
+  await ask({ action: "set", ...discord, permissions: "check stock" });
+  const restored = await keys();
+  expect(restored.slack).not.toBe(original.slack);
+  expect(restored.discord).not.toBe(original.discord);
+  expect(restored.other).toBe(original.other);
+  await ask({ action: "set_defaults", permissions: "read reports" });
+  await ask({ action: "set_defaults", permissions: "read docs" });
+  expect((await keys()).other).not.toBe(original.other);
+  expect((await keys()).slack).toBe(restored.slack);
+  await ask({ action: "revoke", ...discord });
+  await ask({ action: "create", ...discord });
+  expect((await keys()).discord).not.toBe(restored.discord);
 });

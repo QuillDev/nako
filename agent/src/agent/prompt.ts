@@ -3,6 +3,9 @@ import type { WorkAccounts } from "../db/work.ts";
 import type { GoogleProduct } from "../providers/work-oauth.ts";
 import { loadSoulPrompt } from "../config/index.ts";
 
+// Bump only when existing conversations must hand off (e.g. retired tools), not for ordinary wording edits.
+export const SYSTEM_PROMPT_VERSION = 1;
+
 type SkillIndex = { list(): { name: string; description: string; category?: string | null }[] };
 
 export type BuildSystemPromptOptions = {

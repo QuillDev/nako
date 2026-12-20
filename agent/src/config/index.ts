@@ -58,6 +58,7 @@ const repoTarget = {
   app_id: z.int().positive(), installation: z.int().positive(), key: workName,
 };
 const PersonSchema = z.strictObject({
+  prompt_version: z.int().positive().optional(),
   slack_id: authority.optional(),
   discord_id: z.string().regex(/^[1-9]\d{0,19}$/).optional(),
   portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default" && !Object.hasOwn(Object.prototype, id)).optional(),
@@ -83,6 +84,8 @@ const SlackSchema = z.object({
     ...repoTarget,
     preset: z.string().trim().min(1), allow_same_repo: z.literal(true),
   })).optional(),
+  instructions_version: z.int().positive().optional(),
+  default_permissions_version: z.int().positive().optional(),
   profile_instructions: z.string().trim().min(1).max(8000).optional(),
   default_profile: z.strictObject({ team, permissions }).optional(),
   coworker_access: z.boolean().optional(),

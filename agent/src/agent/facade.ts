@@ -33,7 +33,7 @@ import {
   TOOLSET_BY_TOOL,
   toolSummary,
 } from "./agent-context.ts";
-import { buildSystemPrompt } from "./prompt.ts";
+import { buildSystemPrompt, SYSTEM_PROMPT_VERSION } from "./prompt.ts";
 import { ProvidersService } from "./providers-service.ts";
 
 export type { AgentFacadeOptions };
@@ -281,7 +281,7 @@ export class CoreAgent implements CoreFacade {
         store: this.#runtime.store,
         sessionId: request.session.id,
         routes,
-        systemPrompt: await this.#sessionPrompt(request, ctx, policy),
+        systemPrompt: (await this.#sessionPrompt(request, ctx, policy)).systemPrompt,
         contextWindow: (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow,
         force: true,
         keepRatio: 0.25,
@@ -338,9 +338,11 @@ export class CoreAgent implements CoreFacade {
    * This turn's handoff settings. A `/handoff [goal]` message hands off right away, and so does the
    * first turn after a model switch, with the note written by the model the chat is leaving.
    */
-  async #handoffFor(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy) {
+  async #handoffFor(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy, stale: boolean) {
+    if (MACHINE_SOURCES.has(request.session.source) || (policy.teamWorkspace && !policy.coworker)) return false;
+    if (stale) return { now: "the system prompt changed", promptUpgrade: true };
     if (!this.#handoffSettings(ctx, request.session.source)) return false;
-    if (policy.teamWorkspace) return policy.coworker ? {} : false;
+    if (policy.teamWorkspace) return {};
     const text = request.text.trim();
     if (/^\/handoff(?:\s|$)/.test(text)) {
       const goal = text.slice("/handoff".length).trim();
@@ -366,11 +368,11 @@ export class CoreAgent implements CoreFacade {
     return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy): Promise<string> {
+  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy) {
     const build = () => policy.teamWorkspace
       ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills })
       : buildSystemPrompt({ rootHome: request.rootHome, soul: request.systemPrompt, skills: ctx.skills, extra: policy.instructions });
-    return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, build);
+    return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, SYSTEM_PROMPT_VERSION, build);
   }
 
   /**
@@ -387,7 +389,8 @@ export class CoreAgent implements CoreFacade {
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
     const contextWindow = (await this.#models.catalog.options(ctx, routes[0]!.provider, routes[0]!.model)).contextWindow;
-    const systemPrompt = await this.#runtime.store.getKv(`nako_prompt:${JSON.stringify([session.account_id, sessionId])}`) ?? "";
+    const { systemPrompt, stale } = await this.#runtime.store.sessionPrompt(sessionId, session.account_id, SYSTEM_PROMPT_VERSION);
+    if (stale) return;
     const { summaries, conversation } = splitHistory(await this.#runtime.store.getMessages(sessionId, { activeOnly: true }));
     const tokens = estimateTokens([...summaryMessages(summaries), ...conversation.map(row => rowToMessage(row))], systemPrompt);
     if (tokens < contextWindow * COMPACTION_THRESHOLD * CACHE_EDGE_CONTEXT_SHARE) return;
@@ -594,7 +597,7 @@ export class CoreAgent implements CoreFacade {
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Keep the system prompt frozen per session; dynamic per-turn context goes at the bottom of history.
-    const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx, policy));
+    const { systemPrompt, stale } = await span("build prompt", () => this.#sessionPrompt(request, ctx, policy));
     await this.#models.applyRouteOptions(ctx, routes, speed);
     const { tools } = this.#turnTools(ctx, policy);
     const specs = this.#toolSpecs(request, ctx, tools.specs());
@@ -602,7 +605,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
+      handoff: onlyTools ? false as const : await this.#handoffFor(request, ctx, policy, stale),
       allowSilent: policy.teamWorkspace ? undefined : policy.allowSilent,
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
       agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools, onlyTools) : undefined,

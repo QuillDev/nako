@@ -1,6 +1,6 @@
 /** Gateway runtime. Standalone callers use CoreRuntime directly. */
 import type { AppConfig } from "../../../agent/src/config/index.ts";
-import { GOOGLE_CHAT } from "../../../agent/src/db/work.ts";
+import { GOOGLE_CHAT, workAccounts } from "../../../agent/src/db/work.ts";
 import { googleGrant } from "../../../agent/src/providers/work.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { prepareTeamUploads } from "../../../agent/src/agent/team-uploads.ts";
@@ -16,7 +16,8 @@ import { AccessStore } from "../../../agent/src/db/access.ts";
 
 import type { RequestAudience } from "./modules/api.ts";
 import type { ModuleHost } from "./modules/host.ts";
-import { Machines } from "./machines.ts";
+import { machineChat, Machines } from "./machines.ts";
+import { portalScope } from "./delegation/slack-profiles.ts";
 import { memberChat } from "./policy.ts";
 
 export * from "../../../agent/src/agent/runtime.ts";
@@ -130,7 +131,24 @@ export class NakoRuntime extends CoreRuntime {
 
   override async acceptInbound(message: InboundMessage, sink?: TurnSink) {
     await this.checkInbound(message);
+    if (message.platform === "portal" && message.accountId && message.accountId !== "default" && !machineChat(message.chatId) && message.text.trim() !== "/stop") {
+      await this.#refreshMemberChat(message.accountId, message.chatId);
+    }
     return super.acceptInbound(message, sink);
+  }
+
+  // Slack and Discord already key chats by scope. Move Portal before saving the new
+  // human message, without summarizing the old transcript or steering its turn.
+  async #refreshMemberChat(accountId: string, chatId: string) {
+    const chat = await this.findChat("portal", chatId, accountId);
+    if (!chat?.message_count) return;
+    const config = await this.config.get();
+    const { scope } = portalScope(config, accountId, portalTeamWorkspace(config, accountId), await workAccounts(this.store, accountId));
+    if (scope === await this.store.getKv(`portal:work-scope:${chat.id}`)) return;
+    const next = await this.store.handOff(chat.id, { workScope: scope });
+    if (!next) return;
+    this.emit("sessions_changed");
+    this.emitThread({ event: "session_moved", accountId, session: chat.id, to: next.id });
   }
 
   protected override sourcePolicy(platform: string) {

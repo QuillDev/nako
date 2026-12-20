@@ -114,7 +114,6 @@ async function serve(argv: string[], agentDir: string) {
     }
   };
   const dropIngress = async (relay: NonNullable<PortalLink["relay"]>) => {
-    runtime.machines.disconnect();
     const handedOver = host.dropIngress();
     if (listening && !routed) { await apiApp.stop(); listening = false; }
     if (!routed) portal?.relayTo(relay);
@@ -127,6 +126,7 @@ async function serve(argv: string[], agentDir: string) {
   let shutdown: (code: number) => Promise<void>;
   const handover = new Handover({
     root, directory, build, runtime, takeIngress, dropIngress,
+    modules: () => host.modules,
     prepare: routed ? async () => {
       if (!portal) throw new Error("Router requires Portal");
       listen(0);
@@ -138,6 +138,7 @@ async function serve(argv: string[], agentDir: string) {
     endpoint: () => control.endpoint,
     publish: () => control.publish(),
     cronRunning: () => host.cronRunning(),
+    jobsBusy: () => host.jobsBusy(),
     changed: (state) => portal?.gatewayChanged(state),
     stop: (code) => void shutdown(code),
   });

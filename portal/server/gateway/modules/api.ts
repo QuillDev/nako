@@ -217,10 +217,16 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   /** Whether a chat gets only guest tools and no owner-only instructions; asked whether or not the module is on. */
   restricted?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => boolean | Promise<boolean>;
   /**
-   * Runs once when enabled, in the newest process only. On a handover `suspend`
-   * replaces `stop`: it stops listening and returns what the next Nako's `ctx.resumed()` gets.
+   * Normally runs only in the serving process. A preparing socket waits for activation.
+   * On handover `suspend` replaces `stop` and returns what the next Nako's `ctx.resumed()` gets.
    */
-  start: (ctx: ModuleContext<z.output<T>>) => Promise<{ stop?: () => void; suspend?: () => unknown }>;
+  start: (ctx: ModuleContext<z.output<T>>, preparing?: boolean) => Promise<{
+    stop?: () => void;
+    suspend?: () => unknown;
+    /** A socket opened before takeover must wait for commit before accepting events. */
+    checkReady?: () => void;
+    activate?: () => void;
+  }>;
 };
 
 export function defineModule<T extends z.ZodObject>(module: NakoModule<T>): NakoModule {

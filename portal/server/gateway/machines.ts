@@ -53,6 +53,23 @@ export class Machines {
   readonly #live = new Map<string, Presence>();
   readonly #direct = new WeakSet<InboundMessage>();
 
+  #retired = false;
+
+  get sharing(): boolean {
+    for (const p of this.#live.values()) if (p.grant) return true;
+    return false;
+  }
+
+  // Stop issuing grants on late heartbeats once the handover has checked for live ones.
+  retire() {
+    this.#retired = true;
+    this.disconnect();
+  }
+
+  resume() {
+    this.#retired = false;
+  }
+
   #get(account: string, id: string) {
     const p = this.#live.get(key(account, id));
     if (!p) return;
@@ -104,7 +121,7 @@ export class Machines {
 
   #authorize(p: Presence, body: Poll, login: string) {
     const nonce = body.grant;
-    if (!nonce || p.challenge !== body.challenge || p.login !== login) return;
+    if (this.#retired || !nonce || p.challenge !== body.challenge || p.login !== login) return;
     if (p.grant) {
       if (p.grant.nonce === nonce && p.grant.terminal === body.terminal) return p.grant;
       return;

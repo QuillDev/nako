@@ -64,7 +64,7 @@ type Running = {
   /** What the context registered: timers, thread events, connectors. */
   stops: Array<() => void>;
   /** What the module's start returned; a handover calls `suspend` instead of `stop`. */
-  module?: { stop?: () => void; suspend?: () => unknown };
+  module?: Awaited<ReturnType<NakoModule["start"]>>;
 };
 
 /** Handover keeps the old `default:<module>` keys across a rolling update. */
@@ -149,6 +149,20 @@ export class ModuleHost {
     this.#deps = deps;
   }
 
+  /** Connect before closing the previous socket, without starting clocks or consuming events. */
+  async prepareSlack() {
+    const slack = this.#deps.modules.find(module => module.name === "slack");
+    if (slack) await this.#syncOne(slack, await this.#deps.runtime.config.get(), true);
+  }
+
+  checkReady() {
+    this.#running.get("slack")?.module?.checkReady?.();
+  }
+
+  activate() {
+    this.#running.get("slack")?.module?.activate?.();
+  }
+
   /** Only the newest Nako of a handover chain starts its modules, with what the Nako before it handed over. */
   start(handedOver: HandedOver = {}) {
     if (this.#active) return;
@@ -173,7 +187,7 @@ export class ModuleHost {
    * Stops every module for a handover; what each module's `suspend` returned goes to the next Nako.
    * A suspended module's connectors stay reachable, so turns still finishing here can send.
    */
-  suspend(): HandedOver {
+  async suspend(): Promise<HandedOver> {
     const handed: HandedOver = {};
     for (const [id, running] of this.#running) {
       const suspend = running.module?.suspend;
@@ -184,6 +198,8 @@ export class ModuleHost {
       for (const [platform, connector] of running.connectors) this.#retired.set(platform, connector);
     }
     this.stop();
+    // Stop all listeners synchronously before waiting for their last admissions.
+    for (const key of Object.keys(handed)) handed[key] = await handed[key];
     return handed;
   }
 
@@ -202,7 +218,7 @@ export class ModuleHost {
     }
   }
 
-  async #syncOne(module: NakoModule, config: AppConfig) {
+  async #syncOne(module: NakoModule, config: AppConfig, preparing = false) {
     const id = module.name;
     const { settings, error } = this.#check(module, config);
     const on = config.modules?.[module.name]?.enabled && !this.#deps.off?.includes(module.name);
@@ -224,7 +240,7 @@ export class ModuleHost {
           });
           next.stops.push(() => logins.stop());
         }
-        next.module = await module.start(this.#context(module, settings, next));
+        next.module = await module.start(this.#context(module, settings, next), preparing);
         // Stopped while it was starting.
         if (this.#running.get(id) !== next) this.#release(next);
       } catch (e) {
@@ -233,6 +249,7 @@ export class ModuleHost {
         next.error = message(e);
       }
     }
+    if (preparing && next.error) throw new Error(next.error);
     if (next.error) await this.#notify(`The ${module.title} module couldn't start: ${next.error}`);
   }
 

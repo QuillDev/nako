@@ -346,6 +346,8 @@ export class SlackTransport {
   readonly #fetch: typeof fetch;
   readonly #api: string;
   #ws: WebSocket | null = null;
+  #warming?: { hello: ReturnType<typeof Promise.withResolvers<void>>; frames: string[] };
+  readonly #admissions = new Map<SlackMessage, ReturnType<typeof Promise.withResolvers<void>>>();
   #running = false;
   #receiving = false;
   #attempt = 0;
@@ -396,6 +398,31 @@ export class SlackTransport {
     throw new Error(`Slack ${method} stayed rate limited`);
   }
 
+  async prepare() {
+    const hello = Promise.withResolvers<void>();
+    this.#warming = { hello, frames: [] };
+    try {
+      await Promise.all([this.start(), hello.promise]);
+      console.log("slack: replacement socket ready");
+    } catch (error) {
+      this.stop();
+      throw error;
+    }
+  }
+
+  checkReady() {
+    if (this.#ws?.readyState !== WebSocket.OPEN) throw new Error("Slack disconnected before handover");
+  }
+
+  activate(seen: string[] | null) {
+    for (const key of seen ?? []) this.#firstTime(key);
+    const staged = this.#warming;
+    if (!staged) return;
+    this.#warming = undefined;
+    if (!this.#ws) return this.#reconnectLater();
+    for (const frame of staged.frames) this.#onFrame(this.#ws, frame);
+  }
+
   async start(): Promise<void> {
     if (this.#running) return;
     this.#running = true;
@@ -410,10 +437,17 @@ export class SlackTransport {
 
   stop(): void {
     this.#running = false;
-    this.suspend();
+    this.#disconnect();
   }
 
-  suspend(): void {
+  async suspend() {
+    this.#disconnect();
+    // Include every acknowledged message in the snapshot, not the whole turn it starts.
+    await Promise.all([...this.#admissions.values()].map(admission => admission.promise));
+    return [...this.#seen];
+  }
+
+  #disconnect() {
     this.#receiving = false;
     this.#ws?.close(1000);
     this.#ws = null;
@@ -646,6 +680,7 @@ export class SlackTransport {
       const opened = await this.#call("apps.connections.open", {}, { token: this.#options.appToken });
       url = String(opened.url);
     } catch (error) {
+      if (this.#warming) throw error;
       console.error("slack: couldn't open a socket mode connection", error);
       this.#reconnectLater();
       return;
@@ -659,7 +694,8 @@ export class SlackTransport {
     ws.addEventListener("close", () => {
       if (this.#ws !== ws) return;
       this.#ws = null;
-      this.#reconnectLater();
+      if (this.#warming) this.#warming.hello.reject(new Error("Slack disconnected before handover"));
+      else this.#reconnectLater();
     });
   }
 
@@ -728,8 +764,15 @@ export class SlackTransport {
     if (!parsed.success) return;
     const envelope = parsed.data;
     const ack = () => { if (envelope.envelope_id && this.#ws === ws) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id })); };
+    // Slack may send to either socket. Leave staged deliveries unacknowledged for retry on rollback.
+    if (this.#warming && envelope.type === "events_api") {
+      if (this.#warming.frames.length >= 1000) ws.close(1000);
+      else this.#warming.frames.push(data);
+      return;
+    }
     ack();
     if (envelope.type === "hello") {
+      this.#warming?.hello.resolve();
       this.#attempt = 0;
       return;
     }
@@ -739,19 +782,28 @@ export class SlackTransport {
     }
     if (envelope.type !== "events_api") return;
     const event = z.looseObject({ event: z.unknown(), team_id: z.string().optional() }).safeParse(envelope.payload);
-    if (event.success && includesGoogleAnswer(event.data)) return;
-    const reaction = event.success ? ReactionEventSchema.safeParse(event.data.event) : null;
-    if (reaction?.success) {
+    if (!event.success || includesGoogleAnswer(event.data)) return;
+    const reaction = ReactionEventSchema.safeParse(event.data.event);
+    if (reaction.success) {
       void this.#onReaction(reaction.data).catch(() => console.error("slack: saving a vote failed"));
       return;
     }
-    const change = event.success ? ChangeEventSchema.safeParse(event.data.event) : null;
-    if (change?.success) {
+    const change = ChangeEventSchema.safeParse(event.data.event);
+    if (change.success) {
       void this.#onChange(change.data).catch(() => console.error("slack: saving a change failed"));
       return;
     }
-    const message = event.success ? MessageEventSchema.safeParse(event.data.event) : null;
-    if (message?.success) void this.#onMessage(message.data, event.success ? event.data.team_id : undefined).catch((error: unknown) => console.error("slack: handling a message failed", error));
+    const message = MessageEventSchema.safeParse(event.data.event);
+    if (!message.success) return;
+    this.#admissions.set(message.data, Promise.withResolvers<void>());
+    void this.#onMessage(message.data, event.data.team_id)
+      .catch((error: unknown) => console.error("slack: handling a message failed", error))
+      .finally(() => this.#admittedOrIgnored(message.data));
+  }
+
+  #admittedOrIgnored(event: SlackMessage) {
+    this.#admissions.get(event)?.resolve();
+    this.#admissions.delete(event);
   }
 
   /** Logs someone's edit or delete; the bot's own were logged when it made them. */
@@ -1757,6 +1809,7 @@ export class SlackTransport {
     const { accepted, done } = direct && message.sender
       ? await this.#turnDelivery.run({ channel: event.channel, thread: event.thread_ts ?? null, root: event.ts, sent: false }, accept)
       : await accept();
+    this.#admittedOrIgnored(event);
     if (accepted.delivery !== "started") {
       const joined = this.#turns.get(key);
       await this.#decided(event, accepted.delivery === "queued" ? "joined turn" : "stopped turn");

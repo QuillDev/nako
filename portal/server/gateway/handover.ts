@@ -1,7 +1,7 @@
 /**
  * Rolling releases. Each release runs as one process that holds everything: network ingress, the
  * cron clock, the API, and the model loop. A handover starts the new release beside the running one;
- * the new process takes over ingress and the old one keeps only the turns it was running, then
+ * the new process takes over ingress and the old one finishes its turns and background jobs, then
  * exits. Messages for those turns (steering, stops, answers) reach the new process and are relayed
  * to the old one, and the old one's replies to Portal go out through the new one's link.
  */
@@ -12,7 +12,7 @@ import process from "node:process";
 import { migrateSessionAccounts } from "../../../agent/src/db/database.ts";
 import type { BuildInfo } from "../../../agent/src/build-info.ts";
 import type { ActiveTurnSnapshot, InboundAccepted, InboundMessage, NakoRuntime } from "./runtime.ts";
-import type { HandedOver } from "./modules/host.ts";
+import type { HandedOver, ModuleHost } from "./modules/host.ts";
 import { callEndpoint, postHandoff, readEndpoint, type Endpoint } from "./control.ts";
 
 export type Thread = { id: string; title: string; platform: string; tools: string[] };
@@ -22,7 +22,7 @@ export type GatewayState = BuildInfo & { instance: string; retiring: { instance:
 /** `discord` is how releases before modules passed Discord's session; both sides still read and write it. */
 type Taken = { modules?: HandedOver; discord?: unknown; retiring: Retiring[] };
 type Relay = (method: string, args: unknown[]) => Promise<unknown>;
-type Candidate = { endpoint?: Endpoint; modules?: HandedOver; ready: ReturnType<typeof Promise.withResolvers<GatewayState>> };
+type Candidate = { retry?: boolean; endpoint?: Endpoint; modules?: HandedOver; ready: ReturnType<typeof Promise.withResolvers<GatewayState>> };
 
 export type HandoverOptions = {
   root: string;
@@ -32,6 +32,7 @@ export type HandoverOptions = {
   runtime: NakoRuntime;
   endpoint: () => Endpoint;
   publish: () => void;
+  modules: () => ModuleHost;
   prepare?: () => Promise<void>;
   commit?: () => Promise<void>;
   /** Takes the lock, the API port, the cron clock, Slack, the modules and the Portal link; `modules` is what the last Nako's modules handed over. */
@@ -42,6 +43,7 @@ export type HandoverOptions = {
    */
   dropIngress: (relay: { hub: Relay; backend: Relay }) => Promise<HandedOver>;
   cronRunning: () => string[];
+  jobsBusy: () => boolean;
   changed: (state: GatewayState) => void;
   /** The normal stop: running turns pause and are saved to continue on the next start. */
   stop: (code: number) => void;
@@ -144,6 +146,8 @@ export class Handover {
   async begin(): Promise<void> {
     const from = process.env.NAKO_HANDOVER_FROM;
     delete process.env.NAKO_HANDOVER_FROM;
+    const modules = this.#options.modules();
+    if (from) await modules.prepareSlack();
     await this.#options.prepare?.();
     if (!from) {
       await this.#options.takeIngress({});
@@ -151,6 +155,7 @@ export class Handover {
       this.#options.publish();
       return;
     }
+    modules.checkReady();
     const previous = JSON.parse(from) as Endpoint;
     const taken = await callEndpoint(previous, "takeover", this.#options.endpoint()) as Taken;
     // Older releases send unscoped chat events. Never route a named turn to a different chat.
@@ -164,12 +169,14 @@ export class Handover {
     // A failure from here on exits; the previous Nako sees it and takes ingress back.
     taken.modules ??= taken.discord ? { "default:discord": taken.discord } : {};
     await this.#options.takeIngress(taken.modules);
+    modules.checkReady();
     this.#options.publish();
     if (process.env.NOTIFY_SOCKET) {
       const told = spawnSync("systemd-notify", [`MAINPID=${process.pid}`], { encoding: "utf8" });
       if (told.status !== 0) throw new Error(`systemd refused the new main process: ${told.stderr.trim()}`);
     }
     await this.#options.commit?.();
+    modules.activate();
     await callEndpoint(previous, "ready", this.state());
     this.#options.changed(this.state());
   }
@@ -196,7 +203,19 @@ export class Handover {
       setTimeout(() => this.#options.stop(RESTART_EXIT), 200);
       return this.state();
     }
-    const candidate: Candidate = { ready: Promise.withResolvers<GatewayState>() };
+    // Keep serving normally, outside both the candidate deadline and the router's admission gate.
+    for (;;) {
+      if (this.#options.runtime.machines.sharing) {
+        console.log("handover: waiting for desktop sharing to end");
+        while (this.#options.runtime.machines.sharing) await Bun.sleep(250);
+      }
+      const candidate: Candidate = { ready: Promise.withResolvers<GatewayState>() };
+      try { return await this.#promote(entry, candidate); }
+      catch (error) { if (!candidate.retry) throw error; }
+    }
+  }
+
+  async #promote(entry: string, candidate: Candidate): Promise<GatewayState> {
     this.#candidate = candidate;
     const child = spawn(process.execPath, [entry, ...process.argv.slice(2)], {
       // Its own process group, so a signal meant for this one doesn't reach it.
@@ -232,6 +251,7 @@ export class Handover {
   async #restore(candidate: Candidate): Promise<void> {
     console.error("handover: the new release failed after taking over; taking ingress back");
     this.#successor = null;
+    this.#options.runtime.machines.resume();
     await this.#options.takeIngress(candidate.modules ?? {});
     this.#options.publish();
   }
@@ -254,7 +274,9 @@ export class Handover {
   }
 
   /** Calls the newest Nako of this chain. */
-  toNewest(method: string, ...args: unknown[]): Promise<unknown> {
+  async toNewest(method: string, ...args: unknown[]): Promise<unknown> {
+    // An exit during promotion belongs to the winner, including this process on rollback.
+    await this.#candidate?.ready.promise.catch(() => undefined);
     return callEndpoint(this.#newest(), method, ...args);
   }
 
@@ -277,7 +299,7 @@ export class Handover {
   #retire(): void {
     this.#reporting = setInterval(async () => {
       const snapshot = await this.#snapshot();
-      const idle = !this.#options.runtime.busy && snapshot.cron.length === 0;
+      const idle = !this.#options.runtime.busy && snapshot.cron.length === 0 && !this.#options.jobsBusy();
       try {
         await callEndpoint(this.#newest(), idle ? "gone" : "report", idle ? snapshot.instance : snapshot);
       } catch { /* The newest Nako is starting or stopping; the next report reaches it. */ }
@@ -315,6 +337,12 @@ export class Handover {
       takeover: async (endpoint: Endpoint): Promise<Taken> => {
         const candidate = this.#candidate;
         if (!candidate || candidate.endpoint) throw new Error("No handover is waiting for this process");
+        // Consent may have arrived while the replacement was starting. Release its router gate and retry.
+        if (runtime.machines.sharing) {
+          candidate.retry = true;
+          throw new Error("Desktop sharing started during handover");
+        }
+        runtime.machines.retire();
         this.#successor = endpoint;
         candidate.endpoint = endpoint;
         candidate.modules = await this.#options.dropIngress({

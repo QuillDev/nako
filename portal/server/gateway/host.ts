@@ -194,8 +194,14 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     modules.stop();
   };
 
+  // A job is no longer running while its notice is still in transit or opening a turn.
+  let notices = 0;
   const notifyChat = (exit: ProcessExit) => {
-    tellChat(runtime, resumeSink, exit).catch((error: unknown) => console.error(`terminal: couldn't tell ${exit.chatId} its process ended`, error));
+    notices++;
+    const relay = gateway.retired() && !runtime.turns().some(turn => turn.session === exit.sessionId);
+    const sent = relay ? gateway.toNewest(exit) : tellChat(runtime, resumeSink, exit);
+    sent.catch((error: unknown) => console.error(`terminal: couldn't tell ${exit.chatId} its process ended`, error))
+      .finally(() => { notices--; });
   };
 
   return {
@@ -204,6 +210,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     resumeSink,
     /** Tells a chat this process runs that its background job ended. */
     tellChat: notifyChat,
+    jobsBusy: () => notices > 0 || runtime.facade.hasRunningProcesses?.() === true,
     /** The Portal application's side of the agent facade. */
     facadeOptions: (): PortalOptions => ({
       portalDir,
@@ -213,11 +220,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
       modules,
       slackHistory: (channel, thread, limit) => modules.history("slack", channel, thread, limit),
       runCronJob: (job) => scheduler.runJob(job as unknown as SchedulerCronJob),
-      // A retired Nako not running that chat's turn passes the notice to the newest one, so two Nakos never run one chat.
-      onProcessExit: (exit) => {
-        if (!gateway.retired() || runtime.turns().some((turn) => turn.session === exit.sessionId)) return notifyChat(exit);
-        gateway.toNewest(exit).catch((error: unknown) => console.error(`terminal: couldn't pass ${exit.processId}'s exit to the newest Nako`, error));
-      },
+      onProcessExit: notifyChat,
     }),
     status: {
       portal: () => portal?.connected ?? false,
@@ -229,7 +232,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     /** Starts the clocks and the modules (with what the last Nako's handed over); the gateway owns the Portal link's dialing. */
     takeIngress: (handedOver: HandedOver) => startBackground(handedOver),
     /** Stops the clocks, and suspends the modules so the newer Nako resumes what they hand over (Discord's session). */
-    dropIngress: (): HandedOver => {
+    dropIngress: () => {
       const handedOver = modules.suspend();
       stopBackground();
       return handedOver;

@@ -261,7 +261,7 @@ test("a handover resumes Discord's session in the new Nako, each message is answ
   discord.say("u1", "before");
   await until(() => discord.posts.length === 1);
 
-  const handed = old.suspend();
+  const handed = await old.suspend();
   const next = host();
   next.start(handed);
   await until(() => discord.opened.length === 2 && discord.sockets.length === 1);

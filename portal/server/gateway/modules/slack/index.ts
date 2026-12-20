@@ -26,7 +26,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       const slack = slackSettings(await ctx.config());
       return [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[(chat.chatId ?? "").split(":")[0]!]].filter(Boolean).join("\n\n");
     },
-    start: async (ctx) => {
+    start: async (ctx, preparing) => {
       const botToken = ctx.env("SLACK_BOT_TOKEN");
       const appToken = ctx.env("SLACK_APP_TOKEN");
       if (!botToken || !appToken) throw new Error("set SLACK_BOT_TOKEN and SLACK_APP_TOKEN in .env");
@@ -51,15 +51,21 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
       });
       transport = slack;
       active = slack;
-      slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
       console.log("slack: connecting");
+      const resume = () => slack.activate(ctx.resumed<string[]>());
+      if (preparing) await slack.prepare();
+      else {
+        resume();
+        slack.start().catch((error: unknown) => console.error("slack: couldn't start", error));
+      }
       return {
+        checkReady: () => slack.checkReady(),
+        activate: resume,
         stop: () => {
           slack.stop();
           if (active === slack) active = null;
         },
-        // Socket Mode has no session to resume: the next Nako connects anew, and this one keeps posting for the turns it finishes.
-        suspend: () => { slack.suspend(); return null; },
+        suspend: () => slack.suspend(),
       };
     },
   });

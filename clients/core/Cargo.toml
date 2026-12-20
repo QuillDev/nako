@@ -1,0 +1,65 @@
+[package]
+name = "nako-client-core"
+version = "0.1.0-canary.1"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+nako-rune-ui.workspace = true
+rune = { workspace = true, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "windows-media", "png", "jpeg", "gif", "webp", "svg", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
+rune-kit.workspace = true
+
+zip.workspace = true
+calamine.workspace = true
+csv.workspace = true
+hayro.workspace = true
+chrono = { workspace = true, features = ["clock", "std"] }
+futures-util.workspace = true
+image.workspace = true
+reqwest = { workspace = true, features = ["json", "multipart", "stream"] }
+base64.workspace = true
+rust_h264.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+url.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+dirs.workspace = true
+crc32fast.workspace = true
+flate2.workspace = true
+minisign-verify.workspace = true
+rand.workspace = true
+reqwest = { workspace = true, features = ["rustls-tls"] }
+sha2.workspace = true
+tokio = { workspace = true, features = ["fs", "rt-multi-thread", "macros", "time", "net", "io-util"] }
+tokio-tungstenite.workspace = true
+
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+rune = { workspace = true, features = ["native-file-dialog"] }
+rune-notify.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = ["dbus", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+nako-local-driver = { path = "backend/local_driver" }
+tokio = { workspace = true, features = ["process"] }
+cpal.workspace = true
+wry.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { workspace = true, features = ["webgl", "web-video", "web-browser"] }
+chrono = { workspace = true, features = ["wasmbind"] }
+js-sys.workspace = true
+wasm-bindgen.workspace = true
+wasm-bindgen-futures.workspace = true
+web-sys.workspace = true

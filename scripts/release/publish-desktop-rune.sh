@@ -70,24 +70,53 @@ fi
 
 updated_platforms=()
 upload_files=()
+sign_pids=()
+specs=("$@")
 
-for spec in "$@"; do
+for spec in "${specs[@]}"; do
   platform=${spec%%=*}
   zip_path=${spec#*=}
   if [ -z "$platform" ] || [ -z "$zip_path" ] || [ ! -f "$zip_path" ]; then
     echo "invalid artifact spec: $spec" >&2
     exit 1
   fi
-
-  asset_name=$(basename "$zip_path")
-  sig_file="$work/$asset_name.minisig"
-  trusted_comment=$(printf 'timestamp:%s\tfile:%s\tversion:%s' "$(date -u +%s)" "$asset_name" "$VERSION")
-  printf '%s\n' "$NAKO_UPDATER_KEY_PASSWORD" | minisign -Sm "$zip_path" -s "$key_file" -x "$sig_file" -t "$trusted_comment" >/dev/null
-  sig_b64=$(base64 -w0 "$sig_file")
-  sha=$(sha256sum "$zip_path" | cut -d' ' -f1)
-  size=$(stat -c %s "$zip_path")
-  url="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$asset_name"
+  updated_platforms+=("$platform")
   upload_files+=("$zip_path")
+done
+
+for i in "${!specs[@]}"; do
+  zip_path="${upload_files[$i]}"
+  (
+    asset_name=$(basename "$zip_path")
+    sig_file="$work/${i}.minisig"
+    trusted_comment=$(printf 'timestamp:%s\tfile:%s\tversion:%s' "$(date -u +%s)" "$asset_name" "$VERSION")
+    printf '%s\n' "$NAKO_UPDATER_KEY_PASSWORD" | minisign -Sm "$zip_path" -s "$key_file" -x "$sig_file" -t "$trusted_comment" >/dev/null
+    base64 -w0 "$sig_file" > "$work/${i}.sig"
+    sha256sum "$zip_path" | cut -d' ' -f1 > "$work/${i}.sha"
+    stat -c %s "$zip_path" > "$work/${i}.size"
+  ) &
+  sign_pids+=("$!")
+done
+
+sign_failed=0
+for pid in "${sign_pids[@]}"; do
+  if ! wait "$pid"; then
+    sign_failed=1
+  fi
+done
+if [ "$sign_failed" -ne 0 ]; then
+  echo "artifact signing failed" >&2
+  exit 1
+fi
+
+for i in "${!specs[@]}"; do
+  platform="${updated_platforms[$i]}"
+  zip_path="${upload_files[$i]}"
+  asset_name=$(basename "$zip_path")
+  sig_b64=$(cat "$work/${i}.sig")
+  sha=$(cat "$work/${i}.sha")
+  size=$(cat "$work/${i}.size")
+  url="https://github.com/$GH_REPO/releases/download/$RELEASE_TAG/$asset_name"
 
   tmp_manifest="$work/latest.next.json"
   jq \
@@ -111,11 +140,24 @@ for spec in "$@"; do
          notes: $notes
        }' "$manifest" > "$tmp_manifest"
   mv "$tmp_manifest" "$manifest"
-  updated_platforms+=("$platform")
 done
 
-# Upload all versioned archives BEFORE publishing latest.json so clients never see a broken URL.
-gh release upload "$RELEASE_TAG" -R "$GH_REPO" "${upload_files[@]}" --clobber
+# Upload all versioned archives in parallel BEFORE publishing latest.json so clients never see a broken URL.
+upload_pids=()
+for zip_path in "${upload_files[@]}"; do
+  gh release upload "$RELEASE_TAG" -R "$GH_REPO" "$zip_path" --clobber &
+  upload_pids+=("$!")
+done
+upload_failed=0
+for pid in "${upload_pids[@]}"; do
+  if ! wait "$pid"; then
+    upload_failed=1
+  fi
+done
+if [ "$upload_failed" -ne 0 ]; then
+  echo "one or more asset uploads failed" >&2
+  exit 1
+fi
 
 # Atomic manifest cutover + refresh release notes.
 gh release upload "$RELEASE_TAG" -R "$GH_REPO" "$manifest" --clobber
@@ -139,6 +181,7 @@ fi
 # For rolling canary releases, keep the newest 2 versioned artifacts per updated platform.
 if [ "$IS_PRERELEASE" = "true" ]; then
   assets_json=$(gh release view "$RELEASE_TAG" -R "$GH_REPO" --json assets)
+  delete_pids=()
   for plat in "${updated_platforms[@]}"; do
     mapfile -t stale < <(
       printf '%s' "$assets_json" | jq -r --arg pat "-${plat}." '
@@ -149,7 +192,13 @@ if [ "$IS_PRERELEASE" = "true" ]; then
     )
     for old_name in "${stale[@]}"; do
       [ -n "$old_name" ] || continue
-      gh release delete-asset "$RELEASE_TAG" "$old_name" -R "$GH_REPO" --yes || true
+      gh release delete-asset "$RELEASE_TAG" "$old_name" -R "$GH_REPO" --yes &
+      delete_pids+=("$!")
     done
   done
+  if [ "${#delete_pids[@]}" -gt 0 ]; then
+    for pid in "${delete_pids[@]}"; do
+      wait "$pid" || true
+    done
+  fi
 fi

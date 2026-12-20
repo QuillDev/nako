@@ -51,7 +51,7 @@ const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 /// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling
 /// back to `Cargo.toml`'s package version for local dev builds.
 pub fn current_version() -> &'static str {
-    option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    crate::app_version()
 }
 
 /// Platform key in `latest.json` for this build target.

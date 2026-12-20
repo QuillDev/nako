@@ -1,4 +1,6 @@
-use crate::contracts::*;
+#![forbid(unsafe_code)]
+
+use nako_client_contracts::*;
 use reqwest::{Client, Method, RequestBuilder};
 use std::marker::PhantomData;
 

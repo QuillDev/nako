@@ -1,4 +1,4 @@
-use crate::model::DictationModel;
+use nako_client_model::DictationModel;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 #[cfg(not(target_arch = "wasm32"))]
@@ -447,8 +447,9 @@ mod platform {
 
 // ── Native Android recorder (NakoActivity AudioRecord bridge) ────────────────
 
-#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
-pub(crate) mod android_bridge {
+#[cfg(not(target_arch = "wasm32"))]
+#[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
+pub mod android_bridge {
     use super::{MAX_RECORDING_SECONDS, TARGET_SAMPLE_RATE, encode_wav_i16, rms_level_i16};
     use std::io::{Read, Write};
     use std::net::{Shutdown, SocketAddr, TcpStream};

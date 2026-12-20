@@ -10,7 +10,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { run } from "../../../../agent/src/tools/shared.ts";
-import { canUpgrade, captureCommand, lockSeat, privacy, privateHost, resume, sharedGeneration } from "./privacy.ts";
+import { canUpgrade, captureCommand, hasDesktopGrant, lockSeat, privacy, privateAccess, privateDisplay, privateHost, resume, sharedGeneration } from "./privacy.ts";
 
 export type DesktopsConfig = {
   root?: string;
@@ -505,9 +505,16 @@ export class DesktopManager {
     return frame;
   }
 
-  async screenshot(name: string, out: string): Promise<string> {
+  async screenshot(name: string, out: string, privateSession?: string): Promise<string> {
     const d = this.read(name);
     if (!d) throw new Error(`no desktop ${name}`);
+    const held = privateAccess(this, d, privateSession);
+    if (held) {
+      const bin = Bun.which("grim") ?? "grim";
+      const res = await run([bin, "-t", "png", out], { env: privateDisplay(d), timeoutMs: 30_000 });
+      if (res.exitCode !== 0 || !held.check()) throw new Error("Desktop capture unavailable");
+      return out;
+    }
     const generation = sharedGeneration(d);
     const { cmd, env } = grim(d, this.prefix, "-t", "png", out);
     const res = await run(cmd, { env, timeoutMs: 30_000 });
@@ -523,7 +530,8 @@ export type ChatLiveness = {
   lastActivity(sessionId: string): Promise<number | null>;
 };
 
-export async function assertDesktopAccess(d: Desktop, sessionId: string, chats?: Pick<ChatLiveness, "live">) {
+export async function assertDesktopAccess(d: Desktop, sessionId: string, chats?: Pick<ChatLiveness, "live">, manager?: DesktopManager) {
+  if (manager && hasDesktopGrant(manager, d, sessionId)) return;
   if (d.owner && d.owner !== sessionId && (await chats?.live(d.owner))?.id !== sessionId) {
     throw new Error(`${d.name} belongs to another chat`);
   }

@@ -1,7 +1,6 @@
 import { z } from "zod";
 import { DesktopRequest, type DesktopInput, type DesktopReply, type SkydiveCommand, type SkydiveStatus } from "./request.ts";
-import { sharedGeneration } from "./privacy.ts";
-import { signIns } from "./sign-in.ts";
+import { activeHold, hold, lockSeat, privacy, privateHost, protectedSeat, registerHold, resume, sharedGeneration } from "./privacy.ts";
 import { type Desktop, type DesktopManager, grim } from "./manager.ts";
 import { editableFocus } from "./focus.ts";
 import { DesktopVideo } from "./video.ts";
@@ -11,7 +10,7 @@ const ViewerRequest = z.union([DesktopRequest, z.object({ action: z.literal("vid
 
 export type DesktopLease = {
   desk: Desktop; signal: AbortSignal; capture: () => Promise<string>;
-  handoff: { pause?: () => void; ask?: () => void; resume?: (notice: string) => void };
+  handoff: { pause?: () => void; resume?: (notice: string) => void };
 };
 export type MachineLease = {
   desk?: never;
@@ -204,12 +203,6 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
   }
   return {
     connected: () => group.some(v => !v.lifetime.signal.aborted),
-    ask: () => {
-      for (const v of group) {
-        v.revision++;
-        v.handoff.ask?.();
-      }
-    },
     close: () => { for (const v of group) v.close(); },
     async resume(notice: string) {
       for (const v of group) {
@@ -227,6 +220,57 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
   };
 }
 
+export type PrivateHandoffOptions = {
+  sessionId: string;
+  label: string;
+  signal: AbortSignal;
+  run: (ctx: { signal: AbortSignal; check: () => boolean; move: (sessionId: string) => void }) => Promise<string>;
+};
+
+export async function withPrivateDesktop(manager: DesktopManager, desk: Desktop, opts: PrivateHandoffOptions): Promise<{ status?: string; error?: string }> {
+  if (!desk.instance || !protectedSeat(desk) || !privateHost(manager)) {
+    return { error: "Private desktop hold unavailable." };
+  }
+  const release = lockSeat(manager, desk);
+  if (!release) return { error: "Desktop busy or changed. Try again." };
+  try {
+    const before = privacy(desk);
+    if (!before?.shared || before.blocked || opts.signal.aborted) return { error: "Desktop is unavailable." };
+    const paused = pauseViewers(manager, desk);
+    let notice = "Nako finished.";
+    let generation = "";
+    try {
+      await hold(desk, before.generation, async (lost, check, fresh) => {
+        generation = fresh;
+        const stop = AbortSignal.any([opts.signal, lost]);
+        if (stop.aborted || !check()) return true;
+        const registered = registerHold(manager, desk, {
+          generation: fresh,
+          sessionId: opts.sessionId,
+          label: opts.label,
+          check: () => check() && !stop.aborted,
+        });
+        try {
+          notice = await opts.run({ signal: stop, check: () => check() && !stop.aborted, move: registered.move });
+        } catch {
+          notice = "Nako stopped.";
+        } finally {
+          registered.release();
+        }
+        return check();
+      });
+      await resume(desk, generation);
+      await paused.resume(notice);
+      return { status: notice };
+    } catch {
+      paused.close();
+      return { error: "Private handoff interrupted. Stop and restart the desktop before sharing." };
+    }
+  } finally {
+    release();
+  }
+}
+
 function current(manager: DesktopManager, name: string, instance: string) {
   const desk = manager.read(name);
   if (!desk || manager.viewerInstance(desk) !== instance) throw new Error("Desktop changed or closed");
@@ -242,18 +286,18 @@ function status(manager: DesktopManager, viewer: Viewer, desk: Desktop, command?
     return jpeg!;
   };
   const skydive = skydiveControl(manager)?.({ desk, signal, capture, handoff: viewer.handoff }, command);
-  const login = viewer.paused && signIns(manager)?.current(desk);
-  return { revision: viewer.revision || undefined, skydive, signingIn: login?.origin, choice: login?.choice?.view() };
+  const held = viewer.paused ? activeHold(manager, desk) : undefined;
+  return { revision: viewer.revision || undefined, skydive, signingIn: held?.label };
 }
 
 async function openViewer(manager: DesktopManager, name: string, instance: string) {
   const desk = current(manager, name, instance);
   if ((await manager.status(desk)).state !== "running") throw new Error("Desktop is not running");
-  if (signIns(manager)?.current(desk)) throw new Error("Sign-in in progress");
+  if (activeHold(manager, desk)) throw new Error("Private handoff in progress");
   const viewer = new Viewer(manager, current(manager, name, instance));
   try {
     await viewer.acquire(desk);
-    if (signIns(manager)?.current(desk)) throw new Error("Sign-in in progress");
+    if (activeHold(manager, desk)) throw new Error("Private handoff in progress");
     viewer.check(current(manager, name, instance));
     return { ticket: viewer.ticket, stream: true, ...status(manager, viewer, desk) };
   } catch (error) {
@@ -277,7 +321,6 @@ async function input(manager: DesktopManager, viewer: Viewer, desk: Desktop,
     return { ticket, ...status(manager, viewer, desk, staleCommand(cmd)) };
   }
   if (viewer.paused) {
-    if (request.pointer) signIns(manager)?.current(desk)?.choice?.pointer(request.pointer);
     const local = cmd?.kind === "audio" || cmd?.kind === "stop" || viewer.handoff.pause ? cmd : undefined;
     return { ticket, ...status(manager, viewer, desk, local) };
   }

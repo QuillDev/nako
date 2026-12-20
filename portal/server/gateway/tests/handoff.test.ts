@@ -267,16 +267,15 @@ test("helpers for archived chats or Slack requests start archived unless explici
   expect((await runtime.store.listSessions({ source: "portal" })).map(s => s.title).toSorted()).toEqual(["ordinary", "request", "visible"]);
 });
 
-test("a detached Skydive chat keeps knowledge access without inheriting normal desktop or shell tools", async () => {
+test("a detached Skydive guide keeps knowledge access without desktop tools, while handed-off Dive tasks get full agent tools", async () => {
   const { runtime, wires } = await setup();
   const send = async (chatId: string) => {
     await runtime.handleInbound({ platform: "portal", userId: "owner", chatId, text: "What can you help with?" });
     return (JSON.parse(wires.at(-1)!).tools ?? []).map((t: { name: string }) => t.name).toSorted();
   };
   expect(await send(`skydive-${crypto.randomUUID()}`)).toEqual(["search_context", "skill_view", "skills_list"]);
-  for (const prefix of ["dive-login-", "dive-desk-"]) {
-    const tools = await send(prefix + crypto.randomUUID());
-    for (const tool of ["terminal", "computer_use", "browser_exec", "desktop", "desktop_sign_in"]) expect(tools).not.toContain(tool);
-  }
+  const deskTools = await send(`dive-desk-${crypto.randomUUID()}`);
+  expect(deskTools).toContain("terminal");
+  expect(deskTools).toContain("browser_exec");
   expect(await send("chat-1")).toContain("terminal");
 });

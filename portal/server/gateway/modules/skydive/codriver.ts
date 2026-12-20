@@ -16,13 +16,13 @@ export function isLoginRequest(text: string) {
   return text.length <= 400 && !/[\r\n\u0085\u2028\u2029]/.test(text) && !negatedLogin.test(text) && loginPhrase.test(text);
 }
 
-export function privateBrief(deskName: string, kind: string, text: string, context: string, task?: string, bitwardenEnabled = false) {
+export function privateBrief(deskName: string, kind: string, text: string, context: string, task?: string, authProviders: readonly string[] = []) {
   const tools = kind === "hypr"
     ? `Use browser_exec(desktop="${deskName}") for Chrome, desktop(action="screenshot", name="${deskName}") for screenshots, and computer_use for OS-level input on "${deskName}".`
     : `Use browser_exec(desktop="${deskName}") for Chrome (including screenshots, clicks, typing and DOM) and desktop(action="screenshot", name="${deskName}") for full-screen screenshots.`;
-  const auth = bitwardenEnabled
-    ? `For sign-in, use bitwarden_list_logins to pick the matching account and bitwarden_sign_in(desktop="${deskName}", item_id=..., account=...) for passwords, TOTP and saved passkeys. Keep credentials in the module. Check the reason on needs_user_action. Report a missing extension or pending passkey without retrying or requesting routine owner approval.`
-    : `Use your normal skills (such as browser-passkeys for Bitwarden, TOTP, SSO, or passkeys), browser_vault, and tools to complete the task on whatever site or app is open.`;
+  const auth = authProviders.length > 0
+    ? `For sign-in (providers: ${authProviders.join(", ")}), use browser_list_logins to pick the matching account and browser_sign_in(desktop="${deskName}", provider=..., login_id=..., account=...) for passwords, TOTP, and passkeys. Keep credentials in the tools. Check the reason on needs_user_action. Report a missing extension or pending passkey without retrying or requesting routine owner approval.`
+    : `For sign-in, use browser_list_logins and browser_sign_in(desktop="${deskName}", ...) for saved Nako passkeys, or your normal skills (such as browser-passkeys) and browser_vault on whatever site or app is open.`;
   const parts = [
     `You have taken over the owner's "${deskName}" desktop from Dive. Dive's remote stream to OpenAI is paused while you work, and the owner can watch the desktop live.`,
     `${tools} ${auth}`,

@@ -30,9 +30,10 @@ export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "b
   Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy; githubFetch?: GitFetch };
 
 const TOOLSETS = {
-  bitwarden_list_logins: "browser",
-  bitwarden_sign_in: "browser",
   browser_vault: "browser",
+  browser_list_logins: "browser",
+  browser_sign_in: "browser",
+  browser_register_passkey: "browser",
   preset_manage: "presets",
   browser_exec: "browser",
   desktop: "browser",
@@ -59,7 +60,15 @@ const TOOLSETS = {
 export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions = {}): AgentRuntimeFacade {
   const { portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob, modules, githubFetch, ...core } = options;
   const state = new PortalStateStore(runtime.database);
-  const createTools = createPortalToolsFactory({ access: runtime.access, portalDir, portalApiCall, onSendMessage, slackHistory, runCronJob });
+  const createTools = createPortalToolsFactory({
+    access: runtime.access,
+    portalDir,
+    portalApiCall,
+    onSendMessage,
+    slackHistory,
+    credentialProviders: modules?.credentialProviders ? (config) => modules.credentialProviders!(config) : undefined,
+    runCronJob,
+  });
   const portal = portalApiCall ?? (portalDir ? makePortalCaller(portalDir) : undefined);
   const workServers = core.connectMcp === false ? undefined : core.moduleMcp ?? (() => []);
   return new PortalAgent(runtime, {

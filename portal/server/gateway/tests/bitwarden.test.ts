@@ -2,16 +2,20 @@ import { afterAll, expect, test } from "bun:test";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
-import { MODULES } from "../modules/index.ts";
+import { originAllowedForItem } from "../auth/flows.ts";
+import { filterLogins, type CredentialProvider, type LoginSecret, type LoginSummary } from "../auth/providers.ts";
+import { createBrowserAuthTools } from "../auth/tools.ts";
+import { generateTotp } from "../auth/totp.ts";
+import { defineModule } from "../modules/api.ts";
 import { createBitwarden } from "../modules/bitwarden/index.ts";
-import { originAllowedForItem } from "../modules/bitwarden/flows.ts";
-import { generateTotp } from "../modules/bitwarden/totp.ts";
-import { CliBitwardenVault, filterLogins, type BitwardenVault, type LoginSecret, type LoginSummary } from "../modules/bitwarden/vault.ts";
+import { BITWARDEN_EXTENSION_ORIGIN, BITWARDEN_PROVIDER_ID, BITWARDEN_PROVIDER_TITLE, CliBitwardenVault, type BitwardenVault } from "../modules/bitwarden/vault.ts";
 import { desktops } from "../modules/desktops/index.ts";
 import { ModuleHost } from "../modules/host.ts";
+import { MODULES } from "../modules/index.ts";
 import { privateBrief } from "../modules/skydive/codriver.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { NakoRuntime } from "../runtime.ts";
@@ -66,8 +70,20 @@ async function launchIsolatedChrome(dir: string): Promise<{ cdpPort: number; sto
   return { cdpPort, stop };
 }
 
-function makeFakeVault(items: LoginSecret[]): BitwardenVault & { syncCalls: number; secretFetches: number; closed: boolean } {
-  const summaries: LoginSummary[] = items.map((i) => ({
+function makeFakeVault(
+  items: Array<Omit<LoginSecret, "provider" | "passkeyExtensionOrigin">>,
+  meta: { id?: string; title?: string; extensionOrigin?: string } = {},
+): BitwardenVault & { syncCalls: number; secretFetches: number; closed: boolean } {
+  const providerId = meta.id ?? BITWARDEN_PROVIDER_ID;
+  const providerTitle = meta.title ?? BITWARDEN_PROVIDER_TITLE;
+  const extensionOrigin = meta.extensionOrigin ?? BITWARDEN_EXTENSION_ORIGIN;
+  const fullItems: LoginSecret[] = items.map((i) => ({
+    ...i,
+    provider: providerId,
+    passkeyExtensionOrigin: extensionOrigin,
+  }));
+  const summaries: LoginSummary[] = fullItems.map((i) => ({
+    provider: providerId,
     id: i.id,
     name: i.name,
     username: i.username,
@@ -81,6 +97,8 @@ function makeFakeVault(items: LoginSecret[]): BitwardenVault & { syncCalls: numb
   }));
   let syncedAt: number | null = null;
   return {
+    id: providerId,
+    title: providerTitle,
     syncCalls: 0,
     secretFetches: 0,
     closed: false,
@@ -93,8 +111,8 @@ function makeFakeVault(items: LoginSecret[]): BitwardenVault & { syncCalls: numb
     },
     async getLoginSecret(itemId: string) {
       this.secretFetches++;
-      const found = items.find((i) => i.id === itemId);
-      if (!found) throw new Error("Bitwarden login item not found");
+      const found = fullItems.find((i) => i.id === itemId);
+      if (!found) throw new Error(`${providerTitle} login item not found`);
       return found;
     },
     async getTotpCode(_itemId: string, totpSecret?: string | null) {
@@ -104,7 +122,11 @@ function makeFakeVault(items: LoginSecret[]): BitwardenVault & { syncCalls: numb
   };
 }
 
-async function moduleWorld(vault: BitwardenVault, desk?: { name: string; cdpPort: number; owner: string | null }) {
+async function moduleWorld(
+  vault: BitwardenVault,
+  desk?: { name: string; cdpPort: number; owner: string | null },
+  extraProviders: CredentialProvider[] = [],
+) {
   const rootHome = tempDir("nako-bw-mod-");
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
@@ -112,9 +134,16 @@ async function moduleWorld(vault: BitwardenVault, desk?: { name: string; cdpPort
   runtime.vault().put("BW_SEC", "test-client-secret");
   runtime.vault().put("BW_PW", "test-master-password");
   const bw = createBitwarden({ createVault: () => vault, hasBinary: () => true });
+  const extraModules = extraProviders.map((provider) => defineModule({
+    name: provider.id,
+    title: provider.title,
+    settings: z.object({}),
+    credentials: () => provider,
+    start: async () => ({}),
+  }));
   const host = new ModuleHost({
     runtime,
-    modules: [desktops, bw, createSkydive()],
+    modules: [desktops, bw, ...extraModules, createSkydive()],
     portal: async () => ({}),
     notify: async () => undefined,
     post: async () => undefined,
@@ -122,6 +151,14 @@ async function moduleWorld(vault: BitwardenVault, desk?: { name: string; cdpPort
   });
   host.start();
   cleanups.push(async () => { host.stop(); await runtime.close(); });
+
+  const authTools = createBrowserAuthTools({
+    rootHome,
+    vault: runtime.vault(),
+    getConfig: () => runtime.config.get(),
+    credentialProviders: (cfg) => host.credentialProviders(cfg),
+  });
+  const tool = (name: string) => authTools.find((t) => t.name === name)!;
 
   if (desk) {
     const dir = join(rootHome, "desktops", desk.name);
@@ -135,7 +172,7 @@ async function moduleWorld(vault: BitwardenVault, desk?: { name: string; cdpPort
       ].join("\n") + "\n",
     );
   }
-  return { rootHome, runtime, host };
+  return { rootHome, runtime, host, tool };
 }
 
 function startMockGoogleServer() {
@@ -172,7 +209,6 @@ function startMockGoogleServer() {
         return Response.redirect(`${url.origin}/selfie-nudge`, 303);
       }
       if (url.pathname === "/selfie-nudge") {
-        // Real Google post-auth selfie prompt uses an anchor with aria-label="Not now" and empty visible text.
         return html(`<h1>Add a selfie, just in case</h1><a href="/youtube" aria-label="Not now" style="display:inline-block;width:80px;height:30px"></a>`);
       }
       return new Response("not found", { status: 404 });
@@ -295,7 +331,7 @@ function startMockGenericServer() {
   return { origin: `http://127.0.0.1:${server.port}` };
 }
 
-test("Bitwarden is registered in MODULES alongside Desktops and Dive, validates its vault secrets, and caches non-secret login metadata", async () => {
+test("Bitwarden plugs into the unified browser_list_logins / browser_sign_in surface alongside other providers, validates vault secrets, and caches non-secret metadata", async () => {
   expect(MODULES.map((m) => m.name)).toContain("bitwarden");
   const vault = makeFakeVault([
     {
@@ -317,7 +353,18 @@ test("Bitwarden is registered in MODULES alongside Desktops and Dive, validates 
       passkeyRpIds: [],
     },
   ]);
-  const { host, runtime, rootHome } = await moduleWorld(vault);
+  const onePass = makeFakeVault([
+    {
+      id: "op-github",
+      name: "GitHub",
+      username: "alice-dev",
+      password: "op-secret-password-111",
+      totpSecret: null,
+      uris: ["https://github.com"],
+      passkeyRpIds: [],
+    },
+  ], { id: "onepassword", title: "1Password" });
+  const { host, rootHome, tool } = await moduleWorld(vault, undefined, [onePass]);
 
   const bwView = (await host.view()).find((v) => v.name === "bitwarden");
   expect(bwView).toMatchObject({ name: "bitwarden", title: "Bitwarden", enabled: false });
@@ -335,30 +382,43 @@ test("Bitwarden is registered in MODULES alongside Desktops and Dive, validates 
     enabled: true,
     settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW", server_url: "" },
   });
+  await host.set("onepassword", { enabled: true });
 
-  const tools = host.tools(await runtime.config.get());
-  const listTool = tools.find((t) => t.name === "bitwarden_list_logins")!;
-  const signInTool = tools.find((t) => t.name === "bitwarden_sign_in")!;
-  expect(listTool.deferred).toBe(true);
-  expect(signInTool.deferred).toBe(true);
-  expect(signInTool.parameters.safeParse({ desktop: "d1", item_id: "--help" }).success).toBe(false);
-  expect(signInTool.parameters.safeParse({ desktop: "d1", item_id: "item-1", url: "file:///etc/passwd" }).success).toBe(false);
+  const listTool = tool("browser_list_logins");
+  const signInTool = tool("browser_sign_in");
+  expect(signInTool.parameters.safeParse({ desktop: "d1", login_id: "--help" }).success).toBe(false);
+  expect(signInTool.parameters.safeParse({ desktop: "d1", login_id: "item-1", url: "file:///etc/passwd" }).success).toBe(false);
 
   const ctx: ToolContext = { sessionId: "owner-1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
   const first = (await listTool.execute({ query: "https://www.youtube.com/", refresh: false }, ctx)) as Record<string, unknown>;
   expect(JSON.stringify(first)).not.toContain("super-secret-password-999");
   expect(JSON.stringify(first)).not.toContain("JBSWY3DPEHPK3PXP");
   expect(first).toMatchObject({
+    providers: [
+      { id: "nako", title: "Nako Passkeys" },
+      { id: "bitwarden", title: "Bitwarden" },
+      { id: "onepassword", title: "1Password" },
+    ],
     total: 1,
-    logins: [{ id: "item-google", username: "alice@example.test", methods: ["password", "totp", "passkey"] }],
+    logins: [{ provider: "bitwarden", id: "item-google", username: "alice@example.test", methods: ["password", "totp", "passkey"] }],
   });
 
+  // Multiple providers answer through the same unified browser_list_logins tool
+  const all = (await listTool.execute({ refresh: false }, ctx)) as { logins: LoginSummary[] };
+  expect(all.logins.map((l) => `${l.provider}:${l.id}`).toSorted()).toEqual([
+    "bitwarden:item-google",
+    "bitwarden:item-okta",
+    "onepassword:op-github",
+  ]);
+  const onlyOp = (await listTool.execute({ provider: "onepassword", refresh: false }, ctx)) as { logins: LoginSummary[] };
+  expect(onlyOp.logins.map((l) => `${l.provider}:${l.id}`)).toEqual(["onepassword:op-github"]);
+
   const syncsBeforeSecond = vault.syncCalls;
-  const second = (await listTool.execute({ query: "work.okta.com", refresh: false }, ctx)) as Record<string, unknown>;
-  expect(second).toMatchObject({ cached: true, logins: [{ id: "item-okta" }] });
+  const second = (await listTool.execute({ query: "work.okta.com", provider: "bitwarden", refresh: false }, ctx)) as Record<string, unknown>;
+  expect(second).toMatchObject({ cached: true, logins: [{ provider: "bitwarden", id: "item-okta" }] });
   expect(vault.syncCalls).toBe(syncsBeforeSecond);
 
-  await listTool.execute({ query: "work.okta.com", refresh: true }, ctx);
+  await listTool.execute({ query: "work.okta.com", provider: "bitwarden", refresh: true }, ctx);
   expect(vault.syncCalls).toBe(syncsBeforeSecond + 1);
 
   await expect(listTool.execute({ query: "google.com", refresh: false }, { ...ctx, coworkerAccess: true })).rejects.toThrow("owner chats");
@@ -366,7 +426,9 @@ test("Bitwarden is registered in MODULES alongside Desktops and Dive, validates 
 
   await host.set("bitwarden", { enabled: false });
   expect(vault.closed).toBe(true);
-  expect(await listTool.execute({ query: "google.com", refresh: false }, ctx)).toEqual({ error: "Bitwarden is off" });
+  expect(await listTool.execute({ query: "google.com", provider: "bitwarden", refresh: false }, ctx)).toMatchObject({
+    error: 'Credential provider "bitwarden" is not enabled.',
+  });
 });
 
 test("CliBitwardenVault isolates appdata, passes secrets only via env, reuses in-memory session without re-unlocking, and locks on close", async () => {
@@ -402,7 +464,7 @@ esac
   const listed = await vault.listLogins({ query: "example.com" });
   expect(listed.cached).toBe(false);
   expect(listed.logins).toEqual([
-    { id: "id-1", name: "Example", username: "u@example.com", uris: ["https://example.com/login"], methods: ["password", "totp"] },
+    { provider: "bitwarden", id: "id-1", name: "Example", username: "u@example.com", uris: ["https://example.com/login"], methods: ["password", "totp"] },
   ]);
   expect((await vault.listLogins({ query: "example.com" })).cached).toBe(true);
 
@@ -430,14 +492,15 @@ test("originAllowedForItem enforces exact Okta tenant and loopback port origins 
   expect(originAllowedForItem("http://127.0.0.1:41235/login", { uris: ["http://127.0.0.1:41234"] })).toBe(false);
 });
 
-test("Dive private takeover guides Nako to use Bitwarden tools when enabled and preserves fallback when disabled", () => {
-  const withoutBw = privateBrief("desk-a", "wayland", "log me in", "", undefined, false);
-  expect(withoutBw).toContain("browser-passkeys");
-  expect(withoutBw).not.toContain("bitwarden_sign_in");
+test("Dive private takeover guides Nako to use unified browser sign-in tools with active credential providers", () => {
+  const withoutExternal = privateBrief("desk-a", "wayland", "log me in", "", undefined, []);
+  expect(withoutExternal).toContain("browser_list_logins");
+  expect(withoutExternal).toContain("browser-passkeys");
 
-  const withBw = privateBrief("desk-a", "wayland", "log me in", "", undefined, true);
-  expect(withBw).toContain("bitwarden_list_logins");
-  expect(withBw).toContain('bitwarden_sign_in(desktop="desk-a"');
+  const withProviders = privateBrief("desk-a", "wayland", "log me in", "", undefined, ["Bitwarden", "1Password"]);
+  expect(withProviders).toContain("Bitwarden, 1Password");
+  expect(withProviders).toContain("browser_list_logins");
+  expect(withProviders).toContain('browser_sign_in(desktop="desk-a"');
 });
 
 test.if(Boolean(CHROME))("Google + YouTube flow handles type=text #identifierId, password autofill, optional selfie prompt with aria-label Not now, and verifies signed-in account under 5s", async () => {
@@ -447,23 +510,23 @@ test.if(Boolean(CHROME))("Google + YouTube flow handles type=text #identifierId,
     id: "google-personal", name: "Personal Google", username: "personal@example.test",
     password: "google-test-pw-42", totpSecret: null, uris: [origin], passkeyRpIds: [],
   }]);
-  const { host, runtime, rootHome } = await moduleWorld(vault, { name: "yt-test", cdpPort: chrome.cdpPort, owner: "s1" });
+  const { host, rootHome, tool } = await moduleWorld(vault, { name: "yt-test", cdpPort: chrome.cdpPort, owner: "s1" });
   await host.set("desktops", { enabled: true });
   await host.set("bitwarden", { enabled: true, settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW" } });
 
-  const signIn = host.tools(await runtime.config.get()).find((t) => t.name === "bitwarden_sign_in")!;
+  const signIn = tool("browser_sign_in");
   const ctx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-  const result = (await signIn.execute({ desktop: "yt-test", item_id: "google-personal", url: `${origin}/youtube`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
+  const result = (await signIn.execute({ desktop: "yt-test", provider: "bitwarden", login_id: "google-personal", url: `${origin}/youtube`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
 
   expect(result).toMatchObject({
-    status: "signed_in", provider: "google", account: "personal@example.test", verified: "account", url: `${origin}/youtube`,
+    status: "signed_in", credential_provider: "bitwarden", provider: "google", account: "personal@example.test", verified: "account", url: `${origin}/youtube`,
     steps: ["navigate", "click_sign_in", "enter_identifier", "enter_password", "dismiss_prompt"],
   });
   expect((result.timing_ms as { total: number }).total).toBeLessThan(5000);
   expect(submittedPasswords).toEqual(["google-test-pw-42"]);
   expect(JSON.stringify(result)).not.toContain("google-test-pw-42");
 
-  const again = (await signIn.execute({ desktop: "yt-test", item_id: "google-personal", url: `${origin}/youtube`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
+  const again = (await signIn.execute({ desktop: "yt-test", provider: "bitwarden", login_id: "google-personal", url: `${origin}/youtube`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
   expect(again).toMatchObject({ status: "already_signed_in", account: "personal@example.test", verified: "account" });
   expect(submittedPasswords).toHaveLength(1);
 }, 30_000);
@@ -476,17 +539,17 @@ test.if(Boolean(CHROME))("Okta flow selects Password then Google Authenticator T
     id: "okta-work", name: "Work Okta", username: "worker@work.test",
     password: "okta-pw-secret-99", totpSecret, uris: [origin], passkeyRpIds: [],
   }]);
-  const { host, runtime, rootHome } = await moduleWorld(vault, { name: "okta-test", cdpPort: chrome.cdpPort, owner: "s1" });
+  const { host, rootHome, tool } = await moduleWorld(vault, { name: "okta-test", cdpPort: chrome.cdpPort, owner: "s1" });
   await host.set("desktops", { enabled: true });
   await host.set("bitwarden", { enabled: true, settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW" } });
 
-  const signIn = host.tools(await runtime.config.get()).find((t) => t.name === "bitwarden_sign_in")!;
+  const signIn = tool("browser_sign_in");
   const ctx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-  const result = (await signIn.execute({ desktop: "okta-test", item_id: "okta-work", url: `${origin}/login`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
+  const result = (await signIn.execute({ desktop: "okta-test", provider: "bitwarden", login_id: "okta-work", url: `${origin}/login`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
 
   expect(clickedOktaVerify.hit).toBe(false);
   expect(result).toMatchObject({
-    status: "signed_in", provider: "okta", account: "worker@work.test", verified: "account", url: `${origin}/dashboard`,
+    status: "signed_in", credential_provider: "bitwarden", provider: "okta", account: "worker@work.test", verified: "account", url: `${origin}/dashboard`,
     steps: ["navigate", "enter_identifier", "select_password", "enter_password", "select_totp", "enter_totp"],
   });
   expect((result.timing_ms as { total: number }).total).toBeLessThan(5000);
@@ -502,46 +565,47 @@ test.if(Boolean(CHROME))("refuses mismatched logins and does not launch a passke
     { id: "matching-origin-item", name: "Matching Origin", username: "alice@example.test", password: "never-autofill-me-either", totpSecret: null, uris: [origin], passkeyRpIds: ["example.test"] },
     { id: "passkey-item", name: "Passkey", username: "alice@example.test", password: null, totpSecret: null, uris: [origin], passkeyRpIds: ["127.0.0.1"] },
   ]);
-  const { host, runtime, rootHome } = await moduleWorld(vault, { name: "safe-test", cdpPort: chrome.cdpPort, owner: "s1" });
+  const { host, rootHome, tool } = await moduleWorld(vault, { name: "safe-test", cdpPort: chrome.cdpPort, owner: "s1" });
   await host.set("desktops", { enabled: true });
   await host.set("bitwarden", { enabled: true, settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW" } });
 
-  const signIn = host.tools(await runtime.config.get()).find((t) => t.name === "bitwarden_sign_in")!;
+  const signIn = tool("browser_sign_in");
   const ctx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
 
-  const badOrigin = (await signIn.execute({ desktop: "safe-test", item_id: "mismatch-origin-item", url: `${origin}/evil-login`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
+  const badOrigin = (await signIn.execute({ desktop: "safe-test", provider: "bitwarden", login_id: "mismatch-origin-item", url: `${origin}/evil-login`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(badOrigin).toMatchObject({ status: "origin_mismatch", reason: "origin_mismatch" });
 
-  const badAccount = (await signIn.execute({ desktop: "safe-test", item_id: "matching-origin-item", url: `${origin}/wrong-account`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
+  const badAccount = (await signIn.execute({ desktop: "safe-test", provider: "bitwarden", login_id: "matching-origin-item", url: `${origin}/wrong-account`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(badAccount).toMatchObject({ status: "account_mismatch", reason: "account_mismatch", account: "other@example.test" });
 
-  const passkeyPause = (await signIn.execute({ desktop: "safe-test", item_id: "matching-origin-item", url: `${origin}/challenge/pk`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
+  const passkeyPause = (await signIn.execute({ desktop: "safe-test", provider: "bitwarden", login_id: "matching-origin-item", url: `${origin}/challenge/pk`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(passkeyPause).toMatchObject({ status: "needs_user_action", reason: "passkey_approval" });
 
-  const passkey = { desktop: "safe-test", item_id: "passkey-item", url: `${origin}/challenge/pk`, timeout_s: 15 };
+  const passkey = { desktop: "safe-test", provider: "bitwarden", login_id: "passkey-item", url: `${origin}/challenge/pk`, timeout_s: 15 };
   expect(await signIn.execute({ ...passkey, account: "other@example.test" }, ctx)).toMatchObject({ status: "account_mismatch" });
   expect(await signIn.execute(passkey, ctx)).toMatchObject({ status: "needs_user_action", reason: "passkey_provider_unavailable" });
   expect(leaked).toEqual([]);
   expect(JSON.stringify([badOrigin, badAccount, passkeyPause])).not.toContain("never-autofill-me");
 }, 30_000);
 
-test.if(Boolean(CHROME))("generic single-page username+password site fills both fields once and verifies signed-in session", async () => {
+test.if(Boolean(CHROME))("generic single-page username+password site signs in via any pluggable provider (e.g. 1Password) without provider-specific flow code", async () => {
   const chrome = await launchIsolatedChrome(tempDir("nako-bw-chrome-generic-"));
   const { origin } = startMockGenericServer();
-  const vault = makeFakeVault([{
+  const bwVault = makeFakeVault([]);
+  const onePass = makeFakeVault([{
     id: "generic-1", name: "Generic App", username: "gen@example.test",
     password: "gen-secret-777", totpSecret: null, uris: [origin], passkeyRpIds: [],
-  }]);
-  const { host, runtime, rootHome } = await moduleWorld(vault, { name: "gen-test", cdpPort: chrome.cdpPort, owner: "s1" });
+  }], { id: "onepassword", title: "1Password" });
+  const { host, rootHome, tool } = await moduleWorld(bwVault, { name: "gen-test", cdpPort: chrome.cdpPort, owner: "s1" }, [onePass]);
   await host.set("desktops", { enabled: true });
-  await host.set("bitwarden", { enabled: true, settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW" } });
+  await host.set("onepassword", { enabled: true });
 
-  const signIn = host.tools(await runtime.config.get()).find((t) => t.name === "bitwarden_sign_in")!;
+  const signIn = tool("browser_sign_in");
   const ctx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-  const result = (await signIn.execute({ desktop: "gen-test", item_id: "generic-1", url: `${origin}/login`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
+  const result = (await signIn.execute({ desktop: "gen-test", provider: "onepassword", login_id: "generic-1", url: `${origin}/login`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
 
   expect(result).toMatchObject({
-    status: "signed_in", provider: "generic", account: "gen@example.test", verified: "account",
+    status: "signed_in", credential_provider: "onepassword", provider: "generic", account: "gen@example.test", verified: "account",
     url: `${origin}/app`, steps: ["navigate", "enter_identifier", "enter_password"],
   });
   expect(JSON.stringify(result)).not.toContain("gen-secret-777");

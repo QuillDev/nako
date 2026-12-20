@@ -163,6 +163,16 @@ export class SecretsVault {
       if (value.length >= 6 && out.includes(value)) {
         out = out.replaceAll(value, `[REDACTED:${name}]`);
       }
+      if (name.startsWith("PASSKEY_") && value.includes('"nako_passkey"')) {
+        try {
+          const parsed = z.object({ privateKey: z.string().min(6) }).safeParse(JSON.parse(value));
+          if (parsed.success && out.includes(parsed.data.privateKey)) {
+            out = out.replaceAll(parsed.data.privateKey, `[REDACTED:${name}]`);
+          }
+        } catch {
+          /* ignore malformed entry */
+        }
+      }
     }
     return out;
   }

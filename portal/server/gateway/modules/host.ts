@@ -11,6 +11,7 @@ import { z } from "zod";
 import { type AppConfig, loadEnv } from "../../../../agent/src/config/index.ts";
 import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
+import type { CredentialProvider } from "../auth/providers.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/admissions.ts";
@@ -407,6 +408,16 @@ export class ModuleHost {
     return error ? [] : erp.delegatedTools(this.#actions(erp, settings), scope);
   }
 
+  /** Credential providers exposed by enabled modules for unified desktop browser sign-in. */
+  credentialProviders(config: AppConfig): CredentialProvider[] {
+    return this.#deps.modules.flatMap((module) => {
+      if (!module.credentials || !config.modules?.[module.name]?.enabled) return [];
+      const { settings, error } = this.#check(module, config);
+      if (error) return [];
+      return [module.credentials(this.#actions(module, settings))];
+    });
+  }
+
   /** The tools enabled modules give the agent. */
   tools(config: AppConfig): RegisteredTool[] {
     return this.#deps.modules.flatMap((module) => {
@@ -671,6 +682,7 @@ export class ModuleHost {
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
       config: () => module.name === "slack" || module.name === "discord" ? new ConfigStore(runtime.store).get() : runtime.config.get(),
+      credentialProviderTitles: (config) => this.credentialProviders(config).map((p) => p.title),
       notify: (text) => this.#deps.notify(text),
       post: async (target, text) => {
         const [platform, ...rest] = target.split(":");

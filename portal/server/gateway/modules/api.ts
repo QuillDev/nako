@@ -10,6 +10,20 @@ import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, Tu
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
+import type { CredentialProvider } from "../auth/providers.ts";
+export {
+  baseDomain,
+  extractHost,
+  filterLogins,
+  isGooglePropertyHost,
+  sanitizeUri,
+  type CredentialProvider,
+  type LoginMethod,
+  type LoginSecret,
+  type LoginSummary,
+  type ProviderListResult,
+} from "../auth/providers.ts";
+export { generateTotp } from "../auth/totp.ts";
 
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { captureCommand, grantDesktopAccess, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
@@ -153,6 +167,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
   /** The config, read now. */
   config(): Promise<AppConfig>;
+  /** Titles of enabled credential provider modules (e.g. Bitwarden, 1Password). */
+  credentialProviderTitles?(config: AppConfig): string[];
   /** Posts to the owner's inbox. */
   notify(text: string): Promise<void>;
   /** Posts to a send_message target, like slack:C123 or portal:inbox. */
@@ -208,6 +224,8 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   storePrefix?: string;
   validate?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => string | null;
   mcp?: (ctx: ModuleActions<z.output<T>>, config: AppConfig, enabled: boolean) => ModuleMcpServer;
+  /** A credential provider plugged into Nako's unified desktop browser sign-in tools. */
+  credentials?: (ctx: ModuleActions<z.output<T>>) => CredentialProvider;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
   delegatedTools?: (ctx: ModuleActions<z.output<T>>, scope: Delegation) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */

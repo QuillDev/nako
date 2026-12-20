@@ -11,6 +11,8 @@ import type { SendMessageFn } from "./tools/messaging.ts";
 import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, privateSlackReply, readTaskOrigin } from "./task-origin.ts";
 import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
+import type { CredentialProvider } from "./auth/providers.ts";
+import { NAKO_PROVIDER_TITLE } from "./auth/passkeys-store.ts";
 import type { ModuleChat } from "./modules/api.ts";
 import { platformChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
 
@@ -42,6 +44,7 @@ export type ModulePolicy = {
   resolveSlackRecipient?(name: string): Promise<string | undefined>;
   sendTeamDM?(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay?: boolean, jpeg?: Buffer<ArrayBuffer>): Promise<void | { channel: string; id: string }>;
   delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
+  credentialProviders?: (config: AppConfig) => CredentialProvider[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
 };
@@ -78,6 +81,12 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest, c
 function permissionCaller({ session }: TurnRequest, config: AppConfig, portal?: PortalApiCall) {
   if (session.source === "portal" && session.chat_id && !session.chat_id.startsWith("legacy-inbox-") &&
       config.slack?.default_profile) return portal;
+}
+
+function desktopAuthHint(config: AppConfig, source: string, chatId: string | null, modules?: ModulePolicy) {
+  if (!config.modules?.desktops?.enabled || (source === "portal" && chatId?.startsWith("skydive-"))) return undefined;
+  const providerNames = [NAKO_PROVIDER_TITLE, ...(modules?.credentialProviders?.(config) ?? []).map((p) => p.title)];
+  return `Desktop browser sign-in is enabled (providers: ${providerNames.join(", ")}). Call browser_list_logins (you can open the desktop in parallel) to find matching accounts or passkeys, then call browser_sign_in for passwords, TOTP, and passkeys. Use browser_register_passkey to save a new Nako passkey on a site's Add Passkey page. Keep credentials in the tools. Verify the destination account. A pending passkey is not a request for owner approval.`;
 }
 
 function permissionHint(turnTools: RegisteredTool[]) {
@@ -147,7 +156,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
     : undefined;
   const hints = await modules?.prompt(config, chat);
-  const instructions = [extra, hints].filter(Boolean).join("\n\n");
+  const instructions = [extra, desktopAuthHint(config, source, chatId, modules), hints].filter(Boolean).join("\n\n");
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
   if (work) return withWorkInstructions(instructions, work);

@@ -7,7 +7,6 @@ import type { ProcessExit } from "../../../../agent/src/tools/terminal.ts";
 import type { NakoRuntime, TurnRequest, TurnSink } from "../runtime.ts";
 import { audience } from "./policy.ts";
 import { currentProfile, destination } from "./requests.ts";
-import { sheetOrigin } from "./team-documents.ts";
 import { messageOrigin, originSchema } from "./request-source.ts";
 
 // Only the gateway supplies a return address. It travels with jobs across gateway handovers.
@@ -23,7 +22,7 @@ async function capture(runtime: NakoRuntime, request: TurnRequest, message?: num
     route.generation = await runtime.store.getKv(`portal:credential-generation:${route.account}`);
     route.profile = await runtime.store.getKv(`portal:work-scope:${session.id}`);
   }
-  return JSON.stringify({ ...route, session: session.id, sheets: sheetOrigin(request) });
+  return JSON.stringify({ ...route, session: session.id });
 }
 
 async function resolveChat(runtime: NakoRuntime, route: Route) {

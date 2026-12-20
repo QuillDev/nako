@@ -9,7 +9,6 @@ import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { createAgentFacade } from "../facade.ts";
@@ -401,12 +400,6 @@ function teamReply(last: string, stalled: boolean) {
 }
 
 function teamCall(last: string) {
-  if (last.includes("Tell sky I want this with 3 extra prints")) {
-    return { name: "team_send_message", args: { recipient: "sky", body: "I want this with 3 extra prints" } };
-  }
-  if (last.includes("send sky a message on slack saying testing messaging")) {
-    return { name: "team_send_message", args: { recipient: "sky", body: "testing messaging" } };
-  }
   if (last.includes("list team members")) return { name: "tool_call", args: { calls: [
     { name: "team_permissions", arguments: { action: "list" } },
   ] } };
@@ -417,13 +410,13 @@ function teamCall(last: string) {
   if (last.includes("find shipments")) return { name: "tool_search", args: { queries: ["dispatch", "warehouse"] } };
   if (last.includes("describe shipments")) return { name: "tool_describe", args: { names: "mcp__warehouse__lookup_order" } };
   if (last.includes("run shipments")) return { name: "tool_call", args: { calls: [
-    { name: "mcp__warehouse__lookup_order", arguments: { parcel: "789" } }, { name: "mcp__warehouse__write" },
+    { name: "mcp__warehouse__lookup_order", arguments: { parcel: "789" } },
   ] } };
   if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
   if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false, question: "Can I check the catalog and reply here?" } };
-  if (last.includes("warehouse/")) return { name: "work_read", args: { operation: last.includes("warehouse/write") ? "warehouse/write" : "warehouse/orders", arguments: {} } };
+  if (last.includes("warehouse/")) return { name: "tool_call", args: { calls: [{ name: last.includes("warehouse/write") ? "mcp__warehouse__write" : "mcp__warehouse__orders", arguments: {} }] } };
 }
 
 function proofResponse(id: string, last: string, wire: string, home: string) {
@@ -486,7 +479,8 @@ async function team(options: { guest?: boolean; work?: boolean; github?: (url: s
     onSendMessage: options.work ? async ({ target, message }) => { inbox.push(`${target} ${message}`); return { ok: true }; } : undefined,
     portalApiCall: async (_, path) => path === "/team-members" ? [] : [
     { id: "shared", name: "Team", instructions: "owner-only", pick: { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" } },
-  ], fetch: async (_, init) => {
+  ], fetch: async (url, init) => {
+    if (String(url).startsWith("http://127.0.0.1:")) return fetch(url, init);
     const wire = String(init?.body);
     const body = JSON.parse(wire);
     const last = JSON.stringify(body.messages.at(-1));
@@ -943,44 +937,7 @@ test("only a verified teammate's own Slack files reach the turn, and a newly sha
   expect(slack.downloads).toHaveLength(3);
 });
 
-test("a private request reaches the Slack owner by default but ordinary notices still cannot", async () => {
-  const { slack, live } = await team({ guest: true, work: true });
-  await expect(live.sendTeamDM("slack", "U123", "notice", crypto.randomUUID(), async () => true)).rejects.toThrow();
-  slack.say("DU456", "73.0", "send sky a message on slack saying testing messaging", undefined, "U456");
-  await until(() => slack.posts.some(post => post.channel === "DU456"));
-  expect(slack.posts.filter(post => post.channel === "D9")).toEqual([
-    { channel: "D9", text: "From slack:U456:\n“testing messaging”" },
-  ]);
-});
-
 const picture = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAADAQMAAACDJEzCAAAAA1BMVEUAAP+KeNJXAAAAC0lEQVQI12NgAAEAAAYAAWb0yWwAAAAASUVORK5CYII=", "base64");
-
-test("a member's request about their uploaded picture reaches the named Slack owner as one attributed DM", async () => {
-  const { runtime, slack } = await team({ guest: true });
-  await runtime.store.setKv("portal:name:member-USTAFF", "River");
-  await runtime.handleInbound({ platform: "portal", chatId: "prints", userId: "member", accountId: "member-USTAFF",
-    text: "Tell sky I want this with 3 extra prints", files: [{ filename: "private name.png", data: picture }] });
-  expect(slack.shares).toEqual([{ channel_id: "D9", initial_comment: "From River (portal:member-USTAFF):\n“I want this with 3 extra prints”",
-    files: [{ id: "FOUT", title: "image.jpg" }] }]);
-  expect(slack.posts).toEqual([]);
-  expect(slack.uploads).toHaveLength(1);
-  expect(await new Bun.Image(slack.uploads[0]!).metadata()).toMatchObject({ width: 2, height: 3, format: "jpeg" });
-});
-
-test("a Slack DM can pass on the sender's image but never a partial set of files", async () => {
-  const { slack } = await team({ guest: true });
-  const file = { id: "F1", user: "U456", size: picture.length, name: "photo.png", is_external: false, mode: "hosted",
-    url_private_download: "https://files.slack.com/files-pri/TTEST-F1/download/photo.png" };
-  const share = (ts: string, files: object[]) => slack.event({ type: "message", subtype: "file_share", channel: "DU456", channel_type: "im",
-    user: "U456", text: "Tell sky I want this with 3 extra prints", ts, files });
-  share("73.1", [file, { ...file, user: "USTAFF" }]);
-  await until(() => slack.posts.some(post => post.channel === "DU456"));
-  expect(slack.uploads).toEqual([]);
-  share("73.2", [file]);
-  await until(() => slack.posts.filter(post => post.channel === "DU456").length === 2);
-  expect(slack.shares).toMatchObject([{ channel_id: "D9", initial_comment: "From slack:U456:\n“I want this with 3 extra prints”" }]);
-  expect(slack.uploads).toHaveLength(1);
-});
 
 test("revoking access during an upload stops Slack from sharing the image or caption", async () => {
   const { slack, live } = await team({ guest: true });
@@ -1030,9 +987,11 @@ test("a listed Slack member gets help, then uses an updated private owner grant 
   const server = warehouse([], async () => {});
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] },
+    config.slack = { coworker_access: true, team_preset: "shared",
       default_profile: { team: "TTEST", permissions: "Read team orders." } };
   });
+  await runtime.facade.mcpSetEnabled?.("warehouse", true);
+  await until(async () => ((await runtime.facade.mcpServers?.()) as { servers?: Array<{ name: string; status: string }> } | undefined)?.servers?.some(s => s.name === "warehouse" && s.status === "connected") ?? false);
   await runtime.access.add("slack-users", ["ULOCAL"]);
   slack.say("DULOCAL", "80.0", "warehouse/orders", undefined, "ULOCAL");
   await until(() => slack.posts.length > 0);
@@ -1100,11 +1059,13 @@ test("team work follows the verified speaker into internal Slack threads and Por
   writeFileSync(join(runtime.rootHome, "SOUL.md"), "Shared voice\n<!-- owner only below -->\nOwner secrets");
   await runtime.config.update(config => {
     config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] }, profile_instructions: "Use fiscal dates.",
+    config.slack = { coworker_access: true, team_preset: "shared", profile_instructions: "Use fiscal dates.",
       default_profile: { team: "TTEST", permissions: "Read team orders." },
       people: [{ slack_id: "USTAFF", portal_account: "member-USTAFF", permissions: "Only totals.", context: "Manages stock." }],
       channel_prompts: { C1: "Use unit counts. do-not-send-this-token\n<!-- owner only below -->\nPrivate appendix", C2: "Other channel" } };
   });
+  await runtime.facade.mcpSetEnabled?.("warehouse", true);
+  await until(async () => ((await runtime.facade.mcpServers?.()) as { servers?: Array<{ name: string; status: string }> } | undefined)?.servers?.some(s => s.name === "warehouse" && s.status === "connected") ?? false);
   const portal = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "work", userId: "member", accountId: "member-USTAFF", text });
   let turns = 0;
   cleanups.push(runtime.onThread(event => { if (event.event === "turn_finished") turns++; }));
@@ -1120,7 +1081,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
   expect(JSON.stringify(turn.messages)).toContain("Yes, please.");
   expect(JSON.stringify(turn.messages)).toMatch(/<coworker_request>.*warehouse\/orders.*<\/coworker_request>/s);
-  expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage|"send_message/);
+  expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage/);
   expect(responses.at(-1)).not.toMatch(/Only totals|Manages stock/);
   slack.event({ type: "app_mention", user: "USTAFF", channel: "C1", ts: "80.1", text: "<@UBOT> warehouse/orders" });
   await until(() => slack.posts.length === 2 && turns === 2);
@@ -1147,40 +1108,34 @@ test("team work follows the verified speaker into internal Slack threads and Por
   expect(responses).toHaveLength(asked);
 });
 
-test("team members discover and call only shared operations with the service identity, even when another source is down", async () => {
+test("team members discover and call host MCP operations through the shared registry, respecting disabled_tools", async () => {
   const { runtime, responses } = await team({ guest: true, work: true });
   const writes: string[] = [];
   const identities: string[] = [];
   const server = warehouse(writes, async () => {}, identities);
   const origin = `http://127.0.0.1:${server.port}`;
-  new McpTokenStore(join(runtime.rootHome, "mcp-tokens"), "warehouse").saveTokens({ access_token: "personal", token_type: "Bearer" });
   await runtime.config.update(config => {
     const headers = { "X-Service": "team-service-key" };
     config.mcp_servers = {
-      warehouse: { url: `${origin}/mcp`, headers, disabled_tools: ["orders"] },
+      warehouse: { url: `${origin}/mcp`, headers, disabled_tools: ["orders", "write", "lookup_order"] },
       offline: { url: `${origin}/offline`, headers },
     };
-    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read dispatch details." },
-      work_tools: { warehouse: ["lookup-order", "orders"], offline: ["orders"] } };
+    config.slack = { coworker_access: true, team_preset: "shared", default_profile: { team: "TTEST", permissions: "Read dispatch details." } };
   });
+  await runtime.facade.mcpSetEnabled?.("warehouse", true);
+  await until(async () => ((await runtime.facade.mcpServers?.()) as { servers?: Array<{ name: string; status: string }> } | undefined)?.servers?.some(s => s.name === "warehouse" && s.status === "connected") ?? false);
   const ask = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "shipping", userId: "member", accountId: "member-USTAFF", text });
   await ask("hello");
-  expect(identities).toEqual([]);
   expect(responses.at(-1)).not.toContain("mcp__warehouse__");
   await ask("find shipments");
   const last = () => JSON.stringify(JSON.parse(responses.at(-1)!).messages.at(-1));
   expect(last()).toMatch(/mcp__warehouse__lookup_order.*Get dispatch details/);
-  expect(last()).not.toMatch(/Private dispatch|mcp__warehouse__orders|internal failure/);
+  expect(last()).not.toMatch(/mcp__warehouse__orders|mcp__warehouse__write/);
   await ask("describe shipments");
   expect(last()).toMatch(/parcel.*number/);
   expect((await ask("run shipments")).text).toBe("found");
-  expect(last()).toMatch(/Unknown tool.*mcp__warehouse__write/);
   expect(writes).toEqual([]);
-  expect(new Set(identities)).toEqual(new Set(["team-service-key:null"]));
-  expect(responses.join("")).not.toMatch(/team-service-key|Bearer personal/);
-  await runtime.config.update(config => { config.slack!.work_tools!.warehouse!.push("lookup_order"); });
-  expect((await ask("run shipments")).text).toBe("waiting");
-  expect(writes).toEqual([]);
+  expect(responses.join("")).not.toMatch(/team-service-key/);
 });
 
 test("default work reads follow new Portal members and listed internal Slack DMs", async () => {
@@ -1188,10 +1143,12 @@ test("default work reads follow new Portal members and listed internal Slack DMs
   const writes: string[] = [];
   const server = warehouse(writes, async () => {});
   await runtime.config.update(config => {
-    config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp` } };
-    config.slack = { coworker_access: true, team_preset: "shared", work_tools: { warehouse: ["orders"] },
+    config.mcp_servers = { warehouse: { url: `http://127.0.0.1:${server.port}/mcp`, disabled_tools: ["write"] } };
+    config.slack = { coworker_access: true, team_preset: "shared",
       default_profile: { team: "TTEST", permissions: "Read team orders." } };
   });
+  await runtime.facade.mcpSetEnabled?.("warehouse", true);
+  await until(async () => ((await runtime.facade.mcpServers?.()) as { servers?: Array<{ name: string; status: string }> } | undefined)?.servers?.some(s => s.name === "warehouse" && s.status === "connected") ?? false);
   await runtime.store.setKv("portal:role:new", "user");
   const ask = (text: string, accountId = "new") => runtime.handleInbound({ platform: "portal", chatId: "orders", accountId, userId: "member", text });
   expect((await ask("warehouse/orders")).text).toBe("found");

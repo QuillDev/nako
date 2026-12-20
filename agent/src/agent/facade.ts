@@ -9,17 +9,16 @@ import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { type ModelRoute, canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
 import { SkillsStore } from "../skills/store.ts";
 import { createCoreTools } from "../tools/core.ts";
 import { ToolRegistry } from "../tools/registry.ts";
-import { coworkerExport, publishTeamFiles, stageFile } from "../tools/team-workspace.ts";
 import { span } from "../trace.ts";
 import { COMPACTION_THRESHOLD, compactIfNeeded, estimateTokens, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
-import { runAgentTurn, type RunTurnOptions } from "./loop.ts";
+import { runAgentTurn } from "./loop.ts";
 import { McpService } from "./mcp-service.ts";
 import { MemberModels } from "./member-models.ts";
 import { ModelService } from "./model-service.ts";
@@ -49,24 +48,7 @@ function failedTurn(restricted: boolean, result: { status: string; error?: strin
 }
 
 function hasPrivateTools(policy: TurnPolicy) {
-  return Boolean(policy.privatePhase || policy.machineTools || (policy.guest && policy.privateTools));
-}
-
-function privateReads(policy: TurnPolicy, tools: ToolRegistry, routes: ModelRoute[]): RunTurnOptions["privatePhase"] {
-  const phase = policy.privatePhase;
-  if (!phase) return;
-  if (!routes.every(isHttpCompletion)) throw new Error("Choose an API model for this chat");
-  const reads = new ToolRegistry();
-  for (const tool of phase.tools) {
-    if (tools.has(tool.name)) throw new Error("Reserved private tool");
-    reads.register(tool);
-  }
-  return {
-    ...phase, tools: reads.specs(),
-    execute: (call, { sessionId, accountId, signal, checkAccess }) => reads.call(call.name, call.arguments, {
-      restricted: true, sessionId, accountId, rootHome: "", cwd: "", signal, checkAccess,
-    }),
-  };
+  return Boolean(policy.machineTools || (policy.guest && policy.privateTools));
 }
 
 function checkWorkspaceAccess(config: AppConfig, policy: TeamPolicy) {
@@ -566,7 +548,7 @@ export class CoreAgent implements CoreFacade {
     return {
       ctx, request, policy, routes, tools, specs: tools.specs(), isolated: true, cwd: "",
       systemPrompt: policy.instructions ?? "", handoff: false as const,
-      reasoningEffort, presetInstructions, agentHost: undefined, files: undefined, stage: undefined, allowSilent: undefined, checkDelivery: undefined,
+      reasoningEffort, presetInstructions, agentHost: undefined, allowSilent: undefined, checkDelivery: undefined,
       checkReply: hasPrivateTools(policy) ? policy.checkAccess : undefined,
     };
   }
@@ -596,7 +578,7 @@ export class CoreAgent implements CoreFacade {
       if (policy.chatOnly) return this.#isolatedTurn(request, config, policy);
     }
 
-    if (policy.machineTools || (policy.privatePhase && !policy.privatePhase.workFirst)) return this.#isolatedTurn(request, config, policy);
+    if (policy.machineTools) return this.#isolatedTurn(request, config, policy);
     return this.#hostTurn(request, config, policy, callbacks);
   }
 
@@ -615,23 +597,25 @@ export class CoreAgent implements CoreFacade {
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
     // Sender, audience and permissions come from this turn, never from a cached prompt.
+    const work = policy.work;
     const systemPrompt = policy.teamWorkspace
-      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills, workAccounts: policy.work?.accounts })
+      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills, workAccounts: work?.accounts, googleAccount: work?.googleAccount })
       : [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
     await this.#models.applyRouteOptions(ctx, routes, speed);
-    const { tools, files, stage } = this.#turnTools(ctx, request, policy);
+    const { tools } = this.#turnTools(ctx, policy);
     const specs = this.#toolSpecs(request, ctx, tools.specs());
+    const onlyTools = !policy.teamWorkspace && Boolean(policy.onlyTools);
     return {
-      ctx, request, policy, routes, tools, specs, files, stage, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
+      ctx, request, policy, routes, tools, specs, checkReply: policy.teamWorkspace ? policy.checkAccess : undefined, isolated: false, cwd, systemPrompt, reasoningEffort,
       presetInstructions: this.#models.instructionsFor(preset, routes[0]!),
-      handoff: !policy.teamWorkspace && policy.onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
+      handoff: onlyTools ? false as const : await this.#handoffFor(request, ctx, policy),
       allowSilent: policy.teamWorkspace ? undefined : policy.allowSilent,
       checkDelivery: policy.teamWorkspace ? undefined : policy.checkDelivery,
-      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools, !policy.teamWorkspace && !!policy.onlyTools) : undefined,
+      agentHost: routes.some(route => route.provider === "antigravity") ? this.#agyHost(request, ctx, tools, cwd, callbacks, policy.disabledTools, onlyTools) : undefined,
     };
   }
 
-  #turnTools(ctx: AgentContext, request: TurnRequest, policy: TeamPolicy | OwnerPolicy) {
+  #turnTools(ctx: AgentContext, policy: TeamPolicy | OwnerPolicy) {
     const base = ctx.tools.registry;
     if ("onlyTools" in policy && policy.onlyTools) {
       // Limit the actual registry, including nested tool_call, not just the advertised schemas.
@@ -647,13 +631,9 @@ export class CoreAgent implements CoreFacade {
     // Replace only the services that switched. The normal host tools and other logins stay in place.
     const replaced = policy.teamWorkspace && policy.work?.sources;
     tools.registerAll(base.list().filter(tool => !replaced || !tool.source || !replaced.has(tool.source)));
-    const files = policy.teamWorkspace && !policy.privatePhase ? new Map<string, Buffer<ArrayBuffer>>() : undefined;
-    // Keep connected accounts when a workspace alias collides. work_read still addresses the team service.
     for (const tool of policy.turnTools ?? []) if (!policy.teamWorkspace || !tools.has(tool.name)) tools.register(tool);
-    const stage = files && stageFile(request, files);
-    if (stage) tools.register(coworkerExport(stage));
     for (const name of policy.disabledTools ?? []) tools.unregister(name);
-    return { tools, files, stage };
+    return { tools };
   }
 
   async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
@@ -665,7 +645,6 @@ export class CoreAgent implements CoreFacade {
     const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
     const privateTools = hasPrivateTools(policy);
-    const delivery = policy.privatePhase?.delivery;
     const summary = (call: ToolCall) => coworkerAccess || privateTools ? "" : toolSummary(call.arguments);
     const callable = new Set(specs.map(spec => spec.name));
     if (!restricted) this.#activeAsks.set(request.session.id, callbacks.ask);
@@ -678,7 +657,6 @@ export class CoreAgent implements CoreFacade {
         presetInstructions: prepared.presetInstructions,
         coworker: policy.teamWorkspace,
         privateTools,
-        privatePhase: privateReads(policy, tools, routes),
         checkReply: prepared.checkReply,
         tools: specs,
         agentHost: prepared.agentHost,
@@ -692,7 +670,6 @@ export class CoreAgent implements CoreFacade {
         toolContext: {
           restricted,
           coworkerAccess,
-          stageFile: prepared.stage,
           checkAccess: policy.checkAccess,
           checkJob: policy.checkJob,
           work: policy.work,
@@ -716,13 +693,11 @@ export class CoreAgent implements CoreFacade {
         callbacks: {
           onTextDelta: (delta) => { if (!coworkerAccess) roundText += delta; },
           onToolStart: (call) => {
-            if (delivery) return;
             if (roundText) callbacks.text(roundText);
             roundText = "";
             callbacks.tool({ callId: call.id, name: call.name, context: summary(call), state: "running" });
           },
           onToolEnd: (call, outcome) => {
-            if (delivery) return;
             callbacks.tool({
               callId: call.id,
               name: call.name,
@@ -744,9 +719,7 @@ export class CoreAgent implements CoreFacade {
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") return failedTurn(restricted, result);
-      if (delivery) return { text: delivery.answer(result.text), outcome, persisted: true, google: { verify: delivery.verify } };
-      const exports = outcome === "success" && prepared.files ? publishTeamFiles(request, prepared.files, result.text) : undefined;
-      return { text: result.text, outcome, persisted: true, exports };
+      return { text: result.text, outcome, persisted: true };
     } finally {
       if (!isolated) {
         this.#activeAsks.delete(request.session.id);

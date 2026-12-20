@@ -5,11 +5,12 @@ import type { SessionStore } from "../db/sessions.ts";
 import { SecretsVault } from "../vault/vault.ts";
 import { type GoogleConsent, type GoogleProduct, LoginRefused, request, WorkLogin } from "./work-oauth.ts";
 
-const scopes = {
+export const GOOGLE_SCOPES = {
   drive: "https://www.googleapis.com/auth/drive.readonly",
   gmail: "https://www.googleapis.com/auth/gmail.readonly",
   calendar: "https://www.googleapis.com/auth/calendar.events.readonly",
 };
+const scopes = GOOGLE_SCOPES;
 const domain = z.string().trim().toLowerCase().regex(/^(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,}$/);
 export const googleSettings = z.object({
   client: z.string().min(1).nullable().default(null).meta({ label: "Web OAuth client JSON", kind: "secret" }),

@@ -347,7 +347,7 @@ export function windowsName(raw: string) {
   return parts.at(-1) ?? "";
 }
 
-function expandedPath(raw: string) {
+export function expandedPath(raw: string) {
   const home = process.env.HOME ?? "";
   const text = raw.startsWith("~/") ? home.replace(/\/+$/, "") + raw.slice(1) : raw;
   const root = /^\/\/(?!\/)/.test(text) ? "//" : text.startsWith("/") ? "/" : "";
@@ -362,7 +362,7 @@ const quoteAll = (name: string) =>
 
 const HTML_THUMBNAIL_CSP = "sandbox allow-scripts; frame-ancestors 'self'; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
 
-function shownFileResponse(request: Request, path: string, raw: string, download: boolean, thumbnail: boolean) {
+export function shownFileResponse(request: Request, path: string, raw: string, download: boolean, thumbnail: boolean) {
   const name = windowsName(raw);
   const kind = guessType(name) ?? "application/octet-stream";
   if (thumbnail && kind !== "text/html") return videoThumbnail(path);
@@ -402,7 +402,7 @@ async function videoThumbnail(path: string) {
   throw httpError(404);
 }
 
-function readable(path: string, download: boolean) {
+export function readable(path: string, download: boolean) {
   try {
     const st = statSync(path);
     return st.isFile() && (download || st.size <= MAX_PREVIEW_SIZE);

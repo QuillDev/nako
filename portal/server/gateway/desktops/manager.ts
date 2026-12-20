@@ -423,7 +423,7 @@ export class DesktopManager {
     const d = this.read(name);
     if (!d) return;
     this.#metadata(d, { LAST_USED: String(Math.floor(Date.now() / 1000)) });
-    if (!use || use.accountId !== "default") return;
+    if (!use) return;
     // Lives with the allocation, so deletion and reuse of a name never inherit chat links.
     const key = chatKey(use.platform ?? "portal", use.chatId ?? use.sessionId);
     writeFileSync(join(this.#dir(name), `chat-${key}`), "used", { mode: 0o600 });

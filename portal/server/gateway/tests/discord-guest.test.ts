@@ -138,7 +138,7 @@ test("Discord gives the owner full tools without sharing private replies and sha
     expect(shared.tools).not.toContain("secret_share");
     expect(shared.last).not.toContain("owner-only-note");
     expect(shared.last).toContain(`full access; channel ${channel}`);
-    expect(posts.at(-1)).toEqual({ channel, upload: false });
+    expect(posts.at(-1)).toEqual({ channel, upload: true });
   }
   expect(sharedReplies.join("")).not.toContain(secretFile);
 
@@ -173,13 +173,17 @@ test("Discord gives the owner full tools without sharing private replies and sha
     expect(turn.last).toContain("<coworker_request>");
     expect(turn.system).toContain("Warehouse lead");
     expect(turn.system).not.toMatch(/12 secret lane|Find stock/);
+    expect(turn.tools).toContain("terminal");
     expect(turn.tools).toContain("request_owner_help");
-    expect(turn.tools).toContain("export_file");
+    expect(turn.tools).not.toContain("export_file");
+    expect(turn.tools).not.toContain("team_search_drive");
+    expect(turn.tools).not.toContain("secret_share");
+    expect(turn.tools).not.toContain("secret_request");
     expect(turn.tools).not.toContain("access_manage");
     expect(turn.last).not.toContain("the-private-bytes");
   }
-  expect(posts.at(-1)).toEqual({ channel: "105", upload: false });
-  expect(downloads).toBe(0);
+  expect(posts.at(-1)).toEqual({ channel: "105", upload: true });
+  expect(downloads).toBeGreaterThan(0);
 
   await runtime.config.update(config => { config.slack!.people!.push({ discord_id: "204", permissions: "Check prices" }); });
   expect((await say("203", "follow up", "103")).last).toContain("private return");

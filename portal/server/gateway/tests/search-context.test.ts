@@ -205,7 +205,7 @@ describe("search_context", () => {
     const built = createBuiltinTools({ rootHome: home, sessions: store, historyPath: path });
     cleanups.push(() => built.shutdown());
     const ctx = { accountId: "default", sessionId: "one", rootHome: home, cwd: home };
-    const member = { ...ctx, work: { accounts: { github: "a", erp: "b" }, scope: "test", sources: new Set<string>() } };
+    const member = { ...ctx, work: { accounts: { github: "a", erp: "b", google: null }, scope: "test", sources: new Set<string>() } };
     const search = (c: ToolContext) => built.registry.call("search_context", { query: "vintage", sql: "select channel, place from hits order by channel, place" }, c);
     expect(await search(ctx)).toMatchObject({ rows: [["doc", "Close Schedule"], ["doc", "Op Model Logic"], ["github", "example/project"]] });
     expect(await search(member)).toMatchObject({ rows: [["doc", "Op Model Logic"]] });

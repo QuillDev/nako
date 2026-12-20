@@ -18,7 +18,7 @@ import type { StateDbPool } from "../state-db.ts";
 import type { Store } from "../store/store.ts";
 import { memberProviderRoutes } from "./providers.ts";
 import { MAX_FILE, readInitialModel, readMessageForm } from "./messages.ts";
-import { pageBounds, readTitle } from "./sessions.ts";
+import { expandedPath, pageBounds, readable, readTitle, shownFileResponse } from "./sessions.ts";
 import { memberChat } from "./users.ts";
 
 async function readExport(path: string) {
@@ -84,24 +84,31 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
     "GET /api/file": async request => {
       const { session, path, row, download, thumbnail } = readQuery(request, FileQuery, () => httpError(403));
       const match = TEAM_EXPORT.exec(path);
-      if (!match || session !== match[1] || download !== "1" || thumbnail !== undefined) throw httpError(403);
       if (row !== undefined && (!/^[1-9]\d*$/.test(row) || !Number.isSafeInteger(Number(row)))) throw httpError(403);
+      if (match && (session !== match[1] || download !== "1" || thumbnail !== undefined)) throw httpError(403);
+      if (!match && !path.startsWith("/") && !path.startsWith("~/")) throw httpError(403);
       const account = accountOf(request);
       const home = activeHome();
       const db = await stateDb.sessions();
       const chat = await db.getSession(session);
       if (!chat || !memberChat(chat, account) || chat.archived || chat.ended_at !== null) throw httpError(404);
       if (!await db.hasExport(session, path, row === undefined ? undefined : Number(row))) throw httpError(404);
-      const data = await readExport(resolve(home, `.${path}`)).catch(() => null);
-      if (!data) throw httpError(404);
       if (await hub.backend("member_team_workspace", account).catch(() => false) !== true || activeHome() !== home || accountOf(request) !== account) throw httpError(403);
-      return new Response(request.method === "HEAD" ? null : data, { headers: {
-        "Content-Type": "application/octet-stream",
-        "Content-Length": String(data.length),
-        "Content-Disposition": `attachment; filename="${match[3]}"`,
-        "Content-Security-Policy": "sandbox; default-src 'none'",
-        "Cache-Control": "private, no-store",
-      } });
+      if (match) {
+        const data = await readExport(resolve(home, `.${path}`)).catch(() => null);
+        if (!data) throw httpError(404);
+        return new Response(request.method === "HEAD" ? null : data, { headers: {
+          "Content-Type": "application/octet-stream",
+          "Content-Length": String(data.length),
+          "Content-Disposition": `attachment; filename="${match[3]}"`,
+          "Content-Security-Policy": "sandbox; default-src 'none'",
+          "Cache-Control": "private, no-store",
+        } });
+      }
+      const resolved = expandedPath(path);
+      const asDownload = download === "1";
+      if (!readable(resolved, asDownload)) throw httpError(404);
+      return shownFileResponse(request, resolved, path, asDownload, !asDownload && thumbnail === "1");
     },
     "GET /api/usage": async request => {
       const { provider } = readQuery(request, UsageQuery);

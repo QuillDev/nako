@@ -1,13 +1,9 @@
 import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, join } from "node:path";
+import { join } from "node:path";
 import { hasMediaLine, TEAM_EXPORT } from "../transcript/media.ts";
-import { z } from "zod";
 import { platformChat, type TurnRequest } from "../agent/runtime.ts";
-import { defineTool } from "./registry.ts";
 
-const filePath = z.string().min(1).max(4096);
-
-// Only publish bytes staged by this turn. Never resolve paths from the reply itself.
+// Only publish bytes staged for an owner-request handback. Never resolve paths from untrusted text.
 export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>, reply: string) {
   for (const [path, bytes] of files) {
     const match = TEAM_EXPORT.exec(path);
@@ -21,29 +17,4 @@ export function publishTeamFiles(request: TurnRequest, files: Map<string, Buffer
     }
   }
   return platformChat(request.session.source) && files.size ? files : undefined;
-}
-
-export function stageFile(request: TurnRequest, files: Map<string, Buffer<ArrayBuffer>>) {
-  let remaining = 8 * 1024 ** 2;
-  return (path: string, bytes: Buffer<ArrayBuffer>) => {
-    const name = basename(path);
-    if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,119}$/.test(name)) return { error: "Use a short filename without spaces" };
-    if (!bytes.length || bytes.length > remaining || files.size >= 10) return { error: "Export nonempty files, up to 10 and 8 MiB total" };
-    const ref = `/team-exports/${request.session.id}/${crypto.randomUUID()}/${name}`;
-    remaining -= bytes.length;
-    files.set(ref, bytes);
-    return { media: `MEDIA:${ref}` };
-  };
-}
-
-export function coworkerExport(stage: ReturnType<typeof stageFile>) {
-  return defineTool({
-    name: "export_file", description: "Attach a finished deliverable by absolute path. Include its returned MEDIA: line in the final answer. Up to 10 files, 8 MiB total.",
-    parameters: z.strictObject({ path: filePath }),
-    async execute({ path }) {
-      const file = Bun.file(path);
-      if (!path.startsWith("/") || !(await file.stat()).isFile() || file.size > 8 * 1024 ** 2) return { error: "Choose a regular file up to 8 MiB" };
-      return stage(path, Buffer.from(await file.arrayBuffer()));
-    },
-  });
 }

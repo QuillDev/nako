@@ -1,5 +1,5 @@
-use super::{BackendEvent, SessionCreds, spawn_task};
-use crate::api;
+use nako_client_api as api;
+use nako_client_backend_types::{BackendEvent, SessionCreds, spawn_task};
 use serde::de::DeserializeOwned;
 use std::sync::Arc;
 
@@ -8,14 +8,14 @@ const UNSUPPORTED: &str = "Update the server to use local desktops.";
 const OFFLINE: &str = "Couldn’t reach the desktop service. Try again.";
 
 #[derive(Default)]
-pub(super) struct Machines {
+pub struct Machines {
     client: Option<Result<Arc<SessionCreds>, &'static str>>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     worker: Option<native::Worker>,
 }
 
 #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-pub(super) enum Control {
+pub enum Control {
     Pair,
     Share { enabled: bool, terminal: bool },
     Link(bool),
@@ -66,7 +66,7 @@ fn unavailable(emit: &Emit, message: &str) {
 }
 
 impl Machines {
-    pub(super) fn connect(
+    pub fn connect(
         &mut self,
         creds: Arc<SessionCreds>,
         account: Option<String>,
@@ -100,7 +100,7 @@ impl Machines {
         }
     }
 
-    pub(super) async fn disconnect(&mut self) {
+    pub async fn disconnect(&mut self) {
         self.client = None;
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(worker) = self.worker.take() {
@@ -108,11 +108,11 @@ impl Machines {
         }
     }
 
-    pub(super) fn creds(&self) -> Result<Arc<SessionCreds>, &'static str> {
+    pub fn creds(&self) -> Result<Arc<SessionCreds>, &'static str> {
         self.client.clone().unwrap_or(Err(OFFLINE))
     }
 
-    pub(super) fn local(&self, cmd: Control, emit: &Emit) {
+    pub fn local(&self, cmd: Control, emit: &Emit) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(worker) = &self.worker
             && worker.tx.send(cmd).is_ok()
@@ -127,7 +127,7 @@ impl Machines {
         );
     }
 
-    pub(super) fn request<T: DeserializeOwned + Send + 'static>(
+    pub fn request<T: DeserializeOwned + Send + 'static>(
         &self,
         call: api::Call<T>,
         emit: &Emit,
@@ -154,7 +154,7 @@ impl Machines {
         });
     }
 
-    pub(super) fn change(&self, id: String, forget: bool, emit: &Emit) {
+    pub fn change(&self, id: String, forget: bool, emit: &Emit) {
         let call = if forget {
             api::forget_machine(&id)
         } else {
@@ -178,8 +178,8 @@ impl Machines {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native {
     use super::*;
-    use crate::backend::{local_driver, local_publish};
-    use crate::contracts::{
+    use crate::{local_driver, local_publish};
+    use nako_client_contracts::{
         MachineAction, MachineJob, MachinePlatform, MachinePoll, MachinePublish, MachineReply,
         MachineResult, PairMachine,
     };

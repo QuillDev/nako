@@ -1,4 +1,4 @@
-use crate::backend::{BackendBridge, BackendCmd, BackendEvent};
+use crate::backend::{BackendCmd, BackendEvent};
 use crate::contracts::{PortalRequest, SecretParams, ToolState};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use crate::ui;
@@ -495,7 +495,7 @@ fn backend_bridge_talks_to_stub_portal_http_api() {
     let (origin, shared, _ws_tx) = rt.block_on(start_stub_portal_server());
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let bridge = BackendBridge::spawn(move |ev| {
+    let bridge = crate::backend::spawn_backend(move |ev| {
         let _ = ev_tx.send(ev);
     });
 
@@ -641,7 +641,7 @@ fn image_fetch_never_sends_the_session_cookie_to_another_host() {
     });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let bridge = BackendBridge::spawn(move |ev| {
+    let bridge = crate::backend::spawn_backend(move |ev| {
         let _ = ev_tx.send(ev);
     });
     bridge.send(BackendCmd::Connect {
@@ -742,7 +742,7 @@ fn backend_bridge_streams_live_websocket_events() {
     });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let bridge = BackendBridge::spawn(move |ev| {
+    let bridge = crate::backend::spawn_backend(move |ev| {
         let _ = ev_tx.send(ev);
     });
 
@@ -2186,7 +2186,7 @@ fn backend_bridge_dictation_settings_and_wav_transcription() {
     });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let bridge = BackendBridge::spawn(move |ev| {
+    let bridge = crate::backend::spawn_backend(move |ev| {
         let _ = ev_tx.send(ev);
     });
 
@@ -2559,7 +2559,7 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
     });
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<BackendEvent>();
-    let bridge = BackendBridge::spawn(move |ev| {
+    let bridge = crate::backend::spawn_backend(move |ev| {
         let _ = ev_tx.send(ev);
     });
 

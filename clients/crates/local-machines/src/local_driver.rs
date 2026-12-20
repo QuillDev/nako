@@ -1,13 +1,13 @@
-use crate::contracts::{DesktopInput, MachineAction, MachineOutput};
+use nako_client_contracts::{DesktopInput, MachineAction, MachineOutput};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 use nako_local_driver::{self as native, Display, Pointer, Result};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-pub(super) use native::{ready, unlocked};
+pub use native::{ready, unlocked};
 
-pub(super) async fn execute(action: MachineAction, terminal: bool) -> Result<MachineOutput> {
+pub async fn execute(action: MachineAction, terminal: bool) -> Result<MachineOutput> {
     use MachineAction::*;
     ready()?;
     let mut output = MachineOutput {
@@ -57,10 +57,10 @@ pub(super) async fn execute(action: MachineAction, terminal: bool) -> Result<Mac
 }
 
 #[derive(Default)]
-pub(super) struct Input(native::Controls);
+pub struct Input(native::Controls);
 
 impl Input {
-    pub(super) fn apply(&mut self, events: Vec<DesktopInput>) -> Result<()> {
+    pub fn apply(&mut self, events: Vec<DesktopInput>) -> Result<()> {
         let result = self.batch(events);
         if result.is_err() {
             self.0.release();
@@ -109,7 +109,7 @@ impl Input {
 
 const MAX_FRAME: usize = 3 * 1024 * 1024;
 
-pub(super) async fn frame() -> Result<Vec<u8>> {
+pub async fn frame() -> Result<Vec<u8>> {
     let jpeg = screenshot(Display::primary()?, MAX_FRAME).await?;
     ready()?;
     Ok(jpeg)

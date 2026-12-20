@@ -1,5 +1,5 @@
 //! Browser passkeys and the page address, for the web build.
-use crate::contracts::{
+use nako_client_contracts::{
     PasskeyAssertion, PasskeyAttestation, PasskeyCreationOptions, PasskeyRequestOptions,
 };
 use base64::Engine;
@@ -41,8 +41,8 @@ fn service_launch(hash: &str) -> Option<ServiceReturn> {
         return None;
     }
     let callback = match service {
-        "erp" => crate::api::service_callback(),
-        "google" => crate::api::google_service_callback(),
+        "erp" => nako_client_api::service_callback(),
+        "google" => nako_client_api::google_service_callback(),
         _ => return None,
     };
     Some(ServiceReturn::Launch(format!(

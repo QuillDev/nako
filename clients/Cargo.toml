@@ -28,11 +28,15 @@ resolver = "3"
 members = [
     ".",
     "core",
-    "core/backend/local_driver",
     "crates/api",
     "crates/audio",
+    "crates/auth",
+    "crates/backend",
+    "crates/backend-types",
     "crates/config",
     "crates/contracts",
+    "crates/local-driver",
+    "crates/local-machines",
     "crates/model",
     "crates/updater",
 ]

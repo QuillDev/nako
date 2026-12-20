@@ -1,5 +1,5 @@
 //! Browser notifications for the web build.
-use crate::contracts::PushSubscription;
+use nako_client_contracts::PushSubscription;
 use crate::web_auth::{bytes, js_error};
 use js_sys::{JSON, Reflect};
 use wasm_bindgen::{JsCast, JsValue};

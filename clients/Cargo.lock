@@ -1588,6 +1588,70 @@ dependencies = [
 ]
 
 [[package]]
+name = "nako-client-auth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "js-sys",
+ "nako-client-api",
+ "nako-client-contracts",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "nako-client-backend"
+version = "0.1.0"
+dependencies = [
+ "futures-util",
+ "image",
+ "js-sys",
+ "nako-client-api",
+ "nako-client-audio",
+ "nako-client-auth",
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-local-machines",
+ "nako-client-model",
+ "nako-client-updater",
+ "reqwest",
+ "rune",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "nako-client-backend-types"
+version = "0.1.0"
+dependencies = [
+ "nako-client-api",
+ "nako-client-auth",
+ "nako-client-contracts",
+ "nako-client-model",
+ "reqwest",
+ "rune",
+ "serde",
+ "serde_json",
+ "tokio",
+ "url",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "nako-client-config"
 version = "0.1.0"
 dependencies = [
@@ -1624,21 +1688,20 @@ dependencies = [
  "js-sys",
  "nako-client-api",
  "nako-client-audio",
+ "nako-client-auth",
+ "nako-client-backend",
+ "nako-client-backend-types",
  "nako-client-config",
  "nako-client-contracts",
  "nako-client-model",
  "nako-client-updater",
- "nako-local-driver",
  "nako-rune-ui",
- "rand 0.9.5",
  "reqwest",
  "rune",
  "rune-kit",
  "rune-notify",
- "rust_h264",
  "serde",
  "serde_json",
- "sha2",
  "tokio",
  "tokio-tungstenite",
  "url",
@@ -1647,6 +1710,28 @@ dependencies = [
  "web-sys",
  "wry",
  "zip",
+]
+
+[[package]]
+name = "nako-client-local-machines"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "futures-util",
+ "image",
+ "nako-client-api",
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-local-driver",
+ "reqwest",
+ "rune",
+ "rust_h264",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
 ]
 
 [[package]]

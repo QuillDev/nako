@@ -1,10 +1,10 @@
 #![forbid(unsafe_code)]
 
 #[cfg(not(target_arch = "wasm32"))]
-mod auth;
+pub use nako_client_auth::native as auth;
 pub use nako_client_api as api;
 mod access;
-mod backend;
+pub use nako_client_backend as backend;
 pub use nako_client_config as config;
 pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
@@ -18,17 +18,14 @@ use nako_rune_ui::theme;
 mod ui;
 pub use nako_client_contracts::wire;
 #[cfg(target_arch = "wasm32")]
-#[path = "../web/src/auth.rs"]
-mod web_auth;
+pub use nako_client_auth::web_auth;
 #[cfg(target_arch = "wasm32")]
-#[path = "../web/src/push.rs"]
-mod web_push;
+pub use nako_client_auth::web_push;
 #[cfg(not(target_arch = "wasm32"))]
 pub use nako_client_updater as updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests;
 
-use crate::backend::BackendBridge;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
 use rune::{AppHandle, AppSpec, TextEdit};
 use std::sync::{Arc, Mutex};
@@ -237,7 +234,7 @@ pub fn start() {
 
     // Wire background HTTP + WebSocket bridge into Rune's UI state.
     let backend_handle = handle.clone();
-    let bridge = Arc::new(BackendBridge::spawn(move |event| {
+    let bridge = Arc::new(crate::backend::spawn_backend(move |event| {
         backend_handle.update(move |s, tx| s.apply_event(event, tx));
     }));
 

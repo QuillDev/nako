@@ -34,13 +34,7 @@ pub enum AuthLink {
     Desktop(Option<DesktopLink>),
 }
 
-/// The desktop app's loopback sign-in request, checked the same way the server checks it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DesktopLink {
-    pub port: u16,
-    pub state: String,
-    pub challenge: String,
-}
+pub use nako_client_auth::DesktopLink;
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn parse_auth_hash(hash: &str) -> Option<AuthLink> {

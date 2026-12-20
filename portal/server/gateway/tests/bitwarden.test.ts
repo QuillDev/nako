@@ -260,7 +260,7 @@ function startMockSafetyServer() {
         return html(`<div data-profile-identifier="other@example.test">other@example.test</div><form method="POST" action="/evil-login"><input name="Passwd" type="password" /><button type="submit">Next</button></form>`);
       }
       if (url.pathname === "/challenge/pk") {
-        return html(`<h1>Use your passkey</h1><p>Confirm it's you with your passkey</p>`);
+        return html(`<form method="POST" action="/evil-login"><button>Sign in with a passkey</button></form>`);
       }
       return new Response("not found", { status: 404 });
     },
@@ -494,12 +494,13 @@ test.if(Boolean(CHROME))("Okta flow selects Password then Google Authenticator T
   expect(JSON.stringify(result)).not.toContain(totpSecret);
 }, 30_000);
 
-test.if(Boolean(CHROME))("refuses autofill on origin mismatch or account mismatch and pauses natively on passkey prompt without bypassing approval", async () => {
+test.if(Boolean(CHROME))("refuses mismatched logins and does not launch a passkey without a matching site and browser provider", async () => {
   const chrome = await launchIsolatedChrome(tempDir("nako-bw-chrome-safety-"));
   const { origin, leaked } = startMockSafetyServer();
   const vault = makeFakeVault([
     { id: "mismatch-origin-item", name: "Different Origin", username: "alice@example.test", password: "never-autofill-me", totpSecret: null, uris: ["https://legit.example.com"], passkeyRpIds: [] },
     { id: "matching-origin-item", name: "Matching Origin", username: "alice@example.test", password: "never-autofill-me-either", totpSecret: null, uris: [origin], passkeyRpIds: ["example.test"] },
+    { id: "passkey-item", name: "Passkey", username: "alice@example.test", password: null, totpSecret: null, uris: [origin], passkeyRpIds: ["127.0.0.1"] },
   ]);
   const { host, runtime, rootHome } = await moduleWorld(vault, { name: "safe-test", cdpPort: chrome.cdpPort, owner: "s1" });
   await host.set("desktops", { enabled: true });
@@ -517,6 +518,9 @@ test.if(Boolean(CHROME))("refuses autofill on origin mismatch or account mismatc
   const passkeyPause = (await signIn.execute({ desktop: "safe-test", item_id: "matching-origin-item", url: `${origin}/challenge/pk`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(passkeyPause).toMatchObject({ status: "needs_user_action", reason: "passkey_approval" });
 
+  const passkey = { desktop: "safe-test", item_id: "passkey-item", url: `${origin}/challenge/pk`, timeout_s: 15 };
+  expect(await signIn.execute({ ...passkey, account: "other@example.test" }, ctx)).toMatchObject({ status: "account_mismatch" });
+  expect(await signIn.execute(passkey, ctx)).toMatchObject({ status: "needs_user_action", reason: "passkey_provider_unavailable" });
   expect(leaked).toEqual([]);
   expect(JSON.stringify([badOrigin, badAccount, passkeyPause])).not.toContain("never-autofill-me");
 }, 30_000);

@@ -1,5 +1,7 @@
 /** Lightweight CDP driver scoped to a single desktop Chrome sign-in run. */
 
+const BITWARDEN_ORIGIN = "chrome-extension://nngceckbapebfimnlniiiahkandclblb";
+
 type Target = { id: string; type: string; url: string; title: string; webSocketDebuggerUrl?: string };
 
 export type PageSnapshot = {
@@ -184,6 +186,29 @@ export class SignInCdp {
       throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text);
     }
     return res.result?.value as T;
+  }
+
+  // A sleeping extension worker won't appear in /json/list. Look for the official
+  // content script on this page, without reading or driving the extension itself.
+  async hasBitwardenExtension(): Promise<boolean> {
+    const { frameTree } = await this.cdp("Page.getFrameTree") as { frameTree: { frame: { id: string } } };
+    const ws = this.#ws;
+    if (!ws) return false;
+    let found = false;
+    const onMessage = (event: MessageEvent) => {
+      const msg = JSON.parse(String(event.data));
+      if (msg.method !== "Runtime.executionContextCreated") return;
+      const { origin, auxData } = msg.params.context;
+      if (origin === BITWARDEN_ORIGIN && auxData?.type === "isolated" && auxData.frameId === frameTree.frame.id) found = true;
+    };
+    ws.addEventListener("message", onMessage);
+    try {
+      await this.cdp("Runtime.enable");
+      return found;
+    } finally {
+      ws.removeEventListener("message", onMessage);
+      await this.cdp("Runtime.disable");
+    }
   }
 
   async currentUrl(): Promise<string> {

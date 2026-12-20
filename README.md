@@ -203,6 +203,8 @@ On a privacy-enabled task desktop (`nako-private@`), Nako pauses managed sharing
 
 Nako inspects the open page or app and uses its normal tools and skills (such as `browser-passkeys`, Bitwarden, TOTP and passkeys) instead of site-specific scripts or required phrases. If Nako needs an account choice or manual approval (like a phone push or hardware key), it asks you in the Dive viewer and accepts your reply right there (or in the Portal thread). Say or type “cancel” to abort and resume Dive. On local macOS/Windows computers, sign-in requests stop Dive sharing so you can sign in manually with Dive off.
 
+For saved passkeys, install the [official Bitwarden extension](https://chromewebstore.google.com/detail/nngceckbapebfimnlniiiahkandclblb) in the trusted task desktop’s Chrome profile. Sign in to the intended vault, unlock it and enable “Ask to save and use passkeys”. The module’s CLI session does not unlock the extension. Nako uses a saved password or authenticator code when directly available. Otherwise it can select a matching site’s passkey sign-in once and wait for the expected account. Chrome and Bitwarden handle key selection and verification. A pending request is not a verified login.
+
 For a supported older Waydesk, stop it first, then run `nako desktop enable-private-sign-in studio --profile default` on the host and start it again to enable `nako-private@` pausing. Use only trusted desktops and sites. Resuming exposes the signed-in desktop to the viewer and Dive.
 
 ## contributing

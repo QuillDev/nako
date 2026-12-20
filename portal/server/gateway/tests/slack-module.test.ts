@@ -414,7 +414,8 @@ function teamCall(last: string) {
   ] } };
   if (last.includes("find thread")) return { name: "find_my_slack_thread", args: { query: "blue posters" } };
   if (last.includes("check requests")) return { name: "owner_requests", args: { action: "list" } };
-  if (last.split("[Current message]").at(-1)!.includes("please") || last.includes("get on it") || last.includes("available units")) return { name: "request_code_change", args: {} };
+  const human = last.split("<coworker_request>").at(-1)!;
+  if (human.split("[Current message]").at(-1)!.includes("please") || human.includes("get on it") || human.includes("available units")) return { name: "request_code_change", args: {} };
   if (last.includes("involve owner") || last.includes("request access to stock")) return { name: "request_owner_help", args: { offered: false, question: "Can I check the catalog and reply here?" } };
   if (last.includes("warehouse/")) return { name: "tool_call", args: { calls: [{ name: last.includes("warehouse/write") ? "mcp__warehouse__write" : "mcp__warehouse__orders", arguments: {} }] } };
 }
@@ -1078,7 +1079,8 @@ test("team work follows the verified speaker into internal Slack threads and Por
   };
   expect(await ask("U456", "C1", "64.0")).toBe("found");
   const turn = JSON.parse(responses.at(-1)!);
-  expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates.*Use unit counts.*U456.*Read team orders/s);
+  expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates/s);
+  expect(JSON.stringify(turn.messages)).toMatch(/U456.*Read team orders.*Use unit counts/s);
   expect(JSON.stringify(turn.messages)).toContain("Yes, please.");
   expect(JSON.stringify(turn.messages)).toMatch(/<coworker_request>.*warehouse\/orders.*<\/coworker_request>/s);
   expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage/);

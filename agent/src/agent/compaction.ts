@@ -12,6 +12,7 @@ import { fitImageForModelSync, sniffImageType } from "../tools/vision.ts";
 
 /** The end-of-turn question to a thread that owes its requester a message; private like other notices. */
 export const DELIVERY_CHECK_KIND = "delivery_check";
+export const TURN_CONTEXT_KIND = "turn_context";
 export const COMPACTION_FINISH_REASON = "compaction";
 /** Compact once the estimate passes this share of the context window. */
 export const COMPACTION_THRESHOLD = 0.8;
@@ -242,7 +243,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   const threshold = opts.contextWindow * (opts.thresholdRatio ?? COMPACTION_THRESHOLD);
   if (!opts.force && tokensBefore <= threshold) return { compacted: false, tokensBefore };
 
-  const latestUser = conversation.findLastIndex(row => row.role === "user");
+  const latestUser = conversation.findLastIndex(row => row.role === "user" && row.display_kind !== TURN_CONTEXT_KIND);
   const keepBudget = Math.min(opts.contextWindow * (opts.keepRatio ?? 0.3), tokensBefore / 2);
   let cut = conversation.length;
   let kept = 0;

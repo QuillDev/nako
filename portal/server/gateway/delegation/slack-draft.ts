@@ -18,18 +18,22 @@ export type DraftRequest = {
 };
 
 export function draftTool(ctx: Delegation, request: TurnRequest, config: AppConfig, target: Target, retry?: DraftRequest["retry"]) {
-  const { draft, length, team, ts } = request.slackEvent!;
-  if (!draft) throw Error();
-  const key = `slack-draft:${team}:${draft.channel}:${request.replyThread ?? ts}`;
-  const input = { ctx, target, key, task: request.text.slice(-length),
-    root: draft.root, retry, clarification: draft.clarification, verify: draft.verify, signal: request.signal };
+  const event = request.slackEvent;
+  const draft = event?.draft;
+  if (!request.continuation && !draft) throw Error();
   let pending: Promise<number | undefined> | undefined;
   return defineTool({
     name: "request_code_change",
     description: "Request a draft PR for the current sender's code change. Uses their actual message, any pending clarification and the thread root. No merge or deployment.",
     parameters: z.strictObject({}),
     execute: async (_, call) => {
+      if (request.continuation || !draft || !event?.length) {
+        return { error: "A current human message is required to request a code change." };
+      }
       if (call.sessionId !== ctx.sessionId || !ctx.runtime.facade.draftSlackChange) throw Error();
+      const key = `slack-draft:${event.team}:${draft.channel}:${request.replyThread ?? event.ts}`;
+      const input = { ctx, target, key, task: request.text.slice(-event.length),
+        root: draft.root, retry, clarification: draft.clarification, verify: draft.verify, signal: request.signal };
       draft.noProposal = false;
       const previous = await ctx.runtime.store.getKv(key);
       if (previous !== null) {

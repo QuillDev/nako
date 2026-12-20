@@ -49,7 +49,7 @@ fn escape_key() -> KeyEvent {
 #[test]
 fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     let mut s = test_state();
-    s.load_demo_chat(false, false);
+    nako_client_demo::load_demo_chat(&mut s, false, false);
     let mut rt = new_runtime(s);
 
     // Clicking another session switches route.
@@ -160,7 +160,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     assert!(matches!(rt.state.modal, ActiveModal::None));
 
     // Load Docs demo view and verify folder tree + markdown reader mount.
-    rt.update(|s, _| s.load_demo_docs());
+    rt.update(|s, _| nako_client_demo::load_demo_docs(s));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.route, ActiveRoute::Docs);
     assert!(rt.find("docs-view").is_some());
@@ -170,7 +170,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
 #[test]
 fn interactive_composer_popups_model_picker_and_secret_dock() {
     let mut s = test_state();
-    s.load_demo_chat(false, false);
+    nako_client_demo::load_demo_chat(&mut s, false, false);
     let mut rt = new_runtime(s);
 
     // 1. Model picker popover opens when trigger is clicked and selects a model.
@@ -249,7 +249,7 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
 #[test]
 fn interactive_chat_find_and_search_dialog() {
     let mut s = test_state();
-    s.load_demo_chat(false, false);
+    nako_client_demo::load_demo_chat(&mut s, false, false);
     let mut rt = new_runtime(s);
 
     // Ctrl/Cmd+F opens in-chat find bar.
@@ -848,7 +848,7 @@ fn clipboard_image_paste_attaches_png_focused_and_unfocused() {
         .expect("bundled avatar png should be valid clipboard image");
 
     let mut state = AppState::new(Arc::new(|| {}));
-    state.load_demo_chat(false, false);
+    nako_client_demo::load_demo_chat(&mut state, false, false);
     let mut rt = Runtime::new(state, crate::ui::view, (1280.0, 800.0), Env::new(true, 1.0));
     rt.use_clipboard(&board);
     rt.frame(0.0);
@@ -919,7 +919,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
 
     let mut rt = new_runtime(state);
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-paged".into(),
@@ -955,7 +955,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     // 2. First older page returns more collapsed tool calls (still shorter than viewport).
     // Sentinel re-keys to the new cursor and auto-triggers the next page automatically.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::OlderLoaded {
                 session_id: "ses-paged".into(),
                 before: 794_800,
@@ -1006,7 +1006,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     overflow_msgs.extend(make_tools(1..=79));
 
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::OlderLoaded {
                 session_id: "ses-paged".into(),
                 before: 794_752,
@@ -1071,7 +1071,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
         });
     }
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::OlderLoaded {
                 session_id: "ses-paged".into(),
                 before: 794_500,
@@ -1105,7 +1105,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     // 6. Incremental refresh (`since = Some(794_850)`) merges tail updates without wiping loaded older pages.
     let total_before_refresh = rt.state.current.as_ref().unwrap().messages.len();
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-paged".into(),
@@ -1172,7 +1172,7 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
     }
     rt.update(|s, tx| {
         s.route = ActiveRoute::Chat("ses-tall".into());
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-tall".into(),
@@ -1226,7 +1226,7 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
 
     let mut rt = new_runtime(state);
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-a".into(),
@@ -1266,7 +1266,7 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
 
     // Deliver ses-b.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-b".into(),
@@ -1335,7 +1335,7 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
 
     let mut rt = new_runtime(state);
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::LiveMessageUpdate {
                 session: "ses-live".into(),
                 message: LiveMessage {
@@ -1352,7 +1352,7 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
 
     // TurnCompleted arrives before the refreshed session page comes back from HTTP.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::TurnCompleted {
                 session: "ses-live".into(),
             },
@@ -1367,7 +1367,7 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
 
     // Once SessionLoaded delivers the saved assistant reply, live tail clears cleanly.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-live".into(),
@@ -1439,7 +1439,7 @@ fn unloaded_inline_image_reserves_thumbnail_height_without_layout_jump() {
 
     // Deliver the fetched image bytes; height should remain identical (zero layout jump).
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::FileFetched {
                 url: api_url.clone(),
                 bytes: crate::state::NAKO_AVATAR_PNG.to_vec(),
@@ -1575,7 +1575,7 @@ fn group_dock_and_readonly_composer_stay_stable_while_switching_chats() {
 
     // Switching from a read-only chat to an uncached normal chat must not linger the read-only banner.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::SessionLoaded {
                 session: OpenSession {
                     session: "ses-g2".into(),
@@ -1652,7 +1652,7 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
 
     // Appending another live tool keeps the disclosure open with its stable key.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::LiveToolUpdate {
                 session: "ses-live".into(),
                 tool: LiveTool {
@@ -1673,13 +1673,13 @@ fn live_tools_render_collapsed_by_default_and_preserve_toggle_across_updates() {
 
     // Starting a new turn in the same session resets live tool expansion to collapsed.
     rt.update(|s, tx| {
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::TurnStarted {
                 session: "ses-live".into(),
             },
             tx,
         );
-        s.apply_event(
+        nako_client_events::apply_event(s, 
             BackendEvent::LiveToolUpdate {
                 session: "ses-live".into(),
                 tool: LiveTool {
@@ -2664,7 +2664,7 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
 #[test]
 fn preset_picker_filters_picks_resets_and_opens_settings() {
     let mut s = test_state();
-    s.load_demo_chat(false, false);
+    nako_client_demo::load_demo_chat(&mut s, false, false);
     s.route = ActiveRoute::NewChat;
     let mut rt = new_runtime(s);
 
@@ -2743,7 +2743,7 @@ fn preset_picker_filters_picks_resets_and_opens_settings() {
 #[test]
 fn lightbox_gallery_navigation_zoom_swipe_and_dismiss() {
     let mut s = test_state();
-    s.load_demo_lightbox(true);
+    nako_client_demo::load_demo_lightbox(&mut s, true);
     let mut rt = new_runtime(s);
     rt.set_system_reduced_motion(true);
     rt.frame(1.0 / 60.0);
@@ -2797,7 +2797,7 @@ fn lightbox_gallery_navigation_zoom_swipe_and_dismiss() {
     assert!(!rt.state.lightbox.zoomed());
 
     // Reopen gallery: swiping right past threshold steps to the previous image (index 0).
-    rt.update(|s, _| s.load_demo_lightbox(true));
+    rt.update(|s, _| nako_client_demo::load_demo_lightbox(s, true));
     rt.frame(1.0 / 60.0);
     rt.pointer_down(590.0, 390.0);
     rt.pointer_move(690.0, 390.0);
@@ -3007,7 +3007,7 @@ fn window_placement_last_session_and_update_errors_persist_and_restore() {
     ];
     rt.update({
         let rows = rows.clone();
-        move |st, tx| st.apply_event(BackendEvent::SessionsLoaded(rows), tx)
+        move |st, tx| nako_client_events::apply_event(st, BackendEvent::SessionsLoaded(rows), tx)
     });
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.route, ActiveRoute::Chat("ses-2".into()));
@@ -3015,7 +3015,7 @@ fn window_placement_last_session_and_update_errors_persist_and_restore() {
     // Navigating back to NewChat clears last_session and a subsequent refresh stays on NewChat.
     rt.update(|st, tx| st.open_new_chat(tx));
     assert_eq!(rt.state.config.last_session, None);
-    rt.update(move |st, tx| st.apply_event(BackendEvent::SessionsLoaded(rows), tx));
+    rt.update(move |st, tx| nako_client_events::apply_event(st, BackendEvent::SessionsLoaded(rows), tx));
     assert_eq!(rt.state.route, ActiveRoute::NewChat);
 
     // Install click transitions synchronously to Installing, and an install error surfaces in banner_error.
@@ -3034,7 +3034,7 @@ fn window_placement_last_session_and_update_errors_persist_and_restore() {
         }
     );
     rt.update(|st, tx| {
-        st.apply_event(
+        nako_client_events::apply_event(st, 
             BackendEvent::AppUpdate(AppUpdateState::Error("disk locked".into())),
             tx,
         );

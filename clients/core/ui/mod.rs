@@ -27,30 +27,6 @@ use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
 use nako_rune_ui::{PHONE_BREAKPOINT, is_phone};
 use nako_rune_ui::drawer::{self, clear_excluded_rect as clear_composer_rect, excluded_rect_writer as composer_rect_writer};
 
-impl modal::ModalHost for AppState {
-    fn close_modal(&mut self) {
-        AppState::close_modal(self);
-    }
-}
-
-impl drawer::DrawerHost for AppState {
-    fn drawer_open(&self) -> bool {
-        self.mobile_drawer_open
-    }
-
-    fn set_drawer_open(&mut self, open: bool) {
-        if open {
-            self.open_mobile_drawer();
-        } else {
-            self.close_mobile_drawer();
-        }
-    }
-
-    fn drawer_mounted(&mut self) {
-        self.chat_files.docked = false;
-    }
-}
-
 #[cfg(target_arch = "wasm32")]
 fn sync_browser_theme(k: &Kit) {
     use wasm_bindgen::JsCast;

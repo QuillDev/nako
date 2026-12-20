@@ -1676,16 +1676,11 @@ name = "nako-client-core"
 version = "0.1.0-canary.1"
 dependencies = [
  "base64 0.22.1",
- "calamine",
  "chrono",
  "crc32fast",
  "csv",
- "dirs 6.0.0",
  "futures-util",
- "hayro",
  "image",
- "jni 0.22.4",
- "js-sys",
  "nako-client-api",
  "nako-client-audio",
  "nako-client-auth",
@@ -1693,7 +1688,12 @@ dependencies = [
  "nako-client-backend-types",
  "nako-client-config",
  "nako-client-contracts",
+ "nako-client-demo",
+ "nako-client-events",
+ "nako-client-links",
  "nako-client-model",
+ "nako-client-preview",
+ "nako-client-state",
  "nako-client-updater",
  "nako-rune-ui",
  "reqwest",
@@ -1706,10 +1706,55 @@ dependencies = [
  "tokio-tungstenite",
  "url",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
- "wry",
  "zip",
+]
+
+[[package]]
+name = "nako-client-demo"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-events"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "nako-client-audio",
+ "nako-client-auth",
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "rune",
+ "rune-notify",
+]
+
+[[package]]
+name = "nako-client-links"
+version = "0.1.0"
+dependencies = [
+ "nako-client-api",
+ "nako-client-auth",
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-model",
+ "rune",
+ "rune-kit",
+ "url",
 ]
 
 [[package]]
@@ -1743,6 +1788,49 @@ dependencies = [
  "image",
  "nako-client-contracts",
  "serde_json",
+]
+
+[[package]]
+name = "nako-client-preview"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "calamine",
+ "csv",
+ "hayro",
+ "jni 0.22.4",
+ "nako-client-model",
+ "rune",
+ "serde_json",
+ "web-sys",
+ "wry",
+ "zip",
+]
+
+[[package]]
+name = "nako-client-state"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "image",
+ "nako-client-api",
+ "nako-client-audio",
+ "nako-client-auth",
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-preview",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+ "rune-notify",
+ "serde_json",
+ "tokio",
+ "url",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]

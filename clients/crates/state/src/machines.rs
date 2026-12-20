@@ -1,6 +1,6 @@
-use crate::backend::BackendCmd;
-use crate::contracts::{LocalMachine, MachineState};
-use crate::state::{ActiveModal, ActiveRoute, AppState, Screen};
+use nako_client_backend_types::BackendCmd;
+use nako_client_contracts::{LocalMachine, MachineState};
+use crate::{ActiveModal, ActiveRoute, AppState, Screen};
 use rune::Tx;
 
 #[derive(Clone, Debug)]
@@ -56,7 +56,7 @@ impl Machines {
         if self.sharing != sharing
             && let Some(tray) = &self.tray
         {
-            crate::update_tray(tray, sharing);
+            crate::runtime::update_tray(tray, sharing);
         }
         self.sharing = sharing;
     }
@@ -207,7 +207,7 @@ impl AppState {
 
 #[cfg(target_os = "macos")]
 extern "C" fn finish_permissions(restart: bool) {
-    let Some(app) = crate::app_handle() else {
+    let Some(app) = crate::runtime::app_handle() else {
         return;
     };
     let window = app.clone();
@@ -220,7 +220,7 @@ extern "C" fn finish_permissions(restart: bool) {
             || s.machines.sharing
             || matches!(
                 s.app_update,
-                crate::model::AppUpdateState::Installing { .. }
+                nako_client_model::AppUpdateState::Installing { .. }
             )
         {
             return;

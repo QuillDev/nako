@@ -1,13 +1,13 @@
-use super::attachment_preview::Thumbnail;
 use super::modal::{MODAL_PADDING, Modal};
 use super::{desktops::primary_action, sidebar};
-use crate::backend::{BackendCmd, file_api_url};
+use crate::backend::file_api_url;
 use crate::icons;
 use crate::model::{
-    DesktopInfo, DesktopState, TranscriptBlock, build_transcript_blocks, chat_filename,
-    is_html_path, is_image_path, is_video_path, previewable_file,
+    DesktopInfo, DesktopState, is_html_path, is_image_path, is_video_path, previewable_file,
 };
-use crate::state::{ActiveModal, ActiveRoute, AppState, LightboxItem};
+use crate::state::{
+    ActiveModal, AppState, ChatFiles, LightboxItem, Thumbnail, chat_file_item, inline_key,
+};
 use nako_rune_ui::TextInput;
 use rune::{
     Align, Color, Cursor, Cx, Drag, El, Phase, ScrollSpec, Spring, SurfaceFit, TextEdit, Tx, col,
@@ -16,249 +16,9 @@ use rune::{
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, SidebarRow, WindowTitlebar,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 const DOCK_PADDING: f32 = 16.0;
-
-#[derive(Default)]
-pub(crate) struct ChatFiles {
-    outputs: Vec<LightboxItem>,
-    sources: Vec<LightboxItem>,
-    query: TextEdit,
-    folded: [bool; 3],
-    collapsed: HashMap<String, Vec<String>>,
-    pub(super) docked: bool,
-    pub(super) drag_width: Option<f32>,
-    pub return_to_grid: bool,
-    pub video: Option<super::video::Video>,
-    #[cfg(target_os = "android")]
-    pub(super) original: Option<super::lightbox::Original>,
-    thumbnails: HashMap<String, Thumbnail>,
-    pending: VecDeque<LightboxItem>,
-    request: Option<Arc<()>>,
-}
-
-impl ChatFiles {
-    fn all(&self) -> impl Iterator<Item = &LightboxItem> {
-        self.outputs.iter().chain(&self.sources)
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.outputs.is_empty() && self.sources.is_empty()
-    }
-
-    pub fn has(&self, url: &str) -> bool {
-        self.all().any(|f| f.url == url)
-    }
-
-    pub fn is_thumbnail(&self, request: &Arc<()>) -> bool {
-        self.request
-            .as_ref()
-            .is_some_and(|r| Arc::ptr_eq(r, request))
-    }
-
-    pub(super) fn thumbnail_target(&self) -> Option<(String, String)> {
-        self.pending
-            .front()
-            .map(|f| (f.url.clone(), f.name.to_ascii_lowercase()))
-    }
-}
-
-fn inline_key(file: &LightboxItem) -> String {
-    let prefix = if is_image_path(&file.name) {
-        "img"
-    } else {
-        "file"
-    };
-    format!("{prefix}-{}", file.url)
-}
-
-fn item(session: &str, path: &str, row_id: Option<i64>) -> LightboxItem {
-    LightboxItem {
-        url: if path.starts_with("blob:") {
-            path.to_string()
-        } else {
-            file_api_url(session, path, row_id)
-        },
-        name: chat_filename(path).to_owned(),
-    }
-}
-
-impl AppState {
-    pub(super) fn chat_desktops(&self) -> &[DesktopInfo] {
-        match &self.route {
-            ActiveRoute::Chat(id) if self.desktops.session.as_ref() == Some(id) => {
-                &self.desktops.rows
-            }
-            _ => &[],
-        }
-    }
-
-    pub(super) fn files_wide(&self, viewport: f32) -> bool {
-        self.owner()
-            && viewport >= super::BOTH_SIDEBARS_WIDTH
-            && matches!(self.route, ActiveRoute::Chat(_) | ActiveRoute::NewChat)
-    }
-
-    pub(super) fn files_open(&self, viewport: f32) -> bool {
-        (self.files_wide(viewport) && self.config.files_open)
-            || self.chat_files.docked
-            || matches!(self.modal, ActiveModal::ChatFiles)
-    }
-
-    fn set_files_open(&mut self, wide: bool, open: bool, tx: &mut Tx) {
-        if !open && tx.focus_within("chat-files-dock") {
-            tx.return_focus("chat-files-trigger", tx.focus_visible());
-        }
-        self.chat_files.drag_width = None;
-        // Only wide windows keep the panel across chats. Compact docks are temporary.
-        self.chat_files.docked = !wide && open;
-        if wide {
-            self.config.files_open = open;
-            self.save_sidebar_layout(tx);
-        } else {
-            self.sidebar_layout_changed(tx);
-        }
-    }
-
-    pub(super) fn set_files_docked(&mut self, docked: bool, tx: &mut Tx) {
-        self.set_files_open(false, docked, tx);
-    }
-
-    pub fn reset_chat_files(&mut self) {
-        if matches!(self.modal, ActiveModal::ChatFiles) || self.viewed_file_url().is_some() {
-            self.lightbox.reset();
-            self.modal = ActiveModal::None;
-        }
-        self.hide_desktops();
-        self.desktops.error = None;
-        self.chat_files = ChatFiles::default();
-    }
-
-    pub fn sync_chat_files(&mut self) {
-        if !self.owner() {
-            return;
-        }
-        let Some(cur) = &self.current else { return };
-        let mut outputs = Vec::new();
-        let mut sources = Vec::new();
-        let mut seen = HashSet::new();
-        for block in build_transcript_blocks(&cur.messages, &[])
-            .into_iter()
-            .rev()
-        {
-            let (target, paths, row_id) = match block {
-                TranscriptBlock::User { images, row_id, .. } => (&mut sources, images, row_id),
-                TranscriptBlock::Assistant { files, row_id, .. } => (&mut outputs, files, row_id),
-                _ => continue,
-            };
-            for path in paths {
-                if !path.starts_with('/') && !path.starts_with("~/") {
-                    continue;
-                }
-                let file = item(&cur.session, &path, row_id);
-                if is_image_path(&file.name)
-                    && !self.fetched_images.contains_key(&file.url)
-                    && !self.failed_images.contains(&file.url)
-                    && self.inflight_images.insert(file.url.clone())
-                {
-                    self.send_cmd(BackendCmd::FetchFile {
-                        url: file.url.clone(),
-                    });
-                }
-                if seen.insert(path) {
-                    target.push(file);
-                }
-            }
-        }
-        self.chat_files.outputs = outputs;
-        self.chat_files.sources = sources;
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
-    pub(crate) fn mount_html_thumbnails(&mut self) {
-        for thumbnail in self.chat_files.thumbnails.values_mut() {
-            if let Thumbnail::Html(views) = thumbnail
-                && !views.iter().all(|view| view.mount(true))
-            {
-                *thumbnail = Thumbnail::Unavailable;
-            }
-        }
-    }
-
-    fn queue_thumbnail(&mut self, file: &LightboxItem) {
-        let files = &mut self.chat_files;
-        #[cfg(target_arch = "wasm32")]
-        if is_html_path(&file.name) {
-            files.thumbnails.entry(file.url.clone()).or_insert_with(|| {
-                Thumbnail::html(format!("{}&thumbnail=1", file.url).into())
-            });
-            return;
-        }
-        if !files.thumbnails.contains_key(&file.url) && !files.pending.contains(file) {
-            files.pending.push_back(file.clone());
-            self.next_thumbnail();
-        }
-    }
-
-    // Fetch one visible thumbnail at a time. Full previews are separate, user-initiated requests.
-    fn next_thumbnail(&mut self) {
-        let files = &mut self.chat_files;
-        if files.request.is_some() {
-            return;
-        }
-        if let Some(file) = files.pending.front() {
-            let request = Arc::new(());
-            files.request = Some(request.clone());
-            let url = if is_video_path(&file.name) {
-                format!("{}&thumbnail=1", file.url)
-            } else {
-                file.url.clone()
-            };
-            self.send_cmd(BackendCmd::FetchPreview {
-                url,
-                thumbnail: true,
-                request,
-            });
-        }
-    }
-
-    pub(super) fn finish_thumbnail(&mut self, request: Arc<()>, url: String, thumbnail: Thumbnail) {
-        if self.chat_files.is_thumbnail(&request) {
-            self.chat_files.thumbnails.insert(url, thumbnail);
-            self.chat_files.request = None;
-            self.chat_files.pending.pop_front();
-            self.next_thumbnail();
-        }
-    }
-
-    pub(super) fn viewed_file_url(&self) -> Option<&str> {
-        match &self.modal {
-            ActiveModal::Lightbox { items, index } => items.get(*index).map(|i| i.url.as_str()),
-            ActiveModal::Video => self.chat_files.video.as_ref().map(|v| v.file.url.as_str()),
-            ActiveModal::Attachment(p) => p.url.as_deref(),
-            _ => None,
-        }
-    }
-
-    pub(super) fn show_in_chat(&mut self, tx: &mut Tx) {
-        let Some(url) = self.viewed_file_url().map(str::to_owned) else {
-            return;
-        };
-        self.chat_files.return_to_grid = false;
-        self.close_modal();
-        self.chat_files
-            .collapsed
-            .retain(|_, group| !group.contains(&url));
-        let Some(file) = self.chat_files.all().find(|f| f.url == url) else {
-            return;
-        };
-        let key = inline_key(file);
-        tx.scroll_into_view_in("chat-scroll", &key);
-        tx.focus_when_shown(key, true);
-    }
-}
 
 pub(super) fn trigger(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let phone = super::is_phone(cx);
@@ -832,7 +592,7 @@ pub(super) fn media_strip(
         }
         return downloads;
     }
-    let files: Vec<_> = paths.iter().map(|p| item(session, p, row_id)).collect();
+    let files: Vec<_> = paths.iter().map(|p| chat_file_item(session, p, row_id)).collect();
     let images = gallery(s, files.iter());
     let mut reel = col().gap(6.0).min_w(0.0);
     if files.len() > 1 {
@@ -941,9 +701,9 @@ fn tile(
             },
         )
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
-        thumb.render(k, w, h, grid)
+        super::attachment_preview::render_thumbnail(thumb, k, w, h, grid)
     } else if failed || !previewable_file(&file.name) {
-        Thumbnail::Unavailable.render(k, w, h, grid)
+        super::attachment_preview::render_thumbnail(&Thumbnail::Unavailable, k, w, h, grid)
     } else {
         if !image && crate::api::is_file(&file.url) {
             let pending = file.clone();

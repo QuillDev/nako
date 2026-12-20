@@ -1,6 +1,61 @@
-use crate::config::normalize_origin;
-use crate::model::{TranscriptBlock, chat_filename, previewable_file};
-use crate::state::{AppState, SettingsPage};
+#![forbid(unsafe_code)]
+
+use nako_client_api as api;
+use nako_client_backend_types::file_api_url;
+use nako_client_config::normalize_origin;
+use nako_client_model::{TranscriptBlock, chat_filename, previewable_file};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsPage {
+    General,
+    Notifications,
+    Account,
+    Connections,
+    Users,
+    Models,
+    Errors,
+    Performance,
+    Usage,
+    Logs,
+    Providers,
+    Secrets,
+    Mcp,
+    Modules,
+    Environments,
+}
+
+impl SettingsPage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Notifications => "Notifications",
+            Self::Account => "Account",
+            Self::Connections => "Connected accounts",
+            Self::Users => "Users",
+            Self::Models => "Models",
+            Self::Errors => "Errors",
+            Self::Performance => "Performance",
+            Self::Usage => "Usage",
+            Self::Logs => "Logs",
+            Self::Providers => "Providers",
+            Self::Secrets => "Secrets",
+            Self::Mcp => "MCP servers",
+            Self::Modules => "Modules",
+            Self::Environments => "Environments",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActiveRoute {
+    NewChat,
+    Chat(String),
+    Settings(SettingsPage),
+    Desktops,
+    Requests,
+    Docs,
+}
+
 use rune_kit::TextLink;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -82,7 +137,7 @@ pub fn preview_link(href: &str, origin: &str) -> Option<(String, String)> {
     let base = url::Url::parse(origin).ok()?;
     let url = base.join(href).ok()?;
     if url.origin() != base.origin()
-        || url.path() != crate::api::FILE_PATH
+        || url.path() != api::FILE_PATH
         || url.query_pairs().any(|(k, v)| k == "download" && v == "1")
     {
         return None;
@@ -90,7 +145,7 @@ pub fn preview_link(href: &str, origin: &str) -> Option<(String, String)> {
     let (_, path) = url.query_pairs().find(|(k, _)| k == "path")?;
     let name = chat_filename(&path);
     let query = url.query()?;
-    previewable_file(name).then(|| (format!("{}?{query}", crate::api::FILE_PATH), name.to_owned()))
+    previewable_file(name).then(|| (format!("{}?{query}", api::FILE_PATH), name.to_owned()))
 }
 
 /// Known chats, groups and files for resolving references in a transcript.
@@ -104,46 +159,12 @@ pub struct RefLookup {
 }
 
 impl RefLookup {
-    pub fn from_state(s: &AppState) -> Self {
-        let origin = normalize_origin(&s.origin_str());
-        let mut chat_titles = HashMap::new();
-
-        for open in s.session_cache.values().chain(&s.current) {
-            if let Some(titles) = &open.chat_titles {
-                chat_titles.extend(titles.clone());
-            }
-        }
-        for (id, cached) in &s.session_cache {
-            let t = cached.title.trim();
-            if !t.is_empty() {
-                chat_titles.insert(id.clone(), t.to_owned());
-            }
-        }
-        for ov in s.group_overviews.values() {
-            for th in &ov.threads {
-                let t = th.title.trim();
-                if !t.is_empty() {
-                    chat_titles.insert(th.id.clone(), t.to_owned());
-                }
-            }
-        }
-        for row in &s.sessions {
-            let t = row.title.trim();
-            if !t.is_empty() {
-                chat_titles.insert(row.id.clone(), t.to_owned());
-            }
-        }
-        if let Some(ref cur) = s.current {
-            let t = cur.title.trim();
-            if !t.is_empty() {
-                chat_titles.insert(cur.session.clone(), t.to_owned());
-            }
-        }
-
-        let mut groups = HashMap::new();
-        for g in &s.groups {
-            groups.insert(g.id.clone(), (g.name.clone(), g.color.clone()));
-        }
+    pub fn new(
+        origin_raw: &str,
+        chat_titles: HashMap<String, String>,
+        groups: HashMap<String, (String, String)>,
+    ) -> Self {
+        let origin = normalize_origin(origin_raw);
 
         // Order-independent digest over origin, chat titles, and groups so Markdown's
         // text_links cache invalidates only when a known label or color actually changes.
@@ -179,7 +200,7 @@ impl RefLookup {
             }
         }
         for (path, row) in paths {
-            let url = crate::backend::file_api_url(session, path, row);
+            let url = file_api_url(session, path, row);
             self.rev ^= hash_tag(&("file", &url));
             // A basename shared by different files must never open an arbitrary one.
             self.files
@@ -256,8 +277,7 @@ pub fn session_id_of(raw: &str) -> Option<&str> {
 
 /// The portal address (`#/c/<id>`, `#/settings/<page>`, `#/docs`, `#/new`) for a route.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-pub fn route_hash(route: &crate::state::ActiveRoute) -> String {
-    use crate::state::ActiveRoute;
+pub fn route_hash(route: &ActiveRoute) -> String {
     match route {
         ActiveRoute::NewChat => "#/new".to_owned(),
         ActiveRoute::Chat(id) => format!("{CHAT_HREF}{id}"),

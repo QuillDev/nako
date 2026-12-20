@@ -1,8 +1,11 @@
 /** Settings > Secrets: list, reveal, set, and remove routes. */
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
+import { vaultVerification } from "../auth/vault-verification.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite } from "../contracts/settings.ts";
+import {
+  AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
+} from "../contracts/settings.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
@@ -30,6 +33,7 @@ type SecretsHub = Pick<
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
+  const verification = vaultVerification(store, origin, cookie);
   const auth = (handler: Handler): Handler => (request, params) => {
     requireLogin(store, request, cookie);
     return handler(request, params);
@@ -75,6 +79,21 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       const body = await readBody(request, AgentPasskeyWrite);
       const saved = await privateWrite(() => hub.saveAgentPasskey(body), body.private_key);
       return json(saved);
+    }),
+    "POST /api/agent-passkeys/verify/options": auth(verification.options),
+    "POST /api/agent-passkeys/verify/save": auth(async (request) => {
+      await available();
+      const { proof, challenge, passkey } = await readBody(request, VerifiedPasskeyWrite);
+      verification.finish(request, proof, { action: "save", origin: passkey.origin, rp_id: passkey.rp_id, challenge, target: passkey.credential_id });
+      return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
+    }),
+    "POST /api/agent-passkeys/verify/assert": auth(async (request) => {
+      await available();
+      const { proof, assertion } = await readBody(request, VerifiedPasskeyAssert);
+      const { origin, rp_id, challenge, name, cross_origin } = assertion;
+      if (!rp_id || cross_origin) throw httpError(400);
+      verification.finish(request, proof, { action: "assert", origin, rp_id, challenge, target: name });
+      return json(await hub.assertAgentPasskey(assertion, true));
     }),
     "POST /api/agent-passkeys/assert": auth(async (request) => {
       await available();

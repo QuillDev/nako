@@ -99,7 +99,7 @@ export interface Hub {
   removeSecret(name: unknown): Promise<unknown>;
   agentPasskeys(): Promise<unknown>;
   saveAgentPasskey(input: unknown): Promise<unknown>;
-  assertAgentPasskey(input: unknown): Promise<unknown>;
+  assertAgentPasskey(input: unknown, verified?: boolean): Promise<unknown>;
   removeAgentPasskey(name: unknown): Promise<unknown>;
   vaultLogins(): Promise<unknown>;
   saveVaultLogin(input: unknown): Promise<unknown>;

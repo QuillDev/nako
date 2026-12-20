@@ -162,11 +162,14 @@ function sameHost(request: Request, portal: Origin) {
 }
 
 // Stable across installations via the public key in extensions/nako-passkeys/manifest.json.
-const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego";
+export const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego";
 
 function isExtensionPasskeyPath(path: string) {
   return path === "/api/agent-passkeys"
     || path === "/api/agent-passkeys/assert"
+    || path === "/api/agent-passkeys/verify/options"
+    || path === "/api/agent-passkeys/verify/save"
+    || path === "/api/agent-passkeys/verify/assert"
     || /^\/api\/agent-passkeys\/PASSKEY_[A-Z0-9_]+\/remove$/.test(path)
     || path === "/api/vault-logins"
     || path === "/api/vault-logins/import/bitwarden"

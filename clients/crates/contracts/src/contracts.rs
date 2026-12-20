@@ -188,6 +188,8 @@ pub struct AgentPasskeyInfo {
     #[serde(deserialize_with = "integer")]
     pub sign_count: i64,
     pub is_resident: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub credential_digest: Option<String>,
     pub created_at: f64,
     #[serde(deserialize_with = "required")]
     pub last_used_at: Option<f64>,
@@ -2719,6 +2721,36 @@ pub struct PasskeyUser {
     pub display_name: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum PasskeyVerificationAction {
+    #[serde(rename = "save")]
+    Save,
+    #[serde(rename = "assert")]
+    Assert,
+}
+
+impl PasskeyVerificationAction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Save => "save",
+            Self::Assert => "assert",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct PasskeyVerificationScope {
+    pub action: PasskeyVerificationAction,
+    #[serde(deserialize_with = "nonempty")]
+    pub origin: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub rp_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub challenge: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub target: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct PhoneAlert {
     pub kind: AlertKind,
@@ -4005,6 +4037,20 @@ pub struct VaultTotpCode {
     pub remaining_ms: i64,
     #[serde(deserialize_with = "integer")]
     pub period_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VerifiedPasskeyAssert {
+    pub proof: LoginFinish,
+    pub assertion: AgentPasskeyAssert,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VerifiedPasskeyWrite {
+    pub proof: LoginFinish,
+    #[serde(deserialize_with = "nonempty")]
+    pub challenge: String,
+    pub passkey: AgentPasskeyWrite,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

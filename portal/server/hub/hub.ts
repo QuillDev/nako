@@ -562,8 +562,8 @@ export class Hub {
     await this.secretsChanged();
     return saved;
   }
-  async assertAgentPasskey(input: unknown) {
-    return this.backend("assert_agent_passkey", input);
+  async assertAgentPasskey(input: unknown, verified = false) {
+    return this.backend("assert_agent_passkey", input, verified);
   }
   async removeAgentPasskey(name: unknown) {
     const removed = await this.backend("remove_agent_passkey", strOr(name));

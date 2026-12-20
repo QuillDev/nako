@@ -490,6 +490,21 @@ pub fn assert_agent_passkey(body: AgentPasskeyAssert) -> Call<AgentPasskeyAssert
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn assert_verified_passkey(body: VerifiedPasskeyAssert) -> Call<AgentPasskeyAssertion> {
+    let path = "/api/agent-passkeys/verify/assert".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn agent_passkey_verification(body: PasskeyVerificationScope) -> Call<LoginOptions> {
+    let path = "/api/agent-passkeys/verify/options".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn save_verified_passkey(body: VerifiedPasskeyWrite) -> Call<AgentPasskeyInfo> {
+    let path = "/api/agent-passkeys/verify/save".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn remove_agent_passkey(name: &str) -> Call<SecretRemoval> {
     let path = format!("/api/agent-passkeys/{}/remove", segment(name));
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))

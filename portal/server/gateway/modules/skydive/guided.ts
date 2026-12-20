@@ -46,12 +46,17 @@ export class GuidedCall {
   private generation = 0;
   private working = false;
 
+  get busy() {
+    return this.working || this.voiced >= 4;
+  }
+
   constructor(private ctx: ModuleContext, private call: {
     session(): Promise<string>;
     submit(text: string, source: SpeechSource): void;
     local(text: string): boolean;
     onStart(): void;
     onSpeech(): void;
+    onIdle?(): void;
   }) {}
 
   // Mute, typed instructions and hangup also invalidate outstanding decisions.
@@ -122,27 +127,25 @@ export class GuidedCall {
     }).finally(() => {
       this.working = false;
       this.flush();
+      if (!this.busy) this.call.onIdle?.();
     });
   }
 
   private async decide(clip: Buffer, generation: number) {
     const line = await this.ctx.transcribe(clip);
     if (generation !== this.generation) return;
-    if (line.trim() && this.call.local(line)) {
-      const interrupted = this.voiced >= 4;
-      const combined = this.draft ? `${this.draft} ${line}`.trim() : line;
-      this.draft = this.notice = "";
-      if (!interrupted) {
-        try { this.call.submit(ownerMessage(combined), "local"); }
-        catch { this.notice = "Give a plain message."; }
-      }
-      return;
-    }
     this.draft = `${this.draft} ${line}`.trim();
     if (this.draft.length > 4000) throw new Error("Instruction too long");
     if (this.voiced >= 4) return;
     if (!this.draft) {
-      this.notice = "";
+      this.notice = "Didn’t catch that.";
+      return;
+    }
+    if (this.call.local(this.draft)) {
+      const text = this.draft;
+      this.draft = this.notice = "";
+      try { this.call.submit(ownerMessage(text), "local"); }
+      catch { this.notice = "Give a plain message."; }
       return;
     }
     this.notice = `Heard: ${this.draft}`;
@@ -162,6 +165,8 @@ export class GuidedCall {
       } catch {
         this.notice = "Give a plain message.";
       }
+    } else {
+      this.notice = `Waiting for more: ${this.draft}`;
     }
   }
 }

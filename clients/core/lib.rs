@@ -14,7 +14,6 @@ pub use nako_client_state::machines;
 pub use nako_client_model as model;
 pub use nako_client_audio::skydive_audio;
 pub use nako_client_state as state;
-use nako_rune_ui::theme;
 mod ui;
 pub use nako_client_contracts::wire;
 #[cfg(target_arch = "wasm32")]

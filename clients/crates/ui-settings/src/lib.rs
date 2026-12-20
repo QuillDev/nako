@@ -1,17 +1,16 @@
-pub(super) mod access;
-mod integrations;
-mod models;
-pub use models::presets_list;
-mod modules;
-pub use modules::module_dialog;
-mod observability;
+#![forbid(unsafe_code)]
 
-use crate::backend::{BackendCmd, Setting};
-use crate::config::ThemePref;
-use crate::icons;
-use crate::model::{build_commit, build_kind, is_semver_core};
-use crate::state::{AppState, Feedback, SettingsPage};
-use crate::ui::{is_phone, page_header, page_header_with_back, skeleton};
+pub mod models;
+pub use models::{manage_presets_dialog, presets_list};
+pub mod modules;
+pub use modules::module_dialog;
+
+use nako_client_backend_types::{BackendCmd, Setting};
+use nako_client_config::ThemePref;
+use nako_client_ui_common::icons;
+use nako_client_model::{build_commit, build_kind, is_semver_core};
+use nako_client_state::{AppState, Feedback, SettingsPage};
+use nako_client_ui_common::{is_phone, page_header, page_header_with_back, skeleton};
 use nako_rune_ui::TextInput;
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
@@ -60,6 +59,7 @@ pub fn view(
     k: &Kit,
     cx: &mut Cx<AppState>,
     layer: &mut Vec<El>,
+    render_extra_page: impl FnOnce(&AppState, SettingsPage, &Kit, bool, &mut Vec<El>) -> Option<El>,
 ) -> El {
     let phone = is_phone(cx);
     let safe = cx.safe_area();
@@ -142,23 +142,14 @@ pub fn view(
         content_col = content_col.child(inline_error(error, k));
     }
 
-    let page_body = match page {
+    let page_body = render_extra_page(s, page, k, phone, layer).unwrap_or_else(|| match page {
         SettingsPage::General => general_page(s, k),
         SettingsPage::Notifications => notifications_page(s, k),
         SettingsPage::Account => account_page(s, k),
-        SettingsPage::Connections => access::connections(s, k, phone, layer),
-        SettingsPage::Users => access::users(s, k, phone),
         SettingsPage::Models => models::view(s, k, layer),
-        SettingsPage::Errors => observability::errors_page(s, k),
-        SettingsPage::Performance => observability::performance_page(s, k),
-        SettingsPage::Usage => observability::usage_page(s, k),
-        SettingsPage::Logs => observability::logs_page(s, k, layer),
-        SettingsPage::Providers => integrations::providers_page(s, k),
-        SettingsPage::Secrets => integrations::secrets_page(s, k),
-        SettingsPage::Mcp => integrations::mcp_page(s, k),
         SettingsPage::Modules => modules::modules_page(s, k),
-        SettingsPage::Environments => integrations::environments_page(s, k, phone),
-    };
+        _ => col().w_full(),
+    });
     content_col = content_col.child(page_body.key(format!("settings-page-{}", page.label())));
 
     let viewport = col()
@@ -296,7 +287,7 @@ fn nav_rail(
     }
 }
 
-pub(super) use nako_client_ui_common::settings_ui::{action_button, action_error, control_row, form_error, inline_error, kv_row, section_heading, setting_row};
+pub use nako_client_ui_common::settings_ui::{action_button, action_error, control_row, form_error, inline_error, kv_row, section_heading, setting_row};
 
 fn save_name(s: &mut AppState, tx: &mut rune::Tx) {
     let name = s.settings.name_input.text.trim().to_owned();
@@ -477,7 +468,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
 #[cfg(target_arch = "wasm32")]
 fn notifications_page(s: &AppState, k: &Kit) -> El {
     let feedback = s.settings.feedback.get(&Setting::Notifications);
-    use crate::web_push::{PushState, push_state};
+    use nako_client_auth::web_push::{PushState, push_state};
     let status = |label: &str| text(label).font(k.ty.text_small).color(k.c.text_muted);
     let state = match (push_state(), feedback) {
         (PushState::On, Some(Feedback::Error(_))) => PushState::Off,
@@ -639,7 +630,7 @@ fn account_page(s: &AppState, k: &Kit) -> El {
         .gap(6.0)
         .child(text("Session").font(k.ty.small).color(k.c.text_muted))
         .children(s.me.as_ref().and_then(|me| me.role).map(|role| {
-            kv_row("Role", access::role_label(role), k)
+            kv_row("Role", nako_client_ui_common::settings_ui::role_label(role), k)
         }))
         .child(setting_row(
             "Sign out of this device",

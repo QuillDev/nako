@@ -1,8 +1,8 @@
 use super::{note, platform_mark, platform_name};
-use crate::access::AccessDialog;
-use crate::contracts::{PromptProfile, UserPrompt};
-use crate::icons;
-use crate::state::{ActiveModal, AppState};
+use nako_client_state::access::AccessDialog;
+use nako_client_contracts::{PromptProfile, UserPrompt};
+use nako_client_ui_common::icons;
+use nako_client_state::{ActiveModal, AppState};
 use rune::{El, col, icon, row, text};
 use rune_kit::{ControlSize, CopyButton, Kit, SegmentedControl};
 

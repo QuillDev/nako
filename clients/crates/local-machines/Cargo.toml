@@ -28,4 +28,6 @@ tokio-tungstenite.workspace = true
 
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 nako-local-driver = { path = "../local-driver" }
+base64.workspace = true
+rand.workspace = true
 tokio = { workspace = true, features = ["process"] }

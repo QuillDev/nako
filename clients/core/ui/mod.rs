@@ -1,31 +1,23 @@
-pub(crate) use nako_client_ui_files::attachment_preview;
-mod chat;
-pub(crate) use nako_client_ui_files::chat_files;
-mod composer;
-use nako_client_ui_sidebar::connect;
-pub(crate) use nako_client_ui_desktops::desktop_viewer;
-use nako_client_ui_desktops::desktops;
-mod dialogs;
-use nako_client_ui_docs::docs;
-use nako_client_ui_docs::requests;
-mod group_dock;
-pub(crate) use nako_client_ui_files::lightbox;
-pub(crate) use nako_rune_ui::modal;
-use nako_client_ui_common::preset_picker;
-mod settings;
-use nako_client_ui_sidebar::sidebar;
-use nako_client_ui_common::skeleton;
-use nako_client_ui_files::video;
-use nako_rune_ui::slide_confirm;
+use nako_client_ui_chat as chat;
+use nako_client_ui_composer as composer;
+use nako_client_ui_desktops::{desktop_viewer, desktops};
+use nako_client_ui_dialogs as dialogs;
+use nako_client_ui_docs::{docs, requests};
+use nako_client_ui_files::{attachment_preview, chat_files, lightbox, video};
+use nako_client_ui_settings as settings;
+use nako_client_ui_settings_access as settings_access;
+use nako_client_ui_settings_observability as settings_obs;
+use nako_client_ui_sidebar::{connect, sidebar};
 
 use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::icons;
 use crate::model::{AppUpdateState, short_build_label};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
+use nako_client_ui_common::chrome::{needs_custom_window_controls, window_controls};
 use rune::{Cx, El, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
 use nako_rune_ui::{PHONE_BREAKPOINT, is_phone};
-use nako_rune_ui::drawer::{self, clear_excluded_rect as clear_composer_rect, excluded_rect_writer as composer_rect_writer};
+use nako_rune_ui::drawer::{self, clear_excluded_rect as clear_composer_rect};
 
 #[cfg(target_arch = "wasm32")]
 fn sync_browser_theme(k: &Kit) {
@@ -88,7 +80,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         };
 
         if updating_note.is_none() {
-            dialogs::build_dialogs(s, &k, cx, &mut layer);
+            build_all_dialogs(s, &k, cx, &mut layer);
         }
 
         let root = col()
@@ -249,9 +241,9 @@ fn main_shell(
     let progress = if phone { 0.0 } else { sidebar::progress(s, cx) };
     let visible = (width * progress).round();
     let right_pane = match s.route {
-        ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
+        ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer, render_extra_settings_page),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
-        ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible, composer::view),
+        ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible, composer_view),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
@@ -276,12 +268,12 @@ fn main_shell(
                         .justify_center()
                         .pb(vh * 0.16)
                         .child(chat::empty_new_chat(s, k, false, phone))
-                        .child(composer::view(s, k, cx, layer)),
+                        .child(composer_view(s, k, cx, layer)),
                 )
             } else {
                 main_col
                     .child(chat::body(s, k, cx, layer))
-                    .child(composer::view(s, k, cx, layer))
+                    .child(composer_view(s, k, cx, layer))
             };
 
             let mut content = row()
@@ -364,7 +356,55 @@ fn main_shell(
     )
 }
 
-pub use nako_client_ui_common::chrome::{needs_custom_window_controls, page_header, page_header_with_back, window_controls};
+fn composer_view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El {
+    composer::view(s, k, cx, layer, chat::render_mini_transcript)
+}
+
+fn render_extra_settings_page(
+    s: &AppState,
+    page: SettingsPage,
+    k: &Kit,
+    phone: bool,
+    layer: &mut Vec<El>,
+) -> Option<El> {
+    Some(match page {
+        SettingsPage::Connections => settings_access::access::connections(s, k, phone, layer),
+        SettingsPage::Users => settings_access::access::users(s, k, phone),
+        SettingsPage::Providers => settings_access::integrations::providers_page(s, k),
+        SettingsPage::Secrets => settings_access::integrations::secrets_page(s, k),
+        SettingsPage::Mcp => settings_access::integrations::mcp_page(s, k),
+        SettingsPage::Environments => settings_access::integrations::environments_page(s, k, phone),
+        SettingsPage::Errors => settings_obs::errors_page(s, k),
+        SettingsPage::Performance => settings_obs::performance_page(s, k),
+        SettingsPage::Usage => settings_obs::usage_page(s, k),
+        SettingsPage::Logs => settings_obs::logs_page(s, k, layer),
+        _ => return None,
+    })
+}
+
+fn build_all_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+    match &s.modal {
+        ActiveModal::Access(dialog) => settings_access::access::dialog(s, dialog, k, cx, layer),
+        ActiveModal::Machine(dialog) => desktops::machines::dialog(s, dialog, k, cx, layer),
+        ActiveModal::ManagePresets => settings::manage_presets_dialog(s, k, cx, layer),
+        ActiveModal::ModuleSettings { name } => {
+            let modules = s.settings.modules.as_deref().unwrap_or_default();
+            if let Some(module) = modules.iter().find(|m| m.name == *name) {
+                settings::module_dialog(s, module, k, cx, layer);
+            }
+        }
+        ActiveModal::ChatFiles => {
+            if is_phone(cx) {
+                chat_files::sheet(s, k, cx, layer);
+            }
+        }
+        ActiveModal::DesktopViewer => desktop_viewer::show(s, k, cx, layer),
+        ActiveModal::Video => video::fullscreen(s, k, cx, layer),
+        ActiveModal::Attachment(preview) => attachment_preview::build(preview, s, k, cx, layer),
+        ActiveModal::Lightbox { .. } => lightbox::build_lightbox(s, k, cx, layer),
+        _ => dialogs::build_dialogs(s, k, cx, layer),
+    }
+}
 
 fn updating_screen(note: &str, k: &Kit, cx: &Cx<AppState>) -> El {
     let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();

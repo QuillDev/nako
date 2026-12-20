@@ -1676,9 +1676,7 @@ name = "nako-client-core"
 version = "0.1.0-canary.1"
 dependencies = [
  "base64 0.22.1",
- "chrono",
  "crc32fast",
- "csv",
  "futures-util",
  "image",
  "nako-client-api",
@@ -1694,10 +1692,16 @@ dependencies = [
  "nako-client-model",
  "nako-client-preview",
  "nako-client-state",
+ "nako-client-ui-chat",
  "nako-client-ui-common",
+ "nako-client-ui-composer",
  "nako-client-ui-desktops",
+ "nako-client-ui-dialogs",
  "nako-client-ui-docs",
  "nako-client-ui-files",
+ "nako-client-ui-settings",
+ "nako-client-ui-settings-access",
+ "nako-client-ui-settings-observability",
  "nako-client-ui-sidebar",
  "nako-client-updater",
  "nako-rune-ui",
@@ -1705,11 +1709,9 @@ dependencies = [
  "rune",
  "rune-kit",
  "rune-notify",
- "serde",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
- "url",
  "wasm-bindgen",
  "web-sys",
  "zip",
@@ -1766,6 +1768,7 @@ dependencies = [
 name = "nako-client-local-machines"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "dirs 6.0.0",
  "futures-util",
  "image",
@@ -1773,6 +1776,7 @@ dependencies = [
  "nako-client-backend-types",
  "nako-client-contracts",
  "nako-local-driver",
+ "rand 0.9.5",
  "reqwest",
  "rune",
  "rust_h264",
@@ -1828,6 +1832,7 @@ dependencies = [
  "nako-client-links",
  "nako-client-model",
  "nako-client-preview",
+ "nako-local-driver",
  "nako-rune-ui",
  "rune",
  "rune-kit",
@@ -1836,6 +1841,22 @@ dependencies = [
  "tokio",
  "url",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "nako-client-ui-chat"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nako-client-backend-types",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-client-ui-files",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
 ]
 
 [[package]]
@@ -1854,7 +1875,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "nako-client-ui-composer"
+version = "0.1.0"
+dependencies = [
+ "nako-client-audio",
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
 name = "nako-client-ui-desktops"
+version = "0.1.0"
+dependencies = [
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-dialogs"
 version = "0.1.0"
 dependencies = [
  "nako-client-backend-types",
@@ -1891,6 +1942,53 @@ dependencies = [
  "nako-client-backend-types",
  "nako-client-model",
  "nako-client-preview",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-settings"
+version = "0.1.0"
+dependencies = [
+ "nako-client-audio",
+ "nako-client-auth",
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+ "rune-notify",
+]
+
+[[package]]
+name = "nako-client-ui-settings-access"
+version = "0.1.0"
+dependencies = [
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-settings-observability"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-model",
  "nako-client-state",
  "nako-client-ui-common",
  "nako-rune-ui",

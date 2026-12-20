@@ -1,17 +1,17 @@
-use crate::contracts::GroupStatus;
-use crate::icons;
-use crate::model::{
+use nako_client_contracts::GroupStatus;
+use nako_client_ui_common::icons;
+use nako_client_model::{
     ChatGroup, GroupArchiveIdleResult, GroupThread, collect_peer_threads, format_group_span,
     group_status_label, summarize_group_active_hint,
 };
-use crate::state::{ActiveRoute, AppState, GroupDockStage};
-use crate::theme::group_color;
-use crate::ui::skeleton;
+use nako_client_state::{ActiveRoute, AppState, GroupDockStage};
+use nako_rune_ui::theme::group_color;
+use nako_client_ui_common::skeleton;
 use rune::{Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, scroll_bar};
 
 /// Returns the active Stage-3 mini-thread target if the composer is currently fused to one.
-pub(super) fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThread)> {
+pub fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThread)> {
     if s.group_dock.stage != GroupDockStage::Chat {
         return None;
     }
@@ -31,7 +31,7 @@ pub(super) fn active_mini_thread(s: &AppState) -> Option<(&ChatGroup, &GroupThre
 
 /// Renders the group top-addon / thread list drawer / mini-chat section fused onto the top of
 /// the composer pill.
-pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option<El> {
+pub fn top_section(s: &AppState, reduced_motion: bool, k: &Kit, render_mini: crate::RenderMini) -> Option<El> {
     let ActiveRoute::Chat(ref session_id) = s.route else {
         return None;
     };
@@ -61,7 +61,7 @@ pub(super) fn top_section(s: &AppState, reduced_motion: bool, k: &Kit) -> Option
             .copied()
             .find(|t| t.id == mini_id)
     {
-        return Some(stage_mini_chat(s, thread, reduced_motion, k));
+        return Some(stage_mini_chat(s, thread, reduced_motion, k, render_mini));
     }
 
     let expanded = s.group_dock.stage == GroupDockStage::List;
@@ -450,7 +450,13 @@ fn archive_preview_strip(
     strip
 }
 
-fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: &Kit) -> El {
+fn stage_mini_chat(
+    s: &AppState,
+    thread: &GroupThread,
+    reduced_motion: bool,
+    k: &Kit,
+    render_mini: crate::RenderMini,
+) -> El {
     let tid_open = thread.id.clone();
 
     let header = row()
@@ -538,7 +544,7 @@ fn stage_mini_chat(s: &AppState, thread: &GroupThread, reduced_motion: bool, k: 
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         ),
-        Some(cache) => super::chat::render_mini_transcript(
+        Some(cache) => render_mini(
             s,
             &thread.id,
             &cache.messages,

@@ -1,17 +1,14 @@
-use super::{inline_error, section_heading, setting_row};
-use crate::access::{AccessDialog, AccessRequest};
-use crate::contracts::{
+use nako_client_ui_common::settings_ui::{inline_error, role_label, section_heading, setting_row};
+use nako_client_state::access::{AccessDialog, AccessRequest};
+use nako_client_contracts::{
     AccountStatus, ChatContact, ChatPlatform, GoogleAccess, InviteUser, MemberRole, PortalRole,
     PortalUser, SetConnection, WorkService,
 };
-use crate::icons;
-use crate::state::{ActiveModal, AppState};
-use crate::ui::{
-    is_phone,
-    modal::{MODAL_PADDING, Modal},
-    skeleton,
-    slide_confirm::slide_to_confirm,
-};
+use nako_client_ui_common::icons;
+use nako_client_state::{ActiveModal, AppState};
+use nako_client_ui_common::{is_phone, skeleton};
+use nako_rune_ui::modal::{MODAL_PADDING, Modal};
+use nako_rune_ui::slide_confirm::slide_to_confirm;
 use nako_rune_ui::{TextInput, dropdown};
 use rune::{Cx, El, col, el, icon, row, text};
 use rune_kit::{
@@ -24,14 +21,6 @@ fn note(label: &str, k: &Kit) -> El {
         .color(k.c.text_muted)
         .w_full()
         .wrap()
-}
-
-pub(super) fn role_label(role: PortalRole) -> &'static str {
-    match role {
-        PortalRole::Owner => "Owner",
-        PortalRole::Admin => "Admin",
-        PortalRole::User => "User",
-    }
 }
 
 fn two_lines(title: &str, meta: &str, k: &Kit) -> El {
@@ -74,7 +63,7 @@ fn platform_mark(platform: ChatPlatform, size: f32) -> El {
     match platform {
         ChatPlatform::Slack => icon(&connections::SLACK, size),
         ChatPlatform::Discord => {
-            icon(&icons::SOURCE_DISCORD, size).color(crate::theme::rgb(0x6673f6))
+            icon(&icons::SOURCE_DISCORD, size).color(nako_rune_ui::theme::rgb(0x6673f6))
         }
     }
 }
@@ -737,7 +726,7 @@ pub fn dialog(
                 ..
             }
     );
-    let danger = crate::theme::danger_submit_kit(k);
+    let danger = nako_rune_ui::theme::danger_submit_kit(k);
     let kit = if destructive { &danger } else { k };
     let phone = is_phone(cx);
     let linking = matches!(

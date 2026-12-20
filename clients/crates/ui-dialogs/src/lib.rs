@@ -1,18 +1,20 @@
-use crate::backend::{BackendCmd, Setting};
-use crate::contracts::ProviderKind;
-use crate::icons;
-use crate::model::{
+#![forbid(unsafe_code)]
+
+use nako_client_backend_types::{BackendCmd, Setting};
+use nako_client_contracts::ProviderKind;
+use nako_client_ui_common::icons;
+use nako_client_model::{
     AppUpdateState, ModelPresetPick, ProviderInfo, SecretInfo, SnoozePresetKind, format_datetime,
     format_short_age, format_snooze_time, model_provider_key, note_title, snooze_presets,
     update_label,
 };
-use crate::state::{
+use nako_client_state::{
     ActiveModal, ActivePopover, AccountSignin, AppState, ModelConfirmState, SearchRow, SearchSection, short_model_name,
 };
-use crate::theme::{danger_submit_kit, group_color};
-use crate::ui::modal::Modal;
-use crate::ui::settings::{form_error, inline_error};
-use crate::ui::{is_phone, skeleton};
+use nako_rune_ui::theme::{danger_submit_kit, group_color};
+use nako_rune_ui::modal::Modal;
+use nako_client_ui_common::settings_ui::{form_error, inline_error};
+use nako_client_ui_common::{is_phone, skeleton};
 use nako_rune_ui::{TextArea, TextInput, dropdown};
 use rune::{Color, Cx, El, Key, ScrollSpec, Span, SurfaceFit, TextEdit, col, el, icon, row, text};
 use rune_kit::search::Fold;
@@ -24,7 +26,7 @@ use rune_kit::{
 pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     match &s.modal {
         ActiveModal::None => {}
-        ActiveModal::Access(dialog) => super::settings::access::dialog(s, dialog, k, cx, layer),
+        ActiveModal::Access(_) => {}
 
         // 1. Chat search (Ctrl/Cmd+K): chats by title, archived ones too, then message matches.
         ActiveModal::Search => search_dialog(s, k, cx, layer),
@@ -366,7 +368,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        ActiveModal::Machine(dialog) => super::desktops::machines::dialog(s, dialog, k, cx, layer),
+        ActiveModal::Machine(_) => {}
         // 5a. New desktop dialog
         ActiveModal::CreateDesktop => {
             let can_submit = !s.desktops.new_desktop_name.text.trim().is_empty();
@@ -416,11 +418,11 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         // 5b. Desktop delete confirmation dialog
         ActiveModal::ConfirmPurgeDesktop { name } => {
             let actions = if is_phone(cx) {
-                super::slide_confirm::slide_to_confirm(
+                nako_rune_ui::slide_confirm::slide_to_confirm(
                     "desktop-delete-slide",
                     "Slide to delete",
                     false,
-                    cx.window_size().0 - super::modal::MODAL_PADDING * 2.0,
+                    cx.window_size().0 - nako_rune_ui::modal::MODAL_PADDING * 2.0,
                     &danger_submit_kit(k),
                     cx,
                     AppState::confirm_purge_desktop,
@@ -623,20 +625,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
             layer.extend(menus);
         }
 
-        // 6b. Manage presets: the full list, so the Models page never grows with it.
-        ActiveModal::ManagePresets => {
-            let footer = Button::new("New preset")
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Large)
-                .on_press(|s: &mut AppState| s.start_edit_preset(None))
-                .build(k)
-                .key("preset-new-btn");
-            Modal::new("presets-dialog", "Presets")
-                .width(480.0)
-                .child(crate::ui::settings::presets_list(s, k))
-                .footer(footer)
-                .build(k, cx, layer);
-        }
+        ActiveModal::ManagePresets => {}
 
         // 7. Provider detail dialog
         ActiveModal::ProviderDetail { slug, replacing } => {
@@ -770,12 +759,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        ActiveModal::ModuleSettings { name } => {
-            let modules = s.settings.modules.as_deref().unwrap_or_default();
-            if let Some(module) = modules.iter().find(|m| m.name == *name) {
-                crate::ui::settings::module_dialog(s, module, k, cx, layer);
-            }
-        }
+        ActiveModal::ModuleSettings { .. } => {}
 
         ActiveModal::ModuleSetup { label, prompt, copied, .. } => {
             let copy = CopyButton::new(prompt)
@@ -842,15 +826,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
                 .build(k, cx, layer);
         }
 
-        ActiveModal::ChatFiles => {
-            if is_phone(cx) {
-                super::chat_files::sheet(s, k, cx, layer);
-            }
-        }
-        ActiveModal::DesktopViewer => super::desktop_viewer::show(s, k, cx, layer),
-        ActiveModal::Video => super::video::fullscreen(s, k, cx, layer),
-        ActiveModal::Attachment(preview) => super::attachment_preview::build(preview, s, k, cx, layer),
-        ActiveModal::Lightbox { .. } => crate::ui::lightbox::build_lightbox(s, k, cx, layer),
+        ActiveModal::ChatFiles | ActiveModal::DesktopViewer | ActiveModal::Video | ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. } => {}
 
         ActiveModal::UpdateReady => {
             let mut labels: Vec<(&'static str, String)> = Vec::new();
@@ -1722,7 +1698,7 @@ fn build_secret_detail_dialog(
     let n_del = sec.name.clone();
     let copied = matches!(
         s.settings.feedback.get(&Setting::CopySecret(sec.name.clone())),
-        Some(crate::state::Feedback::Done(_))
+        Some(nako_client_state::Feedback::Done(_))
     );
     let copy = if copied {
         IconButton::from_el(icon(&icons::CHECK, 16.0).color(k.c.success.icon))

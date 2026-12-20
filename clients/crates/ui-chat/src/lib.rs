@@ -1,15 +1,17 @@
-use super::chat_files::{self, media_strip};
-use crate::backend::BackendCmd;
-use crate::icons;
-use crate::links::{self, RefLookup};
-use crate::model::{
+#![forbid(unsafe_code)]
+
+use nako_client_ui_files::chat_files::{self, media_strip};
+use nako_client_backend_types::BackendCmd;
+use nako_client_ui_common::icons;
+use nako_client_links::{self as links, RefLookup};
+use nako_client_model::{
     ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time,
     merge_history_with_sent, pending_sending, split_user_media,
 };
-use crate::state::{ActivePopover, ActiveRoute, AppState};
-use crate::theme::{group_color, user_bubble};
-use crate::ui::{page_header, skeleton};
+use nako_client_state::{ActivePopover, ActiveRoute, AppState};
+use nako_rune_ui::theme::{group_color, user_bubble};
+use nako_client_ui_common::{page_header, skeleton};
 use nako_rune_ui::TextInput;
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, ScrollSpec, Span, TextStyle, col, el, icon,
@@ -82,7 +84,7 @@ pub fn header(
             }
         }
         if s.owner()
-            && cx.window_size().0 < super::BOTH_SIDEBARS_WIDTH
+            && cx.window_size().0 < nako_client_state::BOTH_SIDEBARS_WIDTH
             && (!s.chat_files.is_empty()
                 || !s.chat_desktops().is_empty()
                 || s.current
@@ -111,7 +113,7 @@ pub fn header(
                 .key("chat-header-find"),
         );
 
-        if super::is_phone(cx) {
+        if nako_rune_ui::is_phone(cx) {
             trailing.push(chat_actions(s, open_in_browser_url, k, layer));
             return page_header("chat-header", title, s, k, cx, trailing);
         }
@@ -236,7 +238,7 @@ fn group_back_chip(group: &ChatGroup, lead_session: &str, k: &Kit) -> El {
 }
 
 /// Compact scrollable transcript used inside Stage 3 of the composer group dock.
-pub(super) fn render_mini_transcript(
+pub fn render_mini_transcript(
     s: &AppState,
     session_id: &str,
     messages: &[HistoryMessage],
@@ -384,7 +386,7 @@ fn processes_popover(
 }
 
 pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> El {
-    let phone = super::is_phone(cx);
+    let phone = nako_rune_ui::is_phone(cx);
     let mut outer = col().grow(1.0).min_h(0.0).w_full();
 
     if let Some(ref err) = s.banner_error {
@@ -473,11 +475,11 @@ fn count_chat_matches(s: &AppState) -> usize {
     cur.messages
         .iter()
         .filter(|m| match m {
-            crate::model::HistoryMessage::User { text, .. }
-            | crate::model::HistoryMessage::Assistant { text, .. } => {
+            nako_client_model::HistoryMessage::User { text, .. }
+            | nako_client_model::HistoryMessage::Assistant { text, .. } => {
                 text.to_ascii_lowercase().contains(&q)
             }
-            crate::model::HistoryMessage::Tool { name, context, .. } => {
+            nako_client_model::HistoryMessage::Tool { name, context, .. } => {
                 name.to_ascii_lowercase().contains(&q)
                     || context
                         .as_deref()
@@ -572,7 +574,7 @@ pub fn empty_new_chat(s: &AppState, k: &Kit, grow: bool, phone: bool) -> El {
 
 fn transcript_view(
     s: &AppState,
-    cur: &crate::model::OpenSession,
+    cur: &nako_client_model::OpenSession,
     k: &Kit,
     phone: bool,
     reduced_motion: bool,
@@ -673,7 +675,7 @@ fn transcript_view(
             && s.connected
             && cur.requests.is_empty()
             && s.active_model_choice()
-                .is_some_and(|m| crate::model::model_provider_key(&m.provider) == "antigravity");
+                .is_some_and(|m| nako_client_model::model_provider_key(&m.provider) == "antigravity");
         for q in queued {
             let mut status = row()
                 .center_y()
@@ -813,7 +815,7 @@ fn render_block(
                     },
                 );
 
-            if images.len() > 1 || images.first().is_some_and(|p| crate::model::is_video_path(p)) {
+            if images.len() > 1 || images.first().is_some_and(|p| nako_client_model::is_video_path(p)) {
                 bubble = bubble.w_full();
             }
             if !body.is_empty() {
@@ -1056,11 +1058,11 @@ fn render_block(
     }
 }
 
-pub(super) use nako_client_ui_common::markdown::{
+use nako_client_ui_common::markdown::{
     CodeFrames, PlacedPill, apply_placed_pills, muted_markdown_style, portal_link_help,
     portal_markdown, portal_pill,
 };
-pub(super) use nako_client_ui_common::tags::{group_swatch_pixels, tag_style, user_tag_bg};
+use nako_client_ui_common::tags::user_tag_bg;
 
 fn push_user_plain(
     display: &mut String,
@@ -1311,7 +1313,7 @@ fn render_tools_group(s: &AppState, key: String, steps: &[ToolStep], k: &Kit) ->
     collapsible.build(k).key(key)
 }
 
-pub(super) fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: bool, k: &Kit) -> El {
+pub fn working_shimmer(status: &str, surface_bg: Color, reduced_motion: bool, k: &Kit) -> El {
     let mut wrapper = row()
         .key("working-shimmer")
         .self_start()

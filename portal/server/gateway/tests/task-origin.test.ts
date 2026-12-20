@@ -46,9 +46,11 @@ async function setup(answer: (last: string) => Step[], portalDir?: string) {
   ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
   const systems: string[] = [];
+  const payloads: string[] = [];
   const fetch = async (_url: unknown, options?: { body?: string }) => {
     const body = JSON.parse(options?.body ?? "{}") as { system?: unknown; messages?: unknown[] };
     systems.push(JSON.stringify(body.system ?? ""));
+    payloads.push(JSON.stringify(body.messages ?? []));
     return sse(answer(JSON.stringify(body.messages?.at(-1) ?? "")));
   };
   const outbox: Array<{ target: string; message: string }> = [];
@@ -75,7 +77,7 @@ async function setup(answer: (last: string) => Step[], portalDir?: string) {
     },
   });
   cleanups.push(() => runtime.close());
-  return { runtime, outbox, slack, systems, steered };
+  return { runtime, outbox, slack, systems, payloads, steered };
 }
 
 const spawn = (args: Record<string, unknown>): Step[] => [{ call: "tool_call", args: { calls: [{ name: "spawn_thread", arguments: args }] } }];
@@ -106,7 +108,7 @@ test("a private reply to a legacy task after handoff runs no tools, applies no o
 
 test("after two handoffs, a blocker reaches the Slack request once, with the requester's rules and nothing private", async () => {
   let phase: "working" | "blocked" | "posts" = "working";
-  const { runtime, outbox, slack, systems } = await setup((last) => {
+  const { runtime, outbox, slack, systems, payloads } = await setup((last) => {
     if (last.includes("being handed off")) return [{ text: "NOTE: building the department mapping" }];
     if (last.includes("posted nothing to")) {
       return phase === "blocked" ? [{ call: "send_message", args: { target: REQUEST, message: QUESTION } }] : [{ text: "NO_REPLY" }];
@@ -137,10 +139,11 @@ test("after two handoffs, a blocker reaches the Slack request once, with the req
   phase = "blocked";
   slack.failNext = 1;
   systems.length = 0;
+  payloads.length = 0;
   const out = await runtime.handleInbound({ platform: "portal", chatId: "build", text: "keep going" });
   expect(outbox).toEqual([{ target: REQUEST, message: QUESTION }]);
   expect(out.text).toBe(`blocked on access. ${PRIVATE}`);
-  expect(systems[0]).toContain(RULES);
+  expect(payloads[0]).toContain(RULES);
 
   // The check stays out of the Portal transcript; the reply to Alex there is still drawn.
   const drawn = (await readThreadPage(runtime.store, third, null, null)).messages.map(m => String(m.text));
@@ -162,7 +165,7 @@ test("after two handoffs, a blocker reaches the Slack request once, with the req
 
 test("a thread working for one request isn't steered by another request, and a newer rule replaces the old one", async () => {
   let target = "";
-  const { runtime, steered, systems } = await setup((last) => {
+  const { runtime, steered, systems, payloads } = await setup((last) => {
     if (last.includes("first ask")) return spawn({ brief: "first", preset: "Good Code", reply_to: REQUEST, rules: "old rule" });
     if (last.includes("other ask")) return spawn({ brief: "other", to: target, reply_to: "slack:C1:999.000" });
     if (last.includes("new rule please")) return spawn({ brief: "rule changed", to: target, reply_to: REQUEST, rules: "new rule" });
@@ -178,9 +181,12 @@ test("a thread working for one request isn't steered by another request, and a n
   await runtime.handleInbound({ platform: "portal", chatId: "owner", text: "new rule please" });
   expect(steered).toEqual([`/sessions/${target}/messages`]);
   systems.length = 0;
+  payloads.length = 0;
   await runtime.handleInbound({ platform: "portal", chatId: "build", text: "keep going" });
-  expect(systems[0]).toContain("new rule");
-  expect(systems[0]).not.toContain("old rule");
+  const latestContext = payloads[0]!.split("<verified_turn_context>").at(-1)!;
+  expect(latestContext).toContain("new rule");
+  expect(latestContext).not.toContain("old rule");
+  expect(systems[0]).not.toContain("new rule");
 });
 
 async function permissionChat() {

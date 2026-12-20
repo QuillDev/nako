@@ -563,7 +563,7 @@ test("a member's private worker and background job report back across a handoff,
         : latest.includes("internal packing notes") ? "resumed"
         : latest.includes("private route 7") ? "shipment routed"
         : latest.includes("check the depot") && messages.length === 1 ? "private route 7"
-        : latest.includes("exited with code 3") ? "shipment delayed" : "started";
+        : latest.includes("exited with code 3") || latest.includes("Owner notification unconfirmed") ? "shipment delayed" : "started";
       const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
       const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.input) } : { type: "text_delta", text };
       call = undefined;
@@ -591,12 +591,14 @@ test("a member's private worker and background job report back across a handoff,
   await reported.promise;
   const privateBrief = prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("Private worker brief"));
   expect(hasTool(privateBrief!, "terminal")).toBe(true);
-  expect(hasTool(privateBrief!, "request_owner_help")).toBe(false);
+  expect(JSON.parse(privateBrief!).tools).toEqual(JSON.parse(prompts[0]!).tools);
   expect(hasTool(prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("private route 7"))!, "terminal")).toBe(true);
   const job = await exit.promise;
+  call = { name: "request_owner_help", input: { offered: false, question: "Can I ship this?" } };
   await processResult(runtime, job);
   expect(hasTool(prompts.at(-1)!, "terminal")).toBe(true);
-  expect(hasTool(prompts.at(-1)!, "request_owner_help")).toBe(false);
+  expect(JSON.parse(prompts.at(-1)!).tools).toEqual(JSON.parse(prompts[0]!).tools);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
   expect(deliveries).toEqual([
     ["portal", "shipping", null, "work", live.id, "shipment routed"],
     ["portal", "shipping", null, "work", live.id, "shipment delayed"],

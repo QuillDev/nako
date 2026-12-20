@@ -70,7 +70,7 @@ async function privatePortalPolicy(runtime: NakoRuntime, request: TurnRequest, c
     return {
       guest: false, onlyTools: new Set(["skydive_control", "skill_view", "skills_list", "search_context"]),
       allowSilent,
-      turnInstructions: guidance || "Dive is disconnected. Ask the owner to start again from the desktop viewer.",
+      turnContext: { stable: guidance || "Dive is disconnected. Ask the owner to start again from the desktop viewer." },
     };
   }
 }
@@ -122,6 +122,10 @@ async function resolveRequest(runtime: NakoRuntime, request: TurnRequest) {
   return resolved;
 }
 
+function withWorkInstructions(base: string, work: TurnPolicy): TurnPolicy {
+  return "chatOnly" in work && work.chatOnly ? work : { ...work, instructions: [base, LOOKUP_HINT, work.instructions].filter(Boolean).join("\n\n") };
+}
+
 export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
   request = await resolveRequest(runtime, request);
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
@@ -146,7 +150,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   const instructions = [extra, hints].filter(Boolean).join("\n\n");
   const origin = await readTaskOrigin(runtime.store, request.session.id);
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
-  if (work) return { instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"), ...work };
+  if (work) return withWorkInstructions(instructions, work);
   const sharedOwner = scope === "owner" && request.session.chat_type !== "dm";
   const turnTools = ownerTools(runtime, request, modules, !!origin, permissionCaller(request, config, portal));
   return {
@@ -161,8 +165,8 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
         throw new Error("Chat unavailable");
       }
     } : undefined,
-    instructions: [instructions, LOOKUP_HINT].filter(Boolean).join("\n\n"),
-    turnInstructions: origin ? describeTaskOrigin(origin) : permissionHint(turnTools),
+    instructions: [instructions, LOOKUP_HINT, permissionHint(turnTools)].filter(Boolean).join("\n\n"),
+    turnContext: origin ? { stable: describeTaskOrigin(origin) } : undefined,
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {
       const current = await readTaskOrigin(runtime.store, request.session.id);

@@ -189,16 +189,21 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
     description: "Only after the sender consents to sending this exact merge, deploy, production change or payment for manual review. Submit once, text only. Never approves or executes. Not for authorized work or normal review queues. Use IDs, not secrets. For spend, use a positive decimal string with two places and an order reference.",
     parameters: z.strictObject({ action: actionSchema }),
     execute: async ({ action }, caller) => {
-      if (!ctx.sessionId || caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
+      if (request.continuation || !ctx.sessionId || caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
       return requestApproval(ctx, request, action).catch(unconfirmed);
     },
   })];
-  if (!message || !identifier.safeParse(ctx.sessionId).success) return tools;
+  const canHelp = Boolean(message) && !request.continuation;
+  if (!identifier.safeParse(ctx.sessionId).success || (!canHelp && !ctx.teamWorkspace)) return tools;
   if (ctx.teamWorkspace) tools.push(defineTool({
     name: "prepare_owner_help",
     description: "Before offering owner help for a permission block, privately save this message and its uploads for the next reply. Sends nothing. Not for exact action proposals, missing information or tool errors.",
     parameters: z.strictObject({}),
-    execute: async (_, caller) => caller.sessionId === ctx.sessionId ? prepareHelp(ctx, request, message) : { error: "Session mismatch" },
+    execute: async (_, caller) => {
+      if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
+      if (!canHelp || !message) return { error: "No current request. Nothing sent." };
+      return prepareHelp(ctx, request, message);
+    },
   }));
   tools.push(defineTool({
     name: "request_owner_help",
@@ -209,6 +214,7 @@ export function approvalTools(ctx: Delegation, request: TurnRequest, message?: n
     }),
     execute: async ({ offered, question }, caller) => {
       if (caller.sessionId !== ctx.sessionId) return { error: "Session mismatch" };
+      if (!canHelp || !message) return unconfirmed();
       if (offered && !offer) return { error: "No matching help offer. Ask the sender to restate the request with any relevant uploads. Do not forward the reply." };
       if (privateContent.test(question) || /[\p{Cc}\p{Cf}]/u.test(question) || ctx.runtime.vault().redact(question) !== question ||
           await new ChatBindings(ctx.runtime.store).containsCode(question)) return { error: "Use one plain question without secrets or private markers. Nothing sent." };

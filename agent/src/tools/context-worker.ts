@@ -150,7 +150,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
         m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
       FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id
       WHERE ${visibleChat(schema, portal)}
-        AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') <> 'handoff_hidden'
+        AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') NOT IN ('handoff_hidden', 'turn_context')
         AND (coalesce(s.profile_name, 'default') <> 'default'
           OR m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18))`);
     db.run(`CREATE TEMP VIEW context_event AS

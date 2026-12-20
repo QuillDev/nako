@@ -11,7 +11,7 @@ import type { MessageRow } from "../db/schemas.ts";
 import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, ContentPart, LiveSteer, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
-import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, requestInput, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, TURN_CONTEXT_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, requestInput, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
 export interface ToolExecutor {
@@ -81,6 +81,52 @@ const MEASURED_KEY = (sessionId: string) => `context_measured:${sessionId}`;
 /** Handoff rows the chat doesn't draw: the note request, and copies of messages already shown above. */
 export const HANDOFF_HIDDEN = "handoff_hidden";
 
+const TURN_CONTEXT_SENDER = "turn_context";
+const TURN_NOTE_SENDER = "turn_note";
+const ESCAPE_TURN_CONTEXT = /<(?=\/?verified_turn_context\b)/gi;
+
+function isTrustedTurnContext(row: MessageRow): boolean {
+  return row.role === "user" && row.display_kind === TURN_CONTEXT_KIND && row.sender_type === "agent" &&
+    (row.sender_id === TURN_CONTEXT_SENDER || row.sender_id === TURN_NOTE_SENDER);
+}
+
+function orderTurnContext(conversation: MessageRow[]): MessageRow[] {
+  const out: MessageRow[] = [];
+  let i = 0;
+  while (i < conversation.length) {
+    if (!isTrustedTurnContext(conversation[i]!)) {
+      out.push(conversation[i]!);
+      i++;
+      continue;
+    }
+    const start = i;
+    while (i < conversation.length && isTrustedTurnContext(conversation[i]!)) i++;
+    const run = conversation.slice(start, i);
+    const prev = out.at(-1);
+    if (prev && prev.role === "user" && !isTrustedTurnContext(prev)) out.splice(out.length - 1, 0, ...run);
+    else out.push(...run);
+  }
+  return out;
+}
+
+function labelHistoryRows(summaries: MessageRow[], conversation: MessageRow[], coworker?: boolean): void {
+  for (const row of summaries) {
+    if (row.content) row.content = row.content.replace(ESCAPE_TURN_CONTEXT, "&lt;");
+  }
+  for (const row of conversation) {
+    if (isTrustedTurnContext(row)) continue;
+    if (row.content) row.content = row.content.replace(ESCAPE_TURN_CONTEXT, "&lt;");
+    if (coworker && row.role === "user" && row.sender_type === "user") {
+      const text = (row.content ?? "").replace(/<(?=\/?coworker_request\b)/gi, "&lt;");
+      row.content = `<coworker_request>\n${text}\n</coworker_request>`;
+    }
+  }
+}
+
+function wrapTurnContext(text: string): string {
+  return `<verified_turn_context>\n${text.replace(ESCAPE_TURN_CONTEXT, "&lt;")}\n</verified_turn_context>`;
+}
+
 function parseResult(content: string): unknown {
   try {
     return JSON.parse(content);
@@ -143,6 +189,7 @@ export type RunTurnOptions = {
   routes: ModelRoute[];
   systemPrompt: string;
   presetInstructions?: string;
+  turnContext?: { stable?: string; ephemeral?: string };
   coworker?: boolean;
   privateTools?: boolean;
   /** Revalidate sensitive replies before saving or acting on them. */
@@ -341,12 +388,40 @@ class TurnRunner {
     if (this.#opts.userMessage !== undefined) {
       await store.appendMessage({ sessionId, role: "user", content: this.#opts.userMessage });
     }
+    await this.#ensureTurnContext(true);
     const maxTurns = this.#opts.maxTurns ?? 60;
     while (this.#rounds < maxTurns) {
       const status = await this.#round();
       if (status) return this.#finish(status);
     }
     return this.#finish("max-turns");
+  }
+
+  /** Appends dynamic verified context at the bottom of history instead of mutating the system prompt. */
+  async #ensureTurnContext(includeEphemeral: boolean): Promise<void> {
+    const update = this.#opts.turnContext;
+    if (!update) return;
+    const stable = update.stable?.trim();
+    const ephemeral = includeEphemeral ? update.ephemeral?.trim() : undefined;
+    if (!stable && !ephemeral) return;
+    if (stable) {
+      const wrapped = wrapTurnContext(stable);
+      const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
+      const last = rows.findLast(row => row.role === "user" && row.display_kind === TURN_CONTEXT_KIND &&
+        row.sender_type === "agent" && row.sender_id === TURN_CONTEXT_SENDER);
+      if (last?.content !== wrapped) {
+        await this.#opts.store.appendMessage({
+          sessionId: this.#opts.sessionId, role: "user", content: wrapped,
+          sender: { type: "agent", id: TURN_CONTEXT_SENDER }, displayKind: TURN_CONTEXT_KIND,
+        });
+      }
+    }
+    if (ephemeral) {
+      await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId, role: "user", content: wrapTurnContext(ephemeral),
+        sender: { type: "agent", id: TURN_NOTE_SENDER }, displayKind: TURN_CONTEXT_KIND,
+      });
+    }
   }
 
   /** One provider call plus its tools. Returns a final status, or null to keep going. */
@@ -445,7 +520,7 @@ class TurnRunner {
     const lastReply = conversation.findLastIndex(row => row.role === "assistant");
     // A tool round counts as a reply, but the private worker still needs the approved input, including images.
     const human = this.#opts.coworker ? conversation.findLastIndex(row => row.role === "user" && row.sender_type === "user") : -1;
-    const pending = conversation.filter((row, index) => row.role === "user" && row.content?.trim() &&
+    const pending = conversation.filter((row, index) => row.role === "user" && row.display_kind !== TURN_CONTEXT_KIND && row.content?.trim() &&
       (index === human || requestInput(conversation, index) ||
         (index > lastReply && !HANDOFF_COMMAND.test(row.content.trim()))));
     const instruction = HANDOFF_PROMPT(reason);
@@ -517,6 +592,7 @@ class TurnRunner {
         await this.#opts.store.deleteKv(MEASURED_KEY(this.#opts.sessionId));
         endedSpan("compacted", 0, { tokensBefore: result.tokensBefore, forced: force });
         this.#callbacks.onCompaction?.(result.summary ?? "");
+        await this.#ensureTurnContext(false);
       }
       if (result.usage) addUsage(this.#usage, result.usage);
       return result.compacted;
@@ -534,21 +610,16 @@ class TurnRunner {
       for (const row of conversation) if (row.role === "tool" && row.content) row.content = headTail(row.content, 4_000).text;
     }
     // A pre-upgrade pending upload has only its saved path. Snapshot it once when first sent.
-    const latest = conversation.findLast(row => row.role === "user");
+    const latest = conversation.findLast(row => row.role === "user" && row.display_kind !== TURN_CONTEXT_KIND);
     if (!this.#opts.toolContext.restricted && latest && latest.prompt_images == null && latest.content?.includes("[Image attached at:")) {
       const parts = hydrateUserImages(latest.content, join(this.#opts.toolContext.rootHome, "attachments"));
       const images = Array.isArray(parts) ? parts.filter(part => part.type === "image") : [];
       latest.prompt_images = await this.#opts.store.snapshotMessageImages(latest.id, JSON.stringify(images));
     }
     // Label only the model input. Keep exact human text for attribution, approvals and the transcript.
-    if (this.#opts.coworker) {
-      for (const row of conversation) {
-        if (row.role !== "user" || row.sender_type !== "user") continue;
-        const text = (row.content ?? "").replace(/<(?=\/?coworker_request\b)/gi, "&lt;");
-        row.content = `<coworker_request>\n${text}\n</coworker_request>`;
-      }
-    }
-    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(conversation.map(rowToMessage))] };
+    const ordered = orderTurnContext(conversation);
+    labelHistoryRows(summaries, ordered, this.#opts.coworker);
+    return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(ordered.map(rowToMessage))] };
   }
 
   async #streamWithContextRecovery(): Promise<RoundOutput> {

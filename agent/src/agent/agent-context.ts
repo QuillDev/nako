@@ -58,14 +58,22 @@ export type AgentContext = ModelContext & {
   mcp: McpManager;
 };
 
+/** Dynamic per-turn context appended at the bottom of history instead of editing the system prompt. */
+export type TurnContextUpdate = {
+  /** Session/speaker/permissions/account block; appended once and again only when changed or after compaction. */
+  stable?: string;
+  /** Per-turn additions (uploads, one-turn hints); appended once on this turn. */
+  ephemeral?: string;
+};
+
 /** Only the application resolves external identities. The core enforces the resulting scope. */
 export type TurnPolicy = {
   /** Use only these per-turn tools and keep their inputs and results out of storage. */
   machineTools?: RegisteredTool[];
   work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>;
-  instructions?: string; sharedPresetId?: string; checkAccess?: () => Promise<void>;
+  instructions?: string; turnContext?: TurnContextUpdate; sharedPresetId?: string; checkAccess?: () => Promise<void>;
 } & (
-  | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; turnInstructions?: string; allowSilent?: boolean; checkDelivery?: RunTurnOptions["checkDelivery"] }
+  | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; allowSilent?: boolean; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }
   | { guest: true; privateTools?: true; reply?: string; teamWorkspace?: never; delegatedTools?: RegisteredTool[] }
 );

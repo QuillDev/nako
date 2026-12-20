@@ -366,13 +366,10 @@ export class CoreAgent implements CoreFacade {
     return filterToolsForToolsets(specs, request.enabledToolsets, ctx.mcp.list().map((s) => s.name), this.#options.toolsets);
   }
 
-  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: OwnerPolicy): Promise<string> {
-    const build = () => buildSystemPrompt({
-      rootHome: request.rootHome,
-      soul: request.systemPrompt,
-      skills: ctx.skills,
-      extra: policy.instructions,
-    });
+  #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy): Promise<string> {
+    const build = () => policy.teamWorkspace
+      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills })
+      : buildSystemPrompt({ rootHome: request.rootHome, soul: request.systemPrompt, skills: ctx.skills, extra: policy.instructions });
     return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, build);
   }
 
@@ -596,11 +593,8 @@ export class CoreAgent implements CoreFacade {
     if (policy.checkAccess) for (const route of routes) route.checkAccess = policy.checkAccess;
     if (!routes.length) return { reply: { text: "no model provider is configured yet. check .env, auth.json, or claude-logins.", outcome: "failure" as const } };
     const cwd = request.workdir || request.session.cwd || ctx.config.terminal?.cwd || process.cwd();
-    // Sender, audience and permissions come from this turn, never from a cached prompt.
-    const work = policy.work;
-    const systemPrompt = policy.teamWorkspace
-      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills, workAccounts: work?.accounts, googleAccount: work?.googleAccount })
-      : [await span("build prompt", () => this.#sessionPrompt(request, ctx, policy)), policy.turnInstructions].filter(Boolean).join("\n\n");
+    // Keep the system prompt frozen per session; dynamic per-turn context goes at the bottom of history.
+    const systemPrompt = await span("build prompt", () => this.#sessionPrompt(request, ctx, policy));
     await this.#models.applyRouteOptions(ctx, routes, speed);
     const { tools } = this.#turnTools(ctx, policy);
     const specs = this.#toolSpecs(request, ctx, tools.specs());
@@ -655,6 +649,7 @@ export class CoreAgent implements CoreFacade {
         routes,
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
+        turnContext: policy.turnContext,
         coworker: policy.teamWorkspace,
         privateTools,
         checkReply: prepared.checkReply,

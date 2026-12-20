@@ -508,7 +508,9 @@ export class SessionStore {
     const ids = [...new Set(firsts.values())];
     const messages = await this.#appDb.db.selectFrom("messages").select(["session_id", "content"])
       .where("id", "in", this.#appDb.db.selectFrom("messages").select((eb) => eb.fn.min("id").as("id"))
-        .where("session_id", "in", ids).where("role", "=", "user").groupBy("session_id"))
+        .where("session_id", "in", ids).where("role", "=", "user")
+        .where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "<>", "turn_context")]))
+        .groupBy("session_id"))
       .execute();
     const text = new Map(messages.map((m) => [m.session_id, (m.content ?? "").replace(FROM_THREAD_PREVIEW, "").replace(TRANSPORT_HEADER, "")
       .replace(ATTACHMENT_LINE, "").replace(/\s+/g, " ").trim().slice(0, 120)]));
@@ -680,6 +682,7 @@ export class SessionStore {
       .select(sql<string | null>`case when role = 'tool' then null else content end`.as("content"))
       .where("session_id", "=", sessionId).where("role", "in", ["assistant", "user", "tool"]);
     if (window.kind === "prompt" || window.kind === "publishedPrompt") q = q.where("role", "=", "user").where(nonblank("content"));
+    if (window.kind === "prompt") q = q.where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "<>", "turn_context")]));
     if (window.kind === "publishedPrompt" || window.kind === "spoken") q = q.where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "in", ["", "steer", "failed_turn"])]));
     if (window.kind === "spoken") q = q.where("role", "!=", "tool").where(nonblank("content"));
     if (window.kind === "projected") q = q.where(eb => eb.or([eb("role", "=", "tool"), nonblank("content")]));

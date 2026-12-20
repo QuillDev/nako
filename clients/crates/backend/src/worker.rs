@@ -1,35 +1,33 @@
-mod desktop_video;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod local_driver;
-mod local_machines;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-mod local_publish;
+use nako_client_api as api;
+use nako_client_audio::dictation::ActiveRecorder;
 #[cfg(not(target_arch = "wasm32"))]
-use crate::auth;
-use crate::{api, contracts};
-use crate::contracts::{
-    ApiError, ArchiveSession, ChatStatus, Delivery, Frame,
-    PinSession, RenameSession, SessionEvent, SnoozeSession, Watch,
-};
-use crate::dictation::ActiveRecorder;
-use crate::model::{
-    AgentBuild, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup, CommandItem,
-    DictationState, DictationUpdate, DocContentResponse, DocsListResponse,
-    DocsSearchResponse, EnvironmentsData, ErrorPage, GatewayLogPage, GroupArchiveIdleResult,
-    CacheRate, GroupOverviewData, Live, LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me,
-    ModelChoice, ModelPicks, ModelPreset, ModelSelection, ModuleInfo, ModuleValue, OpenSession, Passkey,
-    PortalRequest, ProviderInfo, QueuedMessage, ReleaseCheckStatus, SearchHit,
-    SecretInfo, ServerReleaseState, SessionRow, SnoozedSession, TimingsPage,
-    MachineLoad, TurnTimeline, UsageData, VoiceSettings,
+use nako_client_auth::native as auth;
+#[cfg(target_arch = "wasm32")]
+use nako_client_auth::{web_auth, web_push};
+use nako_client_backend_types::{
+    BackendBridge, BackendCmd, BackendEvent, DesktopAction, DownloadTarget, MessageDelivery,
+    SessionCreds, Setting, UploadFile, sent_image_url, spawn_task,
 };
 #[cfg(not(target_arch = "wasm32"))]
-use crate::updater;
+use nako_client_backend_types::UA;
+use nako_client_contracts as contracts;
+use nako_client_contracts::{
+    ArchiveSession, Delivery, Frame, PinSession, RenameSession, SessionEvent, SnoozeSession, Watch,
+};
+use nako_client_local_machines::{desktop_video, local_machines};
+use nako_client_model::{
+    self as model, ChatGroup, McpTestResult, OpenSession, ReleaseCheckStatus, UsageData,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use nako_client_model::AppUpdateState;
+#[cfg(not(target_arch = "wasm32"))]
+use nako_client_updater as updater;
 #[cfg(not(target_arch = "wasm32"))]
 use futures_util::SinkExt;
 use futures_util::StreamExt;
 #[cfg(not(target_arch = "wasm32"))]
-use reqwest::header::{COOKIE, HeaderMap, HeaderValue, ORIGIN, USER_AGENT};
-use std::collections::HashMap;
+use reqwest::header::HeaderValue;
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Duration;
@@ -39,29 +37,30 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 #[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-#[cfg(not(target_arch = "wasm32"))]
-const UA: &str = "NakoDesktop/0.1.0-canary.2 (Rune)";
-
-#[derive(Debug)]
-pub enum UploadFile {
-    Path(PathBuf),
-    Handle(rune::FileHandle),
-    Bytes { name: String, bytes: Vec<u8> },
-}
-
-impl UploadFile {
-    pub fn name(&self) -> String {
-        match self {
-            Self::Path(path) => path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("attachment")
-                .to_owned(),
-            Self::Handle(handle) if handle.name().is_empty() => "attachment".to_owned(),
-            Self::Handle(handle) => handle.name().to_owned(),
-            Self::Bytes { name, .. } => name.clone(),
-        }
-    }
+pub fn spawn_backend(emit: impl Fn(BackendEvent) + Send + Sync + 'static) -> BackendBridge {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let emit = std::sync::Arc::new(emit);
+    #[cfg(not(target_arch = "wasm32"))]
+    std::thread::Builder::new()
+        .name("nako-backend".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    emit(BackendEvent::Error(format!("Failed to start runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(run_worker(rx, emit));
+        })
+        .expect("spawn backend thread");
+    #[cfg(target_arch = "wasm32")]
+    wasm_bindgen_futures::spawn_local(run_worker(rx, emit));
+    BackendBridge::from_sender(tx)
 }
 
 async fn upload_parts(
@@ -89,781 +88,6 @@ async fn upload_parts(
         parts.push(part);
     }
     Ok(parts)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn spawn_task<F>(fut: F)
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    tokio::spawn(fut);
-}
-
-#[cfg(target_arch = "wasm32")]
-fn spawn_task<F>(fut: F)
-where
-    F: std::future::Future<Output = ()> + 'static,
-{
-    wasm_bindgen_futures::spawn_local(fut);
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DesktopAction {
-    Create,
-    Start,
-    Stop,
-    Purge,
-}
-
-#[cfg(target_arch = "wasm32")]
-type DownloadTarget = String;
-#[cfg(not(target_arch = "wasm32"))]
-type DownloadTarget = rune::FileHandle;
-
-#[derive(Debug)]
-pub enum BackendCmd {
-    Access(u64, crate::access::AccessRequest),
-    LoadServices(u64),
-    Disconnect,
-    /// Drop the live socket and open a new one.
-    Relink,
-    Connect {
-        origin: String,
-        cookie: Option<String>,
-    },
-    StartSignIn {
-        origin: String,
-    },
-    CancelSignIn,
-    /// Web: sign in with a passkey, or make one (`setup` is a first-passkey link's token).
-    #[cfg(target_arch = "wasm32")]
-    PasskeySignIn {
-        origin: String,
-    },
-    #[cfg(target_arch = "wasm32")]
-    PasskeyCreate {
-        origin: String,
-        setup: Option<String>,
-    },
-    /// Web: ask the browser for notifications and register it with the server.
-    #[cfg(target_arch = "wasm32")]
-    EnablePush,
-    /// Web: approve the desktop app's sign-in and hand its code to the app's loopback port.
-    #[cfg(target_arch = "wasm32")]
-    ApproveDesktop {
-        origin: String,
-        link: crate::links::DesktopLink,
-    },
-    RefreshSessions,
-    LoadArchivedSessions,
-    LoadSession {
-        id: String,
-        refresh: bool,
-        since: Option<i64>,
-    },
-    LoadOlder {
-        id: String,
-        before: i64,
-    },
-    LoadProcesses {
-        session: String,
-    },
-    LoadProcessLog {
-        session: String,
-        process_id: String,
-    },
-    Watch {
-        session: Option<String>,
-        looking: bool,
-    },
-    SendMessage {
-        session: Option<String>,
-        text: String,
-        files: Vec<UploadFile>,
-        model: Option<ModelSelection>,
-        client_id: String,
-    },
-    RunCommand {
-        session: String,
-        text: String,
-    },
-    SendNow {
-        session: String,
-        id: String,
-        timestamp: f64,
-    },
-    StopTurn {
-        session: String,
-    },
-    AnswerRequest {
-        request_id: String,
-        result: contracts::RequestAnswer,
-    },
-    PinSession {
-        session: String,
-        pinned: bool,
-    },
-    ArchiveSession {
-        session: String,
-        archived: bool,
-    },
-    SnoozeSession {
-        session: String,
-        until: Option<f64>,
-    },
-    RenameSession {
-        session: String,
-        title: String,
-    },
-    LoadSessionModel(String),
-    SetSessionModel {
-        session: String,
-        pick: ModelSelection,
-    },
-    LoadDefaultModel {
-        force_refresh: bool,
-    },
-    SetDefaultModel {
-        pick: ModelSelection,
-    },
-    RefreshModelPicks,
-    ToggleModelFavorite(contracts::ModelRoute),
-    SaveModelPreset {
-        form: u64,
-        preset: ModelPreset,
-    },
-    RemoveModelPreset {
-        id: String,
-    },
-    Search {
-        query: String,
-    },
-    FetchPreview {
-        url: String,
-        thumbnail: bool,
-        request: std::sync::Arc<()>,
-    },
-    DownloadFile {
-        url: String,
-        target: DownloadTarget,
-    },
-    FetchFile {
-        url: String,
-    },
-    SignOut,
-
-    // Groups
-    LoadGroups,
-    LoadGroupOverview {
-        group: String,
-    },
-    ArchiveIdleInGroup {
-        group: String,
-        dry_run: bool,
-    },
-    LoadMiniThread {
-        session: String,
-        since: Option<i64>,
-    },
-    SendMiniMessage {
-        session: String,
-        group: String,
-        text: String,
-        files: Vec<UploadFile>,
-    },
-    CreateGroup {
-        name: String,
-        assign_session: Option<String>,
-    },
-    SetSessionGroup {
-        session: String,
-        group: Option<String>,
-    },
-    UpdateGroup {
-        group: String,
-        body: contracts::UpdateGroup,
-    },
-    DeleteGroup {
-        group: String,
-    },
-    ArchiveGroup {
-        group: String,
-        sessions: Vec<String>,
-    },
-
-    // Settings: General / Account / Nako
-    SetName {
-        name: String,
-    },
-    /// Rings the owner's phone as a wake-up alarm would.
-    #[cfg(target_os = "android")]
-    TestWake,
-    LoadPasskeys,
-    RemovePasskey {
-        id: String,
-    },
-    LoadSlackJudge,
-    SetSlackJudge {
-        pick: ModelSelection,
-    },
-    LoadVoice,
-    SetVoiceActive {
-        id: Option<String>,
-    },
-    SetVoiceSpeed {
-        speed: f64,
-    },
-    LoadDictation {
-        include_models: bool,
-    },
-    UpdateDictation {
-        update: DictationUpdate,
-    },
-    StartDictation,
-    CancelDictation,
-    FinishDictation,
-    #[cfg(test)]
-    TranscribeWav {
-        wav: Vec<u8>,
-    },
-
-    // Settings: Errors, Performance, Usage, Logs
-    LoadErrors {
-        before: Option<i64>,
-        shell: bool,
-    },
-    LoadTimings {
-        session: Option<String>,
-        before: Option<f64>,
-    },
-    LoadTurnTimeline {
-        turn_id: i64,
-    },
-    LoadUsage {
-        generation: u64,
-        provider: Option<String>,
-    },
-    RedeemUsageReset {
-        generation: u64,
-        provider: String,
-        account: String,
-        grant: String,
-    },
-    LoadGatewayLog {
-        generation: u64,
-        platform: Option<String>,
-        kind: Option<String>,
-        text: Option<String>,
-        to_nako: bool,
-        before: Option<f64>,
-    },
-
-    // Settings: Providers, Secrets, MCP, Desktops, Environments
-    LoadProviders,
-    StartAccountSignin { form: u64, slug: String },
-    PollAccountSignin { slug: String, attempt: String },
-    FinishAccountSignin { slug: String, attempt: String, code: String },
-    CancelAccountSignin { slug: String, attempt: String },
-    SetProviderKey {
-        form: u64,
-        slug: String,
-        value: String,
-    },
-    RemoveProviderKey {
-        slug: String,
-    },
-    RemoveProviderAccount {
-        slug: String,
-        account: String,
-    },
-    SaveCustomProvider {
-        form: u64,
-        body: contracts::CustomProviderInput,
-    },
-    LoadProviderIcon {
-        form: u64,
-        handle: rune::FileHandle,
-    },
-    LoadSecrets,
-    RevealSecret {
-        name: String,
-        copy: bool,
-    },
-    SaveSecret {
-        name: String,
-        value: String,
-        note: String,
-        form: u64,
-        create: bool,
-    },
-    RemoveSecret {
-        name: String,
-    },
-    LoadModules,
-    LookupModuleAccount { name: String, id: String, request: u64 },
-    /// Turns a module on or off, saves its settings (all of them), or both.
-    SetModule {
-        form: Option<u64>,
-        name: String,
-        enabled: Option<bool>,
-        settings: Option<HashMap<String, ModuleValue>>,
-    },
-    LoadMcp,
-    LoadMcpCatalog,
-    SetMcpEnabled {
-        name: String,
-        enabled: bool,
-    },
-    TestMcp {
-        name: String,
-    },
-    SetMcpTools {
-        tool: String,
-        name: String,
-        tools: Vec<String>,
-        on: Vec<String>,
-    },
-    RemoveMcp {
-        name: String,
-    },
-    InstallMcpCatalog {
-        name: String,
-        env: HashMap<String, String>,
-    },
-    AddCustomMcp {
-        name: String,
-        url: Option<String>,
-        command: Option<String>,
-        args: Vec<String>,
-        token: Option<String>,
-    },
-    StreamDesktop {
-        name: String,
-        machine: Option<String>,
-        id: std::sync::Arc<()>,
-        ticket: String,
-        stop: tokio::sync::oneshot::Receiver<()>,
-    },
-    ViewDesktop {
-        name: String,
-        machine: Option<String>,
-        id: std::sync::Arc<()>,
-        request: contracts::DesktopRequest,
-    },
-    LoadMachines,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
-    PairMachine,
-    ShareMachine { enabled: bool, terminal: bool },
-    StopMachine(String),
-    ForgetMachine(String),
-    LoadDesktops { generation: u64, session: Option<String>, preview: bool },
-    DesktopAction {
-        name: String,
-        action: DesktopAction,
-    },
-    LoadEnvironments,
-    StopEnvironment {
-        name: String,
-    },
-
-    LoadRequests { seq: u64, count_only: bool },
-    InstructOwnerRequest { seq: u64, id: String, body: contracts::CreateMessage, files: Vec<UploadFile> },
-    RequestConversation { seq: u64, id: String },
-    // Docs
-    LoadDocsList,
-    SearchDocs {
-        query: String,
-    },
-    LoadDocItem {
-        id: String,
-        tab: Option<String>,
-    },
-
-    // Native app self-updater
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    StartAutoUpdater,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    CheckAppUpdate {
-        manual: bool,
-    },
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    InstallAppUpdate {
-        staged_path: String,
-        version: String,
-        update_server_first: bool,
-    },
-
-    // Server / portal release updater (`/api/release`)
-    CheckServerRelease,
-    StartServerReleaseUpdate,
-}
-
-#[derive(Debug)]
-pub enum MessageDelivery {
-    Queued {
-        id: String,
-        text: String,
-        timestamp: f64,
-    },
-    Started {
-        row_id: Option<i64>,
-        timestamp: Option<f64>,
-    },
-    Stopped,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Setting {
-    Name,
-    Notifications,
-    CopySecret(String),
-    Reset(String, String),
-    McpTool(String, String),
-    Install(String),
-    AddServer,
-    Service(&'static str),
-}
-
-#[derive(Debug)]
-pub enum BackendEvent {
-    Access(u64, Result<crate::access::AccessResult, String>),
-    Services(u64, Result<Vec<contracts::WorkAccount>, String>),
-    MeLoaded {
-        origin: String,
-        me: Me,
-    },
-    NameSaved(String),
-    SignedOut,
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    SignInUrl {
-        url: String,
-    },
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    SignInComplete {
-        origin: String,
-        cookie: String,
-    },
-    SignInFailed(String),
-    /// Web: a passkey ceremony finished; the browser now holds the login cookie.
-    #[cfg(target_arch = "wasm32")]
-    PasskeyDone,
-    WsLinked(bool),
-    HubConnected(Option<AgentBuild>),
-    HubDisconnected,
-    AgentBuild(AgentBuild),
-    SessionsLoaded(Vec<SessionRow>),
-    SnoozedSessionsLoaded(Vec<SnoozedSession>),
-    ArchivedSessionsLoaded(Vec<ArchivedSession>),
-    CommandsLoaded(Vec<CommandItem>),
-    DefaultModelLoaded(ModelChoice),
-    ModelPicksLoaded(ModelPicks),
-    SessionLoaded {
-        session: OpenSession,
-        refresh: bool,
-        since: Option<i64>,
-    },
-    OlderLoaded {
-        session_id: String,
-        before: i64,
-        older: OpenSession,
-    },
-    ProcessesLoaded {
-        session_id: String,
-        processes: Vec<BackgroundProcess>,
-    },
-    ProcessLogLoaded {
-        process_id: String,
-        output: String,
-    },
-    SessionModelLoaded {
-        session_id: String,
-        choice: ModelChoice,
-    },
-    ModelConfirmationNeeded {
-        session_id: String,
-        pick: ModelSelection,
-        confirmation: String,
-        message: String,
-    },
-    StatusChanged {
-        session: String,
-        status: Option<ChatStatus>,
-        unread: bool,
-    },
-    RequestAdded {
-        session: String,
-        request: PortalRequest,
-    },
-    RequestClosed {
-        session: String,
-        id: String,
-    },
-    Alert {
-        session: Option<String>,
-        title: String,
-        body: String,
-    },
-    SessionMoved {
-        from: String,
-        to: String,
-    },
-    TurnStarted {
-        session: String,
-    },
-    LiveMessageUpdate {
-        session: String,
-        message: LiveMessage,
-    },
-    LiveToolUpdate {
-        session: String,
-        tool: LiveTool,
-    },
-    MessageQueued {
-        session: String,
-        item: QueuedMessage,
-    },
-    MessageDelivered {
-        session: String,
-        client_id: String,
-        delivery: MessageDelivery,
-    },
-    MessageSendFailed {
-        session: String,
-        client_id: String,
-        error: String,
-    },
-    SendNowFinished {
-        session: String,
-        error: Option<String>,
-    },
-    MessageSteered {
-        session: String,
-        id: String,
-        row_id: Option<i64>,
-    },
-    TurnSynced {
-        session: String,
-        live: Option<Live>,
-        queued: Vec<QueuedMessage>,
-    },
-    TurnCompleted {
-        session: String,
-    },
-    SessionTitleChanged {
-        session: String,
-        title: String,
-    },
-    SessionCreated {
-        session: String,
-    },
-    CommandOutput {
-        session: String,
-        text: String,
-    },
-    SearchResults {
-        query: String,
-        hits: Vec<SearchHit>,
-    },
-    PreviewFetched {
-        request: std::sync::Arc<()>,
-        bytes: Option<Vec<u8>>,
-    },
-    FileFetched {
-        url: String,
-        bytes: Vec<u8>,
-    },
-    DownloadFailed(String),
-    FileFailed {
-        url: String,
-    },
-    GroupsLoaded(Vec<ChatGroup>),
-    GroupOverviewLoaded {
-        group: String,
-        data: Box<GroupOverviewData>,
-    },
-    GroupOverviewFailed {
-        group: String,
-        error: String,
-    },
-    GroupArchiveIdleResult {
-        group: String,
-        result: GroupArchiveIdleResult,
-    },
-    MiniThreadLoaded {
-        session: String,
-        opened: Box<OpenSession>,
-        since: Option<i64>,
-    },
-    MiniThreadFailed {
-        session: String,
-        error: String,
-    },
-    RemoteInvalidated(&'static str),
-
-    // Settings events
-    PasskeysLoaded(Vec<Passkey>),
-    SlackJudgeLoaded(Option<ModelChoice>),
-    VoiceLoaded(Option<VoiceSettings>),
-    DictationLoaded(Option<DictationState>),
-    DictationRecordingStarted,
-    DictationRecordingTick {
-        elapsed_secs: u32,
-        level: f32,
-    },
-    DictationTranscribing,
-    DictationTranscript(String),
-    DictationCancelled,
-    DictationFailed(String),
-    ErrorsLoaded {
-        page: ErrorPage,
-        append: bool,
-    },
-    TimingsLoaded {
-        session: Option<String>,
-        page: TimingsPage,
-        append: bool,
-    },
-    TurnTimelineLoaded(TurnTimeline),
-    UsageLoaded {
-        generation: u64,
-        provider: Option<String>,
-        result: Result<UsageData, (u16, String)>,
-    },
-    UsageReset(u64, Result<UsageData, String>),
-    GatewayLogLoaded {
-        generation: u64,
-        result: Result<GatewayLogPage, String>,
-        append: bool,
-    },
-    ProvidersLoaded(Option<Vec<ProviderInfo>>),
-    AccountSigninStarted(u64, String, Result<contracts::AccountSigninPrompt, String>),
-    AccountSigninProgress(String, Result<contracts::AccountSigninState, String>),
-    CustomProviderSaved(u64, Result<(), String>),
-    /// A picked icon shrunk to a small PNG, or why it couldn't be.
-    ProviderIconLoaded(u64, Result<Vec<u8>, String>),
-    SecretsLoaded(Option<Vec<SecretInfo>>),
-    SecretCreated(u64, Result<String, String>),
-    SecretReadFailed(String, String),
-    SecretRevealed {
-        name: String,
-        value: String,
-        copy: bool,
-    },
-    ModulesLoaded(Result<Option<Vec<ModuleInfo>>, String>),
-    ModuleAccountResolved(u64, Result<contracts::ModuleAccount, String>),
-    ModuleSaved {
-        form: u64,
-        name: String,
-        list: Vec<ModuleInfo>,
-    },
-    ModuleSaveFailed {
-        form: Option<u64>,
-        name: String,
-        turning_on: bool,
-        error: String,
-    },
-    McpLoaded(Option<McpList>),
-    McpCatalogLoaded(Vec<McpCatalogEntry>),
-    McpTested {
-        name: String,
-        result: McpTestResult,
-    },
-    DesktopVideoReady(std::sync::Arc<()>, rune::Pixels),
-    DesktopReply(
-        std::sync::Arc<()>,
-        String,
-        Option<String>,
-        Result<contracts::DesktopReply, String>,
-    ),
-    Machines(Result<Vec<contracts::LocalMachine>, String>),
-    ThisMachine {
-        id: Option<String>,
-        sharing: bool,
-        terminal: bool,
-        error: Option<String>,
-    },
-    MachineChange(Result<(), String>),
-    DesktopsLoaded(u64, Result<contracts::ChatDesktops, String>),
-    DesktopActionDone {
-        name: String,
-        action: DesktopAction,
-        result: Result<(), String>,
-    },
-    EnvironmentsLoaded(Option<EnvironmentsData>),
-    /// The server's memory and CPU use; `None` when the install doesn't report it.
-    MachineLoadLoaded(Option<MachineLoad>),
-    /// Providers whose cache hit rate over six hours is under the warning line.
-    CacheWarningsLoaded(Vec<CacheRate>),
-    SettingChanged(Setting, Result<(), String>),
-    FormSaved(u64, Result<(), String>),
-
-    PollRequests,
-    RequestCount(u64, Option<i64>),
-    RequestsLoaded(u64, Result<contracts::RequestInbox, String>),
-    RequestConversation(u64, Result<contracts::RequestConversation, String>),
-    // Docs events
-    DocsListLoaded(DocsListResponse),
-    DocsSearchLoaded(DocsSearchResponse),
-    DocContentLoaded(DocContentResponse),
-
-    // Native app self-updater
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    AppUpdate(AppUpdateState),
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
-    QuitForUpdate,
-
-    // Server / portal release updater (`/api/release`)
-    ServerReleaseLoaded(Option<ServerReleaseState>),
-    ServerReleaseCheckStatus(ReleaseCheckStatus),
-    ServerReleaseUpdateError(Option<String>),
-
-    Error(String),
-}
-
-pub struct BackendBridge {
-    tx: mpsc::UnboundedSender<BackendCmd>,
-}
-
-impl BackendBridge {
-    pub fn spawn(emit: impl Fn(BackendEvent) + Send + Sync + 'static) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let emit = std::sync::Arc::new(emit);
-        #[cfg(not(target_arch = "wasm32"))]
-        std::thread::Builder::new()
-            .name("nako-backend".into())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_multi_thread()
-                    .worker_threads(2)
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        emit(BackendEvent::Error(format!("Failed to start runtime: {e}")));
-                        return;
-                    }
-                };
-                rt.block_on(run_worker(rx, emit));
-            })
-            .expect("spawn backend thread");
-        #[cfg(target_arch = "wasm32")]
-        wasm_bindgen_futures::spawn_local(run_worker(rx, emit));
-        Self { tx }
-    }
-
-    pub fn send(&self, cmd: BackendCmd) {
-        let _ = self.tx.send(cmd);
-    }
-}
-
-pub(crate) struct SessionCreds {
-    origin: String,
-    #[cfg(not(target_arch = "wasm32"))]
-    cookie: Option<String>,
-    http: reqwest::Client,
-    // Keep a slower page read from overwriting a refresh or a saved default.
-    default_model_lock: tokio::sync::Mutex<()>,
-    model_picks_lock: tokio::sync::Mutex<()>,
 }
 
 async fn download_file(
@@ -895,7 +119,7 @@ async fn download_file(
         use wasm_bindgen::JsCast;
         let document = web_sys::window().and_then(|w| w.document()).ok_or(unavailable)?;
         let link: web_sys::HtmlAnchorElement = document.create_element("a")
-            .map_err(crate::web_auth::js_error)?.unchecked_into();
+            .map_err(web_auth::js_error)?.unchecked_into();
         link.set_href(url);
         link.set_download(&target);
         link.click();
@@ -950,119 +174,6 @@ async fn fetch_chat_file(
         bytes.extend_from_slice(&chunk);
     }
     Some(bytes)
-}
-
-impl SessionCreds {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn headers(origin: &str, cookie: Option<&str>) -> HeaderMap {
-        let mut headers = HeaderMap::new();
-        headers.insert(USER_AGENT, HeaderValue::from_static(UA));
-        if let Ok(val) = HeaderValue::from_str(origin) {
-            headers.insert(ORIGIN, val);
-        }
-        if let Some(c) = cookie
-            && let Ok(val) = HeaderValue::from_str(c)
-        {
-            headers.insert(COOKIE, val);
-        }
-        headers
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn new(origin: String, cookie: Option<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .default_headers(Self::headers(&origin, cookie.as_deref()))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            origin: origin.trim_end_matches('/').to_owned(),
-            cookie,
-            http,
-            default_model_lock: tokio::sync::Mutex::new(()),
-            model_picks_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    #[cfg(target_arch = "wasm32")]
-    fn new(origin: String, _cookie: Option<String>) -> Self {
-        Self {
-            origin: origin.trim_end_matches('/').to_owned(),
-            http: reqwest::Client::new(),
-            default_model_lock: tokio::sync::Mutex::new(()),
-            model_picks_lock: tokio::sync::Mutex::new(()),
-        }
-    }
-
-    fn socket_url(&self, path: &str) -> String {
-        if let Some(rest) = self.origin.strip_prefix("https://") {
-            format!("wss://{rest}{path}")
-        } else if let Some(rest) = self.origin.strip_prefix("http://") {
-            format!("ws://{rest}{path}")
-        } else {
-            format!("wss://{}{path}", self.origin)
-        }
-    }
-
-    pub(crate) async fn call<T: serde::de::DeserializeOwned>(&self, call: api::Call<T>) -> Result<T, String> {
-        self.call_status(call).await.map_err(|(_, msg)| msg)
-    }
-
-    async fn call_timeout<T: serde::de::DeserializeOwned>(
-        &self,
-        call: api::Call<T>,
-        timeout_secs: Option<u64>,
-    ) -> Result<T, String> {
-        self.execute(call, timeout_secs).await.map_err(|(_, msg)| msg)
-    }
-
-    async fn call_status<T: serde::de::DeserializeOwned>(
-        &self,
-        call: api::Call<T>,
-    ) -> Result<T, (u16, String)> {
-        self.execute(call, None).await
-    }
-
-    async fn execute<T: serde::de::DeserializeOwned>(
-        &self,
-        call: api::Call<T>,
-        timeout_secs: Option<u64>,
-    ) -> Result<T, (u16, String)> {
-        let path = call.path().split('?').next().unwrap_or_default().to_owned();
-        let req = call.request(&self.http, &self.origin).map_err(|e| (0, e))?;
-        #[cfg(not(target_arch = "wasm32"))]
-        let req = if let Some(secs) = timeout_secs {
-            req.timeout(Duration::from_secs(secs))
-        } else {
-            req
-        };
-        #[cfg(target_arch = "wasm32")]
-        let _ = timeout_secs;
-        let resp = req.send().await.map_err(|e| (0, format!("Network error: {e}")))?;
-        let status = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
-        if status == 401 {
-            return Err((401, "401".to_owned()));
-        }
-        if !(200..300).contains(&status) {
-            return Err((status, extract_error(&text, status)));
-        }
-        serde_json::from_str(&text).map_err(|e| (status, format!("Decode error on {path}: {e}")))
-    }
-}
-
-fn extract_error(body: &str, status: u16) -> String {
-    serde_json::from_str::<ApiError>(body)
-        .ok()
-        .map(|v| v.error)
-        .unwrap_or_else(|| {
-            let trimmed = body.trim();
-            if !trimmed.is_empty() && trimmed.len() < 160 && !trimmed.starts_with('<') {
-                trimmed.to_owned()
-            } else {
-                format!("Request failed (HTTP {status})")
-            }
-        })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1465,7 +576,7 @@ async fn run_worker(
                         Ok(()) if adding => {
                             // Registration replaces the cookie and revokes the old socket.
                             if let Some(window) = web_sys::window() {
-                                crate::web_auth::replace_page_hash("#/settings/account");
+                                web_auth::replace_page_hash("#/settings/account");
                                 let _ = window.location().reload();
                             }
                         }
@@ -1660,7 +771,7 @@ async fn run_worker(
                     spawn_task(async move {
                         let parts = upload_parts(files, |i, name, bytes| {
                             let url = sent_image_url(&client_id, i, name);
-                            if session.is_some() && crate::model::is_image_path(&url) {
+                            if session.is_some() && model::is_image_path(&url) {
                                 emit(BackendEvent::FileFetched { url, bytes: bytes.to_vec() });
                             }
                         }).await;
@@ -2572,7 +1683,6 @@ async fn run_worker(
                 });
             }
 
-            #[cfg(test)]
             BackendCmd::TranscribeWav { wav } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
@@ -2819,7 +1929,7 @@ async fn run_worker(
                 let emit = emit.clone();
                 spawn_task(async move {
                     let res = match handle.read().await {
-                        Ok(bytes) => crate::model::provider_icon_png(&bytes),
+                        Ok(bytes) => model::provider_icon_png(&bytes),
                         Err(e) => Err(format!("Could not read the file: {e}")),
                     };
                     emit(BackendEvent::ProviderIconLoaded(form, res));
@@ -3247,7 +2357,7 @@ async fn run_worker(
                         let result = if files.is_empty() && body.model.is_none() {
                             c.call(api::answer_owner_request(&id, contracts::OwnerAnswer {
                                 decision: contracts::RequestDecision::Reply, text: body.text,
-                                private_reply: None, instruction: Some(crate::wire::True),
+                                private_reply: None, instruction: Some(contracts::wire::True),
                             })).await
                         } else {
                             match upload_parts(files, |_, _, _| {}).await {
@@ -3531,7 +2641,7 @@ fn notify_login_changed() {
 #[cfg(target_arch = "wasm32")]
 async fn passkey_sign_in(c: &SessionCreds) -> Result<(), String> {
     let options = c.call(api::login_options()).await?;
-    let credential = crate::web_auth::get_credential(&options.public_key).await?;
+    let credential = web_auth::get_credential(&options.public_key).await?;
     let body = contracts::LoginFinish {
         challenge_id: options.challenge_id,
         credential,
@@ -3546,10 +2656,10 @@ async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), S
     let options = c
         .call(api::register_options(contracts::RegisterOptionsRequest { setup }))
         .await?;
-    let credential = crate::web_auth::create_credential(&options.public_key).await?;
+    let credential = web_auth::create_credential(&options.public_key).await?;
     let body = contracts::RegisterFinish {
         challenge_id: options.challenge_id,
-        label: Some(crate::web_auth::device_label().to_owned()),
+        label: Some(web_auth::device_label().to_owned()),
         credential,
     };
     c.call(api::finish_register(body)).await?;
@@ -3560,7 +2670,7 @@ async fn passkey_create(c: &SessionCreds, setup: Option<String>) -> Result<(), S
 #[cfg(target_arch = "wasm32")]
 async fn enable_push(c: &SessionCreds) -> Result<(), String> {
     let key = c.call(api::get_push_key()).await?;
-    let subscription = crate::web_push::subscribe(&key.key).await?;
+    let subscription = web_push::subscribe(&key.key).await?;
     c.call(api::subscribe_push(subscription)).await.map(|_| ())
 }
 
@@ -3590,7 +2700,7 @@ async fn run_load_poll(
             if tick % LOAD_POLL_CACHE_EVERY == 0
                 && let Ok(model) = c.call(api::get_model()).await
             {
-                emit(BackendEvent::CacheWarningsLoaded(crate::model::cache_warnings(model)));
+                emit(BackendEvent::CacheWarningsLoaded(model::cache_warnings(model)));
             }
             tick = tick.wrapping_add(1);
         }
@@ -3678,7 +2788,7 @@ async fn run_server_release_poll(
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-pub(crate) async fn wait_for_server_release_update(
+pub async fn wait_for_server_release_update(
     c: &SessionCreds,
     poll_interval: Duration,
     timeout: Duration,
@@ -4252,22 +3362,8 @@ async fn fetch_session_page(
         }
     }
     if session.refresh_from.is_none() {
-        session.refresh_from = crate::model::last_row_id(&session.messages).or(since);
+        session.refresh_from = model::last_row_id(&session.messages).or(since);
     }
     Ok(session)
 }
 
-/// Key for the local preview of a sent image, used until its saved message loads.
-pub fn sent_image_url(client_id: &str, index: usize, name: &str) -> String {
-    format!("blob:{client_id}-{index}/{name}")
-}
-
-pub fn file_api_url(session: &str, path: &str, row_id: Option<i64>) -> String {
-    api::file(contracts::FileQuery {
-        session: session.to_owned(),
-        path: path.to_owned(),
-        row: row_id.map(|id| id.to_string()),
-        download: None,
-        thumbnail: None,
-    }).path().to_owned()
-}

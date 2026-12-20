@@ -1,5 +1,6 @@
-use super::SessionCreds;
-use crate::{api, contracts::DesktopStream};
+use nako_client_api as api;
+use nako_client_backend_types::SessionCreds;
+use nako_client_contracts::DesktopStream;
 use futures_util::StreamExt;
 use rune::Pixels;
 use rust_h264::decoder::{ChromaFormat, Decoder, Frame};
@@ -8,7 +9,7 @@ use rust_h264::nal::parse_annex_b;
 const LOST: &str = "Desktop video disconnected";
 const INVALID: &str = "Could not decode desktop video";
 
-pub(super) async fn play(
+pub async fn play(
     creds: &SessionCreds,
     name: &str,
     machine: Option<&str>,

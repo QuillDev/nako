@@ -1,6 +1,7 @@
-use super::{SessionCreds, local_driver};
-use crate::api;
-use crate::contracts::{MachineControl, MachinePublish, MachineReceipt};
+use crate::local_driver;
+use nako_client_api as api;
+use nako_client_backend_types::SessionCreds;
+use nako_client_contracts::{MachineControl, MachinePublish, MachineReceipt};
 use futures_util::{SinkExt, StreamExt, TryStreamExt, stream};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,9 +18,9 @@ const FRAME: Duration = Duration::from_millis(50);
 const MAX_CONTROL: usize = 128 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
-pub(super) type Publisher = stream::BoxStream<'static, Result<Event, ()>>;
+pub type Publisher = stream::BoxStream<'static, Result<Event, ()>>;
 
-pub(super) enum Event {
+pub enum Event {
     Accepted,
     Cancel,
     Closed,
@@ -27,7 +28,7 @@ pub(super) enum Event {
 
 // This stream and the driver live inside the grant, not in spawned tasks.
 // Dropping it cancels capture, drops the socket and releases any held keys.
-pub(super) fn publish(creds: Arc<SessionCreds>, id: String, auth: MachinePublish) -> Publisher {
+pub fn publish(creds: Arc<SessionCreds>, id: String, auth: MachinePublish) -> Publisher {
     stream::once(async move {
         let socket = timeout(TIMEOUT, connect(&creds, &id, auth))
             .await

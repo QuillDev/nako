@@ -13,8 +13,21 @@ export type DesktopLease = {
   desk: Desktop; signal: AbortSignal; capture: () => Promise<string>;
   handoff: { pause?: () => void; ask?: () => void; resume?: (notice: string) => void };
 };
-type Control = (lease: DesktopLease, command?: z.infer<typeof SkydiveCommand>) => z.infer<typeof SkydiveStatus> | undefined;
+export type MachineLease = {
+  desk?: never;
+  signal: AbortSignal;
+  display: { platform: "windows" | "macos"; width: number; height: number };
+  capture: () => Promise<string>;
+  input: (events: z.infer<typeof DesktopInput>[], check: () => void) => Promise<void>;
+  frame?: (jpeg: Buffer) => void;
+};
+export type DiveLease = DesktopLease | MachineLease;
+type Control = (lease: DiveLease, command?: z.infer<typeof SkydiveCommand>) => z.infer<typeof SkydiveStatus> | undefined;
 const controls = new Map<string, Control>();
+
+export function skydiveControl(manager: DesktopManager) {
+  return controls.get(manager.root);
+}
 
 export function registerSkydive(manager: DesktopManager, control: Control) {
   controls.set(manager.root, control);
@@ -228,7 +241,7 @@ function status(manager: DesktopManager, viewer: Viewer, desk: Desktop, command?
     check();
     return jpeg!;
   };
-  const skydive = controls.get(manager.root)?.({ desk, signal, capture, handoff: viewer.handoff }, command);
+  const skydive = skydiveControl(manager)?.({ desk, signal, capture, handoff: viewer.handoff }, command);
   const login = viewer.paused && signIns(manager)?.current(desk);
   return { revision: viewer.revision || undefined, skydive, signingIn: login?.origin, choice: login?.choice?.view() };
 }

@@ -23,7 +23,8 @@ import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, prepareTeamUploads } from "../../../../agent/src/agent/team-uploads.ts";
 import { portalTeamWorkspace } from "../delegation/policy.ts";
-import { canDive, type Display } from "../machine-dive.ts";
+import { SkydiveCommand } from "../desktops/request.ts";
+import { machineControl, type Display } from "../machine-dive.ts";
 import { machineChat, type Machines } from "../machines.ts";
 import { activeMember, memberChat } from "../policy.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
@@ -514,17 +515,19 @@ export class PortalLink {
     return {
       machine_poll: (...args: Parameters<Machines["poll"]>) => rt.machines.poll(...args),
       machine_states: async (account: string) => {
-        const localDive = await canDive(rt, account);
+        const localDive = !!await machineControl(rt, account);
         return rt.machines.states(account, localDive);
       },
       machine_stop: (account: string, id: string) => rt.machines.stop(account, id),
       machine_forget: (account: string, id: string) => rt.machines.stop(account, id, true),
       machine_release: (...args: Parameters<Machines["release"]>) => rt.machines.release(...args),
-      machine_dive: async (account: string, id: string, nonce: string, lease: string, display: Display, text: string) => {
-        return rt.machines.dive(account, id, nonce, lease, display, text, () => canDive(rt, account));
+      machine_dive: async (account: string, id: string, nonce: string, lease: string, display: Display, raw: unknown) => {
+        const command = SkydiveCommand.parse(raw);
+        if (command.kind !== "call" && command.kind !== "audio" && command.kind !== "direct") throw new ValueError("Invalid Dive command");
+        return rt.machines.dive(account, id, nonce, lease, display, command, () => machineControl(rt, account));
       },
       machine_frame: async (account: string, id: string, lease: string, image: string, receipt?: boolean) => {
-        if (!await canDive(rt, account)) {
+        if (!await machineControl(rt, account)) {
           rt.machines.release(account, id, lease);
           throw new ValueError("Dive unavailable");
         }

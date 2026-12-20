@@ -15,7 +15,7 @@ export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { loginCommand, requestSignIn, loginAnswer } from "../desktops/sign-in.ts";
 export { captureCommand, protectedSeat } from "../desktops/privacy.ts";
 export type { DesktopInput, SkydiveActivity, SkydiveStatus } from "../desktops/request.ts";
-export { viewDesktop, registerSkydive, type DesktopLease } from "../desktops/viewer.ts";
+export { viewDesktop, registerSkydive, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
 export { reapDesktops, waylandEnv } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { createDesktopTools } from "../tools/desktop.ts";

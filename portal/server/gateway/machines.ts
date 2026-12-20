@@ -6,7 +6,7 @@ import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { MachineAction, MachineJob, MachinePoll, MachineReply, MachineResult } from "../contracts/machines.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { MEMBER_COMMAND } from "../../protocol/rpc.ts";
-import { MachineDive, type Display } from "./machine-dive.ts";
+import { MachineDive, type Display, type Command, type machineControl } from "./machine-dive.ts";
 import type { InboundMessage, NakoRuntime, TurnRequest } from "./runtime.ts";
 
 const TTL = 25_000;
@@ -187,12 +187,21 @@ export class Machines {
     return grant.session;
   }
 
-  async dive(account: string, id: string, nonce: string, lease: string, display: Display, text: string, enabled: () => Promise<boolean>) {
+  async dive(account: string, id: string, nonce: string, lease: string, display: Display, command: Command,
+    enabled: () => ReturnType<typeof machineControl>) {
+    if (account !== "default") throw unavailable();
+    const current = this.#get(account, id)?.grant;
+    if (command.kind === "audio" && (!current?.dive || current.lease !== lease)) throw unavailable();
     const grant = this.#claim(account, id, nonce, lease);
-    if (grant.chat || account !== "default" || !await enabled() || this.#get(account, id)?.grant !== grant || grant.lease !== lease) throw unavailable();
-    grant.dive ??= new MachineDive(display);
-    grant.dive.send(text);
-    return null;
+    if (grant.chat) throw unavailable();
+    const control = await enabled();
+    if (this.#get(account, id)?.grant !== grant || grant.lease !== lease || grant.chat) throw unavailable();
+    if (!control || (grant.dive && grant.dive.control !== control)) {
+      this.#release(grant);
+      throw unavailable();
+    }
+    grant.dive ??= new MachineDive(display, control);
+    return grant.dive.update(command);
   }
 
   frame(account: string, id: string, lease: string, image: string, receipt?: boolean) {

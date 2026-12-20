@@ -425,7 +425,10 @@ test("a desktop stays private to its account even when another user knows its id
   expect(record.readUInt32LE()).toBe(frame.length);
   expect(record.subarray(4)).toEqual(frame);
   const text = "Read the window title";
-  expect((await request(member, view, { ...input, skydive: { kind: "direct", text } })).status).toBe(403);
+  for (const skydive of [{ kind: "direct", text }, { kind: "call" }, { kind: "audio", pcm: "AwQ=" }]) {
+    expect((await request(member, view, { ...input, skydive })).status).toBe(403);
+  }
+  expect(messages).toEqual([{ sequence: 0, events: [] }]);
   const command = { ...input, skydive: { kind: "nako", text } };
   const reply = await api(member)(`machines/${id}/view`, command);
   expect(reply.skydive).toMatchObject({ active: true });

@@ -9,7 +9,7 @@ import type { Store } from "../store/store.ts";
 
 type Input = z.infer<typeof DesktopInput>;
 type Request = Extract<z.infer<typeof DesktopRequest>, { action: "input" }>;
-type Mode = { kind: "direct" | "nako"; lease: string; receipt?: boolean };
+type Mode = { kind: "direct" | "call" | "nako"; lease: string; receipt?: boolean };
 const diveFrame = z.object({ status: SkydiveStatus, events: DesktopInput.array().optional() });
 const inactive = (message = "") => ({ active: false, message });
 const disconnected = () => httpError(409, "Desktop disconnected");
@@ -158,7 +158,7 @@ export class MachineViewer {
       jpeg.copy(record, 4);
       this.#stream.enqueue(record);
     }
-    if (mode?.kind === "direct" && !this.#sending && this.#frame >= this.#next) {
+    if (mode && mode.kind !== "nako" && !this.#sending && this.#frame >= this.#next) {
       this.#next = this.#frame + 100;
       void this.#forward(mode, jpeg);
     }
@@ -170,13 +170,9 @@ export class MachineViewer {
       const data = await this.hub.backend("machine_frame", this.account, this.id, mode.lease, jpeg.toString("base64"), mode.receipt);
       if (this.#mode !== mode || !this.live()) return;
       const { status, events } = diveFrame.parse(data);
-      this.#status = status;
       mode.receipt = undefined;
-      if (!status.active) {
-        this.#releasing = this.#release(mode);
-        await this.#releasing;
-        this.#releasing = undefined;
-      }
+      this.#status = status;
+      if (!status.active) await this.#finish(mode);
       else if (events?.length) mode.receipt = await this.#control(events);
     } catch {
       if (this.#mode === mode || this.#releasing) this.close();
@@ -202,6 +198,12 @@ export class MachineViewer {
     });
   }
 
+  async #finish(mode: Mode) {
+    this.#releasing = this.#release(mode);
+    await this.#releasing;
+    this.#releasing = undefined;
+  }
+
   async #release(mode: Mode) {
     this.#mode = undefined;
     const stop = this.hub.backend("machine_release", this.account, this.id, mode.lease);
@@ -216,13 +218,14 @@ export class MachineViewer {
     }
   }
 
-  reply() {
-    return { ticket: this.ticket, stream: true, skydive: this.#status, localDive: this.localDive };
+  reply(audio?: string) {
+    return { ticket: this.ticket, stream: true, skydive: { ...this.#status, audio }, localDive: this.localDive };
   }
 
   async input({ events, skydive: cmd, pointer }: Request) {
     if (this.#busy) throw httpError(409);
-    if (pointer || (cmd && !["nako", "direct", "stop"].includes(cmd.kind))) throw httpError(400);
+    if (pointer || cmd?.kind === "guided_call") throw httpError(400);
+    if (cmd && cmd.kind !== "nako" && cmd.kind !== "stop" && !this.localDive) throw httpError(403);
     validate(events);
     this.#busy = true;
     this.#expires = Date.now() + 8000;
@@ -233,28 +236,37 @@ export class MachineViewer {
         if (this.#mode) await this.#release(this.#mode);
         this.#status = inactive();
       }
-      if (cmd?.kind === "nako" || cmd?.kind === "direct") {
-        if (manual || !this.#screen || !this.#peer || !this.#stream) throw httpError(409);
-        const text = cmd.text.trim();
-        if (!text || Buffer.byteLength(text) > 32000 || MEMBER_COMMAND.test(text)) throw httpError(400);
-        if (cmd.kind === "direct" && !this.localDive) throw httpError(403);
-        if (this.#mode && this.#mode.kind !== cmd.kind) throw httpError(409);
-        const mode = this.#mode ?? { kind: cmd.kind, lease: randomUUID() };
-        if (!this.#mode && !await this.#control([])) throw disconnected();
-        if (!this.live()) throw disconnected();
-        if (!this.#mode && cmd.kind === "direct") this.#sending = true;
+      let audio: string | undefined;
+      if (cmd && cmd.kind !== "stop" && !manual) {
+        if (cmd.kind === "audio" && this.#mode?.kind !== "call") return this.reply();
+        if (!this.#screen || !this.#peer || !this.#stream) throw httpError(409);
+        const text = "text" in cmd ? cmd.text?.trim() : undefined;
+        if (text !== undefined && (!text || Buffer.byteLength(text) > 32000 || MEMBER_COMMAND.test(text))) throw httpError(400);
+        const kind = cmd.kind === "audio" ? "call" : cmd.kind;
+        if (this.#mode && this.#mode.kind !== kind) throw httpError(409);
+        const mode = this.#mode ?? { kind, lease: randomUUID() };
         const starting = !this.#mode;
+        if (starting && !await this.#control([])) throw disconnected();
+        if (!this.live()) throw disconnected();
+        if (starting && kind !== "nako") this.#sending = true;
         this.#mode = mode;
         try {
-          if (cmd.kind === "direct") {
-            this.#status = { active: true, message: "Connecting to Dive…" };
-            await this.hub.backend("machine_dive", this.account, this.id, this.grant, mode.lease, { platform: this.platform, ...this.#screen }, text);
-          } else {
-            await this.hub.backend("machine_chat", this.account, this.id, this.grant, mode.lease, text);
+          if (cmd.kind === "nako") {
+            await this.hub.backend("machine_chat", this.account, this.id, this.grant, mode.lease, cmd.text.trim());
             await this.hub.broadcast({ kind: "sessions.changed" });
+          } else {
+            const display = { platform: this.platform, ...this.#screen };
+            const result = await this.hub.backend("machine_dive", this.account, this.id, this.grant, mode.lease, display, cmd);
+            if (this.#mode === mode && this.live()) {
+              // Audio belongs to this exchange only, not subsequent frame or status polls.
+              const { audio: playback, ...status } = SkydiveStatus.parse(result);
+              this.#status = status;
+              if (!status.active) await this.#finish(mode);
+              else audio = playback;
+            }
           }
         } finally {
-          if (starting && cmd.kind === "direct") this.#sending = false;
+          if (starting && kind !== "nako") this.#sending = false;
           if (this.#closed) await this.hub.backend("machine_release", this.account, this.id, mode.lease);
         }
       } else if (events.length && !this.#mode && this.#screen && !await this.#control(events)) {
@@ -264,7 +276,7 @@ export class MachineViewer {
         this.#status = SkydiveStatus.parse(await this.hub.backend("machine_status", this.account, this.id, this.#mode.lease));
       }
       if (!this.live()) throw disconnected();
-      return this.reply();
+      return this.reply(audio);
     } catch (error) {
       if (this.#mode || this.#releasing) this.close();
       throw error;

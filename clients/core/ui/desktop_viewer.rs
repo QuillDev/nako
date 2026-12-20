@@ -13,6 +13,7 @@ use rune::{
     text,
 };
 use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
+use skydive::Prompt;
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -37,6 +38,7 @@ pub(crate) struct Viewer {
     check_focus: bool,
     awaiting_focus: bool,
     skydive: skydive::Controls,
+    local_dive: bool,
 }
 
 impl Viewer {
@@ -49,12 +51,16 @@ impl Viewer {
         }
     }
 
+    fn primary_prompt(&self) -> Prompt {
+        if self.machine.is_some() && !self.local_dive { Prompt::PrivateChat } else { Prompt::Dive }
+    }
+
     fn push(&mut self, event: Input) {
         if self.login.visible() { return; }
-        if self.machine.is_some() && self.skydive.open
+        if self.machine.is_some() && self.skydive.open()
             && !matches!(event, Input::Motion { .. } | Input::Release)
         {
-            self.skydive.take_over();
+            self.skydive.stop();
         }
         // Collapse pointer travel, never a button transition or a keystroke.
         if matches!(event, Input::Motion { .. })
@@ -197,7 +203,7 @@ impl AppState {
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
             // Flush manual input before starting automation on a shared computer.
-            let skydive = if v.machine.is_some() && !events.is_empty() {
+            let skydive = if v.machine.is_some() && !events.is_empty() && v.skydive.open() {
                 None
             } else {
                 v.skydive.next_command(tx.clock())
@@ -272,7 +278,10 @@ impl AppState {
             Ok(reply) if v.error.is_none() => {
                 if reply.hash.is_none() {
                     if v.machine.is_some() {
-                        v.skydive.local_dive = Some(reply.local_dive.unwrap_or(false));
+                        v.local_dive = reply.local_dive == Some(true);
+                        if !v.local_dive && v.skydive.prompt == Some(Prompt::Dive) {
+                            v.skydive.stop();
+                        }
                     } else {
                         v.receive_login(&reply, tx);
                     }
@@ -338,7 +347,7 @@ impl AppState {
         if let Some(v) = &mut self.desktops.viewer
             && v.frame.is_some()
             && v.error.is_none()
-            && (!v.login.visible() || v.skydive.open)
+            && (!v.login.visible() || v.skydive.open())
         {
             f(v);
             if v.pending.len() > 256 {
@@ -353,9 +362,9 @@ impl AppState {
         if self.desktops.viewer.as_ref().is_some_and(|v| v.login.visible()) {
             if ev.key != Key::Escape { return false; }
             self.close_modal();
-        } else if self.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open) {
+        } else if self.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open()) {
             if ev.key != Key::Escape { return false; }
-            skydive::toggle(self, tx);
+            skydive::stop(self, tx);
         } else if ev.key == Key::Escape {
             self.close_modal();
         } else {
@@ -410,7 +419,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     };
     let h = if full { h } else if prompt { h.min(380.) } else { w / aspect };
     let feedback = v.skydive.status.as_ref().filter(|status| {
-        v.machine.is_some() && !v.skydive.open && !status.active && !status.message.is_empty()
+        v.machine.is_some() && !v.skydive.open() && !status.active && !status.message.is_empty()
     });
     let mut bar = row()
         .w_full()
@@ -431,12 +440,21 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                 .min_w(0.)
                 .truncate(),
         );
-    if v.skydive.status.is_some() && (!prompt || v.skydive.open)
+    if v.skydive.status.is_some() && (!prompt || v.skydive.open())
         && (v.machine.is_none() || v.frame.is_some())
     {
-        bar = bar.child(v.skydive.button(k).key("skydive-toggle"));
+        if v.local_dive && !v.skydive.open() {
+            bar = bar.child(
+                button(&icons::MESSAGE_SQUARE, "Ask Nako in a private chat", phone)
+                    .on_press(|s: &mut AppState, tx: &mut Tx| skydive::open(s, Prompt::PrivateChat, tx))
+                    .help("Ask Nako in a private chat")
+                    .build(k)
+                    .key("machine-chat"),
+            );
+        }
+        bar = bar.child(v.skydive.button(k, v.primary_prompt()).key("skydive-toggle"));
     }
-    if !prompt && !v.skydive.open && (phone || (full && cx.touch_controls())) {
+    if !prompt && !v.skydive.open() && (phone || (full && cx.touch_controls())) {
         let show = cx.keyboard_inset() <= 0.;
         bar = bar.child(
             button(&icons::DESKTOP_KEYBOARD, "Keyboard", true)
@@ -506,9 +524,9 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if let Some(rows) = activity
         && below > 0.
     {
-        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.machine.is_some()));
+        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.skydive.private_chat()));
     }
-    if v.skydive.open {
+    if v.skydive.open() {
         content = content.child(v.skydive.composer(k, w, prompt).key("dive-composer"));
     }
     // Keep the screen under the same parent when takeover hides the rail,
@@ -516,7 +534,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if v.machine.is_some() || rail > 0. {
         content = row().key("desktop-with-activity").child(content);
         if let Some(rows) = activity.filter(|_| rail > 0.) {
-            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.machine.is_some()));
+            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.skydive.private_chat()));
         }
     }
     let mut panel = col()
@@ -622,7 +640,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
         .on_pointer_move_local(move |s: &mut AppState, p, tx| {
             if !phone && !p.pressing {
                 s.remote(tx, |v| {
-                    if v.machine.is_none() || !v.skydive.open {
+                    if v.machine.is_none() || !v.skydive.open() {
                         v.push(motion(p.x, p.y, p.w, p.h));
                     }
                 });
@@ -679,7 +697,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                             d.set_data_xy([0., d.dy]);
                         }
                     } else if matches!(d.phase, Phase::Up) {
-                        v.check_focus = v.machine.is_none() && !v.skydive.open
+                        v.check_focus = v.machine.is_none() && !v.skydive.open()
                             && (phone || v.maximized) && d.touch();
                         v.push(point);
                         v.push(Input::Button {

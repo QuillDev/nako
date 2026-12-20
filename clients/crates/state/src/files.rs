@@ -2,7 +2,7 @@ use crate::{ATTACHMENT_THUMB_PT, ActiveModal, ActiveRoute, AppState, LightboxIte
 use nako_client_backend_types::{BackendCmd, file_api_url};
 use nako_client_model::{
     DesktopInfo, TranscriptBlock, build_transcript_blocks, chat_filename, is_image_path,
-    is_video_path,
+    audio_format, is_video_path,
 };
 #[cfg(target_arch = "wasm32")]
 use nako_client_model::is_html_path;
@@ -356,6 +356,7 @@ impl Preview {
 pub enum Thumbnail {
     #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
     Html([html::View; 2]),
+    Audio(Box<[u8; 256]>),
     Video(Option<Image>),
     Page(Image, f32),
     Lines(Vec<Vec<String>>),
@@ -375,6 +376,12 @@ impl AppState {
         let Some((url, name)) = self.chat_files.thumbnail_target() else {
             return;
         };
+        if audio_format(&name).is_some() {
+            let thumb = bytes.and_then(|data| data.into_boxed_slice().try_into().ok())
+                .map_or(Thumbnail::Unavailable, Thumbnail::Audio);
+            self.finish_thumbnail(request, url, thumb);
+            return;
+        }
         if nako_client_model::is_video_path(&name) {
             let frame = bytes.map(|jpeg| self.image_cache.load(jpeg));
             self.finish_thumbnail(request, url, Thumbnail::Video(frame));
@@ -460,7 +467,12 @@ pub enum Playback {
 }
 
 impl Playback {
-    fn start(player: Player) -> Self {
+    fn start(source: rune::MediaSource, audio: bool) -> Self {
+        let player = if audio {
+            Player::audio(source)
+        } else {
+            Player::new(source)
+        };
         player.set_muted(false);
         player.play();
         Self::Loaded(player)
@@ -475,14 +487,20 @@ impl Video {
 }
 
 impl AppState {
-    pub fn play_video(&mut self, file: LightboxItem, reel: Arc<[LightboxItem]>) {
+    pub fn play_media(&mut self, file: LightboxItem, reel: Arc<[LightboxItem]>) {
         if !nako_client_api::is_file(&file.url) || !matches!(self.screen, Screen::Main) {
             return;
+        }
+        if audio_format(&file.name).is_some() {
+            self.queue_thumbnail(&file);
         }
         // The browser sends its same-origin cookie. Native decoders get only the
         // bytes from the signed-in client, never a session cookie or local path.
         #[cfg(target_arch = "wasm32")]
-        let playback = Playback::start(Player::url(format!("{}{}", self.origin_str(), file.url)));
+        let playback = {
+            let url = format!("{}{}", self.origin_str(), file.url);
+            Playback::start(rune::MediaSource::Url(url), audio_format(&file.name).is_some())
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let playback = {
             let request = Arc::new(());
@@ -508,10 +526,13 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn receive_video(&mut self, bytes: Option<Vec<u8>>) {
         if let Some(v) = &mut self.chat_files.video {
-            v.playback = match (bytes, nako_client_model::video_format(&v.file.name)) {
-                (Some(data), Some((mime, ext))) => Playback::start(Player::stream(
-                    rune::MediaStream::from_bytes(data.into(), mime, ext),
-                )),
+            let audio = audio_format(&v.file.name);
+            let format = audio.or_else(|| nako_client_model::video_format(&v.file.name));
+            v.playback = match (bytes, format) {
+                (Some(data), Some((mime, ext))) => {
+                    let stream = rune::MediaStream::from_bytes(data.into(), mime, ext);
+                    Playback::start(stream.into(), audio.is_some())
+                }
                 _ => Playback::Unavailable,
             };
         }
@@ -526,7 +547,7 @@ impl AppState {
     pub fn step_video(&mut self, delta: isize) {
         let Some(v) = &self.chat_files.video else { return };
         let Some(next) = v.index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
-        self.play_video(next.clone(), v.reel.clone());
+        self.play_media(next.clone(), v.reel.clone());
     }
 
     pub fn hide_video(&mut self) {
@@ -754,7 +775,7 @@ impl AppState {
         if let Some(file) = files.pending.front() {
             let request = Arc::new(());
             files.request = Some(request.clone());
-            let url = if is_video_path(&file.name) {
+            let url = if is_video_path(&file.name) || audio_format(&file.name).is_some() {
                 format!("{}&thumbnail=1", file.url)
             } else {
                 file.url.clone()

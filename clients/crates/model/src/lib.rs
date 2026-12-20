@@ -864,6 +864,21 @@ pub fn is_image_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+pub fn audio_format(path: &str) -> Option<(&'static str, &'static str)> {
+    let (_, ext) = path.rsplit_once('.')?;
+    Some(match ext.to_ascii_lowercase().as_str() {
+        "mp3" => ("audio/mpeg", "mp3"),
+        "wav" => ("audio/wav", "wav"),
+        "ogg" => ("audio/ogg", "ogg"),
+        "opus" => ("audio/ogg", "opus"),
+        "m4a" => ("audio/mp4", "m4a"),
+        "aac" => ("audio/aac", "aac"),
+        "flac" => ("audio/flac", "flac"),
+        "aif" | "aiff" => ("audio/aiff", "aiff"),
+        _ => return None,
+    })
+}
+
 pub fn is_video_path(path: &str) -> bool {
     video_format(path).is_some()
 }
@@ -955,6 +970,7 @@ pub fn previewable_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     is_image_path(name)
         || is_video_path(name)
+        || audio_format(name).is_some()
         || is_text_path(name)
         || is_html_path(name)
         || lower.ends_with(".pdf")

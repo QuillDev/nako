@@ -175,6 +175,9 @@ pub fn render_thumbnail(thumb: &Thumbnail, k: &Kit, w: f32, h: f32, _grid: bool)
         match thumb {
             #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
             Thumbnail::Html(views) => views[usize::from(_grid)].thumbnail(w, h),
+            Thumbnail::Audio(levels) => base.center().child(
+                waveform(levels, 0., k).size((w - 20.).max(1.), h * 0.6).a11y_hidden(),
+            ),
             Thumbnail::Video(Some(frame)) => base.pixels_fit(frame.pixels(), rune::SurfaceFit::Fit),
             Thumbnail::Video(None) => base,
             Thumbnail::Page(page, ratio) => base.child(
@@ -210,3 +213,22 @@ pub fn render_thumbnail(thumb: &Thumbnail, k: &Kit, w: f32, h: f32, _grid: bool)
                 .child(rune::icon(&icons::FILE_TEXT, 22.0).color(k.c.icon_muted)),
         }
     }
+
+pub fn waveform(levels: &[u8; 256], progress: f32, k: &Kit) -> El {
+    let levels = *levels;
+    let (played, remaining) = (k.c.bg_accent, k.c.icon_muted);
+    rune::canvas_with(move |[w, h], _| {
+        let count = ((w / 4.) as usize).clamp(1, levels.len());
+        let step = w / count as f32;
+        let mut shape = rune::Shape::new();
+        for i in 0..count {
+            let slice = &levels[i * levels.len() / count..(i + 1) * levels.len() / count];
+            let energy = slice.iter().map(|&n| (n as f32 / 255.).powi(2)).sum::<f32>();
+            let height = (h * (energy / slice.len() as f32).powf(0.85)).max(3.);
+            let x = i as f32 * step;
+            let color = if x < w * progress { played } else { remaining };
+            shape = shape.rounded_rect([x, (h - height) / 2., step - 1., height], 1.5, color);
+        }
+        shape
+    })
+}

@@ -2275,8 +2275,10 @@ impl AppState {
             if !self.owner() {
                 return;
             }
-            if nako_client_model::is_video_path(&name) {
-                self.play_video(LightboxItem { url: path, name }, Arc::default());
+            if nako_client_model::is_video_path(&name)
+                || nako_client_model::audio_format(&name).is_some()
+            {
+                self.play_media(LightboxItem { url: path, name }, Arc::default());
             } else {
                 self.preview_chat_file(path, name);
             }

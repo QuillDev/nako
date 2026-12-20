@@ -365,6 +365,7 @@ const HTML_THUMBNAIL_CSP = "sandbox allow-scripts; frame-ancestors 'self'; defau
 export function shownFileResponse(request: Request, path: string, raw: string, download: boolean, thumbnail: boolean) {
   const name = windowsName(raw);
   const kind = guessType(name) ?? "application/octet-stream";
+  if (thumbnail && kind.startsWith("audio/")) return audioThumbnail(path);
   if (thumbnail && kind !== "text/html") return videoThumbnail(path);
   if (thumbnail && statSync(path).size > 8 * 1024 * 1024) throw httpError(404);
   const inline = /^(image|audio|video)\//.test(kind) || kind === "application/pdf" || kind === "text/html";
@@ -377,6 +378,40 @@ export function shownFileResponse(request: Request, path: string, raw: string, d
     "X-Content-Type-Options": "nosniff",
     "Content-Security-Policy": thumbnail ? HTML_THUMBNAIL_CSP : kind === "text/html" && !download ? "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'" : "sandbox",
   }, download);
+}
+
+async function audioThumbnail(path: string) {
+  try {
+    // Take the magnitude before downsampling so high notes don't disappear.
+    // Bound the output and skip incomplete previews rather than misaligning seeks.
+    const limit = 1024 * 1024;
+    const process = Bun.spawn([
+      "ffmpeg", "-nostdin", "-protocol_whitelist", "fd", "-format_whitelist", "mp3,wav,mov,flac,aac,ogg,aiff",
+      "-threads", "1", "-i", "fd:", "-map", "0:a:0", "-filter_threads", "1",
+      "-af", "aeval=abs(val(ch)):c=same,aformat=channel_layouts=mono,aresample=100",
+      "-fs", String(limit), "-f", "s16le", "pipe:1",
+    ], { stdin: Bun.file(path), stdout: "pipe", stderr: "ignore", timeout: 5000, killSignal: "SIGKILL" });
+    const data = await new Response(process.stdout).arrayBuffer();
+    if (await process.exited === 0 && data.byteLength && data.byteLength < limit) {
+      const samples = new Int16Array(data);
+      const levels = new Float32Array(256);
+      for (let i = 0; i < levels.length; i++) {
+        const start = Math.floor(i * samples.length / levels.length);
+        const end = Math.max(start + 1, Math.floor((i + 1) * samples.length / levels.length));
+        let energy = 0;
+        for (let j = start; j < end; j++) energy += samples[j] ** 2;
+        levels[i] = Math.sqrt(energy / (end - start));
+      }
+      const peak = Math.max(1, ...levels);
+      const bars = Uint8Array.from(levels, level => Math.round(255 * level / peak));
+      return new Response(bars, { headers: {
+        "Content-Type": "application/octet-stream", "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+      } });
+    }
+  } catch {
+    // Without ffmpeg the client uses a regular seek bar.
+  }
+  throw httpError(404);
 }
 
 async function videoThumbnail(path: string) {

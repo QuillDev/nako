@@ -659,7 +659,8 @@ fn tile(
     };
     let grid = matches!(layout, Tile::Grid(..));
     let image = is_image_path(&file.name);
-    let video = is_video_path(&file.name) && nako_client_api::is_file(&file.url);
+    let audio = nako_client_model::audio_format(&file.name).is_some();
+    let playable = (audio || is_video_path(&file.name)) && nako_client_api::is_file(&file.url);
     let failed = s.failed_images.contains(&file.url)
         || s.fetched_images
             .get(&file.url)
@@ -667,14 +668,13 @@ fn tile(
     let browser_preview = file.name.rsplit_once('.').is_some_and(|(_, ext)| {
         matches!(
             ext.to_ascii_lowercase().as_str(),
-            "html" | "htm" | "avi" | "mkv" | "webm" | "3gp" | "mp3"
-                | "wav" | "ogg" | "opus" | "m4a" | "flac"
+            "html" | "htm" | "avi" | "mkv" | "webm" | "3gp"
         )
     });
     let download = failed || (!previewable_file(&file.name) && !browser_preview);
     let action = if download {
         "Download"
-    } else if video {
+    } else if playable {
         "Play"
     } else {
         "View"
@@ -702,7 +702,11 @@ fn tile(
             },
         )
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
-        crate::attachment_preview::render_thumbnail(thumb, k, w, h, grid)
+        if audio && matches!(thumb, Thumbnail::Unavailable) {
+            el().size(w, h).fill(k.c.layer_01)
+        } else {
+            crate::attachment_preview::render_thumbnail(thumb, k, w, h, grid)
+        }
     } else if failed || !previewable_file(&file.name) {
         crate::attachment_preview::render_thumbnail(&Thumbnail::Unavailable, k, w, h, grid)
     } else {
@@ -723,9 +727,10 @@ fn tile(
             placeholder
         }
     };
-    if video {
-        visual = visual.center().child(
-            el().size(32., 32.)
+    if playable {
+        visual = visual.child(
+            el().absolute((w - 32.) / 2., (h - 32.) / 2.)
+                .size(32., 32.)
                 .radius(16.)
                 .fill(Color::BLACK)
                 .center()
@@ -778,12 +783,12 @@ fn tile(
         let from_sheet = matches!(s.modal, ActiveModal::ChatFiles);
         if download {
             s.download_chat_file(file.url.clone(), file.name.clone(), tx);
-        } else if video && !grid {
+        } else if playable && !grid {
             let reel = match &layout {
-                Tile::Reel(_, _, videos) => videos.clone(),
+                Tile::Reel(_, _, videos) if !audio => videos.clone(),
                 _ => Arc::default(),
             };
-            s.play_video(file.clone(), reel);
+            s.play_media(file.clone(), reel);
         } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
         } else if nako_client_api::is_file(&file.url) {

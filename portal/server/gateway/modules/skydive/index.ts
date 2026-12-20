@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { defineModule, defineTool, desktopManager, registerSkydive, protectedSeat, loginCommand, requestSignIn, loginAnswer, type DiveLease, type ModuleContext, type ToolContext } from "../api.ts";
+import { defineModule, defineTool, desktopManager, registerSkydive, protectedSeat, loginIntent, loginOutcome, requestSignIn, loginAnswer, type DiveLease, type ModuleContext, type ToolContext } from "../api.ts";
 import { freefall, instruction } from "./freefall.ts";
 import { question as accountQuestion } from "./audio.ts";
 import { advice, guidance, DiveRequest } from "./codriver.ts";
@@ -35,26 +35,6 @@ function loginNotice(desk: DiveLease["desk"]) {
   if (protectedSeat(desk)) return "Open the sign-in form and say or type ‘log me in’.";
   if (desk.pinned || desk.name === "main" || desk.kind !== "wayland") return "Private sign-in needs a task desktop.";
   return "Use a new task desktop or upgrade this one with a fresh Chrome profile.";
-}
-
-// Only normalize complete requests from the owner's Dive input. The shared
-// sign-in service still validates the command, desktop and focused page.
-function loginIntent(text: string, desk: string) {
-  if (text.length > 400) return;
-  const words = text.trim().replace(/[.!?]+$/, "").replace(/,? please$/i, "")
-    .replace(/^(?:(?:hey|okay|ok|uh|um)[, ]+)?(?:(?:nako|dive|skydive)[, ]+)?/i, "");
-  const request = words.replace(/^(?:(?:can|could|would) you )?(?:please )?(?:just )?(?:go (?:ahead )?and )?/i, "");
-  const match = /^(?:log|sign)(?: me)? in(to)?\b(.*)$/i.exec(request);
-  if (match) {
-    const suffix = match[1] ? ` to${match[2]}` : match[2]!.replace(/^ on (you ?tube)\b/i, " to $1");
-    const command = `log me in${suffix}`;
-    const login = loginCommand(command, desk);
-    if (login && (!login.named || / desktop$/i.test(words))) return { command };
-    if (match[1] || /^ (?:with|using|on|as|to|for)\b/i.test(match[2]!)) return {};
-  }
-  // An unsupported site or garbled transcript is a reason to guide, not permission
-  // to use whatever site happens to have focus.
-  if (/^(?:(?:can|could|would) )?(?:actually )?(?:go (?:ahead )?and )?(?:log|sign)(?: me)? in$/i.test(request)) return {};
 }
 
 class Session {
@@ -124,7 +104,7 @@ class Session {
       this.message = notice;
       if (this.stopped) return;
       this.client = connect();
-      this.client.send("Private handoff finished. Do not retry sign-in or repeat earlier actions.");
+      this.client.send(`[Nako] ${loginOutcome(notice)} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
     };
   }
 
@@ -142,7 +122,8 @@ class Session {
     if (this.request?.direct) return;
     if (kind === "login") {
       if (!this.message) this.message = loginNotice(this.lease.desk);
-    } else if (!this.nako && question) {
+    } else if (!this.nako) {
+      question ||= "I’m blocked. Can you help with the current step?";
       const request = this.request;
       if (!request) {
         if (this.speech?.notice && !this.muted) this.pendingQuestion = question;

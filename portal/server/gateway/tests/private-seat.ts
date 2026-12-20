@@ -81,18 +81,23 @@ export async function exercise(port: number, youtube = false) {
     const used = join(home, ".config/nako-bitwarden/used");
     if (youtube) {
       await input({ kind: "guided_call" });
+      await speak("Ask Nako to sign into YouTube as personal@example.test with my passkey.");
+      await until(reply => !!reply.signingIn);
+      assert.match((await until(reply => !reply.signingIn)).skydive?.message ?? "", /passkey/i);
+      assert.match(sent.at(-1)!, /stopped/i);
       await speak("Please sign into YouTube as personal@example.test.");
       await until(reply => !!reply.signingIn);
       const phone = await until(reply => !reply.signingIn || !!reply.signingIn.includes("phone"));
       assert.match(phone.signingIn ?? phone.skydive?.message ?? "", /phone/);
       assert.equal(phone.skydive?.activity, undefined);
       assert.equal(await manager.preview("studio"), null);
-      assert.deepEqual(sent, []);
+      assert.equal(sent.length, 1);
       await fetch(`http://127.0.0.1:${port}/approve`);
       const done = await until(reply => !reply.signingIn);
       assert.match(done.skydive?.message ?? "", /Signed in to YouTube/);
       assert(done.skydive?.active);
-      assert(sent.every(text => !/personal|@|phone|password/i.test(text)));
+      assert.match(sent.at(-1)!, /account verified/i);
+      assert(sent.every(text => !/personal|@|phone|password|passkey/i.test(text)));
       assert.deepEqual(help, []);
       await view({ action: "close", ticket });
       return;
@@ -127,8 +132,11 @@ export async function exercise(port: number, youtube = false) {
     await view({ action: "input", events: [], ticket, revision: prompt.revision, skydive: { kind: "audio", pcm: "", text: "Work" } });
     assert(sent.every(text => !text.includes("second") && !text.includes("Work")));
     assert.equal(help.length, 1);
-    await input({ kind: "audio", pcm: "", text: "Sign me in" });
+    await input({ kind: "audio", pcm: "", text: "Ask Nako to sign me in" });
     await submitted();
+    assert.match(sent.at(-1)!, /submitted/i);
+    assert.doesNotMatch(sent.at(-1)!, /second/);
+    assert.equal(help.length, 1);
     await input({ kind: "audio", pcm: "", text: "Don't use the work account" });
     await input({ kind: "audio", pcm: "", text: "Log me in" });
     const different = await choice();
@@ -166,6 +174,8 @@ export async function exercise(port: number, youtube = false) {
     await assert.rejects(input(), /expired/i);
     const chat = (text: string) => runtime.handleInbound({ platform: "portal", userId: "owner", sender: { type: "user", id: "owner" }, chatId: "private-chat", text });
     await Bun.file(used).delete();
+    await chat("Log me in with my passkey on studio");
+    assert.match(heard.at(-1)!, /passkey/i);
     await chat("Login");
     await chat("Don’t log me in.");
     await chat("Log me in to another.example.test");

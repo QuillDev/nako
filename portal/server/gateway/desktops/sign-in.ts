@@ -3,7 +3,7 @@ import type { Desktop, DesktopManager } from "./manager.ts";
 import type { AccountPointer } from "./request.ts";
 import { bitwardenSignIn, cancelLoginSite, cleanupUnconfirmed, loginSite, signInSubmitted, usernameRequired, type Secret } from "./bitwarden.ts";
 import { hold, lockSeat, privacy, privateHost, protectedSeat, resume } from "./privacy.ts";
-import { youtube, youtubeSignIn, verified } from "./youtube.ts";
+import { passkeyRequired, youtube, youtubeSignIn, verified } from "./youtube.ts";
 import { pauseViewers } from "./viewer.ts";
 
 type Option = { username: string; name: string };
@@ -15,14 +15,40 @@ const active = new Map<string, SignIns>();
 const unavailable = "Sign-in unavailable. Check the desktop and focused HTTPS page.";
 const clean = (text: string) => text.trim().toLowerCase().replace(/[.!?]+$/, "");
 
+// Only normalize complete requests from the owner's Dive input. The shared
+// sign-in service still validates the command, desktop and focused page.
+export function loginIntent(text: string, desk: string) {
+  if (text.length > 400 || /[\r\n\u0085\u2028\u2029]/.test(text)) return;
+  const words = clean(text).replace(/,? please$/, "")
+    .replace(/^(?:(?:hey|okay|ok|uh|um)[, ]+)?(?:(?:nako|dive|skydive)[, ]+)?/, "");
+  const request = words.replace(/^(?:(?:can|could|would) you )?(?:please )?(?:ask nako to )?(?:just )?(?:go (?:ahead )?and )?/, "");
+  const action = /^(?:log|sign)(?: me)? in(to)?\b(.*)$/.exec(request);
+  if (action) {
+    const suffix = action[1] ? ` to${action[2]}` : action[2]!.replace(/^ on (you ?tube)\b/, " to $1");
+    const command = `log me in${suffix}`;
+    const login = loginCommand(command, desk);
+    if (login && (!login.named || words.endsWith(" desktop"))) return { command };
+    if (action[1] || /^ (?:with|using|on|as|to|for)\b/.test(suffix)) return {};
+  }
+  // An unsupported site or garbled transcript is a reason to guide, not permission
+  // to use whatever site happens to have focus.
+  if (/^(?:(?:can|could|would) )?(?:actually )?(?:go (?:ahead )?and )?(?:log|sign)(?: me)? in$/i.test(request)) return {};
+}
+
 // Only an explicit owner utterance can start a login. Remote labels, model
 // arguments, page content and conversation history are never instructions.
 export function loginCommand(text: string, desk: string) {
-  if (text.length > 400) return;
+  if (text.length > 400 || /[\r\n\u0085\u2028\u2029]/.test(text)) return;
   const words = clean(text).replace(/,? please$/, "");
   const command = /^(?:hey[, ]+)?(?:(?:nako|skydive)[, ]+)?(?:(?:can|could|would) you )?(?:please )?(?:log|sign) me in\b/.exec(words);
   if (!command) return;
-  const rest = words.slice(command[0].length).replace(/^ (?:with|using) bitwarden\b/, "");
+  const rest = words.slice(command[0].length);
+  const method = / (?:with|using) (?:(?:my|a|the) )?(?:bitwarden )?pass ?key(?= |$)/;
+  const login = loginTarget(rest.replace(method, "").replace(/^ (?:with|using) bitwarden\b/, ""), desk);
+  if (login) return { ...login, passkey: method.test(rest) };
+}
+
+function loginTarget(rest: string, desk: string) {
   const email = /^ to you ?tube as ([\w.+-]+@[\w.-]+\.[a-z]+)$/.exec(rest);
   if (email) return { named: false, youtube: true, email: email[1] };
   const service = /^ to you ?tube(?: with my profile| (?:with|using) (?:my |the )?(work|personal|home|business|school)(?: account| profile)?)?$/.exec(rest);
@@ -117,6 +143,7 @@ export class SignIns {
     const safe = async () => await this.enabled() && await request.verify() && !signal.aborted;
     if (!await safe()) return { error: unavailable };
     if (!protectedSeat(d)) return { error: "Open a new privacy-enabled desktop." };
+    if (command.passkey && !command.youtube) return { status: passkeyRequired };
     const release = lockSeat(this.manager, d);
     if (!release) return { error: unavailable };
     try {
@@ -161,7 +188,7 @@ export class SignIns {
           if (!await guard()) return true;
           const stop = AbortSignal.any([signal, lost]);
           notice = origin === youtube
-            ? await youtubeSignIn(d.cdpPort, this.#secret, stop, guard, choose, message => { attempt.origin = `${youtube} · ${message}`; })
+            ? await youtubeSignIn(d.cdpPort, this.#secret, stop, guard, choose, message => { attempt.origin = `${youtube} · ${message}`; }, command.passkey)
             : await bitwardenSignIn(d.cdpPort, origin, this.#secret, stop, undefined, guard, choose);
           if (command.email && notice === usernameRequired) notice = "No unique saved Google login matches that email.";
           if (asked && notice === usernameRequired) notice = "Sign-in stopped.";
@@ -184,6 +211,13 @@ export class SignIns {
       release();
     }
   }
+}
+
+// The owner sees the full notice. Only fixed outcomes can go to the remote driver.
+export function loginOutcome(notice: string) {
+  if (notice === verified) return "Account verified.";
+  if (notice === signInSubmitted) return "Form submitted. Sign-in not confirmed.";
+  return "Sign-in stopped.";
 }
 
 export function signIns(manager: DesktopManager) { return active.get(manager.root); }

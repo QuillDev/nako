@@ -12,7 +12,7 @@ import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
 
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
-export { loginCommand, requestSignIn, loginAnswer } from "../desktops/sign-in.ts";
+export { loginIntent, loginOutcome, requestSignIn, loginAnswer } from "../desktops/sign-in.ts";
 export { captureCommand, protectedSeat } from "../desktops/privacy.ts";
 export type { DesktopInput, SkydiveActivity, SkydiveStatus } from "../desktops/request.ts";
 export { viewDesktop, registerSkydive, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";

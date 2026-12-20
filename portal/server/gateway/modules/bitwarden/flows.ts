@@ -51,6 +51,7 @@ type DomState = {
   hasPasswordOption: boolean;
   hasTotpOption: boolean;
   hasTryAnotherWay: boolean;
+  hasPasskeyOption: boolean;
   hasPasskeyPrompt: boolean;
   hasDevicePrompt: boolean;
   hasCaptcha: boolean;
@@ -135,7 +136,7 @@ function isOnIdpHost(hostname: string): boolean {
 
 function hasPendingAuthUi(state: DomState): boolean {
   return Boolean(
-    state.hasError || state.hasCaptcha || state.hasPasskeyPrompt || state.hasDevicePrompt || state.hasPostAuthNudge ||
+    state.hasError || state.hasCaptcha || state.hasPasskeyOption || state.hasPasskeyPrompt || state.hasDevicePrompt || state.hasPostAuthNudge ||
     state.identifierSelector || state.passwordSelector || state.totpSelector || state.hasAccountChooser ||
     state.hasPasswordOption || state.hasTotpOption || state.hasTryAnotherWay,
   );
@@ -182,7 +183,7 @@ export function scrubSecrets(text: string, secrets: readonly (string | null | un
   return out;
 }
 
-const INSPECT_SCRIPT = `(expected) => {
+const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
   const visible = (el) => {
     if (!(el instanceof HTMLElement)) return false;
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
@@ -290,8 +291,16 @@ const INSPECT_SCRIPT = `(expected) => {
   const hasCaptcha = Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], #captchaimg'))
     || /(?:verify you are human|type the text you hear or see|i.?m not a robot)/i.test(bodyText);
   const pickerHasSavedFactor = isPickerPage && (hasPasswordOption || hasTotpOption);
-  const hasPasskeyPrompt = !passwordSelector && !totpSelector && !pickerHasSavedFactor && (
-    /\\/challenge\\/(?:pk|sk)\\b/.test(path) ||
+  const passkeyLabel = /^(?:(?:sign in|log in|continue) with|use) (?:(?:a|your) )?passkey$/i;
+  const passkeyOptions = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="link"]')).filter((el) => {
+    if (!visible(el)) return false;
+    const label = ariaOf(el);
+    const text = el instanceof HTMLInputElement ? el.value.trim() : textOf(el);
+    return passkeyLabel.test(label || text) && (!text || passkeyLabel.test(text));
+  });
+  const hasPasskeyOption = passkeyOptions.length > 0 && !signedInHint && !hasAccountChooser;
+  const hasPasskeyPrompt = !identifierSelector && !passwordSelector && !totpSelector && !pickerHasSavedFactor && (
+    hasPasskeyOption || /\\/challenge\\/(?:pk|sk)\\b/.test(path) ||
     /(?:use your passkey|sign in with a passkey|touch your security key|insert your security key|confirm it.?s you with your passkey|windows hello|use a passkey)/i.test(bodyText)
   );
   const hasDevicePrompt = !passwordSelector && !totpSelector && !pickerHasSavedFactor && (
@@ -313,18 +322,29 @@ const INSPECT_SCRIPT = `(expected) => {
     errorSummary = m ? m[0].slice(0, 200) : 'Authentication error';
   }
 
+  if (passkeyUrl) {
+    if (location.href !== passkeyUrl || !hasPasskeyOption || passkeyOptions.length !== 1) return false;
+    if (hasCaptcha || hasDevicePrompt || hasPostAuthNudge || errorSummary) return false;
+    if (displayedAccount && displayedAccount.toLowerCase() !== expected) return false;
+    if (identifierSelector && Array.from(document.querySelectorAll(identifierSelector)).some(el => visible(el) && el.value && el.value.trim().toLowerCase() !== expected)) return false;
+    const option = passkeyOptions[0];
+    if (option instanceof HTMLAnchorElement && option.hasAttribute('href') && option.origin !== location.origin) return false;
+    if (option.form && option.type === 'submit' && new URL(option.getAttribute('formaction') || option.form.action, document.baseURI).origin !== location.origin) return false;
+    option.click();
+    return true;
+  }
   return {
     url: location.href, origin: location.origin, hostname: location.hostname, pathname: location.pathname,
     title: document.title, readyState: document.readyState, displayedAccount, signedInAccount, signedInHint,
     hasYoutubeAvatar, hasSignInLink, hasAccountChooser, chooserHasExpected, hasUseAnotherAccount,
     identifierSelector, passwordSelector, totpSelector, hasOktaForm, hasGoogleForm, hasPasswordOption,
-    hasTotpOption, hasTryAnotherWay, hasPasskeyPrompt, hasDevicePrompt, hasCaptcha, hasPostAuthNudge,
+    hasTotpOption, hasTryAnotherWay, hasPasskeyOption, hasPasskeyPrompt, hasDevicePrompt, hasCaptcha, hasPostAuthNudge,
     hasError: Boolean(errorSummary), errorSummary,
   };
 }`;
 
 async function inspectPage(cdp: SignInCdp, expectedAccount: string | null): Promise<DomState> {
-  return cdp.eval<DomState>(`(${INSPECT_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
+  return cdp.eval<DomState>(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
 }
 
 const CLICK_SCRIPT = `(kind, expected) => {
@@ -389,12 +409,15 @@ const CLICK_SCRIPT = `(kind, expected) => {
     return hit ? click(hit) : false;
   }
   if (kind === 'submit') {
+    const passkey = (el) => matchesLabel(el, /passkey/i) || /passkey/i.test(el.value || '');
     for (const sel of ['#identifierNext button', '#identifierNext', '#passwordNext button', '#passwordNext', '#totpNext button', '#totpNext', 'input[type="submit"]', 'button[type="submit"]']) {
-      const el = document.querySelector(sel);
-      if (el && visible(el)) return click(el);
+      const el = Array.from(document.querySelectorAll(sel)).find((el) => visible(el) && !passkey(el));
+      if (el) return click(el);
     }
-    const hit = clickables.find((el) => matchesLabel(el, /^(?:next|sign in|log in|verify|continue|submit)$/i));
-    return hit ? click(hit) : false;
+    const hit = clickables.find((el) => !passkey(el) && matchesLabel(el, /^(?:next|sign in|log in|verify|continue|submit)$/i));
+    if (hit) return click(hit);
+    // Enter can implicitly submit the first button, including a passkey action.
+    return Array.from(document.querySelectorAll('button, input[type="submit"]')).some(passkey);
   }
   return false;
 }`;
@@ -429,7 +452,7 @@ async function verifyYoutubeAccount(cdp: SignInCdp): Promise<string | null> {
 function stateSignature(s: DomState): string {
   return JSON.stringify([
     s.url, s.identifierSelector, s.passwordSelector, s.totpSelector, s.hasAccountChooser,
-    s.hasPasswordOption, s.hasTotpOption, s.hasPasskeyPrompt, s.hasDevicePrompt, s.hasCaptcha,
+    s.hasPasswordOption, s.hasTotpOption, s.hasPasskeyOption, s.hasPasskeyPrompt, s.hasDevicePrompt, s.hasCaptcha,
     s.hasPostAuthNudge, s.hasError, s.errorSummary, s.signedInAccount, s.signedInHint, s.hasSignInLink,
   ]);
 }
@@ -480,6 +503,7 @@ type FlowContext = {
   steps: string[];
   sensitiveValues: (string | null | undefined)[];
   identifierOrigins: Set<string>;
+  startedPasskey: boolean;
   triedPassword: boolean;
   triedTotp: boolean;
   triedAnotherWay: boolean;
@@ -492,7 +516,7 @@ async function submitForm(cdp: SignInCdp): Promise<void> {
   if (!(await clickMatching(cdp, "submit"))) await cdp.pressEnter();
 }
 
-async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue"> {
+async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
   let actual = state.signedInAccount;
   if (!actual && state.hasYoutubeAvatar) actual = await verifyYoutubeAccount(flow.opts.cdp);
   if (actual && flow.expectedAccount && !accountsMatch(actual, flow.expectedAccount)) {
@@ -512,9 +536,8 @@ async function handleTargetReached(flow: FlowContext, state: DomState): Promise<
       message: `Signed-in account (${actual}) does not match expected account (${flow.expectedAccount}).`,
     };
   }
-  const verified = actual && (!flow.expectedAccount || accountsMatch(actual, flow.expectedAccount))
-    ? "account"
-    : state.signedInHint ? "session" : "unverified";
+  if (flow.startedPasskey && !actual) return "idle";
+  const verified = actual ? "account" : state.signedInHint ? "session" : "unverified";
   return {
     status: flow.performedAuthAction ? "signed_in" : "already_signed_in",
     account: actual ?? flow.expectedAccount ?? null,
@@ -524,7 +547,47 @@ async function handleTargetReached(flow: FlowContext, state: DomState): Promise<
   };
 }
 
-async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
+function hasSavedAlternative(flow: FlowContext): boolean {
+  return (Boolean(flow.secret.password) && !flow.triedPassword) || (Boolean(flow.secret.totpSecret) && !flow.triedTotp);
+}
+
+function passkeyPending(url: string): FlowOutcome {
+  return {
+    status: "needs_user_action", account: null, verified: "unverified", url, reason: "passkey_pending",
+    message: "Selected passkey sign-in, but the account is not verified. Check Bitwarden availability and any remaining browser prompt. Do not retry.",
+  };
+}
+
+async function handlePasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
+  if (!state.hasPasskeyOption || state.hasDevicePrompt) return null;
+  const { secret, expectedAccount, opts } = flow;
+  if (!secret.passkeyRpIds.some((rp) => state.hostname === rp || state.hostname.endsWith(`.${rp}`))) return null;
+  if (!accountsMatch(secret.username, expectedAccount)) {
+    return { status: "account_mismatch", account: null, verified: "unverified", url: state.url, reason: "account_mismatch", message: "Passkey sign-in requires the selected login's username." };
+  }
+  // Prefer a directly usable saved factor over opening a potentially locked provider.
+  if ((secret.password && (state.passwordSelector || state.hasPasswordOption)) ||
+      (secret.totpSecret && (state.totpSelector || state.hasTotpOption))) return null;
+  const verified = await verifySecretTarget(flow, state, "passkey");
+  if (!verified.ok) return verified.outcome;
+  if (!(await opts.cdp.hasBitwardenExtension())) {
+    if (state.identifierSelector && secret.password) return null;
+    if (state.hasTryAnotherWay && !flow.triedAnotherWay && hasSavedAlternative(flow)) return null;
+    return {
+      status: "needs_user_action", account: expectedAccount, verified: "unverified", url: state.url, reason: "passkey_provider_unavailable",
+      message: "Bitwarden extension not detected on this page. Check the extension in this desktop's Chrome profile; the CLI cannot use passkeys.",
+    };
+  }
+  opts.assertHold();
+  const clicked = await opts.cdp.eval<boolean>(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`);
+  if (!clicked) return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "passkey_target_changed", message: "Could not confirm a single passkey sign-in option for this account." };
+  flow.startedPasskey = true;
+  flow.performedAuthAction = true;
+  flow.steps.push("select_passkey");
+  return "continue";
+}
+
+async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle" | null> {
   if (state.hasError) {
     return { status: "failed", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "auth_error", message: state.errorSummary ?? "Site rejected the sign-in step." };
   }
@@ -537,8 +600,11 @@ async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Pro
     await waitForStateChange(flow.opts.cdp, state, flow.expectedAccount, flow.deadline);
     return "continue";
   }
+  if (flow.startedPasskey && !state.hasDevicePrompt) return "idle";
+  const passkey = await handlePasskey(flow, state);
+  if (passkey) return passkey;
   if (state.hasPasskeyPrompt || state.hasDevicePrompt) {
-    const hasAutomated = (Boolean(flow.secret.password) && !flow.triedPassword) || (Boolean(flow.secret.totpSecret) && !flow.triedTotp);
+    const hasAutomated = !flow.startedPasskey && hasSavedAlternative(flow);
     if (hasAutomated && state.hasTryAnotherWay && !flow.triedAnotherWay && (await clickMatching(flow.opts.cdp, "try_another_way"))) {
       flow.triedAnotherWay = true;
       flow.steps.push("try_another_way");
@@ -550,8 +616,8 @@ async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Pro
       account: flow.expectedAccount,
       verified: "unverified",
       url: state.url,
-      reason: state.hasPasskeyPrompt ? "passkey_approval" : "device_approval",
-      message: state.hasPasskeyPrompt ? "Native passkey approval is required on the desktop." : "Device or phone approval is required by the owner.",
+      reason: state.hasDevicePrompt ? "device_approval" : "passkey_approval",
+      message: state.hasDevicePrompt ? "Device or phone approval is required by the owner." : "No matching saved passkey sign-in option was found on this page.",
     };
   }
   return null;
@@ -594,10 +660,10 @@ async function handleNavigationChoices(flow: FlowContext, state: DomState): Prom
   return false;
 }
 
-async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "password" | "TOTP"): Promise<{ ok: true; liveUrl: string } | { ok: false; outcome: FlowOutcome }> {
+async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "password" | "TOTP" | "passkey"): Promise<{ ok: true; liveUrl: string } | { ok: false; outcome: FlowOutcome }> {
   flow.opts.assertHold();
   const liveUrl = await flow.opts.cdp.currentUrl();
-  if (!originAllowedForItem(liveUrl, flow.secret)) {
+  if (!originAllowedForItem(liveUrl, flow.secret) || (kind === "passkey" && liveUrl !== state.url)) {
     return {
       ok: false,
       outcome: {
@@ -698,6 +764,9 @@ async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowO
 }
 
 async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
+  if (flow.startedPasskey && !originAllowedForItem(state.url, flow.secret) && state.origin !== URL.parse(flow.opts.url ?? flow.initialUrl)?.origin) {
+    return { status: "origin_mismatch", account: null, verified: "unverified", url: state.url, reason: "origin_mismatch", message: "Unexpected destination after passkey sign-in." };
+  }
   if (targetReached(state, flow.opts.url, flow.initialUrl)) return handleTargetReached(flow, state);
   const blocked = await handleBlockersAndPrompts(flow, state);
   if (blocked) return blocked;
@@ -714,7 +783,7 @@ async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome
 /**
  * Automated browser sign-in flow: runs vault lookup in parallel with page navigation,
  * verifies exact origin and account before every autofill, handles Google/Okta/generic
- * password + TOTP + optional post-auth nudges, and pauses cleanly for native user approval.
+ * password, TOTP and browser passkey options. Native approvals stay with the provider.
  */
 export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResult> {
   const startedAt = performance.now();
@@ -751,6 +820,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     steps,
     sensitiveValues: [secret.password, secret.totpSecret],
     identifierOrigins: new Set<string>(),
+    startedPasskey: false,
     triedPassword: false,
     triedTotp: false,
     triedAnotherWay: false,
@@ -773,7 +843,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
   });
 
   let lastUrl = initialUrl;
-  for (let iteration = 0; iteration < 20 && Date.now() < deadline; iteration++) {
+  for (let iteration = 0; (flow.startedPasskey || iteration < 20) && Date.now() < deadline; iteration++) {
     opts.assertHold();
     let state: DomState;
     try {
@@ -795,6 +865,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     return finish(result);
   }
 
+  if (flow.startedPasskey) return finish(passkeyPending(lastUrl));
   return finish({
     status: "needs_user_action",
     account: flow.expectedAccount,

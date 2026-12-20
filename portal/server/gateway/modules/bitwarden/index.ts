@@ -125,7 +125,7 @@ export function createBitwarden(options: BitwardenModuleOptions = {}) {
     },
     prompt: (_, chat) => {
       if (chat.source === "portal" && chat.chatId?.startsWith("skydive-")) return;
-      return "Bitwarden is enabled for desktop browser sign-ins. Call bitwarden_list_logins (you can open the desktop in parallel) to pick the account, then call bitwarden_sign_in to complete the flow privately without handling credentials directly.";
+      return "Bitwarden is enabled for desktop browser sign-ins. Call bitwarden_list_logins (you can open the desktop in parallel) to pick the account, then call bitwarden_sign_in for passwords, TOTP and saved passkeys. Keep credentials in the module. Verify the destination account. A pending passkey is not a request for owner approval.";
     },
     tools: (ctx) => [
       defineTool({
@@ -147,7 +147,7 @@ export function createBitwarden(options: BitwardenModuleOptions = {}) {
       defineTool({
         name: "bitwarden_sign_in",
         description:
-          "Sign in to a website on a named desktop using a Bitwarden login item from bitwarden_list_logins. Runs navigation, account selection, origin and account checks, password/TOTP autofill, optional post-auth prompt dismissal, and final account verification privately without exposing credentials. Pauses and returns needs_user_action when native passkey approval, phone/device confirmation, or CAPTCHA is required.",
+          "Sign in to a website on a named desktop using a Bitwarden login item from bitwarden_list_logins. Checks origin and account, fills saved password/TOTP or selects a matching site passkey sign-in with the official Bitwarden Chrome extension. The provider handles key selection and verification. Check the reason on needs_user_action; do not retry a pending passkey or assume the owner must approve it.",
         parameters: z.strictObject({
           desktop: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/).describe("Named desktop to sign in on (opened with the desktop tool)."),
           item_id: z.string().trim().regex(ITEM_ID_RE, "Invalid Bitwarden item ID").describe("Bitwarden login item ID from bitwarden_list_logins."),

@@ -19,9 +19,9 @@ export function isLoginRequest(text: string) {
 export function privateBrief(deskName: string, kind: string, text: string, context: string, task?: string, bitwardenEnabled = false) {
   const tools = kind === "hypr"
     ? `Use browser_exec(desktop="${deskName}") for Chrome, desktop(action="screenshot", name="${deskName}") for screenshots, and computer_use for OS-level input on "${deskName}".`
-    : `Use browser_exec(desktop="${deskName}") for Chrome (including screenshots, clicks, typing, DOM, and browser-passkeys scripts) and desktop(action="screenshot", name="${deskName}") for full-screen screenshots.`;
+    : `Use browser_exec(desktop="${deskName}") for Chrome (including screenshots, clicks, typing and DOM) and desktop(action="screenshot", name="${deskName}") for full-screen screenshots.`;
   const auth = bitwardenEnabled
-    ? `For sign-in, prefer bitwarden_list_logins to pick the matching account and bitwarden_sign_in(desktop="${deskName}", item_id=...) to complete the flow privately in one step (if it returns needs_user_action, call skydive_report(message=..., need_input=true) so the owner can approve on the live desktop). Fall back to browser_exec, browser_vault, or skills if the site is not covered.`
+    ? `For sign-in, use bitwarden_list_logins to pick the matching account and bitwarden_sign_in(desktop="${deskName}", item_id=..., account=...) for passwords, TOTP and saved passkeys. Keep credentials in the module. Check the reason on needs_user_action. Report a missing extension or pending passkey without retrying or requesting routine owner approval.`
     : `Use your normal skills (such as browser-passkeys for Bitwarden, TOTP, SSO, or passkeys), browser_vault, and tools to complete the task on whatever site or app is open.`;
   const parts = [
     `You have taken over the owner's "${deskName}" desktop from Dive. Dive's remote stream to OpenAI is paused while you work, and the owner can watch the desktop live.`,

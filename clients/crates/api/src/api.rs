@@ -451,6 +451,11 @@ pub fn get_user_prompt(account_id: &str) -> Call<UserPrompt> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn list_vault_logins() -> Call<Vec<VaultLoginInfo>> {
+    let path = "/api/vault-logins".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn get_voice() -> Call<VoiceSettings> {
     let path = "/api/voice".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -960,6 +965,31 @@ pub fn revoke_user(account_id: &str) -> Call<Acknowledged> {
 pub fn change_role(account_id: &str, body: ChangeRole) -> Call<Acknowledged> {
     let path = format!("/api/users/{}/role", segment(account_id));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn save_vault_login(body: VaultLoginWrite) -> Call<VaultLoginInfo> {
+    let path = "/api/vault-logins".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn import_bitwarden(body: BitwardenImportWrite) -> Call<BitwardenImportResult> {
+    let path = "/api/vault-logins/import/bitwarden".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn remove_vault_login(id: &str) -> Call<SecretRemoval> {
+    let path = format!("/api/vault-logins/{}/remove", segment(id));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn reveal_vault_login(id: &str) -> Call<VaultLoginSecret> {
+    let path = format!("/api/vault-logins/{}/secret", segment(id));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn vault_login_totp(id: &str) -> Call<VaultTotpCode> {
+    let path = format!("/api/vault-logins/{}/totp", segment(id));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
 pub fn set_voice_active(body: VoiceActive) -> Call<VoiceSettings> {

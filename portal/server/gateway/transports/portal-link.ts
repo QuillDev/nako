@@ -1026,6 +1026,12 @@ export class PortalLink {
       save_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).saveFromApi(input)),
       assert_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).assertFromApi(input)),
       remove_agent_passkey: (name: string) => refusing(() => new PasskeyStore(rt.vault()).remove(String(name))),
+      vault_logins: () => rt.logins().list(),
+      save_vault_login: (input: unknown) => refusing(() => rt.logins().saveFromApi(input)),
+      vault_login_secret: (id: string) => refusing(() => rt.logins().revealSecret(String(id))),
+      vault_login_totp: (id: string) => refusing(() => rt.logins().totpCode(String(id))),
+      remove_vault_login: (id: string) => refusing(() => rt.logins().remove(String(id))),
+      import_bitwarden: (rawJson: string) => refusing(() => rt.logins().importBitwarden(String(rawJson ?? ""), new PasskeyStore(rt.vault()))),
       providers: () => rt.facade.providers(),
       set_custom_provider: (body: unknown) => refusing(() => {
         if (!rt.facade.setCustomProvider) throw new ValueError("Saving custom providers isn't available here");

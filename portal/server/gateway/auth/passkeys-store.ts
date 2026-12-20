@@ -199,6 +199,7 @@ function signAssertionBytes(privateKeyBase64: string, authData: Buffer, clientDa
     const signed = Buffer.concat([authData, createHash("sha256").update(clientDataJSON).digest()]);
     if (key.asymmetricKeyType === "ec") return sign("sha256", signed, { key, dsaEncoding: "der" });
     if (key.asymmetricKeyType === "rsa") return sign("sha256", signed, key);
+    if (key.asymmetricKeyType === "ed25519") return sign(null, signed, key);
     throw new Error("Unsupported passkey algorithm");
   } catch (err) {
     if (err instanceof Error && err.message === "Unsupported passkey algorithm") throw err;
@@ -282,6 +283,12 @@ export class PasskeyStore implements CredentialProvider {
       if (account && !accountMatches(e.record, account)) return false;
       return true;
     });
+  }
+
+  findByCredentialId(rpId: string, credentialId: string): PasskeyEntry | null {
+    const cleanRp = rpId.trim().toLowerCase();
+    const cleanCred = credentialId.trim();
+    return this.#allEntries().find((e) => e.record.rpId === cleanRp && e.record.credentialId === cleanCred) ?? null;
   }
 
   #chooseName(rpId: string, account: string | null, credentialId: string, requested?: string): string {

@@ -570,6 +570,16 @@ export class Hub {
     await this.secretsChanged();
     return removed;
   }
+  async vaultLogins() { return this.backend("vault_logins"); }
+  async saveVaultLogin(input: unknown) { return this.backend("save_vault_login", input); }
+  async vaultLoginSecret(id: unknown) { return this.backend("vault_login_secret", strOr(id)); }
+  async vaultLoginTotp(id: unknown) { return this.backend("vault_login_totp", strOr(id)); }
+  async removeVaultLogin(id: unknown) { return this.backend("remove_vault_login", strOr(id)); }
+  async importBitwarden(rawJson: unknown) {
+    const imported = await this.backend("import_bitwarden", strOr(rawJson));
+    await this.secretsChanged();
+    return imported;
+  }
   async secretsChanged() { await this.broadcast({ kind: "secrets.changed" }); }
 
   async providers() { return this.backend("providers"); }

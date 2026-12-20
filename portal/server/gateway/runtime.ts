@@ -18,6 +18,7 @@ import type { RequestAudience } from "./modules/api.ts";
 import type { ModuleHost } from "./modules/host.ts";
 import { machineChat, Machines } from "./machines.ts";
 import { portalScope } from "./delegation/slack-profiles.ts";
+import { LoginStore } from "./auth/logins-store.ts";
 import { memberChat } from "./policy.ts";
 
 export * from "../../../agent/src/agent/runtime.ts";
@@ -69,12 +70,22 @@ export class NakoRuntime extends CoreRuntime {
   readonly gatewayView: GatewayView;
   readonly votes: VoteStore;
   readonly access: AccessStore;
+  #logins?: LoginStore;
 
   constructor(options: RuntimeOptions) {
     super(options);
     this.gatewayView = new GatewayView(this.store);
     this.votes = new VoteStore(this.store);
     this.access = new AccessStore(this.store);
+  }
+
+  logins(): LoginStore {
+    return this.#logins ??= new LoginStore(this.rootHome);
+  }
+
+  override async close(): Promise<void> {
+    this.#logins?.close();
+    await super.close();
   }
 
   // Steering skips the facade. Check before saving files, joining locally or relaying.

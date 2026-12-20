@@ -167,7 +167,10 @@ const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnf
 function isExtensionPasskeyPath(path: string) {
   return path === "/api/agent-passkeys"
     || path === "/api/agent-passkeys/assert"
-    || /^\/api\/agent-passkeys\/PASSKEY_[A-Z0-9_]+\/remove$/.test(path);
+    || /^\/api\/agent-passkeys\/PASSKEY_[A-Z0-9_]+\/remove$/.test(path)
+    || path === "/api/vault-logins"
+    || path === "/api/vault-logins/import/bitwarden"
+    || /^\/api\/vault-logins\/[A-Za-z0-9][A-Za-z0-9_-]{0,127}\/(?:secret|totp|remove)$/.test(path);
 }
 
 function guard(request: Request, path: string, portal: Origin) {

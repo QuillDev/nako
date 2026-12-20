@@ -2,13 +2,31 @@
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { AgentPasskeyAssert, AgentPasskeyWrite, SecretWrite } from "../contracts/settings.ts";
+import { AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite } from "../contracts/settings.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
 
-type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "createSecret" | "removeSecret" | "agentPasskeys" | "saveAgentPasskey" | "assertAgentPasskey" | "removeAgentPasskey">;
+type SecretsHub = Pick<
+  Hub,
+  | "connected"
+  | "secrets"
+  | "secret"
+  | "setSecret"
+  | "createSecret"
+  | "removeSecret"
+  | "agentPasskeys"
+  | "saveAgentPasskey"
+  | "assertAgentPasskey"
+  | "removeAgentPasskey"
+  | "vaultLogins"
+  | "saveVaultLogin"
+  | "vaultLoginSecret"
+  | "vaultLoginTotp"
+  | "removeVaultLogin"
+  | "importBitwarden"
+>;
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -66,6 +84,38 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     "POST /api/agent-passkeys/{name}/remove": auth(async (_request, { name }) => {
       await available();
       return json({ removed: await hub.removeAgentPasskey(name) });
+    }),
+    "GET /api/vault-logins": auth(async () => {
+      await available();
+      return json(await hub.vaultLogins());
+    }),
+    "POST /api/vault-logins": auth(async (request) => {
+      await available();
+      const body = await readBody(request, VaultLoginWrite);
+      const saved = await privateWrite(() => hub.saveVaultLogin(body), body.password, body.totp_secret, body.notes);
+      return json(saved);
+    }),
+    "POST /api/vault-logins/{id}/secret": auth(async (_request, { id }) => {
+      await available();
+      const secret = await hub.vaultLoginSecret(id);
+      if (secret === null) return json({ error: "Login not found" }, 404);
+      return json(secret);
+    }),
+    "POST /api/vault-logins/{id}/totp": auth(async (_request, { id }) => {
+      await available();
+      const totp = await hub.vaultLoginTotp(id);
+      if (totp === null) return json({ error: "No OTP configured for this login" }, 404);
+      return json(totp);
+    }),
+    "POST /api/vault-logins/{id}/remove": auth(async (_request, { id }) => {
+      await available();
+      return json({ removed: await hub.removeVaultLogin(id) });
+    }),
+    "POST /api/vault-logins/import/bitwarden": auth(async (request) => {
+      await available();
+      const body = await readBody(request, BitwardenImportWrite);
+      const imported = await privateWrite(() => hub.importBitwarden(body.json), body.json);
+      return json(imported);
     }),
   };
 }

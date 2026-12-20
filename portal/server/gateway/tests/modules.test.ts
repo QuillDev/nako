@@ -24,6 +24,7 @@ import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
 import { PortalLink } from "../transports/portal-link.ts";
+import { createAgentFacade } from "../facade.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { createBuiltinTools } from "../tools/index.ts";
@@ -710,6 +711,73 @@ async function waitFor(pred: () => Promise<boolean> | boolean) {
   }
   throw new Error("Timed out waiting for Dive handoff state");
 }
+
+test("Dive gives only live owner turns normal tools and requires a takeover for sign-in", async () => {
+  const { host, runtime, rootHome, open, manager, sent, reply, close } = await skydiveWorld();
+  let menu: string[] = [];
+  let result = "";
+  let lookup = true;
+  const finishReport = Promise.withResolvers<void>();
+  const fetch = async (url: unknown, options?: { body?: string }) => {
+    if (String(url).includes("/models")) return Response.json({ data: [{ id: "claude-sonnet-5-5", max_input_tokens: 100_000 }] });
+    const { tools, messages } = JSON.parse(options!.body!);
+    menu = tools.map((tool: { name: string }) => tool.name);
+    result = JSON.stringify(messages.at(-1));
+    const call = lookup;
+    lookup = false;
+    if (result.includes("I need help")) await finishReport.promise;
+    const block = call ? { type: "tool_use", id: crypto.randomUUID(), name: "tool_call" } : { type: "text" };
+    const delta = call
+      ? { type: "input_json_delta", partial_json: JSON.stringify({ calls: [
+          { name: "browser_list_logins", arguments: { provider: "nako" } },
+          { name: "browser_sign_in", arguments: { desktop: "studio", url: "https://example.test/" } },
+        ] }) }
+      : { type: "text_delta", text: "Done." };
+    const events = [{ type: "content_block_start", index: 0, content_block: block },
+      { type: "content_block_delta", index: 0, delta }, { type: "content_block_stop", index: 0 }];
+    return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+  };
+  try {
+    writeFileSync(join(rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n", { mode: 0o600 });
+    await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" } });
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    runtime.facade = createAgentFacade(runtime, { modules: host, moduleTools: config => host.tools(config), connectMcp: false, fetch: fetch as never, agyCommand: null });
+    const { ticket } = await open("studio");
+    const input = async (text?: string) => (await viewDesktop(manager, "studio", {
+      action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
+    })).skydive;
+    await input("open the docs");
+    await waitFor(() => !lookup && !runtime.busy);
+    expect(menu).toContain("terminal");
+    expect(result).toContain("Pause Dive");
+    expect(result).not.toContain("login_not_found");
+    result = "";
+    reply("I need help");
+    await waitFor(() => result.includes("I need help"));
+    expect(menu).not.toContain("terminal");
+    expect(menu).not.toContain("tool_call");
+    lookup = true;
+    await input("sign me in");
+    const session = (await input())!.session!;
+    await waitFor(() => hasDesktopGrant(manager, manager.read("studio")!, session));
+    finishReport.resolve();
+    await waitFor(() => !lookup && !runtime.busy);
+    expect(menu).toContain("browser_exec");
+    expect(result).toContain("Nako Passkeys");
+    expect(result).toContain("login_not_found");
+    expect(sent.join("\n")).not.toContain("Nako Passkeys");
+    await viewDesktop(manager, "studio", { action: "close", ticket });
+    const chatId = (await runtime.store.getSession(session))!.chat_id!;
+    menu = [];
+    await runtime.handleInbound({ platform: "portal", chatId, userId: "owner", sender: { type: "user", id: "owner" }, text: "try again" });
+    expect(menu).toContain("search_context");
+    expect(menu).not.toContain("terminal");
+  } finally {
+    finishReport.resolve();
+    await close();
+  }
+});
 
 test("Dive takeover stays in the single persistent desktop chat, accepts verbal and typed confirmations, and hands off in-place without deadlocking", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, signal, reply, close } = await skydiveWorld({

@@ -4,10 +4,23 @@ use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
     AccountChoice, AccountPointer, DesktopInput as Input, DesktopReply, DesktopRequest as Request,
-    SkydiveActivity, SkydiveAnnotations, SkydiveCommand, SkydiveStatus,
+    HistoryMessage, Live, SkydiveActivity, SkydiveAnnotations, SkydiveCommand, SkydiveCursor,
+    SkydiveStatus,
 };
 use rune::{Image, Key, KeyEvent, Pixels, TextEdit, Tx};
 use std::sync::Arc;
+
+#[derive(Default)]
+pub struct ViewerChat {
+    pub session: Option<String>,
+    pub messages: Vec<HistoryMessage>,
+    pub refresh_from: Option<i64>,
+    pub loaded: bool,
+    pub running: bool,
+    pub live: Option<Live>,
+    pub last_seq: u32,
+    pub error: Option<String>,
+}
 
 #[derive(Default)]
 pub struct Viewer {
@@ -21,6 +34,7 @@ pub struct Viewer {
     pub stream: Option<tokio::sync::oneshot::Sender<()>>,
     pub decoding: Option<Image>,
     pub next: f64,
+    pub status_next: f64,
     pub sending: bool,
     pub pending: Vec<Input>,
     pub error: Option<String>,
@@ -32,6 +46,8 @@ pub struct Viewer {
     pub awaiting_focus: bool,
     pub skydive: SkydiveControls,
     pub local_dive: bool,
+    pub chat: ViewerChat,
+    pub chat_focused: bool,
 }
 
 impl Viewer {
@@ -45,12 +61,29 @@ impl Viewer {
     }
 
     pub fn primary_prompt(&self) -> Prompt {
-        if self.machine.is_some() && !self.local_dive { Prompt::PrivateChat } else { Prompt::Dive }
+        if self.machine.is_some() && !self.local_dive {
+            Prompt::PrivateChat
+        } else {
+            Prompt::Dive
+        }
+    }
+
+    /// Effective composer mode for the always-open side chat panel.
+    pub fn active_prompt(&self) -> Prompt {
+        if self.machine.is_some() && !self.local_dive {
+            Prompt::PrivateChat
+        } else {
+            self.skydive.prompt.unwrap_or(Prompt::Dive)
+        }
     }
 
     pub fn push(&mut self, event: Input) {
-        if self.login.visible() { return; }
-        if self.machine.is_some() && self.skydive.open()
+        if self.login.visible() {
+            return;
+        }
+        // Only stop automation on manual input if automation is actually running on a shared machine.
+        if self.machine.is_some()
+            && self.skydive.live()
             && !matches!(event, Input::Motion { .. } | Input::Release)
         {
             self.skydive.stop();
@@ -150,14 +183,24 @@ impl AppState {
     }
 
     pub fn open_machine(&mut self, id: &str, tx: &mut Tx) {
-        if !self.can_view_machine(id) { return; }
-        let Some(machine) = self.machines.find(id) else { return };
+        if !self.can_view_machine(id) {
+            return;
+        }
+        let Some(machine) = self.machines.find(id) else {
+            return;
+        };
         let name = machine.name.clone();
         self.close_popovers();
         self.start_viewer(name, id.to_owned(), Some(id.to_owned()), tx);
     }
 
-    fn start_viewer(&mut self, name: String, instance: String, machine: Option<String>, tx: &mut Tx) {
+    fn start_viewer(
+        &mut self,
+        name: String,
+        instance: String,
+        machine: Option<String>,
+        tx: &mut Tx,
+    ) {
         let viewer = Viewer {
             name,
             machine,
@@ -187,16 +230,34 @@ impl AppState {
         };
         // An idle stream still needs to renew the control lease. Video alone
         // must never keep a disconnected client's keyboard or mouse held.
+        // In JPEG-fallback mode, also poll status while Dive or sign-in is active.
         let renew = v.stream.is_some() && tx.clock() >= v.next;
-        if !v.sending && (renew || v.login.pointer.is_some() || !v.pending.is_empty() || v.skydive.pending.is_some()) {
+        let poll_status = v.stream.is_none()
+            && (v.skydive.live() || v.login.visible())
+            && tx.clock() >= v.status_next;
+        if !v.sending
+            && (renew
+                || poll_status
+                || v.login.pointer.is_some()
+                || !v.pending.is_empty()
+                || v.skydive.pending.is_some())
+        {
+            let interval = if v.login.visible() {
+                0.06
+            } else {
+                v.skydive.interval()
+            };
             if v.stream.is_some() {
-                v.next = tx.clock() + if v.login.visible() { 0.06 } else { v.skydive.interval() };
+                v.next = tx.clock() + interval;
                 tx.wake_at(v.next);
+            } else {
+                v.status_next = tx.clock() + interval;
+                tx.wake_at(v.status_next);
             }
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
             // Flush manual input before starting automation on a shared computer.
-            let skydive = if v.machine.is_some() && !events.is_empty() && v.skydive.open() {
+            let skydive = if v.machine.is_some() && !events.is_empty() && v.skydive.live() {
                 None
             } else {
                 v.skydive.next_command(tx.clock())
@@ -253,6 +314,7 @@ impl AppState {
             }
             return;
         };
+        let mut load_chat: Option<(String, Option<i64>)> = None;
         match result {
             Err(error) => {
                 v.skydive = Default::default();
@@ -273,10 +335,29 @@ impl AppState {
                     if v.machine.is_some() {
                         v.local_dive = reply.local_dive == Some(true);
                         if !v.local_dive && v.skydive.prompt == Some(Prompt::Dive) {
-                            v.skydive.stop();
+                            v.skydive.prompt = Some(Prompt::PrivateChat);
+                            if v.skydive.live() {
+                                v.skydive.stop();
+                            }
                         }
                     } else {
                         v.receive_login(&reply, tx);
+                    }
+                    if let Some(ref status) = reply.skydive
+                        && let Some(ref sid) = status.session
+                    {
+                        let seq = status.chat_seq.unwrap_or(0);
+                        if v.chat.session.as_deref() != Some(sid.as_str()) {
+                            v.chat = ViewerChat {
+                                session: Some(sid.clone()),
+                                last_seq: seq,
+                                ..ViewerChat::default()
+                            };
+                            load_chat = Some((sid.clone(), None));
+                        } else if seq != v.chat.last_seq {
+                            v.chat.last_seq = seq;
+                            load_chat = Some((sid.clone(), v.chat.refresh_from));
+                        }
                     }
                     v.skydive.receive(reply.skydive);
                 }
@@ -298,7 +379,11 @@ impl AppState {
                         v.next = tx.clock() + 2.;
                         tx.wake_at(v.next);
                         self.send_cmd(BackendCmd::StreamDesktop {
-                            name, machine, id, ticket: reply.ticket, stop,
+                            name,
+                            machine,
+                            id,
+                            ticket: reply.ticket,
+                            stop,
                         });
                     }
                 } else {
@@ -306,6 +391,9 @@ impl AppState {
                     if v.awaiting_focus {
                         v.set_keyboard(reply.editable.unwrap_or(false), tx);
                     }
+                }
+                if let Some((session, since)) = load_chat {
+                    self.send_cmd(BackendCmd::LoadViewerChat { session, since });
                 }
                 tx.request_poll();
             }
@@ -315,7 +403,8 @@ impl AppState {
 
     pub fn viewer_ready(&mut self, id: Arc<()>, pixels: Pixels) {
         if let Some(v) = &mut self.desktops.viewer
-            && Arc::ptr_eq(&v.id, &id) && v.stream.is_some()
+            && Arc::ptr_eq(&v.id, &id)
+            && v.stream.is_some()
         {
             v.frame = Some(pixels);
         }
@@ -340,7 +429,7 @@ impl AppState {
         if let Some(v) = &mut self.desktops.viewer
             && v.frame.is_some()
             && v.error.is_none()
-            && (!v.login.visible() || v.skydive.open())
+            && (!v.login.visible() || v.skydive.live() || v.skydive.panel_visible())
         {
             f(v);
             if v.pending.len() > 256 {
@@ -352,13 +441,46 @@ impl AppState {
     }
 
     pub fn viewer_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if self.desktops.viewer.as_ref().is_some_and(|v| v.login.visible()) {
-            if ev.key != Key::Escape { return false; }
+        if self
+            .desktops
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.login.visible())
+        {
+            if ev.key != Key::Escape {
+                return false;
+            }
             self.close_modal();
-        } else if self.desktops.viewer.as_ref().is_some_and(|v| v.skydive.open()) {
-            if ev.key != Key::Escape { return false; }
+            return true;
+        }
+        if self
+            .desktops
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.chat_focused)
+        {
+            if ev.key == Key::Escape {
+                if let Some(v) = &mut self.desktops.viewer {
+                    v.chat_focused = false;
+                }
+                tx.focus("desktop-viewer", false);
+                return true;
+            }
+            return false;
+        }
+        if self
+            .desktops
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.skydive.live())
+        {
+            if ev.key != Key::Escape {
+                return false;
+            }
             skydive_stop(self, tx);
-        } else if ev.key == Key::Escape {
+            return true;
+        }
+        if ev.key == Key::Escape {
             self.close_modal();
         } else {
             self.remote(tx, |v| v.key(ev));
@@ -366,7 +488,6 @@ impl AppState {
         true
     }
 }
-
 
 #[derive(Default)]
 pub struct Login {
@@ -423,7 +544,7 @@ impl Login {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Prompt {
     Dive,
     PrivateChat,
@@ -440,13 +561,11 @@ pub struct SkydiveControls {
     pub error: Option<String>,
 }
 
-pub fn skydive_open(s: &mut AppState, prompt: Prompt, tx: &mut Tx) {
+pub fn skydive_set_mode(s: &mut AppState, prompt: Prompt, tx: &mut Tx) {
     s.remote(tx, |v| {
-        if v.skydive.open() || (prompt != v.primary_prompt() && !v.local_dive) {
+        if v.skydive.live() || (prompt == Prompt::Dive && v.machine.is_some() && !v.local_dive) {
             return;
         }
-        v.cancel_focus_check();
-        v.keyboard = None;
         v.skydive.prompt = Some(prompt);
     });
     tx.focus_when_shown("skydive-prompt", false);
@@ -456,18 +575,32 @@ pub fn skydive_stop(s: &mut AppState, tx: &mut Tx) {
     s.remote(tx, |v| v.skydive.stop());
 }
 
+pub fn skydive_cancel_task(s: &mut AppState, tx: &mut Tx) {
+    s.remote(tx, |v| {
+        if v.skydive.live() {
+            v.skydive.pending = Some(SkydiveCommand::CancelTask);
+        }
+    });
+}
+
 pub fn skydive_send(s: &mut AppState, tx: &mut Tx) {
     s.remote(tx, |v| {
+        let mode = v.active_prompt();
+        if v.skydive.input.text.trim().is_empty()
+            || v.skydive.pending.is_some()
+            || v.skydive.waiting
+            || !v.skydive.panel_visible()
+            || v.skydive.call.as_ref().is_some_and(|call| !call.ready)
+        {
+            return;
+        }
+        v.cancel_focus_check();
+        v.keyboard = None;
         let c = &mut v.skydive;
         let text = c.input.text.trim().to_owned();
-        if text.is_empty() || c.pending.is_some() || c.waiting || !c.open() {
-            return;
-        }
-        if c.call.as_ref().is_some_and(|call| !call.ready) {
-            return;
-        }
+        c.prompt = Some(mode);
         c.error = None;
-        c.pending = Some(if c.private_chat() {
+        c.pending = Some(if mode == Prompt::PrivateChat {
             SkydiveCommand::Nako { text }
         } else {
             SkydiveCommand::Direct { text }
@@ -480,16 +613,23 @@ pub fn skydive_send(s: &mut AppState, tx: &mut Tx) {
 pub fn skydive_voice(s: &mut AppState, tx: &mut Tx) {
     let now = tx.clock();
     s.remote(tx, |v| {
-        let c = &mut v.skydive;
-        if let Some(call) = &mut c.call {
-            if let Err(error) = call.toggle_mute() {
+        let mode = v.active_prompt();
+        if v.skydive.call.is_some() {
+            let c = &mut v.skydive;
+            if let Some(call) = &mut c.call
+                && let Err(error) = call.toggle_mute()
+            {
                 c.failed(error);
             }
-        } else if c.prompt == Some(Prompt::Dive)
-            && !c.waiting
-            && c.pending.is_none()
-            && c.status.as_ref().is_some_and(|status| !status.active)
+        } else if mode == Prompt::Dive
+            && !v.skydive.waiting
+            && v.skydive.pending.is_none()
+            && v.skydive.status.as_ref().is_some_and(|status| !status.active)
         {
+            v.cancel_focus_check();
+            v.keyboard = None;
+            let c = &mut v.skydive;
+            c.prompt = Some(Prompt::Dive);
             c.error = None;
             match Call::open(now) {
                 Ok(call) => c.call = Some(call),
@@ -501,8 +641,14 @@ pub fn skydive_voice(s: &mut AppState, tx: &mut Tx) {
 }
 
 impl SkydiveControls {
-    pub fn open(&self) -> bool {
-        self.prompt.is_some()
+    pub fn panel_visible(&self) -> bool {
+        self.status.is_some()
+    }
+
+    pub fn live(&self) -> bool {
+        self.call.is_some()
+            || self.waiting
+            || self.status.as_ref().is_some_and(|s| s.active)
     }
 
     pub fn private_chat(&self) -> bool {
@@ -515,12 +661,16 @@ impl SkydiveControls {
             .is_some_and(|s| s.active && s.takeover == Some(true))
     }
 
+    pub fn waiting_input(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.active && s.waiting_input == Some(true))
+    }
+
     pub fn stop(&mut self) {
         self.call = None;
-        self.prompt = None;
         self.error = None;
         self.waiting = false;
-        self.input = TextEdit::default();
         self.pending = Some(SkydiveCommand::Stop);
     }
 
@@ -546,13 +696,25 @@ impl SkydiveControls {
     }
 
     pub fn interval(&self) -> f64 {
-        if self.call.is_some() { 0.06 } else if self.open() { 0.3 } else { 2. }
+        if self.call.is_some() {
+            0.06
+        } else if self.live() {
+            0.3
+        } else {
+            2.
+        }
     }
 
     pub fn next_command(&mut self, now: f64) -> Option<SkydiveCommand> {
         let Some(call) = self.call.as_mut() else {
             return self.pending.take();
         };
+        if matches!(
+            self.pending,
+            Some(SkydiveCommand::Stop | SkydiveCommand::CancelTask)
+        ) {
+            return self.pending.take();
+        }
         let text = match self.pending.take() {
             Some(SkydiveCommand::Direct { text }) => Some(text),
             _ => None,
@@ -580,7 +742,9 @@ impl SkydiveControls {
             *self = Self::default();
             return;
         }
-        if self.call.as_ref().is_some_and(|call| call.started) && !status.as_ref().unwrap().active {
+        if self.call.as_ref().is_some_and(|call| call.started)
+            && !status.as_ref().unwrap().active
+        {
             self.call = None;
             self.pending = None;
         }
@@ -594,23 +758,26 @@ impl SkydiveControls {
     }
 
     pub fn activity(&self) -> Option<&[SkydiveActivity]> {
-        let status = self.status.as_ref().filter(|s| self.open() && s.active)?;
-        status.activity.as_deref().filter(|items| !self.private_chat() || !items.is_empty())
+        let status = self.status.as_ref().filter(|s| s.active)?;
+        status.activity.as_deref()
     }
 
     pub fn annotations(&self) -> Option<&SkydiveAnnotations> {
-        let status = self.status.as_ref().filter(|s| self.open() && s.active && !self.takeover())?;
-        status.annotations.as_ref().filter(|a| !a.items.is_empty() && a.width > 0 && a.height > 0)
+        let status = self
+            .status
+            .as_ref()
+            .filter(|s| s.active && !self.takeover())?;
+        status
+            .annotations
+            .as_ref()
+            .filter(|a| !a.items.is_empty() && a.width > 0 && a.height > 0)
     }
 
-    pub fn height(&self, narrow: bool) -> f32 {
-        if !self.open() {
-            0.
-        } else if narrow {
-            138.
-        } else {
-            100.
-        }
+    pub fn cursor(&self) -> Option<&SkydiveCursor> {
+        let status = self.status.as_ref().filter(|s| s.active)?;
+        status
+            .cursor
+            .as_ref()
+            .filter(|c| c.width > 0 && c.height > 0)
     }
-
 }

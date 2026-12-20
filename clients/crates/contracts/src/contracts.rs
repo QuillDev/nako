@@ -3425,8 +3425,36 @@ pub enum SkydiveCommand {
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         text: Option<String>,
     },
+    #[serde(rename = "cancel_task")]
+    CancelTask,
     #[serde(rename = "stop")]
     Stop,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveCursor {
+    pub driver: SkydiveCursorDriver,
+    pub x: f64,
+    pub y: f64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum SkydiveCursorDriver {
+    #[serde(rename = "skydive")]
+    Skydive,
+    #[serde(rename = "nako")]
+    Nako,
+}
+
+impl SkydiveCursorDriver {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skydive => "skydive",
+            Self::Nako => "nako",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -3463,6 +3491,12 @@ pub struct SkydiveStatus {
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub takeover: Option<bool>,
+    #[serde(rename = "waitingInput", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub waiting_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub session: Option<String>,
+    #[serde(rename = "chatSeq", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub chat_seq: Option<u32>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub audio: Option<String>,
@@ -3470,6 +3504,8 @@ pub struct SkydiveStatus {
     pub activity: Option<Vec<SkydiveActivity>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub annotations: Option<SkydiveAnnotations>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub cursor: Option<SkydiveCursor>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

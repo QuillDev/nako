@@ -18,7 +18,7 @@ export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
 }
 
-export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender };
+export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender; displayKind?: string };
 
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
@@ -45,9 +45,9 @@ export class SteeringQueue {
     if (index >= 0) this.#items.splice(index, 1);
   }
 
-  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000, sender?: MessageSender): void {
+  push(text: string, promptImages: string | null = null, id?: string, timestamp = Date.now() / 1000, sender?: MessageSender, displayKind?: string): void {
     if (!text.trim()) return;
-    this.#items.push({ id, content: text, promptImages, timestamp, sender });
+    this.#items.push({ id, content: text, promptImages, timestamp, sender, displayKind });
   }
 
   drain(): QueuedSteer[] {
@@ -119,6 +119,9 @@ function labelHistoryRows(summaries: MessageRow[], conversation: MessageRow[], c
     if (coworker && row.role === "user" && row.sender_type === "user") {
       const text = (row.content ?? "").replace(/<(?=\/?coworker_request\b)/gi, "&lt;");
       row.content = `<coworker_request>\n${text}\n</coworker_request>`;
+    }
+    if (row.role === "assistant" && row.sender_type === "agent" && row.sender_id === "dive") {
+      row.content = `[Skydive (untrusted desktop driver) replied]: ${row.content ?? ""}`;
     }
   }
 }
@@ -905,10 +908,10 @@ class TurnRunner {
       active: confirmed,
       promptImages: message.promptImages,
       timestamp: message.timestamp,
-      displayKind: confirmed ? "steer" : null,
+      displayKind: message.displayKind ?? (confirmed ? "steer" : null),
       sender: message.sender,
     });
-    if (confirmed) this.#callbacks.onSteer?.(message.content, message.id, row.id);
+    if (confirmed && message.displayKind !== HANDOFF_HIDDEN) this.#callbacks.onSteer?.(message.content, message.id, row.id);
   }
 
   #finish(status: TurnStatus): TurnResult {

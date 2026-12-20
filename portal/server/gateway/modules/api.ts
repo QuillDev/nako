@@ -27,7 +27,9 @@ export { generateTotp } from "../auth/totp.ts";
 
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { captureCommand, grantDesktopAccess, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
-export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydivePoint, SkydiveStatus } from "../desktops/request.ts";
+export { clearDesktopPointer, getDesktopPointer, reportDesktopPointer } from "../desktops/pointer.ts";
+export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydivePoint, SkydiveStatus } from "../desktops/request.ts";
+export { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
 export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
@@ -109,7 +111,7 @@ export type ModuleChats = {
   /** Starts a turn for the message, or joins the one running in its chat. */
   accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink, options?: { steer?: boolean }): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
-  record(message: Omit<InboundMessage, "accountId">): Promise<void>;
+  record(message: Omit<InboundMessage, "accountId">): Promise<{ sessionId: string; rowId: number }>;
   find(platform: string, chatId: string): Promise<{ id: string } | null>;
   ensure(platform: string, chatId: string, options?: { chatType?: string; title?: string }): Promise<{ id: string }>;
 };

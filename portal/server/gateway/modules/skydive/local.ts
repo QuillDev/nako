@@ -52,6 +52,13 @@ function offer({ platform, width, height }: MachineLease["display"], sdp: string
   };
 }
 
+function reportMotion(events: Step["events"], display: MachineLease["display"], driver: DriverEvents) {
+  const motion = events.findLast(e => e.kind === "motion");
+  if (motion?.kind === "motion") {
+    driver.pointer?.((motion.x / 65535) * (display.width - 1), (motion.y / 65535) * (display.height - 1));
+  }
+}
+
 /** The caller owns the live viewer lease and cancels input and releases keys on stop. */
 export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioHome?: string,
   peer?: () => Peer, signalSession = signalOffer) {
@@ -201,8 +208,10 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       for (const step of steps) {
         checkFresh(at, !!step.events.length);
         if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
-        else if (step.events.length) await lease.input(step.events, () => checkFresh(at, true));
-        else if (step.clear) {
+        else if (step.events.length) {
+          await lease.input(step.events, () => checkFresh(at, true));
+          reportMotion(step.events, lease.display, driver);
+        } else if (step.clear) {
           driver.annotations.clear();
           driver.clear();
         } else {

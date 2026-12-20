@@ -16,7 +16,7 @@ import { BITWARDEN_EXTENSION_ORIGIN, BITWARDEN_PROVIDER_ID, BITWARDEN_PROVIDER_T
 import { desktops } from "../modules/desktops/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { MODULES } from "../modules/index.ts";
-import { privateBrief } from "../modules/skydive/codriver.ts";
+import { takeoverSystemPrompt } from "../modules/skydive/codriver.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { NakoRuntime } from "../runtime.ts";
 
@@ -493,11 +493,11 @@ test("originAllowedForItem enforces exact Okta tenant and loopback port origins 
 });
 
 test("Dive private takeover guides Nako to use unified browser sign-in tools with active credential providers", () => {
-  const withoutExternal = privateBrief("desk-a", "wayland", "log me in", "", undefined, []);
+  const withoutExternal = takeoverSystemPrompt("desk-a", "wayland", []);
   expect(withoutExternal).toContain("browser_list_logins");
   expect(withoutExternal).toContain("browser-passkeys");
 
-  const withProviders = privateBrief("desk-a", "wayland", "log me in", "", undefined, ["Bitwarden", "1Password"]);
+  const withProviders = takeoverSystemPrompt("desk-a", "wayland", ["Bitwarden", "1Password"]);
   expect(withProviders).toContain("Bitwarden, 1Password");
   expect(withProviders).toContain("browser_list_logins");
   expect(withProviders).toContain('browser_sign_in(desktop="desk-a"');

@@ -14,6 +14,7 @@ export const SkydiveCommand = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("call") }),
   z.object({ kind: z.literal("guided_call") }),
   z.object({ kind: z.literal("audio"), pcm: z.string().optional(), text: z.string().optional() }),
+  z.object({ kind: z.literal("cancel_task") }),
   z.object({ kind: z.literal("stop") }),
 ]);
 export const SkydiveState = z.enum(["running", "queued", "waiting", "recent"]);
@@ -21,6 +22,15 @@ export const SkydiveActivity = z.object({ label: z.string(), state: SkydiveState
 export type SkydiveActivity = z.infer<typeof SkydiveActivity>;
 export const SkydivePoint = z.object({ x: z.number(), y: z.number() });
 export type SkydivePoint = z.infer<typeof SkydivePoint>;
+export const SkydiveCursorDriver = z.enum(["skydive", "nako"]);
+export const SkydiveCursor = z.object({
+  driver: SkydiveCursorDriver,
+  x: z.number(),
+  y: z.number(),
+  width: z.uint32(),
+  height: z.uint32(),
+});
+export type SkydiveCursor = z.infer<typeof SkydiveCursor>;
 export const SkydiveAnnotation = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("stroke"), color: z.string(), width: z.number(), points: SkydivePoint.array() }),
   z.object({ kind: z.literal("label"), color: z.string(), size: z.number(), x: z.number(), y: z.number(), text: z.string() }),
@@ -31,8 +41,16 @@ export const SkydiveAnnotations = z.object({
 });
 export type SkydiveAnnotations = z.infer<typeof SkydiveAnnotations>;
 export const SkydiveStatus = z.object({
-  active: z.boolean(), takeover: z.boolean().optional(), message: z.string(), audio: z.string().optional(),
-  activity: SkydiveActivity.array().optional(), annotations: SkydiveAnnotations.optional(),
+  active: z.boolean(),
+  takeover: z.boolean().optional(),
+  waitingInput: z.boolean().optional(),
+  session: z.string().optional(),
+  chatSeq: z.uint32().optional(),
+  message: z.string(),
+  audio: z.string().optional(),
+  activity: SkydiveActivity.array().optional(),
+  annotations: SkydiveAnnotations.optional(),
+  cursor: SkydiveCursor.optional(),
 });
 export const AccountChoice = z.object({ id: z.string(), accounts: z.string().array() });
 export const AccountPointer = z.object({ id: z.string(), index: z.uint32(), select: z.boolean() });

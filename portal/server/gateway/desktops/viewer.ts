@@ -14,6 +14,7 @@ export type DesktopLease = {
 };
 export type MachineLease = {
   desk?: never;
+  scope?: { account: string; id: string };
   signal: AbortSignal;
   display: { platform: "windows" | "macos"; width: number; height: number };
   capture: () => Promise<string>;
@@ -22,15 +23,21 @@ export type MachineLease = {
 };
 export type DiveLease = DesktopLease | MachineLease;
 type Control = (lease: DiveLease, command?: z.infer<typeof SkydiveCommand>) => z.infer<typeof SkydiveStatus> | undefined;
+type SessionResolver = (lease: DiveLease) => Promise<string | undefined>;
 const controls = new Map<string, Control>();
+const sessionResolvers = new Map<string, SessionResolver>();
 
 export function skydiveControl(manager: DesktopManager) {
   return controls.get(manager.root);
 }
 
-export function registerSkydive(manager: DesktopManager, control: Control) {
+export function registerSkydive(manager: DesktopManager, control: Control, resolveSession?: SessionResolver) {
   controls.set(manager.root, control);
-  return () => controls.delete(manager.root);
+  if (resolveSession) sessionResolvers.set(manager.root, resolveSession);
+  return () => {
+    controls.delete(manager.root);
+    sessionResolvers.delete(manager.root);
+  };
 }
 
 // One Waymote control socket per open viewer, never one per click. Only the
@@ -298,8 +305,12 @@ async function openViewer(manager: DesktopManager, name: string, instance: strin
   try {
     await viewer.acquire(desk);
     if (activeHold(manager, desk)) throw new Error("Private handoff in progress");
-    viewer.check(current(manager, name, instance));
-    return { ticket: viewer.ticket, stream: true, ...status(manager, viewer, desk) };
+    const live = viewer.check(current(manager, name, instance));
+    const resolver = sessionResolvers.get(manager.root);
+    if (resolver) {
+      await resolver({ desk: live, signal: viewer.lifetime.signal, capture: async () => "", handoff: viewer.handoff }).catch(() => undefined);
+    }
+    return { ticket: viewer.ticket, stream: true, ...status(manager, viewer, live) };
   } catch (error) {
     viewer.close();
     throw error;
@@ -321,7 +332,7 @@ async function input(manager: DesktopManager, viewer: Viewer, desk: Desktop,
     return { ticket, ...status(manager, viewer, desk, staleCommand(cmd)) };
   }
   if (viewer.paused) {
-    const local = cmd?.kind === "audio" || cmd?.kind === "stop" || viewer.handoff.pause ? cmd : undefined;
+    const local = cmd?.kind === "audio" || cmd?.kind === "stop" || cmd?.kind === "cancel_task" || viewer.handoff.pause ? cmd : undefined;
     return { ticket, ...status(manager, viewer, desk, local) };
   }
   viewer.check(desk);

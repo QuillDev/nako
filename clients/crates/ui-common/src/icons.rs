@@ -167,3 +167,33 @@ pub static DESKTOP_KEYBOARD: Icon = Icon {
     view: 24.0,
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 5h20v14H2zM6 9h.1M10 9h.1M14 9h.1M18 9h.1M8 12h.1M12 12h.1M16 12h.1M8 15h8"/>"#,
 };
+
+pub static MOUSE_POINTER: Icon = Icon {
+    name: "mouse-pointer-2",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"#,
+};
+
+pub static ARROW_RIGHT: Icon = Icon {
+    name: "arrow-right",
+    view: 24.0,
+    body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M5 12h14m-7-7 7 7-7 7"/>"#,
+};
+
+pub static PAUSE_OUTLINE: Icon = Icon {
+    name: "pause-outline",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></g>"#,
+};
+
+pub static CURSOR_SKYDIVE: Icon = Icon {
+    name: "cursor-skydive",
+    view: 24.0,
+    body: r##"<path fill="#10b981" stroke="#111114" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"##,
+};
+
+pub static CURSOR_NAKO: Icon = Icon {
+    name: "cursor-nako",
+    view: 24.0,
+    body: r##"<path fill="#db2777" stroke="#ffffff" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"##,
+};

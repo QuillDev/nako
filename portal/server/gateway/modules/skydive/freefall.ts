@@ -9,7 +9,7 @@ import { openMachineRtc } from "./local.ts";
 import { DiveActions } from "./activity.ts";
 import { DiveAnnotations, FreefallTrace, isControlLabel } from "./annotations.ts";
 import { voicePipes } from "./audio.ts";
-import { captureCommand, waylandEnv, type DesktopLease, type DiveLease } from "../api.ts";
+import { captureCommand, waylandEnv, type DesktopLease, type DiveLease, type SkydiveCursor } from "../api.ts";
 
 // Main publishes its display directly; Waydesk publishes a link into its own
 // runtime directory. Never fall back to the host if a Waydesk link is missing.
@@ -98,12 +98,13 @@ export type DriverEvents = {
   ready(): void;
   reply(text: string): void;
   label(text?: string): void;
+  pointer?(x: number, y: number): void;
   clear(): void;
   ended(message: string): void;
 };
 
 export function freefall(lease: DiveLease, prefix: string, ended: (message: string) => void, voice = false,
-  handoff?: Handoff) {
+  handoff?: Handoff, onReply?: (text: string) => void) {
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
   let pipes: ReturnType<typeof voicePipes> | undefined;
   try {
@@ -111,6 +112,7 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
     let closed = false;
     let ready = false;
     let message = "Connecting to Dive…";
+    let lastPointer: SkydiveCursor | undefined;
     const actions = new DiveActions();
     const annotations = new DiveAnnotations(
       lease.desk ? 1280 : lease.display.width,
@@ -124,9 +126,22 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
       },
       reply(text) {
         if (route(text, handoff)) return;
-        message = text.slice(0, 500);
+        const clean = text.trim();
+        if (!clean) return;
+        message = clean.slice(0, 500);
+        onReply?.(clean);
         // Never read back a phrase that could itself start a private action.
         if (!/\b(?:log|login|sign|signin|ask nako)\b/i.test(message)) pipes?.speak(message);
+      },
+      pointer(x, y) {
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        lastPointer = {
+          driver: "skydive",
+          x: Math.max(0, Math.min(annotations.width, x)),
+          y: Math.max(0, Math.min(annotations.height, y)),
+          width: annotations.width,
+          height: annotations.height,
+        };
       },
       clear: () => pipes?.interrupt(),
       label: text => route(text, handoff),
@@ -136,6 +151,7 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
       stop() {
         if (closed) return;
         closed = true;
+        lastPointer = undefined;
         annotations.clear();
         pipes?.close();
         driver.stop();
@@ -152,6 +168,10 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
       annotations: () => {
         if ("poll" in driver) driver.poll();
         return annotations.snapshot();
+      },
+      cursor: () => {
+        if ("poll" in driver) driver.poll();
+        return lastPointer;
       },
       ...("speech" in driver ? { speech: driver.speech } : {}),
       audio: voice ? (pcm?: string) => ready && !closed ? pipes?.exchange(pcm) : undefined : undefined,
@@ -222,6 +242,7 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
     onLabel: text => events.label(text),
     onCommands: updates => events.actions.begin(updates),
     onResults: count => events.actions.complete(count),
+    onPointer: (x, y) => events.pointer?.(x, y),
   });
   const poll = () => {
     if (closed) return;

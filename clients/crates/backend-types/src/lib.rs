@@ -222,6 +222,10 @@ pub enum BackendCmd {
         session: String,
         since: Option<i64>,
     },
+    LoadViewerChat {
+        session: String,
+        since: Option<i64>,
+    },
     SendMiniMessage {
         session: String,
         group: String,
@@ -651,6 +655,15 @@ pub enum BackendEvent {
         since: Option<i64>,
     },
     MiniThreadFailed {
+        session: String,
+        error: String,
+    },
+    ViewerChatLoaded {
+        session: String,
+        opened: Box<OpenSession>,
+        since: Option<i64>,
+    },
+    ViewerChatFailed {
         session: String,
         error: String,
     },

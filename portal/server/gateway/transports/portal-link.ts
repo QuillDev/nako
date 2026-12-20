@@ -521,9 +521,10 @@ export class PortalLink {
       machine_stop: (account: string, id: string) => rt.machines.stop(account, id),
       machine_forget: (account: string, id: string) => rt.machines.stop(account, id, true),
       machine_release: (...args: Parameters<Machines["release"]>) => rt.machines.release(...args),
+      machine_cancel: (account: string, id: string, lease: string) => rt.machines.cancelChat(account, id, lease),
       machine_dive: async (account: string, id: string, nonce: string, lease: string, display: Display, raw: unknown) => {
         const command = SkydiveCommand.parse(raw);
-        if (command.kind !== "call" && command.kind !== "audio" && command.kind !== "direct") throw new ValueError("Invalid Dive command");
+        if (command.kind !== "call" && command.kind !== "audio" && command.kind !== "direct" && command.kind !== "cancel_task") throw new ValueError("Invalid Dive command");
         return rt.machines.dive(account, id, nonce, lease, display, command, () => machineControl(rt, account));
       },
       machine_frame: async (account: string, id: string, lease: string, image: string, receipt?: boolean) => {
@@ -551,8 +552,14 @@ export class PortalLink {
         const session = rt.machines.session(account, id, lease);
         const running = rt.turns().some(turn => turn.session === session);
         const last = running ? undefined : (await rt.store.getMessages(session)).at(-1);
-        return { active: true, message: running ? "Nako is working…" : last?.role === "assistant" ? last.content : "Ready",
-          activity: [{ label: "Private desktop", state: running ? "running" : "recent", session }] };
+        const pt = rt.machines.pointer(account, id);
+        return {
+          active: true,
+          session,
+          message: running ? "Nako is working…" : last?.role === "assistant" ? last.content : "Ready",
+          cursor: pt ? { driver: "nako" as const, x: pt.x, y: pt.y, width: pt.width, height: pt.height } : undefined,
+          activity: [{ label: "Private desktop", state: running ? "running" : "recent", session }],
+        };
       },
     };
   }

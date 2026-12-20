@@ -45,6 +45,14 @@ export type SlackVerdict = { respond: boolean; reason: string };
 
 export type RuntimeOptions = CoreRuntimeOptions & { facade?: AgentRuntimeFacade };
 
+function hasRestrictedOverrides(message: InboundMessage) {
+  return Boolean(
+    message.sender || message.displayKind || message.role || message.workdir ||
+    message.provider || message.model || message.preset || message.enabledToolsets ||
+    message.reasoningEffort || (message.trigger && message.trigger !== "message"),
+  );
+}
+
 function verifyPlatformEvent(message: InboundMessage, team: string) {
   if (message.platform === "discord") return verifyDiscordEvent(message, message.chatType === "dm");
   const valid = message.chatType === "dm" ? message.channelType === "im" : ["channel", "group"].includes(message.channelType ?? "");
@@ -100,8 +108,7 @@ export class NakoRuntime extends CoreRuntime {
 
   async #checkRestricted(message: InboundMessage, accountId: string, teamWorkspace = false) {
     const command = message.text.trim();
-    if (message.sender || message.workdir || message.provider || message.model || message.preset ||
-        message.enabledToolsets || message.reasoningEffort || (message.trigger && message.trigger !== "message") ||
+    if (hasRestrictedOverrides(message) ||
         (command !== "/stop" && MEMBER_COMMAND.test(command) && !(teamWorkspace && TEAM_SKILL.test(command)))) throw new Error("Send text only");
     const session = await this.findChat(message.platform, message.chatId, accountId);
     if (session?.hidden) throw new Error("Chat unavailable");

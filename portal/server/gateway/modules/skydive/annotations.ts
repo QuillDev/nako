@@ -383,11 +383,30 @@ export type TraceHandlers = {
   onLabel?(text: string): void;
   onCommands?(updates: { op: string; command_id: string; command?: Record<string, unknown> }[]): void;
   onResults?(count: number): void;
+  onPointer?(x: number, y: number): void;
 };
+
+export function pointerOfCommand(cmd: Record<string, unknown>): SkydivePoint | undefined {
+  const type = typeof cmd.type === "string" ? cmd.type : "";
+  if (type === "computer.move" || type === "computer.click") {
+    return parsePoint({ x: cmd.x, y: cmd.y });
+  }
+  if (type === "computer.drag") {
+    return parsePoint(cmd.to) ?? parsePoint(cmd.from);
+  }
+  if (type === "computer.scroll") {
+    const hasDelta = cmd.dx !== undefined || cmd.dy !== undefined || cmd.delta_x !== undefined || cmd.delta_y !== undefined;
+    if (hasDelta && cmd.x !== undefined && cmd.y !== undefined) {
+      return parsePoint({ x: cmd.x, y: cmd.y });
+    }
+  }
+  return undefined;
+}
 
 /** Parses untruncated JSONL entries from Freefall's --trace file. */
 export class FreefallTrace {
   private readonly pending = new Map<string, unknown>();
+  private readonly pendingPointers = new Map<string, SkydivePoint>();
 
   constructor(private readonly handlers: TraceHandlers) {}
 
@@ -429,7 +448,11 @@ export class FreefallTrace {
       if (typeof u.op !== "string" || typeof u.command_id !== "string") continue;
       const cmd = u.command && typeof u.command === "object" ? u.command as Record<string, unknown> : undefined;
       updates.push({ op: u.op, command_id: u.command_id, command: cmd });
-      if (u.op === "ready" && cmd && isDrawingCommand(cmd)) this.stash(u.command_id, cmd);
+      if (u.op === "ready" && cmd) {
+        if (isDrawingCommand(cmd)) this.stash(u.command_id, cmd);
+        const pt = pointerOfCommand(cmd);
+        if (pt) this.stashPointer(u.command_id, pt);
+      }
     }
     if (updates.length) this.handlers.onCommands?.(updates);
   }
@@ -442,6 +465,14 @@ export class FreefallTrace {
     this.pending.set(id, cmd);
   }
 
+  private stashPointer(id: string, pt: SkydivePoint) {
+    if (this.pendingPointers.size >= 512) {
+      const oldest = this.pendingPointers.keys().next().value;
+      if (oldest !== undefined) this.pendingPointers.delete(oldest);
+    }
+    this.pendingPointers.set(id, pt);
+  }
+
   private readOutgoing(data: Record<string, unknown>) {
     if (data.type !== "computer.command.results" || !Array.isArray(data.results)) return;
     this.handlers.onResults?.(data.results.length);
@@ -451,7 +482,12 @@ export class FreefallTrace {
       if (typeof r.command_id !== "string") continue;
       const cmd = this.pending.get(r.command_id);
       this.pending.delete(r.command_id);
-      if (cmd && r.status === "succeeded") this.handlers.annotations.apply(cmd);
+      const pt = this.pendingPointers.get(r.command_id);
+      this.pendingPointers.delete(r.command_id);
+      if (r.status === "succeeded") {
+        if (cmd) this.handlers.annotations.apply(cmd);
+        if (pt) this.handlers.onPointer?.(pt.x, pt.y);
+      }
     }
   }
 }

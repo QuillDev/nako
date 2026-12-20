@@ -442,6 +442,12 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 s.send_cmd(BackendCmd::RefreshSessions);
             }
             BackendEvent::TurnStarted { session } => {
+                if let Some(ref mut v) = s.desktops.viewer
+                    && v.chat.session.as_deref() == Some(session.as_str())
+                {
+                    v.chat.running = true;
+                    v.chat.live = Some(Live::default());
+                }
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
                 {
@@ -455,6 +461,24 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 }
             }
             BackendEvent::LiveMessageUpdate { session, message } => {
+                if let Some(ref mut v) = s.desktops.viewer
+                    && v.chat.session.as_deref() == Some(session.as_str())
+                {
+                    let live = v.chat.live.get_or_insert_with(Live::default);
+                    let after = live.tools.len() as u32;
+                    if let Some(existing) = live.messages.iter_mut().find(|m| m.id == message.id) {
+                        if existing.text != message.text {
+                            existing.text = message.text.clone();
+                            existing.after = Some(after);
+                        }
+                    } else {
+                        live.messages.push(LiveMessage {
+                            id: message.id.clone(),
+                            text: message.text.clone(),
+                            after: Some(after),
+                        });
+                    }
+                }
                 if s.current.as_ref().is_some_and(|c| c.session == session) {
                     let after = s.live.tools.len() as u32;
                     if let Some(existing) =
@@ -603,6 +627,14 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 let queued_ids: HashSet<&str> = queued.iter().map(|q| q.id.as_str()).collect();
                 s.outbox
                     .retain(|o| !(o.session == session && queued_ids.contains(o.id.as_str())));
+                if let Some(ref mut v) = s.desktops.viewer
+                    && v.chat.session.as_deref() == Some(session.as_str())
+                {
+                    v.chat.running = true;
+                    if let Some(l) = live.clone() {
+                        v.chat.live = Some(l);
+                    }
+                }
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
                 {
@@ -618,6 +650,16 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 }
             }
             BackendEvent::TurnCompleted { session } => {
+                if let Some(ref mut v) = s.desktops.viewer
+                    && v.chat.session.as_deref() == Some(session.as_str())
+                {
+                    v.chat.running = false;
+                    let since = v.chat.refresh_from;
+                    s.send_cmd(BackendCmd::LoadViewerChat {
+                        session: session.clone(),
+                        since,
+                    });
+                }
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
                 {
@@ -764,6 +806,43 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 let entry = s.mini_threads.entry(session).or_default();
                 entry.loaded = true;
                 entry.error = Some(error);
+            }
+            BackendEvent::ViewerChatLoaded {
+                session,
+                opened,
+                since,
+            } => {
+                if let Some(ref mut v) = s.desktops.viewer
+                    && (v.chat.session.as_deref() == Some(session.as_str())
+                        || opened.moved_to.as_deref() == Some(session.as_str()))
+                {
+                    v.chat.session = Some(session);
+                    if let Some(from) = since {
+                        v.chat.messages = nako_client_model::merge_session_page(
+                            &v.chat.messages,
+                            opened.messages,
+                            from,
+                        );
+                    } else {
+                        v.chat.messages = opened.messages;
+                    }
+                    v.chat.refresh_from = opened
+                        .refresh_from
+                        .or_else(|| nako_client_model::last_row_id(&v.chat.messages))
+                        .or(since);
+                    v.chat.running = opened.running;
+                    v.chat.live = if opened.running { opened.live } else { None };
+                    v.chat.loaded = true;
+                    v.chat.error = None;
+                }
+            }
+            BackendEvent::ViewerChatFailed { session, error } => {
+                if let Some(ref mut v) = s.desktops.viewer
+                    && v.chat.session.as_deref() == Some(session.as_str())
+                {
+                    v.chat.loaded = true;
+                    v.chat.error = Some(error);
+                }
             }
             BackendEvent::RemoteInvalidated(kind) => match kind {
                 "secrets" => s.send_cmd(BackendCmd::LoadSecrets),

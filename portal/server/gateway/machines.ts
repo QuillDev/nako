@@ -6,6 +6,7 @@ import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { MachineAction, MachineJob, MachinePoll, MachineReply, MachineResult } from "../contracts/machines.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { MEMBER_COMMAND } from "../../protocol/rpc.ts";
+import { clearMachinePointer, getMachinePointer, reportMachinePointer } from "./desktops/pointer.ts";
 import { MachineDive, type Display, type Command, type machineControl } from "./machine-dive.ts";
 import type { InboundMessage, NakoRuntime, TurnRequest } from "./runtime.ts";
 
@@ -26,6 +27,7 @@ type Grant = {
   cancel?: () => void;
   chat?: string;
   session?: string;
+  screen?: { width: number; height: number };
   pending?: { job: z.infer<typeof MachineJob>; sent: boolean; check: () => Promise<void>; finish: (result?: z.infer<typeof MachineResult>) => void };
 };
 type Presence = {
@@ -90,7 +92,7 @@ export class Machines {
   stop(account: string, id: string, forget = false) {
     const p = this.#live.get(key(account, id));
     if (p) {
-      this.#release(p.grant);
+      this.#release(p.grant, account, id);
       p.grant = undefined;
       p.challenge = challenge();
       p.ready = false;
@@ -136,7 +138,7 @@ export class Machines {
     const grant: Grant | undefined = this.#authorize(p, body, login);
     p.challenge = challenge();
     const reply: z.infer<typeof MachineReply> = { removed: false, sharing: false, challenge: p.challenge };
-    if (!grant) this.#release(p.grant);
+    if (!grant) this.#release(p.grant, account, id);
     p.grant = grant;
     p.login = login;
     p.ready = !body.grant && !body.result && !body.terminal;
@@ -160,19 +162,30 @@ export class Machines {
     return { ...reply, lease: grant.lease };
   }
 
-  #release(grant?: Grant) {
+  #release(grant?: Grant, account?: string, id?: string) {
     if (!grant) return;
+    if (account && id) clearMachinePointer(account, id);
     grant.dive?.stop();
     grant.dive = undefined;
     grant.pending?.finish();
     grant.cancel?.();
     grant.cancel = undefined;
-    grant.chat = grant.session = grant.lease = undefined;
+    grant.chat = grant.session = grant.lease = grant.screen = undefined;
   }
 
   release(account: string, id: string, lease: string) {
     const grant = this.#get(account, id)?.grant;
-    if (grant && grant.lease === lease) this.#release(grant);
+    if (grant && grant.lease === lease) this.#release(grant, account, id);
+    return null;
+  }
+
+  pointer(account: string, id: string) {
+    return getMachinePointer(account, id);
+  }
+
+  cancelChat(account: string, id: string, lease: string) {
+    const grant = this.#get(account, id)?.grant;
+    if (grant && grant.lease === lease) grant.cancel?.();
     return null;
   }
 
@@ -217,7 +230,7 @@ export class Machines {
       this.#release(grant);
       throw unavailable();
     }
-    grant.dive ??= new MachineDive(display, control);
+    grant.dive ??= new MachineDive(display, control, { account, id });
     return grant.dive.update(command);
   }
 
@@ -274,6 +287,12 @@ export class Machines {
           signal.removeEventListener("abort", cancel);
           clearTimeout(timer);
           grant.pending = undefined;
+          if (result?.output?.width && result.output.height) {
+            grant.screen = { width: result.output.width, height: result.output.height };
+          }
+          if (result && !result.error && "x" in action && "y" in action && grant.screen) {
+            reportMachinePointer(accountId, p.id, action.x, action.y, grant.screen.width, grant.screen.height);
+          }
           resolve(result ? resultOf(result) : { error: "Desktop disconnected" });
         } };
       });

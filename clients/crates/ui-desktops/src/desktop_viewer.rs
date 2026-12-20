@@ -1,20 +1,19 @@
 mod sign_in;
 mod skydive;
 
-use nako_client_ui_common::layout as sidebar;
-use nako_rune_ui::is_phone;
 use nako_client_contracts::DesktopInput as Input;
+use nako_client_state::{AppState, Viewer};
 use nako_client_ui_common::icons;
-use nako_client_state::{AppState, Prompt, Viewer, skydive_open};
-use nako_rune_ui::TextInput;
+use nako_client_ui_common::layout as sidebar;
+use nako_rune_ui::{TextInput, is_phone};
 use rune::{Color, Cx, Drag, El, Icon, Phase, Pixels, SurfaceFit, TextEdit, Tx, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, IconButton, IconButtonVariant, Kit, Loader};
+use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
 
 fn button(glyph: &'static Icon, label: &str, phone: bool) -> IconButton {
     IconButton::new(glyph)
         .variant(IconButtonVariant::Ghost)
         .label(label)
-        .side(if phone { 40. } else { 34. })
+        .side(if phone { 38. } else { 34. })
 }
 
 pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
@@ -24,49 +23,94 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let (vw, vh) = cx.window_size();
     let [top, right, bottom, left] = cx.safe_area();
     let top = top.max(cx.chrome_insets().top);
-    let available = (vh - top - bottom.max(cx.keyboard_inset())).max(1.);
-    let header = if phone { 54. } else { 44. };
-    let inset = if full { 0. } else { 10. };
-    let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
+    let available_h = (vh - top - bottom.max(cx.keyboard_inset())).max(1.);
+    let header_h = if phone { 54. } else { 44. };
+    let inset = if full { 0. } else { 14. };
+    let outer_margin = if full { 0. } else { 48. };
+    let max_w = (vw - left - right - outer_margin).max(1.);
+    let max_body_h = (available_h - header_h - if full { 0. } else { 48. + inset }).max(1.);
+
     let prompt = v.login.visible();
+    let live = v.skydive.live();
     let takeover = v.skydive.takeover();
-    let activity = v.skydive.activity().filter(|_| !prompt);
-    let rail = if activity.is_some() && w >= 820. {
-        274.
+    let nako_driving = takeover || (live && v.skydive.private_chat());
+    let show_chat = v.skydive.panel_visible() && (v.machine.is_none() || v.frame.is_some());
+
+    // Side-by-side on wide viewports; stacked (chat underneath) on phones & narrow windows.
+    let side_by_side = show_chat && !phone && max_w >= 900.;
+    let chat_w = if side_by_side {
+        if max_w >= 1240. { 370. } else { 320. }
     } else {
         0.
     };
-    let w = w - rail;
-    let composer = v.skydive.height(w < 550.);
-    let h = (available - header - composer - if full { 0. } else { 64. }).max(1.);
-    let below = if activity.is_some() && rail == 0. {
-        (available * 0.39).min(h * 0.5).min(320.)
-    } else {
-        0.
-    };
-    let h = h - below;
+    let split_gap = if side_by_side { 18. } else { 0. };
+
     let (iw, ih) = v.frame.as_ref().map(Pixels::size).unwrap_or((16, 9));
     let aspect = iw as f32 / ih as f32;
-    let w = if full {
-        w
-    } else if prompt {
-        w.min(620.)
+
+    let (screen_w, screen_h, panel_w, panel_h, stacked_chat_h) = if side_by_side {
+        let avail_screen_w = (max_w - chat_w - split_gap - 2. * inset).max(1.);
+        let sw = if full {
+            avail_screen_w
+        } else if prompt {
+            avail_screen_w.min(620.)
+        } else {
+            avail_screen_w.min(1040.).min(max_body_h * aspect)
+        };
+        let sh = if full {
+            max_body_h
+        } else if prompt {
+            max_body_h.min(380.)
+        } else {
+            (sw / aspect).max(425.0_f32.min(max_body_h))
+        };
+        (sw, sh, sw + chat_w + split_gap + 2. * inset, sh, 0.)
+    } else if show_chat {
+        let content_w = (max_w - 2. * inset).max(1.);
+        let sw = if full {
+            content_w
+        } else {
+            content_w.min(820.)
+        };
+        let max_sh = (max_body_h * 0.44).max(180.).min(sw / aspect);
+        let sh = if prompt {
+            max_sh.min(280.)
+        } else {
+            max_sh
+        };
+        let chat_h = (max_body_h - sh).max(260.0_f32.min(max_body_h));
+        (sw, sh, sw + 2. * inset, sh + chat_h, chat_h)
     } else {
-        w.min(1228.).min(h * aspect)
+        let avail_w = (max_w - 2. * inset).max(1.);
+        let sw = if full {
+            avail_w
+        } else if prompt {
+            avail_w.min(620.)
+        } else {
+            avail_w.min(1228.).min(max_body_h * aspect)
+        };
+        let sh = if full {
+            max_body_h
+        } else if prompt {
+            max_body_h.min(380.)
+        } else {
+            sw / aspect
+        };
+        (sw, sh, sw + 2. * inset, sh, 0.)
     };
-    let h = if full { h } else if prompt { h.min(380.) } else { w / aspect };
+
     let feedback = v.skydive.status.as_ref().filter(|status| {
-        v.machine.is_some() && !v.skydive.open() && !status.active && !status.message.is_empty()
+        v.machine.is_some() && !live && !status.active && !status.message.is_empty()
     });
     let mut bar = row()
         .w_full()
-        .h(header)
+        .h(header_h)
         .center_y()
-        .px(if full { 12. } else { 4. })
+        .px(if full { 12. } else { 2. })
         .gap(6.)
         .child(sidebar::dot(if v.error.is_some() {
             k.c.danger.fg
-        } else if takeover {
+        } else if nako_driving {
             k.c.bg_accent
         } else {
             k.c.success.icon
@@ -74,46 +118,35 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
         .child(
             text(feedback.map_or(&v.name, |status| &status.message))
                 .font(k.ty.ui)
-                .color(if feedback.is_some() { k.c.warning.fg } else { k.c.text_base })
+                .color(if feedback.is_some() {
+                    k.c.warning.fg
+                } else {
+                    k.c.text_base
+                })
                 .grow(1.)
                 .min_w(0.)
                 .truncate(),
         );
-    if takeover {
-        bar = bar.child(
-            Badge::new("Nako took over · Dive paused")
-                .variant(BadgeVariant::Accent)
-                .build(k)
-                .key("takeover-badge"),
-        );
+
+    // Stop Dive / Hang up / Stop Nako button appears ONLY while automation is live.
+    if show_chat && live {
+        bar = bar.child(skydive::stop_button(&v.skydive, k, phone).key("skydive-stop"));
     }
-    if v.skydive.status.is_some() && (!prompt || v.skydive.open())
-        && (v.machine.is_none() || v.frame.is_some())
-    {
-        if v.local_dive && !v.skydive.open() {
-            bar = bar.child(
-                button(&icons::MESSAGE_SQUARE, "Ask Nako in a private chat", phone)
-                    .on_press(|s: &mut AppState, tx: &mut Tx| skydive_open(s, Prompt::PrivateChat, tx))
-                    .help("Ask Nako in a private chat")
-                    .build(k)
-                    .key("machine-chat"),
-            );
-        }
-        bar = bar.child(skydive::button(&v.skydive, k, v.primary_prompt()).key("skydive-toggle"));
-    }
-    if !prompt && !v.skydive.open() && (phone || (full && cx.touch_controls())) {
-        let show = cx.keyboard_inset() <= 0.;
+
+    if !prompt && !live && (phone || (full && cx.touch_controls())) {
+        let show_kb = cx.keyboard_inset() <= 0.;
         bar = bar.child(
             button(&icons::DESKTOP_KEYBOARD, "Keyboard", true)
                 .on_press(move |s: &mut AppState, tx: &mut Tx| {
                     if let Some(v) = &mut s.desktops.viewer {
-                        v.set_keyboard(show, tx);
+                        v.set_keyboard(show_kb, tx);
                     }
                 })
                 .build(k)
                 .key("desktop-keyboard-toggle"),
         );
     }
+
     let zoomed = v.zoom > 1.;
     if !prompt {
         bar = bar.child(
@@ -153,51 +186,66 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
             .on_press(AppState::close_modal)
             .build(k),
     );
-    let mut viewport = el().size(w, h).radius(inset).clip_rounded(inset).center();
-    if takeover && !prompt && v.error.is_none() {
-        viewport = viewport.border(2.5, k.c.bg_accent);
-    }
+
+    let screen_radius = if full { 0. } else { 10. };
+    let mut viewport = el()
+        .key("desktop-viewport")
+        .size(screen_w, screen_h)
+        .radius(screen_radius)
+        .clip_rounded(screen_radius)
+        .fill(k.c.layer_01)
+        .center();
     if let Some(error) = &v.error {
         viewport = viewport.child(text(error).font(k.ty.ui).color(k.c.text_muted).wrap());
     } else if prompt {
-        viewport = viewport.child(sign_in::panel(&v.login, k, w, h));
+        viewport = viewport.child(sign_in::panel(&v.login, k, screen_w, screen_h));
     } else if let Some(frame) = &v.frame {
-        // Don't dismiss and reopen the IME when switching fields. After Android Back,
-        // let the press blur the hidden editor so a new tap can request focus again.
         viewport = viewport.child(
-            screen(v, k, frame, w, h, aspect, phone).preserve_focus_on_press(cx.keyboard_inset() > 0.),
+            screen(v, k, frame, screen_w, screen_h, aspect, phone)
+                .preserve_focus_on_press(cx.keyboard_inset() > 0.),
         );
     } else {
         viewport = viewport.child(Loader::new().size(24.).color(k.c.icon_muted).build(k));
     }
-    let mut content = col().key("desktop-content").w(w).child(viewport);
-    if let Some(rows) = activity
-        && below > 0.
-    {
-        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.skydive.private_chat(), takeover));
-    }
-    if v.skydive.open() {
-        content = content.child(skydive::composer(&v.skydive, k, w, prompt).key("dive-composer"));
-    }
-    // Keep the screen under the same parent when takeover hides the rail,
-    // otherwise the pointer capture (and button release) can be lost.
-    if v.machine.is_some() || rail > 0. {
-        content = row().key("desktop-with-activity").child(content);
-        if let Some(rows) = activity.filter(|_| rail > 0.) {
-            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.skydive.private_chat(), takeover));
-        }
-    }
+
+    let body = if side_by_side {
+        row()
+            .key("desktop-body")
+            .w_full()
+            .h(panel_h)
+            .gap(split_gap)
+            .child(viewport)
+            .child(skydive::chat_panel(s, v, k, chat_w, panel_h, false, prompt))
+    } else if show_chat {
+        col()
+            .key("desktop-body")
+            .w_full()
+            .h(panel_h)
+            .child(viewport)
+            .child(skydive::chat_panel(
+                s,
+                v,
+                k,
+                screen_w,
+                stacked_chat_h,
+                true,
+                prompt,
+            ))
+    } else {
+        col().key("desktop-body").w(screen_w).child(viewport)
+    };
+
     let mut panel = col()
         .key("desktop-panel")
-        .w(w + rail + 2. * inset)
+        .w(panel_w)
         .px(inset)
         .pb(inset)
-        .radius(inset * 2.)
+        .radius(if full { 0. } else { 20. })
         .fill(k.c.bg_base)
         .child(bar)
-        .child(content);
+        .child(body);
+
     if !prompt && let Some(edit) = &v.keyboard {
-        // Keep an editable sentinel for IMEs that report Backspace only as a deletion.
         let keyboard = TextInput::new("desktop-keyboard", edit)
             .width(Some(64.))
             .plain()
@@ -228,9 +276,14 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
             .on_submit(|s: &mut AppState, tx| s.remote(tx, |v| v.tap_key(28)))
             .build(k)
             .absolute(0., 0.);
-        // A transparent or zero-width editor cannot receive focus. Clip its paint instead.
-        panel = panel.child(el().absolute(0., 0.).size(0., 0.).clip_rounded(0.).child(keyboard));
+        panel = panel.child(
+            el().absolute(0., 0.)
+                .size(0., 0.)
+                .clip_rounded(0.)
+                .child(keyboard),
+        );
     }
+
     layer.push(
         col()
             .key("desktop-viewer")
@@ -262,7 +315,8 @@ fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phon
         x: (65535. * (x / w).clamp(0., 1.)).round() as u32,
         y: (65535. * (y / h).clamp(0., 1.)).round() as u32,
     };
-    let mut surface = el().key("desktop-screen")
+    let mut surface = el()
+        .key("desktop-screen")
         .absolute((w - width) / 2. + x, (h - height) / 2. + y)
         .size(width, height)
         .pixels_fit(frame, SurfaceFit::Fit)
@@ -290,14 +344,19 @@ fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phon
         .on_pointer_move_local(move |s: &mut AppState, p, tx| {
             if !phone && !p.pressing {
                 s.remote(tx, |v| {
-                    if v.machine.is_none() || !v.skydive.open() {
+                    if v.machine.is_none() || !v.skydive.live() {
                         v.push(motion(p.x, p.y, p.w, p.h));
                     }
                 });
             }
         })
         .on_secondary_press_local(move |s: &mut AppState, p, tx| {
+            let mut blur_chat = false;
             s.remote(tx, |v| {
+                if v.chat_focused {
+                    v.chat_focused = false;
+                    blur_chat = true;
+                }
                 v.push(motion(p.x, p.y, p.w, p.h));
                 v.push(Input::Button {
                     right: true,
@@ -307,16 +366,22 @@ fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phon
                     right: true,
                     down: false,
                 });
-            })
+            });
+            if blur_chat {
+                tx.focus("desktop-viewer", false);
+            }
         })
         .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            let mut blur_chat = false;
             s.remote(tx, |v| {
+                if matches!(d.phase, Phase::Down) && v.chat_focused {
+                    v.chat_focused = false;
+                    blur_chat = true;
+                }
                 if d.cancelled() {
                     v.push(Input::Release);
                     return;
                 }
-                // Closing the composer during takeover resizes the surface. A click
-                // must still release at the original point, not drag across the screen.
                 let point = if v.machine.is_some() {
                     if matches!(d.phase, Phase::Down) {
                         d.set_data_rect([d.x, d.y, d.w, d.h]);
@@ -347,8 +412,10 @@ fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phon
                             d.set_data_xy([0., d.dy]);
                         }
                     } else if matches!(d.phase, Phase::Up) {
-                        v.check_focus = v.machine.is_none() && !v.skydive.open()
-                            && (phone || v.maximized) && d.touch();
+                        v.check_focus = v.machine.is_none()
+                            && !v.skydive.live()
+                            && (phone || v.maximized)
+                            && d.touch();
                         v.push(point);
                         v.push(Input::Button {
                             right: false,
@@ -369,10 +436,16 @@ fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phon
                     }
                 }
             });
+            if blur_chat {
+                tx.focus("desktop-viewer", false);
+            }
             tx.instant();
         });
     if let Some(ann) = v.skydive.annotations() {
         surface = surface.child(skydive::annotations_overlay(ann, frame, k, width, height));
+    }
+    if let Some(cursor) = v.skydive.cursor() {
+        surface = surface.child(skydive::cursor_overlay(cursor, k, width, height));
     }
     surface
 }

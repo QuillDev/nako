@@ -889,6 +889,92 @@ test("Dive voice calls keep interrupted commands, surface speech feedback, flush
   }
 });
 
+function pcmChunk(amplitude: number) {
+  const buf = Buffer.alloc(28800);
+  for (let i = 0; i < buf.length; i += 2) buf.writeInt16LE(amplitude, i);
+  return buf.toString("base64");
+}
+
+test("Skydive voice adapts its noise floor to steady fan noise and recovers from long speech", async () => {
+  let transcriptions = 0;
+  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
+    lines: [
+      async () => {
+        transcriptions++;
+        return "sign back into my account";
+      },
+      async () => {
+        transcriptions++;
+        return "open settings";
+      },
+    ],
+    judge: async () => ({ respond: true, reason: "DRIVE" }),
+  });
+  const turns: Array<{ chatId: string; text: string }> = [];
+  runtime.facade.runTurn = async request => {
+    const chatId = request.session.chat_id ?? "";
+    turns.push({ chatId, text: request.text });
+    if (chatId.startsWith("dive-desk-")) {
+      const report = (await tools()).find(t => t.name === "skydive_report")!;
+      await report.execute({ message: "Signed back in." }, {
+        sessionId: request.session.id, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
+      });
+      return { outcome: "success", text: "Done" };
+    }
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    const send = (amplitude: number) => input({ kind: "audio", pcm: pcmChunk(amplitude) });
+
+    // 1. Steady fan noise (~700-800 RMS, well above the old 350 floor) for >20s must adapt
+    // instead of looping on "Speech was too long. Try again." or transcribing noise.
+    await input({ kind: "call" });
+    for (let i = 0; i < 75; i++) {
+      const status = (await send(i % 2 === 0 ? 700 : 800)).skydive;
+      expect(status?.message).not.toContain("too long");
+    }
+    expect((await input()).skydive?.message).toBe("sharing");
+    expect(transcriptions).toBe(0);
+
+    // 2. Speaking over that same steady fan still triggers transcription, ends cleanly back at fan level,
+    // and routes "sign back into my account" into private takeover.
+    await send(3000);
+    await send(750);
+    await send(750);
+    await waitFor(() => sent.some(line => line.includes("Signed back in.")));
+    expect(transcriptions).toBe(1);
+    expect(turns.some(t => t.chatId.startsWith("dive-desk-") && t.text.includes("sign back into my account"))).toBe(true);
+
+    // 3. Genuine >20s continuous speech still triggers the too-long warning, and clears once back at fan level.
+    let warned = false;
+    for (let i = 0; i < 75; i++) {
+      // Alternate loud speech and brief 300ms dips to fan level (shorter than the 560ms pause).
+      const status = (await send(i % 2 === 0 ? 3500 : 750)).skydive;
+      if (status?.message === "Speech was too long. Try again.") {
+        warned = true;
+        break;
+      }
+    }
+    expect(warned).toBe(true);
+    await send(750);
+    await send(750);
+    expect((await input()).skydive?.message).toBe("Nako: Signed back in.");
+
+    // 4. When the fan stops, the floor decays back down so normal quieter speech (~600 RMS) is heard again.
+    for (let i = 0; i < 10; i++) await send(0);
+    expect((await send(600)).skydive?.message).toBe("Listening…");
+    await send(0);
+    await send(0);
+    await waitFor(() => transcriptions === 2);
+  } finally {
+    await close();
+  }
+});
+
 test("Skydive stays off until enabled and follows only the selected desktop's control lease", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, thread, close } = await skydiveWorld();
   try {

@@ -136,6 +136,27 @@ pub fn section_label(label: &str, k: &Kit) -> El {
     r.child(text(label).font(k.ty.small).color(k.c.text_faint))
 }
 
+pub fn dive_handoff(k: &Kit, key: String, label: &str, at: Option<f64>) -> El {
+    let line = || el().grow(1.0).h(1.0).fill(k.c.border_base);
+    let name = |s: &str| text(s.to_owned()).font(k.ty.small_medium).color(k.c.text_muted);
+    let mut content = row().center_y().gap(6.0);
+    content = if let Some((from, to)) = label.split_once(" → ") {
+        content
+            .child(name(from))
+            .child(icon(&icons::ARROW_RIGHT, 15.0).color(k.c.text_muted))
+            .child(name(to))
+    } else {
+        content.child(name(label))
+    };
+    if let Some(ts) = at {
+        content = content.child(
+            text(nako_client_model::format_time(ts)).font(k.ty.small).color(k.c.text_faint),
+        );
+    }
+    row().key(key).w_full().center_y().gap(12.0)
+        .child(line()).child(content).child(line())
+}
+
 pub fn dot(color: Color) -> El {
     el().size(7.0, 7.0).radius(3.5).fill(color)
 }

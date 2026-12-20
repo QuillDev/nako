@@ -10,7 +10,7 @@ const ViewerRequest = z.union([DesktopRequest, z.object({ action: z.literal("vid
 
 export type DesktopLease = {
   desk: Desktop; signal: AbortSignal; capture: () => Promise<string>;
-  handoff: { pause?: () => void; resume?: (notice: string) => void };
+  handoff: { pause?: () => void; acquired?: () => void; failed?: () => void; resume?: (notice: string) => void };
 };
 export type MachineLease = {
   desk?: never;
@@ -210,7 +210,8 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
   }
   return {
     connected: () => group.some(v => !v.lifetime.signal.aborted),
-    close: () => { for (const v of group) v.close(); },
+    acquired: () => { for (const v of group) v.handoff.acquired?.(); },
+    close: () => { for (const v of group) { v.handoff.failed?.(); v.close(); } },
     async resume(notice: string) {
       for (const v of group) {
         if (v.lifetime.signal.aborted) continue;
@@ -221,7 +222,7 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
           v.paused?.resolve();
           v.paused = undefined;
           v.handoff.resume?.(notice);
-        } catch { v.close(); }
+        } catch { v.handoff.failed?.(); v.close(); }
       }
     },
   };
@@ -258,6 +259,7 @@ export async function withPrivateDesktop(manager: DesktopManager, desk: Desktop,
           check: () => check() && !stop.aborted,
         });
         try {
+          paused.acquired();
           notice = await opts.run({ signal: stop, check: () => check() && !stop.aborted, move: registered.move });
         } catch {
           notice = "Nako stopped.";

@@ -65,6 +65,10 @@ export function page(
 
 export function forApp(message: unknown): Row {
   if (!isRecord(message)) return {};
+  // Project control changes as notices only after filtering private prompts and replies.
+  if (message.display_kind === "dive_handoff") {
+    return { role: "user", row_id: message.row_id, timestamp: message.timestamp, text: message.text, origin: { type: "dive_handoff", id: null } };
+  }
   const out: Row = {};
   for (const key of SHOWN_FIELDS) {
     if (Object.hasOwn(message, key) && !(key === "timestamp" && message.role === "tool")) out[key] = message[key];
@@ -90,7 +94,7 @@ export function withoutQuietReplies(messages: unknown): unknown[] {
 
 export function isShown(message: unknown): boolean {
   const r = roleOf(message);
-  if (r === "tool") return true;
+  if (r === "tool" || (r === "assistant" && rowField(message, "display_kind") === "dive_handoff")) return true;
   if (r !== "user" && r !== "assistant") return false;
   if (!PUBLISHED_KINDS.has(rowField(message, "display_kind") as string | null | undefined)) return false;
   return textOf(message).trim() !== "" || r === "assistant";
@@ -159,6 +163,10 @@ export function markTurnEnds(messages: unknown): unknown[] {
   const out: unknown[] = [];
   let clear = true;
   for (let message of messages.toReversed()) {
+    if (rowField(message, "display_kind") === "dive_handoff") {
+      out.push(message);
+      continue;
+    }
     const r = roleOf(message);
     const text = textOf(message).trim();
     if (r === "assistant" && text && clear && isRecord(message)) message = { ...message, ended: true };

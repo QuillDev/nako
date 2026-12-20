@@ -165,7 +165,7 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
         // Don't dismiss and reopen the IME when switching fields. After Android Back,
         // let the press blur the hidden editor so a new tap can request focus again.
         viewport = viewport.child(
-            screen(v, frame, w, h, aspect, phone).preserve_focus_on_press(cx.keyboard_inset() > 0.),
+            screen(v, k, frame, w, h, aspect, phone).preserve_focus_on_press(cx.keyboard_inset() > 0.),
         );
     } else {
         viewport = viewport.child(Loader::new().size(24.).color(k.c.icon_muted).build(k));
@@ -251,7 +251,7 @@ pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     );
 }
 
-fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) -> El {
+fn screen(v: &Viewer, k: &Kit, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) -> El {
     let width = w.min(h * aspect) * v.zoom;
     let height = width / aspect;
     let mx = ((width - w) / 2.).max(0.);
@@ -262,7 +262,7 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
         x: (65535. * (x / w).clamp(0., 1.)).round() as u32,
         y: (65535. * (y / h).clamp(0., 1.)).round() as u32,
     };
-    el().key("desktop-screen")
+    let mut surface = el().key("desktop-screen")
         .absolute((w - width) / 2. + x, (h - height) / 2. + y)
         .size(width, height)
         .pixels_fit(frame, SurfaceFit::Fit)
@@ -370,5 +370,9 @@ fn screen(v: &Viewer, frame: &Pixels, w: f32, h: f32, aspect: f32, phone: bool) 
                 }
             });
             tx.instant();
-        })
+        });
+    if let Some(ann) = v.skydive.annotations() {
+        surface = surface.child(skydive::annotations_overlay(ann, frame, k, width, height));
+    }
+    surface
 }

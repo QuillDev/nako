@@ -1,12 +1,13 @@
-import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { closeSync, fstatSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { z } from "zod";
 import { loginEnv } from "./local-signal.ts";
 import { openMachineRtc } from "./local.ts";
 import { DiveActions } from "./activity.ts";
+import { DiveAnnotations, FreefallTrace, isControlLabel } from "./annotations.ts";
 import { voicePipes } from "./audio.ts";
 import { captureCommand, waylandEnv, type DesktopLease, type DiveLease } from "../api.ts";
 
@@ -78,18 +79,14 @@ function route(text: string | undefined, handoff?: Handoff) {
   if (/^NAKO_LOGIN(?::|\b)/i.test(text)) {
     const detail = parseDetail(text, "NAKO_LOGIN".length, 300);
     if (detail !== undefined) handoff?.("login", detail);
-  } else if (/NAKO_LOGIN/i.test(text)) {
-    return true;
   } else if (/^NAKO_TASK(?::|$)/i.test(text)) {
     const detail = parseDetail(text, "NAKO_TASK".length, 400);
     if (detail !== undefined) handoff?.("task", detail);
-  } else if (/NAKO_TASK/i.test(text)) {
-    return true;
   } else if (/^NAKO_HELP(?::|$)/i.test(text)) {
     const detail = parseDetail(text, "NAKO_HELP".length, 400);
     if (detail !== undefined) handoff?.("help", detail);
   } else {
-    return /NAKO_HELP/i.test(text);
+    return isControlLabel(text);
   }
   return true;
 }
@@ -97,6 +94,7 @@ function route(text: string | undefined, handoff?: Handoff) {
 export type DriverEvents = {
   context: string;
   actions: DiveActions;
+  annotations: DiveAnnotations;
   ready(): void;
   reply(text: string): void;
   label(text?: string): void;
@@ -114,8 +112,12 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
     let ready = false;
     let message = "Connecting to Dive…";
     const actions = new DiveActions();
+    const annotations = new DiveAnnotations(
+      lease.desk ? 1280 : lease.display.width,
+      lease.desk ? 720 : lease.display.height,
+    );
     const events: DriverEvents = {
-      context, actions, ended,
+      context, actions, annotations, ended,
       ready() {
         ready = true;
         message = "Sharing this desktop with Dive";
@@ -134,12 +136,23 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
       stop() {
         if (closed) return;
         closed = true;
+        annotations.clear();
         pipes?.close();
         driver.stop();
         if (!lease.desk) rmSync(home, { recursive: true, force: true });
       },
-      status: () => message,
-      activity: () => actions.rows(),
+      status: () => {
+        if ("poll" in driver) driver.poll();
+        return message;
+      },
+      activity: () => {
+        if ("poll" in driver) driver.poll();
+        return actions.rows();
+      },
+      annotations: () => {
+        if ("poll" in driver) driver.poll();
+        return annotations.snapshot();
+      },
       ...("speech" in driver ? { speech: driver.speech } : {}),
       audio: voice ? (pcm?: string) => ready && !closed ? pipes?.exchange(pcm) : undefined : undefined,
       send(text: string, advice = false) {
@@ -156,6 +169,24 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
   }
 }
 
+function hostedScreen(seat: Record<string, string>, hyprctl: string) {
+  try {
+    const raw = execFileSync(hyprctl, ["monitors", "-j"], {
+      env: { ...process.env, ...seat }, encoding: "utf8", timeout: 1000, stdio: ["ignore", "pipe", "ignore"],
+    });
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list) || !list.length) return;
+    const target = list.find(m => m?.focused === true) ?? list[0];
+    const scale = typeof target?.scale === "number" && Number.isFinite(target.scale) && target.scale > 0 ? target.scale : 1;
+    let w = Math.round(Number(target?.width) / scale);
+    let h = Math.round(Number(target?.height) / scale);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 1 || h < 1) return;
+    if (Number(target?.transform) % 2 === 1) [w, h] = [h, w];
+    const scaled = Math.round(w * 720 / h);
+    if (scaled >= 2 && scaled <= 8192) return { width: scaled + (scaled % 2), height: 720 };
+  } catch { /* fall back to default 1280x720 */ }
+}
+
 function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home: string, voice: boolean) {
   const local = join(homedir(), ".local/share/nako/skydive");
   const binary = Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
@@ -163,14 +194,19 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   const seat = display(lease.desk, prefix);
   // No shared Freefall config, actions, alternate accounts, launcher or
   // global input fallback. Freefall handles the existing Codex login itself.
+  let hyprctlPath = "";
   for (const name of ["grim", "hyprctl", "wtype"]) {
     const executable = Bun.which(name, { PATH: local }) ?? Bun.which(name);
     if (!executable) throw new Error(`Install ${name} on the desktop host first.`);
+    if (name === "hyprctl") hyprctlPath = executable;
     symlinkSync(executable, join(home, name));
   }
+  const screen = hostedScreen(seat, hyprctlPath);
+  if (screen) events.annotations.setSize(screen.width, screen.height);
+  const tracePath = join(home, "trace.jsonl");
   const audio = voice ? ["--mic", "--play-audio"] : ["--no-mic"];
   const { cmd, env } = captureCommand(lease.desk,
-    [binary, "--mode", "linux", "--interactive", "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
+    [binary, "--mode", "linux", "--interactive", "--trace", tracePath, "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
     { ...seat, ...loginEnv(home) });
   const child = spawn(cmd[0]!, cmd.slice(1), {
     cwd: home, env,
@@ -178,6 +214,45 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   });
   let closed = false;
   let ready = false;
+  let traceOffset = 0;
+  let tracePartial = "";
+  let traceActive = false;
+  const trace = new FreefallTrace({
+    annotations: events.annotations,
+    onLabel: text => events.label(text),
+    onCommands: updates => events.actions.begin(updates),
+    onResults: count => events.actions.complete(count),
+  });
+  const poll = () => {
+    if (closed) return;
+    let fd: number | undefined;
+    try {
+      fd = openSync(tracePath, "r");
+      const size = fstatSync(fd).size;
+      if (size <= traceOffset) return;
+      const chunk = Buffer.alloc(Math.min(size - traceOffset, 256 * 1024));
+      let pos = traceOffset;
+      while (pos < size) {
+        const len = Math.min(size - pos, chunk.length);
+        const read = readSync(fd, chunk, 0, len, pos);
+        if (read <= 0) break;
+        pos += read;
+        const text = tracePartial + chunk.subarray(0, read).toString("utf8");
+        const nl = text.lastIndexOf("\n");
+        if (nl >= 0) {
+          traceActive = true;
+          for (const entry of text.slice(0, nl).split("\n")) trace.readLine(entry);
+          tracePartial = text.slice(nl + 1);
+        } else {
+          tracePartial = text;
+        }
+      }
+      traceOffset = pos;
+    } catch { /* trace file may not exist yet */ }
+    finally {
+      if (fd !== undefined) try { closeSync(fd); } catch {}
+    }
+  };
   const stop = () => {
     if (closed) return;
     closed = true;
@@ -192,8 +267,8 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   };
   child.on("error", fail);
   child.stdin.on("error", fail);
-  // Hide ink before the first instruction. --no-overlay removes Freefall's
-  // renderer entirely, including the text replies we need for voice and status.
+  // Keep Freefall's native Wayland overlay hidden so unfiltered NAKO_* control
+  // labels never flash on the desktop; Nako renders filtered marks from --trace.
   child.stdin.write("/overlay off\n");
   child.once("close", () => {
     rmSync(home, { recursive: true, force: true });
@@ -202,6 +277,7 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   const lines = createInterface({ input: child.stdout });
   lines.on("line", line => {
     if (closed) return;
+    poll();
     if (line.startsWith("[READY]")) {
       ready = true;
       events.ready();
@@ -210,13 +286,14 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
     else if (line.startsWith("[CONFIRM]")) {
       stop();
       events.ended("Dive needs confirmation. Take over manually.");
-    } else {
+    } else if (!traceActive) {
       events.actions.read(line);
       events.label(statusLabel(line));
     }
   });
   return {
     stop,
+    poll,
     send(text: string) {
       if (closed || !child.stdin.writable) throw new Error("Dive disconnected.");
       child.stdin.write(`${text}\n`);

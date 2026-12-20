@@ -13,6 +13,7 @@ import { defineModule, defineTool, type DesktopInput, type ModuleContext } from 
 import { desktops } from "../modules/desktops/index.ts";
 import { openMachineRtc } from "../modules/skydive/local.ts";
 import { DiveActions } from "../modules/skydive/activity.ts";
+import { DiveAnnotations, FreefallTrace } from "../modules/skydive/annotations.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
@@ -614,6 +615,7 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
       stop: () => { sent.push("stop"); },
       status: () => "sharing",
       activity: () => [],
+      annotations: () => undefined,
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
   });
@@ -1449,11 +1451,13 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
     capture: async () => "",
   };
   const actions = new DiveActions();
+  const annotations = new DiveAnnotations(lease.display.width, lease.display.height);
   const replies: string[] = [];
   const labels: string[] = [];
+  let clears = 0;
   let live = false;
   const dive = openMachineRtc(lease, {
-    context: "", actions, ready() { live = true; }, clear() {}, reply: text => replies.push(text),
+    context: "", actions, annotations, ready() { live = true; }, clear() { clears++; }, reply: text => replies.push(text),
     label: text => { if (text) labels.push(text); }, ended: message => ended.push(message),
   }, call ? "/test" : undefined, () => ({ stdin, stdout, kill: () => stdout.destroy() }), async offer => { offers.push(offer); return "answer"; });
   const packet = (value: object) => stdout.write(`${JSON.stringify(value)}\n`);
@@ -1478,7 +1482,7 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
   const beforeReady = packets();
   event({ type: "session.created" });
   await Bun.sleep(0);
-  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout, lease, replies, actions, labels, live: () => live };
+  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout, lease, replies, actions, annotations, labels, clears: () => clears, live: () => live };
 }
 
 const ready = (command_id: string, command: object) => ({ op: "ready", command_id, command });
@@ -1535,6 +1539,118 @@ test("local Dive keeps a safety check and a text reply out of desktop input, the
     await Bun.sleep(0);
     expect(actions.rows()).toContainEqual({ label: "Click", state: "recent" });
   } finally { dive.stop(); }
+});
+
+test("local Dive renders pen drawings and positioned text annotations, erases and clears them, and suppresses internal control labels", async () => {
+  const { dive, inputs, event, replies, actions, annotations, clears } = await localDive();
+  try {
+    event({
+      type: "computer.commands",
+      updates: [
+        ready("box", { type: "computer.ink", tool: "pen", color: "orange", size: 6, points: [[100, 120], ["+120", "+0"], [220, 180], [100, 180], [100, 120]] }),
+        ready("callout", { type: "computer.ink", tool: "text1", color: "yellow", size: 22, points: [[110, 190]], text: "Click Export here" }),
+        ready("secret-login", { type: "computer.ink", tool: "text1", points: [[10, 10]], text: "NAKO_LOGIN: personal account" }),
+        ready("secret-task", { type: "text1", points: [[20, 20]], text: "NAKO_TASK: check invoices" }),
+        ready("secret-help", { type: "computer.ink", tool: "text1", points: [[30, 30]], text: "NAKO_HELP: blocked on 2FA" }),
+      ],
+    });
+    await Bun.sleep(0);
+    expect(inputs).toEqual([]);
+    expect(replies).toEqual([
+      "Click Export here",
+      "NAKO_LOGIN: personal account",
+      "NAKO_TASK: check invoices",
+      "NAKO_HELP: blocked on 2FA",
+    ]);
+    const drawn = annotations.snapshot();
+    expect(drawn).toEqual({
+      width: 800,
+      height: 600,
+      items: [
+        {
+          kind: "stroke",
+          color: "#ff8c26eb",
+          width: 6,
+          points: [{ x: 100, y: 120 }, { x: 220, y: 120 }, { x: 220, y: 180 }, { x: 100, y: 180 }, { x: 100, y: 120 }],
+        },
+        {
+          kind: "label",
+          color: "#ffd926eb",
+          size: 22,
+          x: 110,
+          y: 190,
+          text: "Click Export here",
+        },
+      ],
+    });
+    expect(JSON.stringify(drawn)).not.toMatch(/NAKO_(?:LOGIN|TASK|HELP)/);
+    // Only visible annotations appear in activity (internal control labels don't leave phantom Annotate rows).
+    expect(actions.rows().map(r => r.label)).toEqual(["Annotate", "Annotate"]);
+
+    // Eraser crossing the box removes hit segments; erasing the label removes it and interrupts speech.
+    event({
+      type: "computer.commands",
+      updates: [ready("erase", { type: "computer.ink", tool: "eraser", size: 40, points: [[140, 200], [180, 200]] })],
+    });
+    await Bun.sleep(0);
+    expect(annotations.snapshot()?.items.every(i => i.kind !== "label")).toBe(true);
+    expect(clears()).toBe(1);
+
+    event({ type: "annotations.clear" });
+    await Bun.sleep(0);
+    expect(annotations.snapshot()).toBeUndefined();
+    expect(clears()).toBe(2);
+  } finally { dive.stop(); }
+});
+
+test("hosted Freefall trace applies only succeeded drawings, ignores failed commands, and hides internal control labels", () => {
+  const annotations = new DiveAnnotations(1280, 720);
+  const actions = new DiveActions();
+  const routedLabels: string[] = [];
+  const trace = new FreefallTrace({
+    annotations,
+    onLabel: text => routedLabels.push(text),
+    onCommands: updates => actions.begin(updates),
+    onResults: count => actions.complete(count),
+  });
+  const line = (dir: string, event: object) => trace.readLine(JSON.stringify({ ts: 1, dir, event }));
+
+  // Large multi-point stroke (>500 chars) + visible label + failed stroke + internal control label.
+  const manyPoints = Array.from({ length: 40 }, (_, i) => [100 + i * 10, 200 + (i % 2) * 15]);
+  line("in", {
+    type: "computer.commands",
+    updates: [
+      ready("stroke-ok", { type: "computer.ink", tool: "pen", color: "red", size: 5, points: manyPoints }),
+      ready("label-ok", { type: "computer.ink", tool: "text1", color: "primary", points: [[300, 320]], text: "@label Start here" }),
+      ready("stroke-fail", { type: "computer.ink", tool: "pen", color: "green", points: [[10, 10], [50, 50]] }),
+      ready("login-leak", { type: "computer.ink", tool: "text1", points: [[50, 50]], text: "NAKO_LOGIN personal account" }),
+    ],
+  });
+  // Before results arrive, nothing is drawn yet.
+  expect(annotations.snapshot()).toBeUndefined();
+
+  line("out", {
+    type: "computer.command.results",
+    results: [
+      { command_id: "stroke-ok", status: "succeeded" },
+      { command_id: "label-ok", status: "succeeded" },
+      { command_id: "stroke-fail", status: "failed" },
+      { command_id: "login-leak", status: "succeeded" },
+    ],
+  });
+  const snap = annotations.snapshot();
+  expect(snap?.items).toHaveLength(2);
+  expect(snap?.items[0]).toMatchObject({ kind: "stroke", color: "#ff4040eb", width: 5 });
+  expect(snap?.items[0]?.kind === "stroke" && snap.items[0].points).toHaveLength(40);
+  expect(snap?.items[1]).toEqual({ kind: "label", color: "#40bffff2", size: 26, x: 300, y: 320, text: "Start here" });
+  expect(JSON.stringify(snap)).not.toContain("NAKO_LOGIN");
+  expect(actions.rows().filter(r => r.label === "Annotate")).toHaveLength(3);
+
+  line("in", { type: "computer.label.updated", title: "NAKO_TASK: fetch report" });
+  expect(routedLabels).toEqual(["NAKO_TASK: fetch report"]);
+
+  line("in", { type: "annotations.clear" });
+  expect(annotations.snapshot()).toBeUndefined();
 });
 
 test("local Dive never sends desktop input on an unrecognized safety result", async () => {

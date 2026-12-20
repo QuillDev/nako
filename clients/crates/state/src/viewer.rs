@@ -4,7 +4,7 @@ use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
     AccountChoice, AccountPointer, DesktopInput as Input, DesktopReply, DesktopRequest as Request,
-    SkydiveActivity, SkydiveCommand, SkydiveStatus,
+    SkydiveActivity, SkydiveAnnotations, SkydiveCommand, SkydiveStatus,
 };
 use rune::{Image, Key, KeyEvent, Pixels, TextEdit, Tx};
 use std::sync::Arc;
@@ -596,6 +596,11 @@ impl SkydiveControls {
     pub fn activity(&self) -> Option<&[SkydiveActivity]> {
         let status = self.status.as_ref().filter(|s| self.open() && s.active)?;
         status.activity.as_deref().filter(|items| !self.private_chat() || !items.is_empty())
+    }
+
+    pub fn annotations(&self) -> Option<&SkydiveAnnotations> {
+        let status = self.status.as_ref().filter(|s| self.open() && s.active && !self.takeover())?;
+        status.annotations.as_ref().filter(|a| !a.items.is_empty() && a.width > 0 && a.height > 0)
     }
 
     pub fn height(&self, narrow: bool) -> f32 {

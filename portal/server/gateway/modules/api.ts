@@ -13,7 +13,7 @@ import type { ChatLiveness } from "../desktops/manager.ts";
 
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { captureCommand, grantDesktopAccess, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
-export type { DesktopInput, SkydiveActivity, SkydiveStatus } from "../desktops/request.ts";
+export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydivePoint, SkydiveStatus } from "../desktops/request.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
 export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";

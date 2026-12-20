@@ -17,6 +17,7 @@ export const BACKEND_SYNC = [
   "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
   "models", "model", "usage", "use_reset",
   "secrets", "secret", "set_secret", "create_secret", "remove_secret", "agent_passkeys", "save_agent_passkey", "assert_agent_passkey", "remove_agent_passkey",
+  "vault_logins", "save_vault_login", "vault_login_secret", "vault_login_totp", "remove_vault_login", "import_bitwarden",
   "providers", "set_custom_provider", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
   "start_account_signin", "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account",
   "mcp_servers", "mcp_catalog", "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test",

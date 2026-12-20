@@ -328,6 +328,26 @@ pub struct BackgroundProcess {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BitwardenImportResult {
+    #[serde(deserialize_with = "integer")]
+    pub logins_imported: i64,
+    #[serde(deserialize_with = "integer")]
+    pub logins_updated: i64,
+    #[serde(deserialize_with = "integer")]
+    pub passkeys_imported: i64,
+    #[serde(deserialize_with = "integer")]
+    pub passkeys_updated: i64,
+    #[serde(deserialize_with = "integer")]
+    pub skipped_other: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct BitwardenImportWrite {
+    #[serde(deserialize_with = "nonempty")]
+    pub json: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct BroadcastFailure {
     #[serde(deserialize_with = "nonempty")]
     pub id: String,
@@ -3922,6 +3942,69 @@ pub struct UserPrompt {
     pub profiles: Vec<PromptProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub instructions: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultLoginInfo {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub label: String,
+    #[serde(deserialize_with = "required")]
+    pub username: Option<String>,
+    pub uris: Vec<String>,
+    #[serde(deserialize_with = "required")]
+    pub folder: Option<String>,
+    pub has_password: bool,
+    pub has_totp: bool,
+    pub has_notes: bool,
+    pub created_at: f64,
+    pub updated_at: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultLoginSecret {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "required")]
+    pub username: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pub password: Option<String>,
+    #[serde(deserialize_with = "required")]
+    pub notes: Option<String>,
+    pub has_totp: bool,
+    #[serde(deserialize_with = "required")]
+    pub totp: Option<VaultTotpCode>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultLoginWrite {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub uris: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultTotpCode {
+    #[serde(deserialize_with = "nonempty")]
+    pub code: String,
+    #[serde(deserialize_with = "integer")]
+    pub remaining_ms: i64,
+    #[serde(deserialize_with = "integer")]
+    pub period_ms: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

@@ -101,6 +101,12 @@ export interface Hub {
   saveAgentPasskey(input: unknown): Promise<unknown>;
   assertAgentPasskey(input: unknown): Promise<unknown>;
   removeAgentPasskey(name: unknown): Promise<unknown>;
+  vaultLogins(): Promise<unknown>;
+  saveVaultLogin(input: unknown): Promise<unknown>;
+  vaultLoginSecret(id: unknown): Promise<unknown>;
+  vaultLoginTotp(id: unknown): Promise<unknown>;
+  removeVaultLogin(id: unknown): Promise<unknown>;
+  importBitwarden(json: unknown): Promise<unknown>;
   secretsChanged(): Promise<void>;
 
   providers(): Promise<unknown>;

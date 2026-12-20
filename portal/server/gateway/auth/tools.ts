@@ -11,6 +11,7 @@ import { withPrivateDesktop } from "../desktops/viewer.ts";
 import { SignInCdp } from "./cdp.ts";
 import { accountsMatch, runSignInFlow, type SignInResult } from "./flows.ts";
 import { registerPasskeyFlow, signInPasskeyFlow, type PasskeyRegisterResult, type PasskeySignInResult } from "./passkeys.ts";
+import { LoginStore } from "./logins-store.ts";
 import { isAllowedPasskeyUrl, NAKO_PROVIDER_ID, PASSKEY_PREFIX, PasskeyStore } from "./passkeys-store.ts";
 import { filterLogins, type CredentialProvider, type LoginSummary } from "./providers.ts";
 
@@ -145,9 +146,15 @@ async function resolveDesktop(
   return { config, manager, desk };
 }
 
-function activeProviders(deps: BrowserAuthDeps, config: AppConfig | undefined, passkeyStore: PasskeyStore | null): CredentialProvider[] {
+function activeProviders(
+  deps: BrowserAuthDeps,
+  config: AppConfig | undefined,
+  passkeyStore: PasskeyStore | null,
+  loginStore: LoginStore,
+): CredentialProvider[] {
   const out: CredentialProvider[] = [];
   if (passkeyStore) out.push(passkeyStore);
+  if (loginStore.exists()) out.push(loginStore);
   if (config && deps.credentialProviders) {
     for (const p of deps.credentialProviders(config)) {
       if (!out.some((existing) => existing.id === p.id)) out.push(p);
@@ -219,6 +226,7 @@ type ResolvedTarget =
 async function resolveByLoginId(
   providers: readonly CredentialProvider[],
   passkeyStore: PasskeyStore | null,
+  loginStore: LoginStore,
   requestedProvider: string | undefined,
   loginId: string,
   url: string,
@@ -241,6 +249,10 @@ async function resolveByLoginId(
 
   if (loginId.startsWith(PASSKEY_PREFIX) && passkeyStore?.get(loginId)) {
     return { ok: true, provider: passkeyStore, loginId };
+  }
+
+  if (loginStore.exists() && loginStore.get(loginId)) {
+    return { ok: true, provider: loginStore, loginId };
   }
 
   const external = providers.filter((p) => p.id !== NAKO_PROVIDER_ID);
@@ -369,20 +381,21 @@ function verifyNakoAccount(
 
 export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] {
   const passkeyStore = deps.vault ? new PasskeyStore(deps.vault) : null;
+  const loginStore = new LoginStore(deps.rootHome);
 
   const listLogins = defineTool({
     name: "browser_list_logins",
     description:
-      "List available logins and passkeys across all enabled credential providers (Nako Passkeys, Bitwarden, and any other configured password managers) without returning secrets or private keys.",
+      "List available logins and passkeys across all enabled credential providers (Nako Passkeys, Nako Passwords, Bitwarden, and any other configured password managers) without returning secrets or private keys.",
     parameters: z.strictObject({
       query: z.string().trim().max(200).optional().describe("Site URL, domain, account email, or item name (e.g. google.com, youtube.com, acme.okta.com)."),
-      provider: providerId.optional().describe("Optional credential provider ID to filter by (e.g. 'nako', 'bitwarden')."),
+      provider: providerId.optional().describe("Optional credential provider ID to filter by (e.g. 'nako', 'nakopass', 'bitwarden')."),
       refresh: z.boolean().default(false).describe("Sync external password vaults before listing logins."),
     }),
     execute: async ({ query, provider, refresh }, call) => {
       assertOwnerCall(call);
       const config = await deps.getConfig();
-      const providers = activeProviders(deps, config, passkeyStore);
+      const providers = activeProviders(deps, config, passkeyStore, loginStore);
       const selected = provider ? providers.filter((p) => p.id === provider) : providers;
       if (provider && selected.length === 0) {
         return {
@@ -421,14 +434,14 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
       const resolvedDesk = await resolveDesktop(deps, desktop, call);
       if ("error" in resolvedDesk) return resolvedDesk;
       const { config, manager, desk } = resolvedDesk;
-      const providers = activeProviders(deps, config, passkeyStore);
+      const providers = activeProviders(deps, config, passkeyStore, loginStore);
       const viewer = manager.viewerUrl(desk);
       const timeoutMs = timeout_s * 1000;
 
       // Resolve target login up front when login_id or url is provided.
       let target: ResolvedTarget | null = null;
       if (login_id) {
-        target = await resolveByLoginId(providers, passkeyStore, provider, login_id, url ?? "");
+        target = await resolveByLoginId(providers, passkeyStore, loginStore, provider, login_id, url ?? "");
       } else if (url) {
         const host = URL.parse(url)?.hostname.toLowerCase();
         if (host) target = await resolveByHost(providers, provider, host, account, url);

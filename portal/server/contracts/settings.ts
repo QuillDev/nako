@@ -56,6 +56,51 @@ export const AgentPasskeyAssertion = z.object({
   user_handle: text.nullable(),
   authenticator_attachment: id,
 });
+export const VaultTotpCode = z.object({
+  code: id,
+  remaining_ms: z.int(),
+  period_ms: z.int(),
+});
+export const VaultLoginInfo = z.object({
+  id,
+  label: id,
+  username: text.nullable(),
+  uris: text.array(),
+  folder: text.nullable(),
+  has_password: flag,
+  has_totp: flag,
+  has_notes: flag,
+  created_at: time,
+  updated_at: time,
+});
+export const VaultLoginWrite = z.object({
+  id: id.optional(),
+  label: text.optional(),
+  username: text.nullish(),
+  password: text.nullish(),
+  totp_secret: text.nullish(),
+  uris: text.array().optional(),
+  folder: text.nullish(),
+  notes: text.nullish(),
+});
+export const VaultLoginSecret = z.object({
+  id,
+  username: text.nullable(),
+  password: text.nullable(),
+  notes: text.nullable(),
+  has_totp: flag,
+  totp: VaultTotpCode.nullable(),
+});
+export const BitwardenImportWrite = z.object({
+  json: id,
+});
+export const BitwardenImportResult = z.object({
+  logins_imported: z.int(),
+  logins_updated: z.int(),
+  passkeys_imported: z.int(),
+  passkeys_updated: z.int(),
+  skipped_other: z.int(),
+});
 
 export const ModuleFieldKind = z.enum(["text", "longtext", "number", "switch", "list", "secret", "preset"]);
 export const ModuleDestination = z.object({ target: text, label: text });
@@ -113,6 +158,12 @@ export const endpoints = {
   "POST /api/agent-passkeys": { name: "save_agent_passkey", body: AgentPasskeyWrite, response: AgentPasskeyInfo },
   "POST /api/agent-passkeys/assert": { name: "assert_agent_passkey", body: AgentPasskeyAssert, response: AgentPasskeyAssertion },
   "POST /api/agent-passkeys/{name}/remove": { name: "remove_agent_passkey", response: SecretRemoval },
+  "GET /api/vault-logins": { name: "list_vault_logins", response: VaultLoginInfo.array() },
+  "POST /api/vault-logins": { name: "save_vault_login", body: VaultLoginWrite, response: VaultLoginInfo },
+  "POST /api/vault-logins/{id}/secret": { name: "reveal_vault_login", response: VaultLoginSecret },
+  "POST /api/vault-logins/{id}/totp": { name: "vault_login_totp", response: VaultTotpCode },
+  "POST /api/vault-logins/{id}/remove": { name: "remove_vault_login", response: SecretRemoval },
+  "POST /api/vault-logins/import/bitwarden": { name: "import_bitwarden", body: BitwardenImportWrite, response: BitwardenImportResult },
   "GET /api/modules": { name: "list_modules", response: ModuleInfo.array() },
   "POST /api/modules/{name}": { name: "set_module", body: ModuleChange, response: ModuleInfo.array() },
   "POST /api/modules/{name}/account": { name: "module_account", body: ModuleAccountLookup, response: ModuleAccount },

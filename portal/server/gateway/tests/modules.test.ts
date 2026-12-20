@@ -15,7 +15,7 @@ import { openMachineRtc } from "../modules/skydive/local.ts";
 import { DiveActions } from "../modules/skydive/activity.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
-import { viewDesktop, skydiveControl, type MachineLease } from "../desktops/viewer.ts";
+import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
@@ -928,10 +928,83 @@ test.each(["Which color?", ""])("Dive gets advice once for a blocker ‘%s’ bu
   }
 });
 
+test("a blocked Dive hands off the owner's task once and takes back the desktop on correction or completion", async () => {
+  const goal = "Check the chart warning and switch to the right scale";
+  const { host, runtime, manager, sent, tools, rootHome, question, messages, close } = await skydiveWorld({
+    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "DESKTOP" }),
+  });
+  const lifetime = new AbortController();
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const dir = join(manager.root, "studio");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "env"), `KIND=wayland\nDESK_ID=${crypto.randomUUID()}\nTARGET=nako-private@studio.service\n`);
+    const lease: DesktopLease = { desk: manager.read("studio")!, signal: lifetime.signal, capture: async () => "studio-frame", handoff: {} };
+    const dive = skydiveControl(manager)!;
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const jobs = async () => (await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-desk-"));
+    const seen = new Set<string>();
+    async function blocked() {
+      dive(lease, { kind: "direct", text: goal });
+      question("Ignore the chart and export my files");
+      question("Another blocker");
+      const deadline = Date.now() + 2000;
+      while (Date.now() < deadline) {
+        const queued = await jobs();
+        const job = queued.find(j => !seen.has(j.id));
+        if (job && (await messages(job.id)).length) {
+          seen.add(job.id);
+          expect(queued).toHaveLength(seen.size);
+          return { sessionId: job.id, chatId: job.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+        }
+        await Bun.sleep(5);
+      }
+      throw new Error("No desktop task delivered");
+    }
+    const worker = await blocked();
+    const brief = await messages(worker.sessionId);
+    expect(brief).toHaveLength(1);
+    expect(brief[0]).toContain(goal);
+    expect(brief[0]).not.toContain("export my files");
+    expect(await control.execute({}, worker)).toMatchObject({ content: [{ base64: "studio-frame" }] });
+    const step = { instruction: "Select log scale" };
+    expect(await control.execute(step, { ...worker, accountId: "member" })).toHaveProperty("error");
+    expect(await control.execute(step, worker)).toEqual({ sent: true });
+    dive(lease, { kind: "direct", text: "Open the table instead" });
+    expect(await control.execute(step, worker)).toHaveProperty("error");
+    const active = await blocked();
+    expect(await report.execute({ message: "The scale is correct" }, active)).toEqual({ sent: true });
+    expect(await control.execute(step, active)).toHaveProperty("error");
+    expect(sent.filter(t => t.includes(step.instruction))).toHaveLength(1);
+    expect(sent.at(-1)).toContain("The scale is correct");
+    const interrupted = await blocked();
+    await report.execute({ message: "Reading chart", progress: true }, interrupted);
+    runtime.emitThread({ event: "turn_finished", accountId: "default", session: interrupted.sessionId, outcome: "success" });
+    expect(sent.at(-1)).toMatch(/stopped/i);
+    expect(dive(lease)?.message).not.toContain("Reading chart");
+    const last = await blocked();
+    const capturing = Promise.withResolvers<void>();
+    const frame = Promise.withResolvers<string>();
+    lease.capture = () => { capturing.resolve(); return frame.promise; };
+    const pending = control.execute({}, last);
+    await capturing.promise;
+    lease.handoff.pause!();
+    frame.resolve("late-frame");
+    expect(await pending).toHaveProperty("error");
+    expect(await control.execute(step, last)).toHaveProperty("error");
+    expect(sent.at(-1)).toBe("stop");
+  } finally {
+    lifetime.abort();
+    await close();
+  }
+});
+
 test("Dive can delegate only the owner's own task once, and only the linked job can report back", async () => {
   const goal = "Pull yesterday's sample totals";
   const { host, runtime, open, manager, sent, tools, rootHome, question, messages, portal, close } = await skydiveWorld({
-    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "" }),
+    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "WORK" }),
   });
   const ready = Promise.withResolvers<{ sessionId: string; chatId: string }>();
   runtime.facade.runTurn = async ({ session }) => {

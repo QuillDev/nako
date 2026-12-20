@@ -10,6 +10,7 @@ type Option = { username: string; name: string };
 type Request = {
   scope: string; text: string; context?: string; signal: AbortSignal;
   verify: () => Promise<boolean>;
+  coordinate?: (signal: AbortSignal) => Promise<AbortSignal | undefined>;
 };
 const active = new Map<string, SignIns>();
 const unavailable = "Sign-in unavailable. Check the desktop and focused HTTPS page.";
@@ -118,6 +119,18 @@ class Choice {
 
 type Attempt = { scope: string; origin: string; choice?: Choice };
 
+async function coordinate(request: Request, signal: AbortSignal) {
+  if (!request.coordinate) return signal;
+  const agent = await request.coordinate(signal);
+  if (agent) return AbortSignal.any([signal, agent]);
+}
+
+async function manualPasskey(request: Request, signal: AbortSignal) {
+  const stop = await coordinate(request, signal);
+  if (!stop || stop.aborted) return { error: unavailable };
+  return { status: passkeyRequired };
+}
+
 export class SignIns {
   readonly #attempts = new Map<string, Attempt>();
   readonly #last = new Map<string, string>();
@@ -143,7 +156,7 @@ export class SignIns {
     const safe = async () => await this.enabled() && await request.verify() && !signal.aborted;
     if (!await safe()) return { error: unavailable };
     if (!protectedSeat(d)) return { error: "Open a new privacy-enabled desktop." };
-    if (command.passkey && !command.youtube) return { status: passkeyRequired };
+    if (command.passkey && !command.youtube) return manualPasskey(request, signal);
     const release = lockSeat(this.manager, d);
     if (!release) return { error: unavailable };
     try {
@@ -184,9 +197,11 @@ export class SignIns {
       try {
         await hold(d, before.generation, async (lost, check, fresh) => {
           generation = fresh;
-          const guard = async () => await safe() && check();
+          if (!await safe() || !check()) return true;
+          const stop = await coordinate(request, AbortSignal.any([signal, lost]));
+          if (!stop) return true;
+          const guard = async () => await safe() && check() && !stop.aborted;
           if (!await guard()) return true;
-          const stop = AbortSignal.any([signal, lost]);
           notice = origin === youtube
             ? await youtubeSignIn(d.cdpPort, this.#secret, stop, guard, choose, message => { attempt.origin = `${youtube} · ${message}`; }, command.passkey)
             : await bitwardenSignIn(d.cdpPort, origin, this.#secret, stop, undefined, guard, choose);

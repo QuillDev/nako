@@ -34,12 +34,22 @@ mod tests;
 use crate::backend::BackendBridge;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
 use rune::{AppHandle, AppSpec, TextEdit};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::state::NAKO_AVATAR_PNG;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+
+static APP_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+pub fn set_app_version(version: &'static str) {
+    let _ = APP_VERSION.set(version);
+}
+
+pub fn app_version() -> &'static str {
+    APP_VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
+}
 
 // Android can create a new Rune host without restarting the process.
 static WAKE_SLOT: Mutex<Option<AppHandle<AppState>>> = Mutex::new(None);
@@ -49,7 +59,6 @@ fn app_handle() -> Option<AppHandle<AppState>> {
 }
 
 #[cfg(target_arch = "wasm32")]
-#[wasm_bindgen::prelude::wasm_bindgen(js_name = setVisibleBottom)]
 pub fn set_visible_bottom(bottom: Option<f32>) {
     if let Some(app) = app_handle() {
         app.update_if(move |s, _| {
@@ -69,7 +78,11 @@ fn init_state() -> AppState {
     AppState::new(img_waker)
 }
 
-#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen(start))]
+pub fn start_with_version(version: &'static str) {
+    set_app_version(version);
+    start();
+}
+
 pub fn start() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
@@ -261,8 +274,6 @@ pub fn start() {
         updater::finish_pending_relaunch();
     }
 }
-
-rune::android_main!(start);
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn tray_menu(sharing: bool) -> Vec<TrayItem> {

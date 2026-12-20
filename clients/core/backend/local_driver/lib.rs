@@ -1,4 +1,6 @@
 //! OS bindings stay outside Rune's unsafe-free client. No listening socket or background driver.
+#![cfg(any(target_os = "macos", target_os = "windows"))]
+
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod platform;

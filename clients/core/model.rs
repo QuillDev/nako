@@ -74,7 +74,7 @@ pub fn build_kind(version: &str) -> Option<&'static str> {
 
 /// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling back to Cargo.toml.
 pub fn app_version() -> &'static str {
-    option_env!("NAKO_DESKTOP_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+    crate::app_version()
 }
 
 pub fn build_commit(version: &str) -> Option<&str> {

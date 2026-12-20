@@ -217,7 +217,7 @@ build_windows() {
     XWIN_ARCH=x86_64 \
     XWIN_CACHE_DIR="$XWIN_CACHE_DIR" \
     NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin nako-desktop-rune
+    cargo xwin build --release --locked --offline --target x86_64-pc-windows-msvc --bin nako-desktop-rune
   )
   zip -j -q "$WIN_ZIP" "$plat_target/x86_64-pc-windows-msvc/release/nako-desktop-rune.exe"
   log "Packaged $WIN_ZIP ($(stat -c %s "$WIN_ZIP") bytes)"
@@ -232,7 +232,7 @@ build_macos() {
     SDKROOT="$MACOS_SDK_ROOT" \
     MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
     NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo zigbuild --release --locked --target aarch64-apple-darwin --bin nako-desktop-rune
+    cargo zigbuild --release --locked --offline --target aarch64-apple-darwin --bin nako-desktop-rune
   )
   local macos_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-macos.sh")
   if [ -z "${NAKO_MACOS_DEVELOPER_ID_KEY:-}" ]; then
@@ -253,7 +253,7 @@ build_web() {
     cd "$REPO_DIR/clients"
     CARGO_TARGET_DIR="$plat_target" \
     NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
+    cargo rustc --release --locked --offline --target wasm32-unknown-unknown --lib --crate-type cdylib
   )
   local web_stage="$WORK/web-dist"
   mkdir -p "$web_stage"
@@ -289,7 +289,7 @@ build_android() {
     AR_aarch64_linux_android="$NDK_BIN/llvm-ar" \
     CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_CC" \
     NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
+    cargo rustc --release --locked --offline --target aarch64-linux-android --lib --crate-type cdylib
   )
   local android_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-android.sh")
   if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:-}" ]; then
@@ -426,6 +426,9 @@ main() {
     ANDROID_CC="$(ls -1 "$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | sort -V | head -n 1)"
   fi
 
+  log "Pre-fetching Cargo dependencies..."
+  (cd "$REPO_DIR/clients" && cargo fetch --locked)
+
   log "Building $VERSION in parallel: windows-x64, macos-arm64, web, android-arm64 (notes: $NOTES)"
 
   LOG_DIR="$WORK/logs"
@@ -503,6 +506,16 @@ main() {
   # Re-check guards right before publishing so we never race CI or overwrite a newer build.
   check_ci_not_running "pre-publish"
   check_live_release "pre-publish"
+
+  # Cache the freshly built web archive locally so install-portal-web.sh can verify and
+  # install it directly without downloading it back from GitHub right after upload.
+  local web_cache_dir="$STATE_DIR/cache/web"
+  mkdir -p "$web_cache_dir"
+  local web_asset_name
+  web_asset_name=$(basename "$WEB_ZIP")
+  cp "$WEB_ZIP" "$web_cache_dir/.${web_asset_name}.tmp.$$"
+  mv -f "$web_cache_dir/.${web_asset_name}.tmp.$$" "$web_cache_dir/$web_asset_name"
+  find "$web_cache_dir" -maxdepth 1 -type f -name 'nako-desktop-rune-*-web.zip' ! -name "$web_asset_name" -delete
 
   log "Publishing $VERSION to $GH_REPO ($RELEASE_TAG)..."
   pub_cmd=(

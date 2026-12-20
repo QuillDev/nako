@@ -12,6 +12,7 @@ set -euo pipefail
 : "${NAKO_PORTAL_WEB_DIR:?set it to the directory that holds the portal web builds}"
 GH_REPO="${GH_REPO:-QuillDev/nako}"
 RELEASE_TAG="${RELEASE_TAG:-desktop-rune-canary}"
+LOCAL_WEB_CACHE_DIR="${NAKO_PORTAL_WEB_CACHE_DIR:-$HOME/.local/share/nako-desktop-release/cache/web}"
 PUBKEY="$(cd "$(dirname "$0")/../.." && pwd)/clients/pubkey.txt"
 
 mkdir -p "$NAKO_PORTAL_WEB_DIR"
@@ -30,10 +31,16 @@ fi
 
 if [ ! -d "web-$version" ]; then
   asset=$(basename "$(jq -er '.platforms.web.url' "$work/latest.json")")
-  gh release download "$RELEASE_TAG" -R "$GH_REPO" -p "$asset" -O "$work/web.zip"
   jq -er '.platforms.web.signature' "$work/latest.json" | base64 -d > "$work/web.minisig"
   base64 -d "$PUBKEY" > "$work/updater.pub"
-  minisign -Vqm "$work/web.zip" -p "$work/updater.pub" -x "$work/web.minisig"
+  if [ -f "$LOCAL_WEB_CACHE_DIR/$asset" ] \
+    && cp "$LOCAL_WEB_CACHE_DIR/$asset" "$work/web.zip" \
+    && minisign -Vqm "$work/web.zip" -p "$work/updater.pub" -x "$work/web.minisig" 2>/dev/null; then
+    :
+  else
+    gh release download "$RELEASE_TAG" -R "$GH_REPO" -p "$asset" -O "$work/web.zip"
+    minisign -Vqm "$work/web.zip" -p "$work/updater.pub" -x "$work/web.minisig"
+  fi
   unzip -q "$work/web.zip" -d "$work/web"
   [ -f "$work/web/index.html" ] || { echo "web build $version has no index.html" >&2; exit 1; }
   mv "$work/web" "web-$version"

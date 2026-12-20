@@ -27,6 +27,14 @@ export function personProfile(config: AppConfig, source: string, id: string): Sl
     individual: person.permissions !== undefined, context: person.context, portal_account: person.portal_account };
 }
 
+// Absent versions must leave existing conversation keys unchanged.
+export function sharedPromptVersions(slack: AppConfig["slack"], profile?: SlackProfile) {
+  const versions: string[] = [];
+  if (slack?.instructions_version) versions.push(`instructions:${slack.instructions_version}`);
+  if (!profile?.individual && slack?.default_permissions_version) versions.push(`default:${slack.default_permissions_version}`);
+  return versions;
+}
+
 export function workSources(config: AppConfig) {
   const sources = Object.keys(config.slack?.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
   const erp = config.modules?.drive_sync?.settings?.erp_server;
@@ -36,10 +44,11 @@ export function workSources(config: AppConfig) {
 /** Discord chat keys have one token slot. Rotate it on a link or policy change. */
 export function teamDiscordToken(config: AppConfig, user: string, bindingToken?: string): string {
   const slack = config.slack;
-  const policy = ["team", user, bindingToken, personFor(config, "discord", user), personProfile(config, "discord", user),
+  const profile = personProfile(config, "discord", user);
+  const policy = ["team", user, bindingToken, personFor(config, "discord", user), profile,
     // Preserve conversation keys for hosts that never configured sandbox skills or repositories.
     slack?.profile_instructions, slack?.team_preset, null, null, slack?.team_invoice_submissions,
-    config.modules?.erp, slack?.work_tools, workSources(config)];
+    config.modules?.erp, slack?.work_tools, workSources(config), ...sharedPromptVersions(slack, profile)];
   if (slack?.coworker_access) policy.push("coworker_access");
   return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }

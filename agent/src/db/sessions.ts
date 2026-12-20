@@ -236,7 +236,7 @@ export class SessionStore {
    * model and settings, linked back through parent_session_id. Returns the new session, or null
    * when the session had already ended, so one thread is never continued twice.
    */
-  async handOff(fromId: string): Promise<SessionRow | null> {
+  async handOff(fromId: string, options?: { workScope: string | null }): Promise<SessionRow | null> {
     const from = await this.getSession(fromId);
     if (!from) throw new Error(`No session ${fromId}`);
     const next = await this.#appDb.db.transaction().execute(async (trx) => {
@@ -250,7 +250,10 @@ export class SessionStore {
         parentSessionId: fromId, archived: from.archived !== 0, hidden: !!from.hidden,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
-      for (const key of ["session_effort", "session_speed", "session_preset", "task_origin", "portal:work-scope", "team-drive-reference"]) {
+      const settings = ["session_effort", "session_speed", "session_preset"];
+      if (!options) settings.push("task_origin", "portal:work-scope", "team-drive-reference");
+      else if (options.workScope) await trx.insertInto("kv").values({ key: `portal:work-scope:${created.id}`, value: options.workScope }).execute();
+      for (const key of settings) {
         const row = await trx.selectFrom("kv").select("value").where("key", "=", `${key}:${fromId}`).executeTakeFirst();
         if (row) await trx.insertInto("kv").values({ key: `${key}:${created.id}`, value: row.value }).onConflict((oc) => oc.column("key").doNothing()).execute();
       }
@@ -948,14 +951,19 @@ export class SessionStore {
     }));
   }
 
-  async sessionPrompt(sessionId: string, accountId: string, build: () => string): Promise<string> {
-    // Legacy imports may contain a different runtime's system_prompt. Start a Nako snapshot once.
+  async sessionPrompt(sessionId: string, accountId: string, version: number, build?: () => string) {
     const key = `nako_prompt:${JSON.stringify([accountId, sessionId])}`;
-    const saved = await this.getKv(key);
-    if (saved !== null) return saved;
-    await this.db.insertInto("kv").values({ key, value: build() })
-      .onConflict(oc => oc.column("key").doNothing()).execute();
-    return (await this.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirstOrThrow()).value;
+    let saved = await this.getKv(key);
+    if (saved === null && build) {
+      // Freeze revision and text together. Only the successor gets a new snapshot.
+      await this.db.insertInto("kv").values({ key, value: `nako-prompt:${version}\n${build()}` })
+        .onConflict(oc => oc.column("key").doNothing()).execute();
+      saved = (await this.db.selectFrom("kv").select("value").where("key", "=", key).executeTakeFirstOrThrow()).value;
+    }
+    if (saved === null) return { systemPrompt: "", stale: false };
+    const header = /^nako-prompt:(\d+)\n/.exec(saved);
+    const stale = Number(header?.[1] ?? 0) < version;
+    return { systemPrompt: stale && build ? build() : saved.slice(header?.[0].length ?? 0), stale };
   }
 
   async claimClaudeAccount(key: string, first: string, eligible: string[]): Promise<string> {

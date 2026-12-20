@@ -7,6 +7,7 @@ import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { PortalStateStore } from "../../../../agent/src/db/portal-state.ts";
 import { createAgentFacade } from "../facade.ts";
 import { NakoRuntime } from "../runtime.ts";
+import { profileScope } from "../delegation/slack-profiles.ts";
 import { processResult } from "../delegation/continuations.ts";
 import { requestInbox } from "../delegation/requests.ts";
 import { prepareTeamUploads } from "../../../../agent/src/agent/team-uploads.ts";
@@ -199,4 +200,57 @@ test("owner chats keep system prompt and tool definitions stable across backgrou
   expect(ownerAfterOrigin.system).toEqual(ownerTurn1.system);
   expect(ownerAfterOrigin.tools).toEqual(ownerTurn1.tools);
   expect(JSON.stringify(ownerAfterOrigin.messages.at(-1))).toContain("keep it short");
+});
+
+test("a teammate prompt upgrade carries work, but a permission change starts clean for just that person", async () => {
+  const { runtime, captured } = await setupWorkspace();
+  const say = (accountId: string, text: string) => runtime.handleInbound({ platform: "portal", chatId: "reports", accountId, userId: "member", text });
+  const chat = (account: string) => runtime.findChat("portal", "reports", account);
+  await say("alice", "private report");
+  await say("bob", "other task");
+  const alice = (await chat("alice"))!;
+  const bob = (await chat("bob"))!;
+  await runtime.store.setKv(`nako_prompt:${JSON.stringify(["alice", alice.id])}`, "retired teammate instructions");
+  expect((await say("alice", "get the totals")).text).toBe("ok");
+  const upgraded = (await chat("alice"))!;
+  expect(upgraded.parent_session_id).toBe(alice.id);
+  expect(JSON.stringify(captured.at(-1))).toContain("get the totals");
+  expect(JSON.stringify(captured.at(-1))).toContain("Alice permissions.");
+  expect(JSON.stringify(captured.at(-1))).not.toMatch(/private report|retired teammate instructions/);
+  await runtime.config.update(config => { config.slack!.people![0]!.permissions = "Only public files."; });
+  const before = captured.length;
+  expect((await say("alice", "public report")).text).toBe("ok");
+  expect((await chat("alice"))?.parent_session_id).toBe(upgraded.id);
+  const fresh = JSON.stringify(captured.slice(before));
+  expect(fresh).toContain("Only public files.");
+  expect(fresh).toContain("public report");
+  expect(fresh).not.toMatch(/Alice permissions|private report|get the totals|Handed off from/);
+  await say("bob", "continue");
+  expect((await chat("bob"))?.id).toBe(bob.id);
+  expect(JSON.stringify(captured.at(-1))).toContain("other task");
+});
+
+test("an existing Slack thread picks up the new prompt and current sender even if the summary fails", async () => {
+  const { runtime, captured, setNextCall } = await setupWorkspace();
+  const config = await runtime.config.get();
+  const userId = "UHELP";
+  await runtime.access.add("slack-users", [userId]);
+  const workspace = { channel: "C1", user: userId, verify: async () => true };
+  const chatId = `C1:200.1:guest${profileScope(config, config.slack!.default_profile, workspace, userId)}:team:${userId}`;
+  const file = { filename: "brief.txt", data: new TextEncoder().encode("brief") };
+  const say = (text: string, ts: string, files?: typeof file[]) => runtime.handleInbound({ platform: "slack", userId, chatType: "thread", channelType: "channel", chatId, text, files, replyThread: "200.1",
+    platformMessage: { id: ts, workspace: "T1", bot: "UBOT", text },
+    slackEvent: { team: "T1", internal: true, bot: "UBOT", ts, length: text.length, workspace } });
+  await say("legacy instructions", "200.1");
+  const old = (await runtime.findChat("slack", chatId))!;
+  await runtime.store.setKv(`nako_prompt:${JSON.stringify(["default", old.id])}`, "obsolete prompt");
+  setNextCall({ name: "request_owner_help", input: { question: "unwanted request", offered: false } });
+  expect((await say("make a document", "201.1", [file])).text).toBe("ok");
+  expect((await runtime.findChat("slack", chatId))?.parent_session_id).toBe(old.id);
+  const reply = JSON.stringify(captured.at(-1));
+  expect(reply).toContain("make a document");
+  expect(reply).toMatch(/Current upload .*brief.txt/);
+  expect(reply).toContain("Slack: UHELP");
+  expect(reply).not.toMatch(/legacy instructions|obsolete prompt|unwanted request/);
+  expect((await requestInbox(runtime.store)).pending).toBe(0);
 });

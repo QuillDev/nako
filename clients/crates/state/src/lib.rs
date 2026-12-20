@@ -384,6 +384,9 @@ pub struct SettingsState {
     // Account
     pub passkeys: Vec<Passkey>,
     pub passkeys_loaded: bool,
+    pub master_configured: Option<bool>,
+    pub master_editing: bool,
+    pub master_fields: [TextEdit; 3],
     // Nako / Models
     pub slack_judge: Option<ModelChoice>,
     pub voice: Option<VoiceSettings>,
@@ -1227,7 +1230,39 @@ impl AppState {
             self.close_modal();
             return true;
         }
+        if self.settings.master_editing && self.route != ActiveRoute::Settings(SettingsPage::Account) {
+            self.edit_master_password(false);
+        }
         self.settings.build_copy.poll(now) || code_expired || count != self.settings.feedback.len()
+    }
+
+    pub fn edit_master_password(&mut self, editing: bool) {
+        self.settings.master_editing = editing;
+        self.settings.master_fields = Default::default();
+        self.settings.feedback.remove(&Setting::MasterPassword);
+    }
+
+    pub fn save_master_password(&mut self) {
+        if !self.settings.master_editing { return; }
+        let fields = &self.settings.master_fields;
+        let feedback = &mut self.settings.feedback;
+        if matches!(feedback.get(&Setting::MasterPassword), Some(Feedback::Pending)) { return; }
+        let password = &fields[1].text;
+        if password.chars().count() < 15 || password.trim().is_empty() {
+            feedback.insert(Setting::MasterPassword, Feedback::Error("Use at least 15 characters.".into()));
+            return;
+        }
+        if password != &fields[2].text {
+            feedback.insert(Setting::MasterPassword, Feedback::Error("The passwords don’t match.".into()));
+            return;
+        }
+        let body = contracts::MasterPasswordWrite {
+            current: self.settings.master_configured.unwrap_or(false).then(|| fields[0].text.clone()),
+            password: password.clone(),
+        };
+        feedback.insert(Setting::MasterPassword, Feedback::Pending);
+        self.settings.master_fields = Default::default();
+        self.send_cmd(BackendCmd::SetMasterPassword(body));
     }
 
     pub fn setting_result(&mut self, setting: Setting, result: Result<(), String>, tx: &mut Tx) {
@@ -2394,7 +2429,14 @@ impl AppState {
                 self.settings.name_input = TextEdit::new(name);
             }
             SettingsPage::Notifications => {}
-            SettingsPage::Account => self.send_cmd(BackendCmd::LoadPasskeys),
+            SettingsPage::Account => {
+                self.send_cmd(BackendCmd::LoadPasskeys);
+                self.edit_master_password(false);
+                self.settings.master_configured = None;
+                if self.owner() {
+                    self.send_cmd(BackendCmd::LoadMasterPassword);
+                }
+            }
             SettingsPage::Connections => {
                 self.load_services();
                 self.load_connections();

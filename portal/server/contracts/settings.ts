@@ -49,7 +49,13 @@ export const AgentPasskeyAssert = z.object({
   cross_origin: flag.optional(),
   allow_credentials: text.array().optional(),
 });
+export const MasterPasswordStatus = z.object({ configured: flag });
+export const MasterPasswordWrite = z.object({ current: text.optional(), password: id });
 export const PasskeyVerificationAction = z.enum(["save", "assert"]);
+export const VaultScope = z.object({ action: PasskeyVerificationAction, origin: id, rp_id: id, challenge: id });
+export const VaultUnlock = z.object({ password: id, scope: VaultScope.optional() });
+export const VaultSession = z.object({ token: id });
+export const VaultPasskeySave = z.object({ passkey: AgentPasskeyWrite, challenge: id });
 export const PasskeyVerificationScope = z.object({
   action: PasskeyVerificationAction, origin: id, rp_id: id, challenge: id, target: id,
 });
@@ -162,6 +168,12 @@ export const endpoints = {
   "POST /api/secrets/{name}": { name: "set_secret", body: SecretWrite, response: Acknowledged },
   "POST /api/secrets/{name}/create": { name: "create_secret", body: SecretWrite, response: Acknowledged },
   "POST /api/secrets/{name}/remove": { name: "remove_secret", response: SecretRemoval },
+  "GET /api/nakopass/password": { name: "master_password_status", response: MasterPasswordStatus },
+  "POST /api/nakopass/password": { name: "set_master_password", body: MasterPasswordWrite, response: Acknowledged },
+  "POST /api/nakopass/unlock": { name: "unlock_vault", body: VaultUnlock, response: VaultSession },
+  "POST /api/nakopass/lock": { name: "lock_vault", response: Acknowledged },
+  "POST /api/nakopass/save": { name: "vault_save_passkey", body: VaultPasskeySave, response: AgentPasskeyInfo },
+  "POST /api/nakopass/assert": { name: "vault_assert_passkey", body: AgentPasskeyAssert, response: AgentPasskeyAssertion },
   "GET /api/agent-passkeys": { name: "list_agent_passkeys", response: AgentPasskeyInfo.array() },
   "POST /api/agent-passkeys": { name: "save_agent_passkey", body: AgentPasskeyWrite, response: AgentPasskeyInfo },
   "POST /api/agent-passkeys/verify/options": { name: "agent_passkey_verification", body: PasskeyVerificationScope, response: LoginOptions },

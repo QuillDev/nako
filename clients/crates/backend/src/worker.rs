@@ -1470,6 +1470,26 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::LoadMasterPassword => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        match c.call(api::master_password_status()).await {
+                            Ok(status) => emit(BackendEvent::MasterPasswordStatus(status.configured)),
+                            Err(e) => emit(BackendEvent::Error(e)),
+                        }
+                    });
+                }
+            }
+            BackendCmd::SetMasterPassword(body) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let result = c.call(api::set_master_password(body)).await.map(|_| ());
+                        emit(BackendEvent::SettingChanged(Setting::MasterPassword, result));
+                    });
+                }
+            }
             BackendCmd::LoadPasskeys => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();

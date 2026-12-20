@@ -2065,6 +2065,19 @@ impl MachineState {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MasterPasswordStatus {
+    pub configured: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct MasterPasswordWrite {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub current: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub password: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
 pub enum McpAuth {
     #[serde(rename = "none")]
@@ -4030,6 +4043,30 @@ pub struct VaultLoginWrite {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultPasskeySave {
+    pub passkey: AgentPasskeyWrite,
+    #[serde(deserialize_with = "nonempty")]
+    pub challenge: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultScope {
+    pub action: PasskeyVerificationAction,
+    #[serde(deserialize_with = "nonempty")]
+    pub origin: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub rp_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub challenge: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultSession {
+    #[serde(deserialize_with = "nonempty")]
+    pub token: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct VaultTotpCode {
     #[serde(deserialize_with = "nonempty")]
     pub code: String,
@@ -4037,6 +4074,14 @@ pub struct VaultTotpCode {
     pub remaining_ms: i64,
     #[serde(deserialize_with = "integer")]
     pub period_ms: i64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct VaultUnlock {
+    #[serde(deserialize_with = "nonempty")]
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub scope: Option<VaultScope>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

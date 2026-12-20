@@ -8,7 +8,7 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { createPortal } from "../../app.ts";
 import { BadRequestError } from "../../errors.ts";
-import { portalOrigin } from "../../reply.ts";
+import { PASSKEY_EXTENSION_ORIGIN, portalOrigin } from "../../reply.ts";
 import { Store } from "../../store/store.ts";
 import { PasskeyStore } from "../auth/passkeys-store.ts";
 import { createBrowserAuthTools } from "../auth/tools.ts";
@@ -38,10 +38,10 @@ function wrap<T>(fn: () => T): T {
   }
 }
 
-async function makePortalHarness() {
+async function makePortalHarness(clock = () => Date.now() / 1000) {
   const rootHome = tempDir("nako-vault-logins-");
   ensureRootDirs(rootHome);
-  const store = new Store(join(rootHome, "portal.db"));
+  const store = new Store(join(rootHome, "portal.db"), { clock });
   const ownerKey = new Uint8Array([1, 2, 3]);
   store.addCredential(ownerKey, new Uint8Array([4, 5]), 0, "owner");
   const ownerToken = store.startLogin(ownerKey);
@@ -71,7 +71,8 @@ async function makePortalHarness() {
   p.hub.backend = async (method, ...args) => {
     if (method === "secrets") return runtime.vault().list();
     if (method === "agent_passkeys") return pkStore.list();
-    if (method === "assert_agent_passkey") return wrap(() => pkStore.assertFromApi(args[0]));
+    if (method === "assert_agent_passkey") return wrap(() => pkStore.assertFromApi(args[0], args[1] === true));
+    if (method === "save_agent_passkey") return wrap(() => pkStore.saveFromApi(args[0]));
     if (method === "vault_logins") return loginStore.list();
     if (method === "save_vault_login") return wrap(() => loginStore.saveFromApi(args[0]));
     if (method === "vault_login_secret") return wrap(() => loginStore.revealSecret(String(args[0])));
@@ -315,4 +316,76 @@ test("Bitwarden import stores encrypted passwords, TOTP, and P-256 + Ed25519 pas
   expect(rmRes.status).toBe(200);
   expect(await rmRes.json()).toEqual({ removed: true });
   expect(loginStore.get(loginId)).toBeNull();
+});
+
+test("one owner master password unlocks Chrome and Android independently and changing it locks both", async () => {
+  let now = 100_000;
+  const { handler, origin, ownerToken, memberToken } = await makePortalHarness(() => now);
+  const chrome = { Origin: PASSKEY_EXTENSION_ORIGIN, "X-Nako-Extension": "1" };
+  const android = { Origin: origin.origin, "X-Nako-Client": "android" };
+  const owner = { Origin: origin.origin, Cookie: `__Host-portal=${ownerToken}` };
+  const api = (path: string, headers: Record<string, string>, payload?: unknown) => handler(new Request(`${origin.origin}/api/${path}`, {
+    method: payload === undefined ? "GET" : "POST", body: JSON.stringify(payload),
+    headers: { "Content-Type": "application/json", ...headers },
+  }));
+  const password = randomUUID();
+  const next = randomUUID();
+  const setup = "nakopass/password";
+  const unlock = "nakopass/unlock";
+  expect((await api(setup, { ...owner, Cookie: `__Host-portal=${memberToken}` }, { password })).status).toBe(403);
+  expect((await api(setup, owner, { password: "short" })).status).toBe(400);
+  expect(await (await api(setup, owner)).json()).toEqual({ configured: false });
+  expect((await api(setup, owner, { password })).status).toBe(200);
+  expect(await (await api(setup, owner)).json()).toEqual({ configured: true });
+  expect((await api(setup, owner, { password: next })).status).toBe(403);
+  expect((await api(unlock, chrome, { password: next })).status).toBe(403);
+  expect((await api(unlock, { ...chrome, Origin: origin.origin }, { password })).status).toBe(403);
+  const open = async (client: Record<string, string>, body: unknown) => {
+    const result = await api(unlock, client, body);
+    expect(result.status).toBe(200);
+    expect(result.headers.has("Set-Cookie")).toBe(false);
+    const { token } = await result.json();
+    return { ...client, "X-Nako-Vault": token };
+  };
+  const phone = await open(android, { password });
+  const browser = await open(chrome, { password });
+  for (const session of [phone, browser]) {
+    expect((await api("vault-logins", session)).status).toBe(200);
+    expect((await api("secrets", session)).status).toBe(401);
+    expect((await api(setup, session)).status).toBe(401);
+  }
+  const site = { origin: origin.origin, rp_id: origin.hostname };
+  const passkey = { ...site, credential_id: Buffer.from(randomUUID()).toString("base64"),
+    private_key: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "der", type: "pkcs8" }).toString("base64") };
+  const save = { passkey, challenge: "AQID" };
+  expect((await api("nakopass/save", browser, save)).status).toBe(403);
+  const verified = (action: string, challenge: string) => open(chrome, { password, scope: { ...site, action, challenge } });
+  const saving = await verified("save", save.challenge);
+  const saved = await api("nakopass/save", saving, save);
+  expect(saved.status).toBe(200);
+  const { name } = await saved.json();
+  const assertion = { ...site, name, challenge: "BAUG" };
+  const changed = await verified("assert", assertion.challenge);
+  expect((await api("nakopass/assert", changed, { ...assertion, challenge: "BwgJ" })).status).toBe(403);
+  expect((await api("nakopass/assert", changed, assertion)).status).toBe(403);
+  const headers = await verified("assert", assertion.challenge);
+  const result = await api("nakopass/assert", headers, assertion);
+  expect(result.status).toBe(200);
+  expect(Buffer.from((await result.json()).authenticator_data, "base64url")[32]! & 4).toBe(4);
+  expect((await api("nakopass/assert", headers, assertion)).status).toBe(403);
+  expect((await api("nakopass/lock", headers, {})).status).toBe(200);
+  expect((await api("vault-logins", headers)).status).toBe(401);
+  expect((await api(setup, owner, { current: next, password: next })).status).toBe(403);
+  expect((await api(setup, owner, { current: password, password: next })).status).toBe(200);
+  for (const session of [phone, browser]) {
+    expect((await api("vault-logins", { ...session, Cookie: owner.Cookie })).status).toBe(401);
+  }
+  expect((await api(unlock, chrome, { password })).status).toBe(403);
+  const fresh = await open(android, { password: next });
+  now += 901;
+  expect((await api("vault-logins", fresh)).status).toBe(401);
+  for (let i = 0; i < 8; i++) expect((await api(unlock, chrome, { password })).status).toBe(403);
+  expect((await api(unlock, android, { password: next })).status).toBe(429);
+  now += 61;
+  await open(chrome, { password: next });
 });

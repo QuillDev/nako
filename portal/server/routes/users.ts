@@ -21,6 +21,12 @@ export function memberChat(row: SessionRow | null, accountId: string) {
   return row?.source === "portal" && row.user_id === "member" && !!accountId && accountId !== "default" && row.account_id === accountId && !!row.chat_id && row.chat_id !== "inbox" && !row.hidden;
 }
 
+const vaultRoutes = new Set([
+  "GET /api/agent-passkeys", "POST /api/agent-passkeys", "POST /api/agent-passkeys/assert",
+  "POST /api/agent-passkeys/{name}/remove", "GET /api/vault-logins", "POST /api/vault-logins",
+  "POST /api/vault-logins/{id}/secret", "POST /api/vault-logins/{id}/totp", "POST /api/vault-logins/{id}/remove",
+  "POST /api/vault-logins/import/bitwarden",
+]);
 const publicRoutes = new Set([
   "GET /{path:.*}", "GET /api/me", "POST /api/login/options", "POST /api/register/options",
   "GET /api/me/services/callback/erp", "GET /api/me/services/callback/google", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
@@ -53,6 +59,11 @@ export function authorizeRoutes(store: Store, cookie: string, db: StateDbPool, s
           await sockets.revoke(client => client.token === old);
         }
         return response;
+      }
+      // Only these vault handlers validate vault sessions instead of Portal cookies.
+      if (/^POST \/api\/nakopass\/(unlock|lock|save|assert)$/.test(key) ||
+          (request.headers.has("X-Nako-Vault") && vaultRoutes.has(key))) {
+        return handler(request, params);
       }
       const account = store.account(requireLogin(store, request, cookie));
       if (account.role === "owner") return handler(request, params);

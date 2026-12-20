@@ -260,6 +260,8 @@ pub enum BackendCmd {
     #[cfg(target_os = "android")]
     TestWake,
     LoadPasskeys,
+    LoadMasterPassword,
+    SetMasterPassword(contracts::MasterPasswordWrite),
     RemovePasskey {
         id: String,
     },
@@ -474,6 +476,7 @@ pub enum MessageDelivery {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Setting {
+    MasterPassword,
     Name,
     Notifications,
     CopySecret(String),
@@ -671,6 +674,7 @@ pub enum BackendEvent {
 
     // Settings events
     PasskeysLoaded(Vec<Passkey>),
+    MasterPasswordStatus(bool),
     SlackJudgeLoaded(Option<ModelChoice>),
     VoiceLoaded(Option<VoiceSettings>),
     DictationLoaded(Option<DictationState>),

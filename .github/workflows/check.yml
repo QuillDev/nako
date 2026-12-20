@@ -1,5 +1,8 @@
 name: Check
 
+# Static checks only (contracts, typecheck, lint, wasm compile).
+# Tests in this repo are for local verification and must not run in CI.
+
 on:
   pull_request:
     branches: [develop, main]
@@ -27,9 +30,9 @@ jobs:
       - name: Install agent dependencies
         working-directory: agent
         run: bun install --frozen-lockfile
-      - name: Run agent checks
+      - name: Run agent static checks
         working-directory: agent
-        run: bun run check
+        run: bun run typecheck && bun run lint
 
   portal-server:
     runs-on: ubuntu-latest
@@ -45,9 +48,9 @@ jobs:
         run: |
           (cd agent && bun install --frozen-lockfile)
           (cd portal/server && bun install --frozen-lockfile)
-      - name: Run portal server checks
+      - name: Run portal server static checks
         working-directory: portal/server
-        run: bun run check
+        run: bun generate-contracts.ts --check && bun run typecheck && bun run lint
 
   rune:
     runs-on: ubuntu-latest

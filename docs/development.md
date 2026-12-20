@@ -30,7 +30,7 @@ The Rune clients share `clients/core` and keep platform code in `clients/desktop
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server checks. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. CI runs both Bun checks. Run `cargo test --locked` in `clients/` for Rune changes.
+From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server static checks and tests. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. Tests in this project are for local verification only; CI runs static checks only (contracts, typecheck, lint, and Rune wasm compile) and never runs tests. Run `cargo test --locked` in `clients/` for Rune changes.
 
 ## Client contracts
 

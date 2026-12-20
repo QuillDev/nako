@@ -21,25 +21,6 @@ function append(queue: Buffer, chunk: Buffer) {
   return bytes.subarray(Math.max(0, bytes.length - bytes.length % 2 - capacity));
 }
 
-// The capture scope (including its audio FIFOs) is gone during a handoff.
-// Speak a fixed question locally. No account information goes to speech.
-export function question() {
-  const executable = Bun.which("ffmpeg", { PATH: "/usr/bin" }) ?? Bun.which("ffmpeg");
-  if (!executable) return;
-  let child;
-  try {
-    child = Bun.spawn([executable, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "flite=text='Which account?':voice=slt",
-      "-ar", "48000", "-f", "s16le", "-"], { env: {}, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 3000 });
-  } catch { return; }
-  let audio = Buffer.alloc(0);
-  void Promise.resolve(Bun.readableStreamToBytes(child.stdout)).then(bytes => (audio = Buffer.from(bytes))).catch(() => {});
-  return () => {
-    const chunk = audio.subarray(0, frame * 3);
-    audio = audio.subarray(chunk.length);
-    return chunk.toString("base64");
-  };
-}
-
 export function voicePipes(home: string, failed: () => void) {
   const binary = Bun.which("ffmpeg", { PATH: "/usr/bin" }) ?? Bun.which("ffmpeg");
   if (!binary) throw new Error("Install FFmpeg with Flite on the desktop host first.");

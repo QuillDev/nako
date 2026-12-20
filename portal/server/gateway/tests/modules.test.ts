@@ -16,6 +16,7 @@ import { DiveActions } from "../modules/skydive/activity.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
+import { activeHold, grantDesktopAccess, hasDesktopGrant, privateAccess, registerHold } from "../desktops/privacy.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createReview } from "../modules/review/index.ts";
@@ -640,25 +641,137 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   return { host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close, question: (text: string) => ask?.("help", text) };
 }
 
-test("a pinned main desktop offers Skydive but shares only on request and keeps private login off", async () => {
-  const { host, open, manager, sent, close } = await skydiveWorld();
+test("a pinned main desktop offers Skydive, shares only on request, and hands off login privately without sending it to Dive", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld();
+  const handoff = Promise.withResolvers<{ sessionId: string; chatId: string; text: string }>();
+  runtime.facade.runTurn = async request => {
+    handoff.resolve({ sessionId: request.session.id, chatId: request.session.chat_id!, text: request.text });
+    await Bun.sleep(20);
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    await report.execute({ message: "Signed in to Google Docs." }, {
+      sessionId: request.session.id, chatId: request.session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
+    });
+    return { outcome: "success", text: "Signed in to Google Docs." };
+  };
   try {
     await host.set("desktops", { enabled: true });
     await host.set("skydive", { enabled: true });
     const { ticket, skydive } = await open("main", "KIND=hypr\nPINNED=1");
     expect(skydive?.active).toBe(false);
     expect(sent).toEqual([]);
-    const send = (text: string) => viewDesktop(manager, "main", {
-      action: "input", ticket, events: [], skydive: { kind: "direct", text },
+    const send = (text?: string) => viewDesktop(manager, "main", {
+      action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
     });
-    const denied = (await send("Log me in")).skydive;
-    expect(denied?.active).toBe(false);
-    expect(denied?.message).toMatch(/private sign-in/i);
+    const started = (await send("login")).skydive;
+    expect(started?.active).toBe(true);
     expect(sent).toEqual([]);
-    expect((await send("Pick mint")).skydive?.active).toBe(true);
-    expect((await send("Log me in")).skydive?.message).toBe(denied!.message);
+    const turn = await handoff.promise;
+    expect(turn.chatId).toMatch(/^dive-desk-/);
+    expect(turn.text).toContain("main");
+    expect(turn.text).toContain("computer_use");
+    expect(turn.text).toContain("login");
+    const deadline = Date.now() + 2000;
+    while (Date.now() < deadline && !sent.some(line => line.includes("Signed in to Google Docs."))) await Bun.sleep(10);
+    expect(sent).toEqual(["share main", "[Nako] Signed in to Google Docs. Do not retry sign-in or repeat earlier actions. Wait for the owner."]);
+    expect((await send()).skydive?.message).toBe("Nako: Signed in to Google Docs.");
     await viewDesktop(manager, "main", { action: "close", ticket });
-    expect(sent).toEqual(["share main", "Pick mint", "stop"]);
+  } finally {
+    await close();
+  }
+});
+
+async function waitFor(pred: () => Promise<boolean> | boolean) {
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    if (await pred()) return;
+    await Bun.sleep(10);
+  }
+  throw new Error("Timed out waiting for Dive handoff state");
+}
+
+test("Dive private handoff supports interactive owner replies, co-driver delegation, cancellation, and private hold isolation", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
+    lines: [],
+    judge: async ({ text }) => ({ respond: text.includes("okta"), reason: "PRIVATE" }),
+  });
+  const turns: Array<{ sessionId: string; chatId: string; text: string }> = [];
+  let holdSecondTurn: ReturnType<typeof Promise.withResolvers<void>> | undefined;
+  runtime.facade.runTurn = async request => {
+    const entry = { sessionId: request.session.id, chatId: request.session.chat_id!, text: request.text };
+    turns.push(entry);
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const ctx = { sessionId: entry.sessionId, chatId: entry.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    if (entry.chatId.startsWith("dive-desk-") && request.text.includes('Owner request: "sign into google docs"')) {
+      await report.execute({ message: "Which account: work or personal?", need_input: true }, ctx);
+      return { outcome: "success", text: "Which account?" };
+    }
+    if (entry.chatId.startsWith("dive-desk-") && request.text === "work") {
+      await report.execute({ message: "Signed in with work account." }, ctx);
+      return { outcome: "success", text: "Done" };
+    }
+    if (entry.chatId.startsWith("dive-desk-") && request.text.includes('Owner request: "help me get past okta"')) {
+      holdSecondTurn = Promise.withResolvers<void>();
+      await holdSecondTurn.promise;
+      return { outcome: "cancelled", text: "" };
+    }
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+
+    // 1. Natural phrasing starts private handoff, pauses for need_input, accepts owner reply in Dive bar, and resumes Dive.
+    await input({ kind: "direct", text: "sign into google docs" });
+    await waitFor(async () => (await input()).skydive?.message === "Nako: Which account: work or personal?");
+    // Stays paused after turn finishes because need_input was true.
+    expect(sent).toEqual([]);
+    await input({ kind: "direct", text: "work" });
+    await waitFor(() => sent.some(line => line.includes("Signed in with work account.")));
+    expect((await input()).skydive?.message).toBe("Nako: Signed in with work account.");
+    const privateChat = turns.find(t => t.text.includes("sign into google docs"))!.chatId;
+    expect(turns.find(t => t.text === "work")?.chatId).toBe(privateChat);
+
+    // 2. Co-driver can delegate indirect auth phrasing with delegate:true, private:true, and "cancel" aborts cleanly.
+    await input({ kind: "direct", text: "help me get past okta" });
+    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-")));
+    const guide = turns.find(t => t.chatId.startsWith("skydive-"))!;
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const delegated = await control.execute({ request: 2, delegate: true, private: true }, {
+      sessionId: guide.sessionId, chatId: guide.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
+    });
+    expect(delegated).toMatchObject({ status: expect.stringMatching(/privately/i) });
+    await waitFor(() => !!holdSecondTurn);
+    await input({ kind: "direct", text: "cancel" });
+    holdSecondTurn!.resolve();
+    await waitFor(() => sent.some(line => line.includes("Handoff cancelled.")));
+
+    // 3. Private hold and desktop grants authorize only the owning session (and follow thread handoffs), blocking others.
+    const desk = manager.read("studio")!;
+    let valid = true;
+    const held = registerHold(manager, desk, { generation: "gen-1", sessionId: "session-a", label: "Private", check: () => valid });
+    expect(activeHold(manager, desk)).toEqual({ label: "Private", sessionId: "session-a" });
+    expect(privateAccess(manager, desk, "session-a")?.generation).toBe("gen-1");
+    expect(privateAccess(manager, desk, "session-b")).toBeUndefined();
+    held.move("session-a2");
+    expect(privateAccess(manager, desk, "session-a")).toBeUndefined();
+    expect(privateAccess(manager, desk, "session-a2")?.generation).toBe("gen-1");
+    valid = false;
+    expect(privateAccess(manager, desk, "session-a2")).toBeUndefined();
+    held.release();
+    expect(activeHold(manager, desk)).toBeUndefined();
+
+    const grant = grantDesktopAccess(manager, desk, "handoff-1");
+    expect(hasDesktopGrant(manager, desk, "handoff-1")).toBe(true);
+    expect(hasDesktopGrant(manager, desk, "other-session")).toBe(false);
+    grant.move("handoff-2");
+    expect(hasDesktopGrant(manager, desk, "handoff-1")).toBe(false);
+    expect(hasDesktopGrant(manager, desk, "handoff-2")).toBe(true);
+    grant.release();
+    expect(hasDesktopGrant(manager, desk, "handoff-2")).toBe(false);
+
+    await viewDesktop(manager, "studio", { action: "close", ticket });
   } finally {
     await close();
   }

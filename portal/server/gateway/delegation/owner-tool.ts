@@ -1,9 +1,6 @@
 import { z } from "zod";
 import { defineTool } from "../../../../agent/src/tools/registry.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { assertDesktopAccess } from "../desktops/manager.ts";
-import { desktopManager, chatLiveness } from "../desktops/reaper.ts";
-import { loginCommand, requestSignIn } from "../desktops/sign-in.ts";
 import { accessTools } from "../tools/access.ts";
 import type { PortalApiCall } from "../tools/groups.ts";
 import type { ModulePolicy } from "../policy.ts";
@@ -72,43 +69,6 @@ function ownerInstruction({ session, requesterId, platformMessage, text }: TurnR
   if ((session.source === "slack" || session.source === "discord") && session.user_id === requesterId) return platformMessage?.text.trim();
 }
 
-function onlyDesktop(manager: ReturnType<typeof desktopManager>, name: string, session: string) {
-  const seats = manager.list().filter(d => !d.pinned && d.kind === "wayland" && d.name !== "main");
-  const own = seats.filter(d => d.owner === session);
-  const eligible = own.length ? own : seats.filter(d => !d.owner);
-  return eligible.length === 1 && eligible[0].name === name;
-}
-
-function signInTool(runtime: NakoRuntime, turn: TurnRequest, message: number) {
-  let used = false;
-  const context = turn.history.slice(0, -1).findLast(row => row.role === "user" && row.sender_type === "user" && row.sender_id === "owner");
-  const previous = context?.content ?? undefined;
-  return defineTool({
-    name: "desktop_sign_in",
-    description: "Sign in with Bitwarden on the focused HTTPS site of the named desktop when the owner says log me in. Nako pauses and restores sharing. Never handle credentials. Check the result before claiming success. If asked which account, have the owner say log me in with my work or personal account.",
-    parameters: z.strictObject({ name: z.string() }),
-    execute: async ({ name }, caller) => {
-      const login = loginCommand(turn.text, name);
-      if (used || !login) return { error: "Ask the owner to say log me in on this desktop." };
-      used = true;
-      const session = turn.session.id;
-      const config = await runtime.config.get();
-      if (caller.sessionId !== session || caller.accountId !== "default" || caller.platform !== "portal" || caller.restricted ||
-          caller.coworkerAccess || caller.work || caller.coworker || caller.checkJob || !config.modules?.desktops?.enabled ||
-          turn.signal.aborted || !await trusted(runtime.store, turn, message)) return { error: "Ask in your own Portal chat." };
-      const manager = desktopManager(config, runtime.rootHome);
-      const desk = manager.read(name);
-      if (!desk) return { error: "Open the desktop first." };
-      await assertDesktopAccess(desk, session, chatLiveness(runtime.store));
-      if (!login.named && !onlyDesktop(manager, name, session)) {
-        return { error: "Name the desktop, e.g. log me in on studio." };
-      }
-      return requestSignIn(manager, desk, { scope: session, text: turn.text, signal: turn.signal,
-        context: previous, verify: () => trusted(runtime.store, turn, message) });
-    },
-  });
-}
-
 // Neither the model nor a proposal supplies a decision, a recipient or the outgoing words.
 export function ownerTools(runtime: NakoRuntime, turn: TurnRequest, modules: ModulePolicy | undefined, task: boolean, permissions?: PortalApiCall) {
   const { session, sender, requesterId } = turn;
@@ -145,7 +105,6 @@ export function ownerTools(runtime: NakoRuntime, turn: TurnRequest, modules: Mod
     },
   })];
   if (fresh.active === 1 && session.source === "portal" && session.chat_id && !session.chat_id.startsWith("legacy-inbox-")) {
-    if (modules) tools.push(signInTool(runtime, turn, fresh.id));
     tools.push(...accessTools(runtime, turn, store => trusted(store, turn, fresh.id), permissions));
   }
   return tools;

@@ -1,6 +1,6 @@
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { ToolContext } from "../../../agent/src/providers/types.ts";
-import { lockSeat, sharedGeneration } from "./desktops/privacy.ts";
+import { lockSeat, privateAccess, sharedGeneration } from "./desktops/privacy.ts";
 import { assertDesktopAccess } from "./desktops/manager.ts";
 import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
@@ -59,8 +59,17 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
     const manager = desktopManager(config, core.rootHome);
     const desk = manager.read(name);
     if (!desk) return null;
-    await assertDesktopAccess(desk, ctx.sessionId, chats);
+    await assertDesktopAccess(desk, ctx.sessionId, chats, manager);
     manager.touch(name, ctx);
+    const held = privateAccess(manager, desk, ctx.sessionId);
+    if (held) {
+      const acquire = () => {
+        const now = manager.read(name);
+        if (!now || now.instance !== desk.instance || !held.check()) throw new Error("Desktop changed");
+        return { release: () => {}, disconnect: true };
+      };
+      return { endpoint: `http://127.0.0.1:${desk.cdpPort}`, instance: `${desk.instance}-private-${held.generation}`, acquire };
+    }
     const generation = sharedGeneration(desk);
     const instance = generation ? `${desk.instance}-${generation}` : desk.instance ?? "legacy";
     const acquire = () => {

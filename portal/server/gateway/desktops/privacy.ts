@@ -57,6 +57,93 @@ function hostEnv() {
   return { HOME: homedir(), PATH: "/usr/bin:/bin", XDG_RUNTIME_DIR, DBUS_SESSION_BUS_ADDRESS };
 }
 
+type HeldDesktop = {
+  instance: string;
+  generation: string;
+  sessionId: string;
+  label: string;
+  check: () => boolean;
+};
+
+const heldDesktops = new Map<string, HeldDesktop>();
+const grantedDesktops = new Map<string, Map<symbol, { instance: string; sessionId: string }>>();
+const holdKey = (root: string, name: string) => `${root}\0${name}`;
+
+export function activeHold(manager: DesktopManager, d: Desktop) {
+  if (!d.instance) return;
+  const entry = heldDesktops.get(holdKey(manager.root, d.name));
+  if (entry && entry.instance === d.instance && entry.check()) return { label: entry.label, sessionId: entry.sessionId };
+}
+
+export function privateAccess(manager: DesktopManager, d: Desktop, sessionId?: string) {
+  if (!d.instance || !sessionId) return;
+  const entry = heldDesktops.get(holdKey(manager.root, d.name));
+  if (!entry || entry.instance !== d.instance || entry.sessionId !== sessionId || !entry.check()) return;
+  return { generation: entry.generation, check: entry.check };
+}
+
+export function grantDesktopAccess(manager: DesktopManager, d: Desktop, sessionId: string) {
+  const key = holdKey(manager.root, d.name);
+  const token = Symbol("grant");
+  const entry = { instance: d.instance ?? "", sessionId };
+  let grants = grantedDesktops.get(key);
+  if (!grants) {
+    grants = new Map();
+    grantedDesktops.set(key, grants);
+  }
+  grants.set(token, entry);
+  return {
+    move(next: string) {
+      if (grants.get(token) === entry) entry.sessionId = next;
+    },
+    release() {
+      grants.delete(token);
+      if (grants.size === 0 && grantedDesktops.get(key) === grants) grantedDesktops.delete(key);
+    },
+  };
+}
+
+export function hasDesktopGrant(manager: DesktopManager, d: Desktop, sessionId?: string) {
+  if (!sessionId) return false;
+  if (privateAccess(manager, d, sessionId)) return true;
+  const grants = grantedDesktops.get(holdKey(manager.root, d.name));
+  if (!grants) return false;
+  const instance = d.instance ?? "";
+  for (const entry of grants.values()) {
+    if (entry.instance === instance && entry.sessionId === sessionId) return true;
+  }
+  return false;
+}
+
+export function registerHold(manager: DesktopManager, d: Desktop, entry: Omit<HeldDesktop, "instance">) {
+  if (!d.instance) throw unavailable();
+  const key = holdKey(manager.root, d.name);
+  const record: HeldDesktop = { instance: d.instance, ...entry };
+  heldDesktops.set(key, record);
+  return {
+    move(sessionId: string) {
+      if (heldDesktops.get(key) === record) record.sessionId = sessionId;
+    },
+    release() {
+      if (heldDesktops.get(key) === record) heldDesktops.delete(key);
+    },
+  };
+}
+
+// Read the private Wayland display directly while sharing is paused.
+export function privateDisplay(d: Desktop) {
+  const base = process.env.XDG_RUNTIME_DIR;
+  if (!base || !d.streamPort) throw unavailable();
+  const socket = readFileSync(join(runtime(d), "display"), "utf8").trim();
+  if (!/^[a-zA-Z0-9_-]+$/.test(socket)) throw unavailable();
+  return {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    XDG_RUNTIME_DIR: join(base, `w${d.streamPort}`),
+    WAYLAND_DISPLAY: socket,
+    WAYLAND_SOCKET: undefined,
+  };
+}
+
 // Scope the entire capture tree, not just the launcher. Don't forward gateway
 // credentials or the host service environment to the child.
 export function captureCommand(d: Desktop, cmd: string[], env: Record<string, string | undefined>) {

@@ -3,14 +3,15 @@ import { readFileSync, rmSync } from "node:fs";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { assertDesktopAccess, type ChatLiveness, desktopLabels, DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
-import { sharedGeneration } from "../desktops/privacy.ts";
+import { privateAccess, sharedGeneration } from "../desktops/privacy.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
 import { defineTool, type ContentResult, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { scratchDir } from "../../../../agent/src/tools/shared.ts";
 
-function shown(s: DesktopStatus) {
+function shown(s: DesktopStatus, allowed = false) {
   const { name, state, owner, task, stack, since } = s;
   const details = { name, state, owner, task, stack, since };
+  if (allowed) return { ...details, cdp: s.cdp, private: true };
   try { sharedGeneration(s); }
   catch {
     return { ...details, privacy: "Sharing paused. Wait for sign-in to finish. Never use a direct browser connection." };
@@ -38,16 +39,16 @@ export function createDesktopTools(deps: {
       execute: async ({ action, name, task, stack }, ctx): Promise<unknown> => {
         if (action !== "open" && (task || stack)) return { error: "task and stack are only for open" };
         const m = await manager();
-        if (action === "list") return { desktops: (await m.statuses()).map(shown) };
+        if (action === "list") return { desktops: (await m.statuses()).map(s => shown(s, !!privateAccess(m, s, ctx.sessionId))) };
         if (!name) return { error: `${action} needs a desktop name` };
         const existing = m.read(name);
-        if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats);
+        if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats, m);
         if (action === "open") {
           const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing, use: ctx });
-          return { ...shown(opened), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
+          return { ...shown(opened, !!privateAccess(m, opened, ctx.sessionId)), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
         }
         if (!existing) return { error: `no desktop ${name}` };
-        if (action === "info") return shown(await m.status(existing));
+        if (action === "info") return shown(await m.status(existing), !!privateAccess(m, existing, ctx.sessionId));
         if (action === "stop") {
           await m.stop(name);
           return { stopped: name };
@@ -59,7 +60,7 @@ export function createDesktopTools(deps: {
         }
         m.touch(name, ctx);
         const out = join(scratchDir(deps.rootHome), `desktop-${name}-${Date.now()}.png`);
-        await m.screenshot(name, out);
+        await m.screenshot(name, out, ctx.sessionId);
         const png = readFileSync(out);
         rmSync(out, { force: true });
         const result: ContentResult = { content: [{ type: "image", mimeType: "image/png", base64: png.toString("base64") }] };

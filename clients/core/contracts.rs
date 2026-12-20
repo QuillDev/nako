@@ -3429,6 +3429,8 @@ impl SkydiveState {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkydiveStatus {
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub takeover: Option<bool>,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub audio: Option<String>,

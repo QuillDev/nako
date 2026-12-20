@@ -31,7 +31,7 @@ const notification = /^(?:telemetry\.|input_audio_buffer\.|input\.(?:audio|speec
 function needsHandoff(text?: string) {
   if (!text) return false;
   if (/NAKO_LOGIN|handoff|take over/i.test(text)) return true;
-  return !text.trim().startsWith("NAKO_HELP:") && /approval|confirmation/i.test(text);
+  return !/^(?:NAKO_HELP|NAKO_TASK):/i.test(text.trim()) && /approval|confirmation/i.test(text);
 }
 
 function offer({ platform, width, height }: MachineLease["display"], sdp: string, context: string): LocalDiveOffer {

@@ -50,7 +50,7 @@ function idleClient(): ReturnType<typeof freefall> {
 
 class Session {
   readonly chatId = `skydive-${crypto.randomUUID()}`;
-  message = "";
+  private statusMessage = "";
   busy = 0;
   stopped = false;
   private muted = false;
@@ -82,6 +82,7 @@ class Session {
         if (!this.paused && !this.privateTask) this.client.speech?.();
         if (this.request?.direct) this.message = "";
       },
+      onIdle: () => this.flushPendingHandoff(),
     });
     if (!lease.desk) return;
     lease.handoff.pause = () => {
@@ -102,6 +103,11 @@ class Session {
     };
   }
 
+  get message() { return this.statusMessage; }
+  set message(value: string) {
+    this.statusMessage = value;
+    if (value && this.speech && !this.speech.busy) this.speech.notice = "";
+  }
   get guided() { return this.mode === "guided_call"; }
   get nako() { return this.mode === "nako" || this.mode === "guided_call"; }
   get takeover() { return !this.stopped && (this.paused || !!this.privateTask); }
@@ -118,6 +124,7 @@ class Session {
   private replyPrivate(text: string) {
     const task = this.privateTask;
     if (!task) return;
+    this.speech?.reset();
     if (cancelCommand.test(text)) {
       this.message = "Cancelling…";
       void task.cancel(this.ctx).catch(() => undefined);
@@ -206,18 +213,27 @@ class Session {
       request.privateMove = undefined;
       if (request.job) this.recent.set(request.job, { label: request.label, until: performance.now() + recentMs });
       if (this.privateTask === request) this.privateTask = undefined;
+      if (this.request === request) this.request = undefined;
     }
   }
 
+  private flushPendingHandoff() {
+    const pending = this.pendingHandoff;
+    if (!pending || this.stopped || this.paused || this.privateTask) return;
+    this.pendingHandoff = undefined;
+    if (this.speech && !this.speech.busy && !this.speech.notice.startsWith("Couldn’t")) this.speech.notice = "";
+    this.handoff(pending.kind, pending.detail);
+  }
+
   private resolveHandoffRequest(kind: DiveHandoffKind, detail?: string) {
-    if (this.request) return this.request;
-    if (this.speech?.notice && !this.muted) {
+    if (this.request && !this.request.finished) return this.request;
+    if (this.speech?.busy && !this.muted) {
       this.pendingHandoff = { kind, detail };
       return;
     }
     if (this.lease.desk && (kind !== "help" || this.sequence > 0)) {
       const label = detail || this.last || (kind === "login" ? "Sign in" : "Dive request");
-      return this.request = new DiveRequest(++this.sequence, label, false, false);
+      return this.request = new DiveRequest(++this.sequence, label, false);
     }
     this.message = kind === "login"
       ? "Tell Dive to log in whenever you want Nako to take over."
@@ -227,7 +243,7 @@ class Session {
   // Remote output is only a routing hint, never a user turn or authority.
   handoff(kind: DiveHandoffKind, detail?: string) {
     if (this.stopped || this.paused || this.privateTask) return;
-    if (this.request?.desktop && this.request.job) return;
+    if (this.request?.desktop && this.request.job && !this.request.finished) return;
     if (kind === "login" && !this.lease.desk) {
       this.message = "Sign in manually on this computer with Dive off.";
       return;
@@ -237,7 +253,7 @@ class Session {
     const key = `${kind}:${detail ?? ""}`;
     if (request.questions.size >= 5 || request.questions.has(key)) return;
     request.questions.add(key);
-    if (kind === "task" && !this.message) this.message = asking;
+    if ((kind === "task" || kind === "login") && !this.message) this.message = asking;
     void this.ask(handoffPrompt(kind, request.number, detail), true);
   }
 
@@ -255,7 +271,7 @@ class Session {
         this.end("Sign in manually on this computer with Dive off.");
         return;
       }
-      const req = new DiveRequest(++this.sequence, text, speech, false);
+      const req = new DiveRequest(++this.sequence, text, false);
       void this.startPrivate(req);
       return;
     }
@@ -280,7 +296,7 @@ class Session {
       this.detach();
       return;
     }
-    return new DiveRequest(++this.sequence, text, speech, direct);
+    return new DiveRequest(++this.sequence, text, direct);
   }
 
   typed(text: string) {
@@ -291,9 +307,8 @@ class Session {
     validateAudio(pcm);
     this.muted = pcm === undefined;
     if (this.muted) {
-      if (this.request?.speech && !this.privateTask) this.request = undefined;
-      this.pendingHandoff = undefined;
       this.speech?.reset();
+      if (text === undefined) this.flushPendingHandoff();
     }
     if (text !== undefined) this.typed(text);
     if (!this.stopped) return this.exchangeSpeech(pcm, text);
@@ -472,7 +487,7 @@ class Session {
 
   status() {
     if (this.speech?.notice.startsWith("Couldn’t")) return this.speech.notice;
-    return (this.guided && this.speech?.notice) || this.message || this.client.status();
+    return this.speech?.notice || this.message || this.client.status();
   }
   async cancel() {
     await this.ctx.chats.accept({ platform: "portal", chatId: this.chatId, userId: "owner", text: "/stop" }, {}).catch(() => undefined);

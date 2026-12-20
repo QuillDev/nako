@@ -104,7 +104,7 @@ export class DiveRequest {
   privateAbort?: AbortController;
   desktopGrant?: { move(sessionId: string): void; release(): void };
   readonly reports = new Set<string>();
-  constructor(readonly number: number, readonly text: string, readonly speech: boolean, public direct: boolean) {}
+  constructor(readonly number: number, readonly text: string, public direct: boolean) {}
 
   delegate(driver: Driver, current: () => boolean, options: DelegateOptions = {}) {
     return this.work ??= this.start(driver, current, options);

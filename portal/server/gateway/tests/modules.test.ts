@@ -33,7 +33,7 @@ import type { NakoModule } from "../modules/api.ts";
 const SECRET = "hook-secret";
 
 /** A host over real storage, and a Portal that keeps what it's sent as messages. */
-async function world(modules: NakoModule[], speech?: { lines: string[]; judge: ModuleContext["judge"] }) {
+async function world(modules: NakoModule[], speech?: { lines: Array<string | (() => Promise<string>)>; judge: ModuleContext["judge"] }) {
   const rootHome = mkdtempSync(join(tmpdir(), "nako-modules-"));
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
@@ -44,7 +44,10 @@ async function world(modules: NakoModule[], speech?: { lines: string[]; judge: M
   const inbox: string[] = [];
   const started: Array<{ session: string; title: string; text: string }> = [];
   const call = async (_method: string, path: string, body: unknown) => {
-    if (path === "/dictation/transcribe") return { transcript: speech?.lines.shift(), durationMs: 900 };
+    if (path === "/dictation/transcribe") {
+      const next = speech?.lines.shift();
+      return { transcript: typeof next === "function" ? await next() : next, durationMs: 900 };
+    }
     if (portal.down) throw new Error("portal is down");
     const { text, title } = body as { text: string; title?: string };
     let session = /^\/sessions\/(.+)\/messages$/.exec(path)?.[1];
@@ -799,6 +802,89 @@ test("Dive takeover keeps the live viewer and activity visible, accepts verbal a
 
     await viewDesktop(manager, "studio", { action: "close", ticket });
   } finally {
+    await close();
+  }
+});
+
+test("Dive voice calls keep interrupted commands, surface speech feedback, flush parked handoffs, and keep spoken requests attached across mute", async () => {
+  const loginStarted = Promise.withResolvers<void>();
+  const loginRelease = Promise.withResolvers<string>();
+  const emptyStarted = Promise.withResolvers<void>();
+  const emptyRelease = Promise.withResolvers<string>();
+  const { host, runtime, open, manager, sent, tools, rootHome, signal, close } = await skydiveWorld({
+    lines: [
+      async () => { loginStarted.resolve(); return await loginRelease.promise; },
+      "",
+      async () => { emptyStarted.resolve(); return await emptyRelease.promise; },
+      "summarize the comments",
+    ],
+    judge: async () => ({ respond: true, reason: "DRIVE" }),
+  });
+  const turns: Array<{ sessionId: string; chatId: string; text: string }> = [];
+  runtime.facade.runTurn = async request => {
+    const entry = { sessionId: request.session.id, chatId: request.session.chat_id!, text: request.text };
+    turns.push(entry);
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const ctx = { sessionId: entry.sessionId, chatId: entry.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    if (entry.chatId.startsWith("dive-desk-") && request.text.includes("login w/ my personal account")) {
+      await report.execute({ message: "Signed in." }, ctx);
+      return { outcome: "success", text: "Done" };
+    }
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    const sendFrame = (volume: number) => input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    const speak = async () => {
+      for (const volume of [12, 0, 0]) await sendFrame(volume);
+    };
+
+    // 1. Brief trailing sound during local transcription keeps the spoken login command and surfaces live voice feedback.
+    await input({ kind: "call" });
+    expect((await sendFrame(12)).skydive?.message).toBe("Listening…");
+    await sendFrame(0);
+    await sendFrame(0);
+    await loginStarted.promise;
+    expect((await input()).skydive?.message).toBe("Transcribing…");
+    // Brief echo/breath hits mic while first clip is transcribing.
+    await sendFrame(12);
+    loginRelease.resolve("can you login w/ my personal account");
+    await Bun.sleep(10);
+    // Trailing noise ends and transcribes empty; spoken login must still trigger takeover.
+    await sendFrame(0);
+    await sendFrame(0);
+    await waitFor(() => sent.some(line => line.includes("Signed in.")));
+    expect(turns.some(t => t.chatId.startsWith("dive-desk-") && t.text.includes("login w/ my personal account"))).toBe(true);
+
+    // 2. A Dive NAKO_LOGIN signal parked during transcription still fires when speech transcribes empty.
+    await speak();
+    await emptyStarted.promise;
+    signal("login", "Google sign-in on YouTube");
+    emptyRelease.resolve("");
+    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("Google sign-in on YouTube")));
+
+    // 3. Muting the mic keeps a spoken desktop task attached just like a typed request.
+    await speak();
+    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("summarize the comments")));
+    const guide = turns.find(t => t.chatId.startsWith("skydive-"))!;
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const guideCtx = { sessionId: guide.sessionId, chatId: guide.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    const reqNum = Number(turns.findLast(t => t.chatId.startsWith("skydive-") && t.text.includes("summarize the comments"))!.text.match(/\[Owner request (\d+)\]/)?.[1]);
+    expect(await control.execute({ request: reqNum, delegate: true, mode: "desktop", task: "Summarize comments" }, guideCtx)).toMatchObject({ status: expect.stringMatching(/Queued/i) });
+    await waitFor(async () => (await runtime.store.listSessions({ source: "portal" })).some(s => s.chat_id?.startsWith("dive-desk-") && s.title === "Dive: desktop task"));
+    const job = (await runtime.store.listSessions({ source: "portal" })).find(s => s.chat_id?.startsWith("dive-desk-") && s.title === "Dive: desktop task")!;
+    const workerCtx = { sessionId: job.id, chatId: job.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    // Mute the mic while the spoken desktop task is running.
+    await input({ kind: "audio" });
+    expect(await control.execute({ instruction: "Scroll down to comments" }, workerCtx)).toEqual({ sent: true });
+    expect(await report.execute({ message: "Summarized top comments." }, workerCtx)).toEqual({ sent: true });
+  } finally {
+    loginRelease.resolve("");
+    emptyRelease.resolve("");
     await close();
   }
 });

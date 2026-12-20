@@ -1,10 +1,10 @@
 // Runs only in the throwaway home set up by bitwarden.test.ts.
-import type { z } from "zod";
+import { z } from "zod";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
+import { ensureRootDirs, type AppConfig } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { DesktopReply } from "../desktops/request.ts";
 import { desktopManager } from "../desktops/reaper.ts";
@@ -15,6 +15,35 @@ import { turnPolicy } from "../policy.ts";
 import { NakoRuntime } from "../runtime.ts";
 import { createBuiltinTools } from "../tools/index.ts";
 import { PortalLink } from "../transports/portal-link.ts";
+
+function simulateAgent(runtime: NakoRuntime, host: ModuleHost, config: AppConfig, rootHome: string) {
+  const heard: string[] = [];
+  const help: string[] = [];
+  const loginTurns: string[] = [];
+  const replays: unknown[] = [];
+  const flags = { decline: false };
+  runtime.facade.runTurn = async request => {
+    const sessionId = request.session.id;
+    const chatId = request.session.chat_id ?? "";
+    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal: request.signal };
+    const policy = await turnPolicy(runtime, request, config, host);
+    assert(!policy.guest);
+    const tool = policy.turnTools?.find(t => t.name === "desktop_sign_in");
+    if (chatId.startsWith("skydive-")) help.push(request.text);
+    if (!policy.teamWorkspace && policy.onlyTools?.has("skydive_sign_in")) {
+      loginTurns.push(request.text);
+      if (!flags.decline) {
+        const login = host.tools(config).find(t => t.name === "skydive_sign_in")!;
+        const result = login.execute({}, ctx);
+        replays.push(await login.execute({}, ctx));
+        loginTurns.push(JSON.stringify(await result));
+      }
+    }
+    if (tool) heard.push(JSON.stringify(await tool.execute({ name: "studio" }, ctx)));
+    return { outcome: "success", text: "Done" };
+  };
+  return { heard, help, loginTurns, flags, replays };
+}
 
 export async function exercise(port: number, youtube = false) {
   const home = homedir();
@@ -42,19 +71,7 @@ export async function exercise(port: number, youtube = false) {
   const link = new PortalLink(runtime, { modules: host });
   const method = link.methods().desktop_view;
   const view = async (request: object) => DesktopReply.parse(await Reflect.apply(method, null, ["studio", { instance, ...request }]));
-  const heard: string[] = [];
-  const help: string[] = [];
-  runtime.facade.runTurn = async request => {
-    const sessionId = request.session.id;
-    const chatId = request.session.chat_id ?? "";
-    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome, signal: request.signal };
-    const policy = await turnPolicy(runtime, request, config, host);
-    assert(!policy.guest);
-    const tool = policy.turnTools?.find(t => t.name === "desktop_sign_in");
-    if (chatId.startsWith("skydive-")) help.push(request.text);
-    if (tool) heard.push(JSON.stringify(await tool.execute({ name: "studio" }, ctx)));
-    return { outcome: "success", text: "Done" };
-  };
+  const { heard, help, loginTurns, replays, flags } = simulateAgent(runtime, host, config, rootHome);
   try {
     const { ticket } = await view({ action: "open" });
     let revision: number | undefined;
@@ -93,11 +110,12 @@ export async function exercise(port: number, youtube = false) {
       assert.equal(await manager.preview("studio"), null);
       assert.equal(sent.length, 1);
       await fetch(`http://127.0.0.1:${port}/approve`);
-      const done = await until(reply => !reply.signingIn);
+      const done = await until(reply => !reply.signingIn && loginTurns.some(t => /account verified/i.test(t)));
       assert.match(done.skydive?.message ?? "", /Signed in to YouTube/);
       assert(done.skydive?.active);
       assert.match(sent.at(-1)!, /account verified/i);
       assert(sent.every(text => !/personal|@|phone|password|passkey/i.test(text)));
+      assert.doesNotMatch(loginTurns.join(" "), /personal|@|phone|example.test|youtube|passkey/i);
       assert.deepEqual(help, []);
       await view({ action: "close", ticket });
       return;
@@ -114,6 +132,13 @@ export async function exercise(port: number, youtube = false) {
     await until(reply => !!reply.skydive?.message.includes("sign-in form"));
     assert(!existsSync(used));
     assert.equal(help.length, 1);
+    assert.deepEqual(loginTurns, []);
+    flags.decline = true;
+    await speak("Log me in.");
+    await until(reply => (loginTurns.length > 0 && !reply.signingIn) || !!reply.choice);
+    assert(!existsSync(used));
+    assert.equal(loginTurns.length, 1);
+    flags.decline = false;
     await speak("Could you go ahead and sign in, please?");
     const prompt = await choice();
     assert.equal(prompt.signingIn, "https://accounts.example.test");
@@ -130,6 +155,9 @@ export async function exercise(port: number, youtube = false) {
     await speak("This one.");
     assert((await submitted()).skydive?.active);
     await view({ action: "input", events: [], ticket, revision: prompt.revision, skydive: { kind: "audio", pcm: "", text: "Work" } });
+    await until(() => loginTurns.some(t => /submitted/i.test(t) && /not confirmed/i.test(t)));
+    assert(z.tuple([z.object({ error: z.string() })]).safeParse(replays).success);
+    assert.doesNotMatch(loginTurns.join(" "), /first|second|Work|example.test/);
     assert(sent.every(text => !text.includes("second") && !text.includes("Work")));
     assert.equal(help.length, 1);
     await input({ kind: "audio", pcm: "", text: "Ask Nako to sign me in" });

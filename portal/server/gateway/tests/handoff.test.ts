@@ -271,8 +271,12 @@ test("a detached Skydive chat keeps knowledge access without inheriting normal d
   const { runtime, wires } = await setup();
   const send = async (chatId: string) => {
     await runtime.handleInbound({ platform: "portal", userId: "owner", chatId, text: "What can you help with?" });
-    return JSON.parse(wires.at(-1)!).tools.map((t: { name: string }) => t.name).toSorted();
+    return (JSON.parse(wires.at(-1)!).tools ?? []).map((t: { name: string }) => t.name).toSorted();
   };
   expect(await send(`skydive-${crypto.randomUUID()}`)).toEqual(["search_context", "skill_view", "skills_list"]);
+  for (const prefix of ["dive-login-", "dive-desk-"]) {
+    const tools = await send(prefix + crypto.randomUUID());
+    for (const tool of ["terminal", "computer_use", "browser_exec", "desktop", "desktop_sign_in"]) expect(tools).not.toContain(tool);
+  }
   expect(await send("chat-1")).toContain("terminal");
 });

@@ -602,7 +602,7 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 
 async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
-  let ask: ((kind: "login" | "help", question?: string) => void) | undefined;
+  let ask: ((kind: "login" | "task" | "help", detail?: string) => void) | undefined;
   const module = createSkydive((lease, _prefix, _ended, voice, report) => {
     ask = report;
     sent.push(`share ${lease.desk ? lease.desk.name : lease.display.platform}`);
@@ -638,7 +638,11 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
     await runtime.drain(1000);
     await runtime.close();
   }
-  return { host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close, question: (text: string) => ask?.("help", text) };
+  return {
+    host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close,
+    question: (text: string) => ask?.("help", text),
+    signal: (kind: "login" | "task" | "help", detail?: string) => ask?.(kind, detail),
+  };
 }
 
 test("a pinned main desktop offers Skydive, shares only on request, and hands off login privately without sending it to Dive", async () => {
@@ -689,10 +693,10 @@ async function waitFor(pred: () => Promise<boolean> | boolean) {
   throw new Error("Timed out waiting for Dive handoff state");
 }
 
-test("Dive private handoff supports interactive owner replies, co-driver delegation, cancellation, and private hold isolation", async () => {
-  const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
-    lines: [],
-    judge: async ({ text }) => ({ respond: text.includes("okta"), reason: "PRIVATE" }),
+test("Dive takeover keeps the live viewer and activity visible, accepts verbal and typed confirmations, and delegates contextual follow-ups without a blind judge", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, signal, close } = await skydiveWorld({
+    lines: ["sign into google docs", "yes"],
+    judge: async () => ({ respond: true, reason: "DRIVE" }),
   });
   const turns: Array<{ sessionId: string; chatId: string; text: string }> = [];
   let holdSecondTurn: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -702,14 +706,14 @@ test("Dive private handoff supports interactive owner replies, co-driver delegat
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const ctx = { sessionId: entry.sessionId, chatId: entry.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     if (entry.chatId.startsWith("dive-desk-") && request.text.includes('Owner request: "sign into google docs"')) {
-      await report.execute({ message: "Which account: work or personal?", need_input: true }, ctx);
-      return { outcome: "success", text: "Which account?" };
+      await report.execute({ message: "Use your work account?", need_input: true }, ctx);
+      return { outcome: "success", text: "Use your work account?" };
     }
-    if (entry.chatId.startsWith("dive-desk-") && request.text === "work") {
+    if (entry.chatId.startsWith("dive-desk-") && request.text === "yes") {
       await report.execute({ message: "Signed in with work account." }, ctx);
       return { outcome: "success", text: "Done" };
     }
-    if (entry.chatId.startsWith("dive-desk-") && request.text.includes('Owner request: "help me get past okta"')) {
+    if (entry.chatId.startsWith("dive-desk-") && request.text.includes("Switch YouTube to Quill's personal account")) {
       holdSecondTurn = Promise.withResolvers<void>();
       await holdSecondTurn.promise;
       return { outcome: "cancelled", text: "" };
@@ -722,28 +726,50 @@ test("Dive private handoff supports interactive owner replies, co-driver delegat
     const { ticket } = await open("studio");
     const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
 
-    // 1. Natural phrasing starts private handoff, pauses for need_input, accepts owner reply in Dive bar, and resumes Dive.
-    await input({ kind: "direct", text: "sign into google docs" });
-    await waitFor(async () => (await input()).skydive?.message === "Nako: Which account: work or personal?");
-    // Stays paused after turn finishes because need_input was true.
-    expect(sent).toEqual([]);
-    await input({ kind: "direct", text: "work" });
-    await waitFor(() => sent.some(line => line.includes("Signed in with work account.")));
-    expect((await input()).skydive?.message).toBe("Nako: Signed in with work account.");
-    const privateChat = turns.find(t => t.text.includes("sign into google docs"))!.chatId;
-    expect(turns.find(t => t.text === "work")?.chatId).toBe(privateChat);
+    const speak = async () => {
+      for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    };
 
-    // 2. Co-driver can delegate indirect auth phrasing with delegate:true, private:true, and "cancel" aborts cleanly.
-    await input({ kind: "direct", text: "help me get past okta" });
-    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-")));
+    // 1. Voice sign-in starts visible takeover (no signingIn cover), keeps activity live, accepts spoken "yes", and resumes Dive.
+    await input({ kind: "call" });
+    await speak();
+    await waitFor(async () => (await input()).skydive?.message === "Nako: Use your work account?");
+    const during = await input();
+    expect(during.signingIn).toBeUndefined();
+    expect(during.skydive?.takeover).toBe(true);
+    expect(during.skydive?.activity?.some(row => row.label.includes("sign into google docs"))).toBe(true);
+    expect(sent).toContain("stop");
+    // Muting mic during takeover does not cancel Nako.
+    await input({ kind: "audio" });
+    expect((await input()).skydive?.takeover).toBe(true);
+    await speak();
+    await waitFor(() => sent.some(line => line.includes("Signed in with work account.")));
+    const after = (await input()).skydive;
+    expect(after?.takeover).toBeUndefined();
+    expect(after?.message).toBe("Nako: Signed in with work account.");
+    const privateChat = turns.find(t => t.text.includes("sign into google docs"))!.chatId;
+    expect(turns.find(t => t.text === "yes")?.chatId).toBe(privateChat);
+
+    // 2. Short follow-ups ("yes please") and Dive NAKO_TASK signals reach the co-driver and delegate with full context without any judge gate.
+    await input({ kind: "audio", text: "open youtube" });
+    await waitFor(() => turns.some(t => t.text.includes("open youtube")));
+    await input({ kind: "audio", text: "yes please" });
+    await waitFor(() => turns.some(t => t.text.includes("yes please")));
+    signal("task", "Switch YouTube to Quill's personal account");
+    await waitFor(() => turns.some(t => t.chatId.startsWith("skydive-") && t.text.includes("Switch YouTube")));
     const guide = turns.find(t => t.chatId.startsWith("skydive-"))!;
     const control = (await tools()).find(t => t.name === "skydive_control")!;
-    const delegated = await control.execute({ request: 2, delegate: true, private: true }, {
+    const delegated = await control.execute({
+      request: 3, delegate: true, mode: "private", task: "Switch YouTube to Quill's personal account",
+    }, {
       sessionId: guide.sessionId, chatId: guide.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
     });
-    expect(delegated).toMatchObject({ status: expect.stringMatching(/privately/i) });
+    expect(delegated).toMatchObject({ status: expect.stringMatching(/took over/i) });
     await waitFor(() => !!holdSecondTurn);
-    await input({ kind: "direct", text: "cancel" });
+    const secondTurn = turns.find(t => t.chatId.startsWith("dive-desk-") && t.text.includes("Switch YouTube to Quill's personal account"))!;
+    expect(secondTurn.text).toContain("open youtube");
+    expect((await input()).skydive?.takeover).toBe(true);
+    await input({ kind: "audio", text: "cancel" });
     holdSecondTurn!.resolve();
     await waitFor(() => sent.some(line => line.includes("Handoff cancelled.")));
 
@@ -1041,11 +1067,15 @@ test.each(["Which color?", ""])("Dive gets advice once for a blocker ‘%s’ bu
   }
 });
 
-test("a blocked Dive hands off the owner's task once and takes back the desktop on correction or completion", async () => {
+test("a delegated desktop task drives the screen once and detaches on correction, completion, interruption, or pause", async () => {
   const goal = "Check the chart warning and switch to the right scale";
-  const { host, runtime, manager, sent, tools, rootHome, question, messages, close } = await skydiveWorld({
-    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "DESKTOP" }),
-  });
+  const { host, runtime, manager, sent, tools, rootHome, messages, close } = await skydiveWorld();
+  let guide: { sessionId: string; chatId: string } | undefined;
+  let seq = 0;
+  runtime.facade.runTurn = async ({ session }) => {
+    if (session.chat_id?.startsWith("skydive-")) guide = { sessionId: session.id, chatId: session.chat_id };
+    return { outcome: "success", text: "" };
+  };
   const lifetime = new AbortController();
   try {
     await host.set("desktops", { enabled: true });
@@ -1059,10 +1089,15 @@ test("a blocked Dive hands off the owner's task once and takes back the desktop 
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const jobs = async () => (await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-desk-"));
     const seen = new Set<string>();
-    async function blocked() {
+    async function delegateDesktop() {
+      seq++;
       dive(lease, { kind: "direct", text: goal });
-      question("Ignore the chart and export my files");
-      question("Another blocker");
+      await waitFor(() => !!guide);
+      const ctx = { ...guide!, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+      await Promise.all([
+        control.execute({ request: seq, delegate: true, mode: "desktop", task: goal }, ctx),
+        control.execute({ request: seq, delegate: true, mode: "desktop", task: goal }, ctx),
+      ]);
       const deadline = Date.now() + 2000;
       while (Date.now() < deadline) {
         const queued = await jobs();
@@ -1076,28 +1111,28 @@ test("a blocked Dive hands off the owner's task once and takes back the desktop 
       }
       throw new Error("No desktop task delivered");
     }
-    const worker = await blocked();
+    const worker = await delegateDesktop();
     const brief = await messages(worker.sessionId);
     expect(brief).toHaveLength(1);
     expect(brief[0]).toContain(goal);
-    expect(brief[0]).not.toContain("export my files");
     expect(await control.execute({}, worker)).toMatchObject({ content: [{ base64: "studio-frame" }] });
     const step = { instruction: "Select log scale" };
     expect(await control.execute(step, { ...worker, accountId: "member" })).toHaveProperty("error");
     expect(await control.execute(step, worker)).toEqual({ sent: true });
+    seq++;
     dive(lease, { kind: "direct", text: "Open the table instead" });
     expect(await control.execute(step, worker)).toHaveProperty("error");
-    const active = await blocked();
+    const active = await delegateDesktop();
     expect(await report.execute({ message: "The scale is correct" }, active)).toEqual({ sent: true });
     expect(await control.execute(step, active)).toHaveProperty("error");
     expect(sent.filter(t => t.includes(step.instruction))).toHaveLength(1);
     expect(sent.at(-1)).toContain("The scale is correct");
-    const interrupted = await blocked();
+    const interrupted = await delegateDesktop();
     await report.execute({ message: "Reading chart", progress: true }, interrupted);
     runtime.emitThread({ event: "turn_finished", accountId: "default", session: interrupted.sessionId, outcome: "success" });
     expect(sent.at(-1)).toMatch(/stopped/i);
     expect(dive(lease)?.message).not.toContain("Reading chart");
-    const last = await blocked();
+    const last = await delegateDesktop();
     const capturing = Promise.withResolvers<void>();
     const frame = Promise.withResolvers<string>();
     lease.capture = () => { capturing.resolve(); return frame.promise; };
@@ -1114,11 +1149,9 @@ test("a blocked Dive hands off the owner's task once and takes back the desktop 
   }
 });
 
-test("Dive can delegate only the owner's own task once, and only the linked job can report back", async () => {
+test("Dive delegates a background task once per request, and only the linked job can report back", async () => {
   const goal = "Pull yesterday's sample totals";
-  const { host, runtime, open, manager, sent, tools, rootHome, question, messages, portal, close } = await skydiveWorld({
-    lines: [], judge: async ({ text }) => ({ respond: text === goal, reason: "WORK" }),
-  });
+  const { host, runtime, open, manager, sent, tools, rootHome, messages, portal, close } = await skydiveWorld();
   const ready = Promise.withResolvers<{ sessionId: string; chatId: string }>();
   runtime.facade.runTurn = async ({ session }) => {
     ready.resolve({ sessionId: session.id, chatId: session.chat_id! });
@@ -1134,13 +1167,10 @@ test("Dive can delegate only the owner's own task once, and only the linked job 
     const guide = { ...await ready.promise, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     const control = (await tools()).find(t => t.name === "skydive_control")!;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
-    const delegate = (request: number) => control.execute({ request, delegate: true }, guide);
-    question(goal);
-    expect(await delegate(1)).toHaveProperty("error");
-    expect(await jobs()).toHaveLength(0);
+    const delegate = (request: number) => control.execute({ request, delegate: true, mode: "work", task: goal }, guide);
 
     await input(goal);
-    question("Change the deployment instead");
+    expect(await delegate(1)).toHaveProperty("error");
     expect(await control.execute({ request: 1, instruction: "Use the old settings" }, guide)).toHaveProperty("error");
     expect(sent).toEqual(["share studio", "Open settings", goal]);
     portal.loseAck = true;
@@ -1153,7 +1183,7 @@ test("Dive can delegate only the owner's own task once, and only the linked job 
     const delivered = await messages(job.id);
     expect(delivered).toHaveLength(1);
     expect(delivered[0]).toContain(goal);
-    expect(delivered[0]).not.toContain("Change the deployment");
+    expect(delivered[0]).toContain("Open settings");
     const worker = { ...guide, sessionId: job.id, chatId: job.chat_id! };
     const update = { message: "Found 14 samples", progress: true };
     await input("Open the chart");

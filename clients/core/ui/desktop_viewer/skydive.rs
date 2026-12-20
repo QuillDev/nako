@@ -90,6 +90,12 @@ impl Controls {
         self.prompt == Some(Prompt::PrivateChat)
     }
 
+    pub fn takeover(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.active && s.takeover == Some(true))
+    }
+
     pub(super) fn stop(&mut self) {
         self.call = None;
         self.prompt = None;
@@ -238,11 +244,34 @@ impl Controls {
                     .build(k),
             );
         }
+        let takeover = self.takeover();
         let guided;
         let message = if let Some(error) = &self.error {
             error
+        } else if takeover {
+            if self.call.as_ref().is_some_and(|c| c.muted) {
+                if status.message.is_empty() {
+                    "Nako took over · Mic muted"
+                } else {
+                    guided = format!("Mic muted · {}", status.message);
+                    &guided
+                }
+            } else if self.call.is_some() {
+                if status.message.is_empty() {
+                    "Mic live · Nako · Dive paused"
+                } else {
+                    guided = format!("Mic live · Nako · {}", status.message);
+                    &guided
+                }
+            } else if status.message.is_empty() {
+                "Nako took over · Dive paused"
+            } else {
+                &status.message
+            }
         } else if private {
-            if status.message.starts_with("Couldn’t") {
+            if !status.message.is_empty() && !status.message.starts_with("Couldn’t") {
+                &status.message
+            } else if status.message.starts_with("Couldn’t") {
                 "Sharing paused · Type or tap to choose an account"
             } else {
                 "Sharing paused · Only Nako handles the login"
@@ -283,8 +312,10 @@ impl Controls {
         let field = TextInput::new("skydive-prompt", &self.input)
             .width(Some(width))
             .height(44.)
-            .label(if self.private_chat() { "Nako instruction" } else { "Dive instruction" })
-            .placeholder(if private {
+            .label(if self.private_chat() || takeover { "Nako instruction" } else { "Dive instruction" })
+            .placeholder(if takeover {
+                "Message Nako (or type cancel)"
+            } else if private {
                 "Answer Nako"
             } else if self.private_chat() {
                 "Ask Nako to do something"
@@ -311,10 +342,11 @@ pub(super) fn activity_panel(
     height: f32,
     compact: bool,
     private_chat: bool,
+    takeover: bool,
 ) -> El {
     let mut body = col().w_full().pt(if compact { 4. } else { 12. });
     for (threads, heading, empty) in [
-        (false, "Dive", "No pending actions"),
+        (false, "Dive", if takeover { "Paused while Nako works" } else { "No pending actions" }),
         (true, "Nako", "No active threads"),
     ] {
         let mut items = rows

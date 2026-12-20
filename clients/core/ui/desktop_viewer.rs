@@ -12,7 +12,7 @@ use rune::{
     Color, Cx, Drag, El, Icon, Image, Key, KeyEvent, Phase, Pixels, SurfaceFit, TextEdit, Tx, col, el, row,
     text,
 };
-use rune_kit::{IconButton, IconButtonVariant, Kit, Loader};
+use rune_kit::{Badge, BadgeVariant, IconButton, IconButtonVariant, Kit, Loader};
 use skydive::Prompt;
 use std::sync::Arc;
 
@@ -393,6 +393,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     let inset = if full { 0. } else { 10. };
     let w = (vw - left - right - if full { 0. } else { 64. }).max(1.);
     let prompt = v.login.visible();
+    let takeover = v.skydive.takeover();
     let activity = v.skydive.activity().filter(|_| !prompt);
     let rail = if activity.is_some() && w >= 820. {
         274.
@@ -429,6 +430,8 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
         .gap(6.)
         .child(sidebar::dot(if v.error.is_some() {
             k.c.danger.fg
+        } else if takeover {
+            k.c.bg_accent
         } else {
             k.c.success.icon
         }))
@@ -440,6 +443,14 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
                 .min_w(0.)
                 .truncate(),
         );
+    if takeover {
+        bar = bar.child(
+            Badge::new("Nako took over · Dive paused")
+                .variant(BadgeVariant::Accent)
+                .build(k)
+                .key("takeover-badge"),
+        );
+    }
     if v.skydive.status.is_some() && (!prompt || v.skydive.open())
         && (v.machine.is_none() || v.frame.is_some())
     {
@@ -506,7 +517,10 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
             .on_press(AppState::close_modal)
             .build(k),
     );
-    let mut viewport = el().size(w, h).clip_rounded(inset).center();
+    let mut viewport = el().size(w, h).radius(inset).clip_rounded(inset).center();
+    if takeover && !prompt && v.error.is_none() {
+        viewport = viewport.border(2.5, k.c.bg_accent);
+    }
     if let Some(error) = &v.error {
         viewport = viewport.child(text(error).font(k.ty.ui).color(k.c.text_muted).wrap());
     } else if prompt {
@@ -524,7 +538,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if let Some(rows) = activity
         && below > 0.
     {
-        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.skydive.private_chat()));
+        content = content.child(skydive::activity_panel(k, rows, w, below, true, v.skydive.private_chat(), takeover));
     }
     if v.skydive.open() {
         content = content.child(v.skydive.composer(k, w, prompt).key("dive-composer"));
@@ -534,7 +548,7 @@ pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>
     if v.machine.is_some() || rail > 0. {
         content = row().key("desktop-with-activity").child(content);
         if let Some(rows) = activity.filter(|_| rail > 0.) {
-            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.skydive.private_chat()));
+            content = content.child(skydive::activity_panel(k, rows, rail, h + composer, false, v.skydive.private_chat(), takeover));
         }
     }
     let mut panel = col()

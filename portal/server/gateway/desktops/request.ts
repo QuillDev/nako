@@ -20,7 +20,7 @@ export const SkydiveState = z.enum(["running", "queued", "waiting", "recent"]);
 export const SkydiveActivity = z.object({ label: z.string(), state: SkydiveState, session: z.string().optional() });
 export type SkydiveActivity = z.infer<typeof SkydiveActivity>;
 export const SkydiveStatus = z.object({
-  active: z.boolean(), message: z.string(), audio: z.string().optional(), activity: SkydiveActivity.array().optional(),
+  active: z.boolean(), takeover: z.boolean().optional(), message: z.string(), audio: z.string().optional(), activity: SkydiveActivity.array().optional(),
 });
 export const AccountChoice = z.object({ id: z.string(), accounts: z.string().array() });
 export const AccountPointer = z.object({ id: z.string(), index: z.uint32(), select: z.boolean() });

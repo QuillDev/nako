@@ -1,5 +1,10 @@
+/** Provider-agnostic automated browser sign-in flow (Google, Okta, generic password/TOTP/passkeys). */
+import { z } from "zod";
 import type { SignInCdp } from "./cdp.ts";
-import { baseDomain, isGooglePropertyHost, type BitwardenVault, type LoginSecret } from "./vault.ts";
+import { assertStoredPasskey } from "./passkeys.ts";
+import type { PasskeyEntry, PasskeyStore } from "./passkeys-store.ts";
+import { baseDomain, isGooglePropertyHost, type CredentialProvider, type LoginSecret } from "./providers.ts";
+import { generateTotp } from "./totp.ts";
 
 export type SignInProvider = "google" | "okta" | "generic";
 
@@ -13,6 +18,7 @@ export type SignInStatus =
 
 export type SignInResult = {
   status: SignInStatus;
+  credential_provider: string;
   provider: SignInProvider;
   account: string | null;
   verified: "account" | "session" | "unverified";
@@ -28,37 +34,39 @@ export type SignInResult = {
   };
 };
 
-type DomState = {
-  url: string;
-  origin: string;
-  hostname: string;
-  pathname: string;
-  title: string;
-  readyState: string;
-  displayedAccount: string | null;
-  signedInAccount: string | null;
-  signedInHint: boolean;
-  hasYoutubeAvatar: boolean;
-  hasSignInLink: boolean;
-  hasAccountChooser: boolean;
-  chooserHasExpected: boolean;
-  hasUseAnotherAccount: boolean;
-  identifierSelector: string | null;
-  passwordSelector: string | null;
-  totpSelector: string | null;
-  hasOktaForm: boolean;
-  hasGoogleForm: boolean;
-  hasPasswordOption: boolean;
-  hasTotpOption: boolean;
-  hasTryAnotherWay: boolean;
-  hasPasskeyOption: boolean;
-  hasPasskeyPrompt: boolean;
-  hasDevicePrompt: boolean;
-  hasCaptcha: boolean;
-  hasPostAuthNudge: boolean;
-  hasError: boolean;
-  errorSummary: string | null;
-};
+const DomStateSchema = z.object({
+  url: z.string(),
+  origin: z.string(),
+  hostname: z.string(),
+  pathname: z.string(),
+  title: z.string(),
+  readyState: z.string(),
+  displayedAccount: z.string().nullable(),
+  signedInAccount: z.string().nullable(),
+  signedInHint: z.boolean(),
+  hasYoutubeAvatar: z.boolean(),
+  hasSignInLink: z.boolean(),
+  hasAccountChooser: z.boolean(),
+  chooserHasExpected: z.boolean(),
+  hasUseAnotherAccount: z.boolean(),
+  identifierSelector: z.string().nullable(),
+  passwordSelector: z.string().nullable(),
+  totpSelector: z.string().nullable(),
+  hasOktaForm: z.boolean(),
+  hasGoogleForm: z.boolean(),
+  hasPasswordOption: z.boolean(),
+  hasTotpOption: z.boolean(),
+  hasTryAnotherWay: z.boolean(),
+  hasPasskeyOption: z.boolean(),
+  hasPasskeyPrompt: z.boolean(),
+  hasDevicePrompt: z.boolean(),
+  hasCaptcha: z.boolean(),
+  hasPostAuthNudge: z.boolean(),
+  hasError: z.boolean(),
+  errorSummary: z.string().nullable(),
+});
+
+type DomState = z.infer<typeof DomStateSchema>;
 
 type ClickKind =
   | "signin"
@@ -106,8 +114,8 @@ function uriMatchesOrigin(page: URL, pageHost: string, isLoopback: boolean, rawU
 }
 
 /**
- * Strictly verify that the current page's origin is authorized for the selected Bitwarden item
- * before any password or TOTP is entered.
+ * Strictly verify that the current page's origin is authorized for the selected login item
+ * before any password, TOTP, or passkey is used.
  */
 export function originAllowedForItem(pageUrl: string, item: Pick<LoginSecret, "uris">): boolean {
   const page = URL.parse(pageUrl);
@@ -344,7 +352,8 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
 }`;
 
 async function inspectPage(cdp: SignInCdp, expectedAccount: string | null): Promise<DomState> {
-  return cdp.eval<DomState>(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
+  const raw = await cdp.evalRaw(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
+  return DomStateSchema.parse(raw);
 }
 
 const CLICK_SCRIPT = `(kind, expected) => {
@@ -423,11 +432,11 @@ const CLICK_SCRIPT = `(kind, expected) => {
 }`;
 
 async function clickMatching(cdp: SignInCdp, kind: ClickKind, expectedAccount?: string | null): Promise<boolean> {
-  return cdp.eval<boolean>(`(${CLICK_SCRIPT})(${JSON.stringify(kind)}, ${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
+  return cdp.evalBool(`(${CLICK_SCRIPT})(${JSON.stringify(kind)}, ${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
 }
 
 async function verifyYoutubeAccount(cdp: SignInCdp): Promise<string | null> {
-  const opened = await cdp.eval<boolean>(`(() => {
+  const opened = await cdp.evalBool(`(() => {
     const btn = document.querySelector('button#avatar-btn');
     if (!(btn instanceof HTMLElement)) return false;
     btn.click();
@@ -437,7 +446,7 @@ async function verifyYoutubeAccount(cdp: SignInCdp): Promise<string | null> {
   let email: string | null = null;
   const deadline = Date.now() + 2000;
   while (Date.now() < deadline) {
-    email = await cdp.eval<string | null>(`(() => {
+    email = await cdp.evalString(`(() => {
       const el = document.querySelector('yt-formatted-string#email, #account-header #email');
       const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i.exec(el?.textContent?.trim() || '');
       return m ? m[0] : null;
@@ -482,7 +491,8 @@ async function waitForStateChange(
 
 export type RunSignInOptions = {
   cdp: SignInCdp;
-  vault: BitwardenVault;
+  credentialProvider: CredentialProvider;
+  passkeys?: PasskeyStore;
   itemId: string;
   url?: string;
   account?: string;
@@ -491,7 +501,7 @@ export type RunSignInOptions = {
   assertHold: () => void;
 };
 
-type FlowOutcome = Omit<SignInResult, "provider" | "steps" | "timing_ms" | "viewer"> & { provider?: SignInProvider };
+type FlowOutcome = Omit<SignInResult, "credential_provider" | "provider" | "steps" | "timing_ms" | "viewer"> & { provider?: SignInProvider };
 
 type FlowContext = {
   opts: RunSignInOptions;
@@ -504,6 +514,7 @@ type FlowContext = {
   sensitiveValues: (string | null | undefined)[];
   identifierOrigins: Set<string>;
   startedPasskey: boolean;
+  triedAgentPasskey: boolean;
   triedPassword: boolean;
   triedTotp: boolean;
   triedAnotherWay: boolean;
@@ -551,11 +562,68 @@ function hasSavedAlternative(flow: FlowContext): boolean {
   return (Boolean(flow.secret.password) && !flow.triedPassword) || (Boolean(flow.secret.totpSecret) && !flow.triedTotp);
 }
 
-function passkeyPending(url: string): FlowOutcome {
+function passkeyPending(url: string, providerTitle: string): FlowOutcome {
   return {
     status: "needs_user_action", account: null, verified: "unverified", url, reason: "passkey_pending",
-    message: "Selected passkey sign-in, but the account is not verified. Check Bitwarden availability and any remaining browser prompt. Do not retry.",
+    message: `Selected passkey sign-in, but the account is not verified. Check ${providerTitle} availability and any remaining browser prompt. Do not retry.`,
   };
+}
+
+async function runAgentPasskeyAssertion(
+  flow: FlowContext,
+  state: DomState,
+  entry: PasskeyEntry,
+): Promise<FlowOutcome | "continue"> {
+  const { opts, expectedAccount } = flow;
+  const store = opts.passkeys;
+  if (!store) return passkeyPending(state.url, opts.credentialProvider.title);
+  flow.sensitiveValues.push(entry.record.privateKey);
+  const outcome = await assertStoredPasskey({
+    cdp: opts.cdp,
+    store,
+    entry,
+    deadline: Math.min(flow.deadline, Date.now() + 10_000),
+    assertHold: opts.assertHold,
+    trigger: async () => {
+      if (!state.hasPasskeyOption) return null;
+      opts.assertHold();
+      const clicked = await opts.cdp.evalBool(
+        `(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`,
+      );
+      return clicked ? null : "Could not confirm a single passkey sign-in option for this account.";
+    },
+  });
+  if (outcome.asserted) {
+    flow.performedAuthAction = true;
+    flow.steps.push("nako_passkey");
+    await waitForStateChange(opts.cdp, state, expectedAccount, flow.deadline);
+    return "continue";
+  }
+  if (outcome.triggerError) {
+    return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "passkey_target_changed", message: outcome.triggerError };
+  }
+  return passkeyPending(state.url, opts.credentialProvider.title);
+}
+
+async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
+  if ((!state.hasPasskeyOption && !state.hasPasskeyPrompt) || state.hasDevicePrompt || flow.triedAgentPasskey) return null;
+  const agentMatches = flow.opts.passkeys?.find(state.hostname, flow.expectedAccount) ?? [];
+  const firstMatch = agentMatches[0];
+  if (agentMatches.length !== 1 || !firstMatch) return null;
+  if (!accountsMatch(flow.secret.username, flow.expectedAccount)) {
+    return { status: "account_mismatch", account: null, verified: "unverified", url: state.url, reason: "account_mismatch", message: "Passkey sign-in requires the selected login's username." };
+  }
+  const verified = await verifySecretTarget(flow, state, "passkey");
+  if (!verified.ok) return verified.outcome;
+  flow.triedAgentPasskey = true;
+  return runAgentPasskeyAssertion(flow, state, firstMatch);
+}
+
+function hasDirectlyUsableFactor(secret: LoginSecret, state: DomState): boolean {
+  return Boolean(
+    (secret.password && (state.passwordSelector || state.hasPasswordOption)) ||
+    (secret.totpSecret && (state.totpSelector || state.hasTotpOption)),
+  );
 }
 
 async function handlePasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
@@ -565,21 +633,21 @@ async function handlePasskey(flow: FlowContext, state: DomState): Promise<FlowOu
   if (!accountsMatch(secret.username, expectedAccount)) {
     return { status: "account_mismatch", account: null, verified: "unverified", url: state.url, reason: "account_mismatch", message: "Passkey sign-in requires the selected login's username." };
   }
-  // Prefer a directly usable saved factor over opening a potentially locked provider.
-  if ((secret.password && (state.passwordSelector || state.hasPasswordOption)) ||
-      (secret.totpSecret && (state.totpSelector || state.hasTotpOption))) return null;
+  // Prefer a directly usable saved factor over opening a potentially locked browser extension.
+  if (hasDirectlyUsableFactor(secret, state)) return null;
   const verified = await verifySecretTarget(flow, state, "passkey");
   if (!verified.ok) return verified.outcome;
-  if (!(await opts.cdp.hasBitwardenExtension())) {
+  const hasProviderExtension = Boolean(secret.passkeyExtensionOrigin && await opts.cdp.hasExtension(secret.passkeyExtensionOrigin));
+  if (!hasProviderExtension) {
     if (state.identifierSelector && secret.password) return null;
     if (state.hasTryAnotherWay && !flow.triedAnotherWay && hasSavedAlternative(flow)) return null;
     return {
       status: "needs_user_action", account: expectedAccount, verified: "unverified", url: state.url, reason: "passkey_provider_unavailable",
-      message: "Bitwarden extension not detected on this page. Check the extension in this desktop's Chrome profile; the CLI cannot use passkeys.",
+      message: `${opts.credentialProvider.title} extension not detected on this page. Check the extension in this desktop's Chrome profile or save a Nako passkey for this site.`,
     };
   }
   opts.assertHold();
-  const clicked = await opts.cdp.eval<boolean>(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`);
+  const clicked = await opts.cdp.evalBool(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`);
   if (!clicked) return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "passkey_target_changed", message: "Could not confirm a single passkey sign-in option for this account." };
   flow.startedPasskey = true;
   flow.performedAuthAction = true;
@@ -601,6 +669,8 @@ async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Pro
     return "continue";
   }
   if (flow.startedPasskey && !state.hasDevicePrompt) return "idle";
+  const agentPasskey = await tryAgentPasskey(flow, state);
+  if (agentPasskey) return agentPasskey;
   const passkey = await handlePasskey(flow, state);
   if (passkey) return passkey;
   if (state.hasPasskeyPrompt || state.hasDevicePrompt) {
@@ -672,7 +742,7 @@ async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "pas
         verified: "unverified",
         url: liveUrl,
         reason: "origin_mismatch",
-        message: `Refused to autofill ${kind} on ${URL.parse(liveUrl)?.origin ?? "unknown origin"}: origin does not match the selected Bitwarden login.`,
+        message: `Refused to autofill ${kind} on ${URL.parse(liveUrl)?.origin ?? "unknown origin"}: origin does not match the selected ${flow.opts.credentialProvider.title} login.`,
       },
     };
   }
@@ -695,7 +765,7 @@ async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "pas
 async function handleIdentifierStep(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   if (!state.identifierSelector || flow.identifierOrigins.has(state.origin)) return null;
   if (!flow.expectedAccount) {
-    return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "missing_username", message: "Selected Bitwarden login has no username." };
+    return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "missing_username", message: `Selected ${flow.opts.credentialProvider.title} login has no username.` };
   }
   const allowed = originAllowedForItem(state.url, flow.secret) || state.hostname.toLowerCase() === "accounts.google.com";
   if (!allowed) {
@@ -705,7 +775,7 @@ async function handleIdentifierStep(flow: FlowContext, state: DomState): Promise
       verified: "unverified",
       url: state.url,
       reason: "origin_mismatch",
-      message: `Refused to enter account on ${state.origin}: origin does not match the selected Bitwarden login.`,
+      message: `Refused to enter account on ${state.origin}: origin does not match the selected ${flow.opts.credentialProvider.title} login.`,
     };
   }
   if (!(await flow.opts.cdp.fillSelector(state.identifierSelector, flow.expectedAccount))) return null;
@@ -726,7 +796,7 @@ async function handlePasswordStep(flow: FlowContext, state: DomState): Promise<F
     return { status: "failed", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "password_not_accepted", message: "Password step did not advance; refusing to retry credentials." };
   }
   if (!flow.secret.password) {
-    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "missing_password", message: "Site asked for a password, but the selected Bitwarden login has no password saved." };
+    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "missing_password", message: `Site asked for a password, but the selected ${flow.opts.credentialProvider.title} login has no password saved.` };
   }
   const verified = await verifySecretTarget(flow, state, "password");
   if (!verified.ok) return verified.outcome;
@@ -739,19 +809,30 @@ async function handlePasswordStep(flow: FlowContext, state: DomState): Promise<F
   return "continue";
 }
 
+async function resolveTotpCode(provider: CredentialProvider, itemId: string, totpSecret: string): Promise<string | null> {
+  if (provider.getTotpCode) return provider.getTotpCode(itemId, totpSecret);
+  const local = generateTotp(totpSecret);
+  if (!local) return null;
+  if (local.remainingMs < 2000 && local.remainingMs > 0) {
+    await Bun.sleep(local.remainingMs + 100);
+    return generateTotp(totpSecret)?.code ?? null;
+  }
+  return local.code;
+}
+
 async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   if (!state.totpSelector) return null;
   if (flow.triedTotp) {
     return { status: "failed", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "totp_not_accepted", message: "TOTP code did not advance; refusing to retry." };
   }
   if (!flow.secret.totpSecret) {
-    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "missing_totp", message: "Site asked for an authenticator code, but this Bitwarden login has no TOTP saved." };
+    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "missing_totp", message: `Site asked for an authenticator code, but this ${flow.opts.credentialProvider.title} login has no TOTP saved.` };
   }
   const verified = await verifySecretTarget(flow, state, "TOTP");
   if (!verified.ok) return verified.outcome;
-  const code = await flow.opts.vault.getTotpCode(flow.opts.itemId, flow.secret.totpSecret);
+  const code = await resolveTotpCode(flow.opts.credentialProvider, flow.opts.itemId, flow.secret.totpSecret);
   if (!code) {
-    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: verified.liveUrl, reason: "missing_totp", message: "Could not generate TOTP code from Bitwarden." };
+    return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: verified.liveUrl, reason: "missing_totp", message: `Could not generate TOTP code from ${flow.opts.credentialProvider.title}.` };
   }
   flow.sensitiveValues.push(code);
   if (!(await flow.opts.cdp.fillSelector(state.totpSelector, code))) return null;
@@ -781,9 +862,9 @@ async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome
 }
 
 /**
- * Automated browser sign-in flow: runs vault lookup in parallel with page navigation,
+ * Automated browser sign-in flow: runs credential lookup in parallel with page navigation,
  * verifies exact origin and account before every autofill, handles Google/Okta/generic
- * password, TOTP and browser passkey options. Native approvals stay with the provider.
+ * password, TOTP, Nako agent passkeys, and provider extension passkeys.
  */
 export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResult> {
   const startedAt = performance.now();
@@ -793,7 +874,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
 
   const vaultPromise = (async () => {
     const t0 = performance.now();
-    const secret = await opts.vault.getLoginSecret(opts.itemId);
+    const secret = await opts.credentialProvider.getLoginSecret(opts.itemId);
     vaultMs = performance.now() - t0;
     return secret;
   })();
@@ -821,6 +902,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     sensitiveValues: [secret.password, secret.totpSecret],
     identifierOrigins: new Set<string>(),
     startedPasskey: false,
+    triedAgentPasskey: false,
     triedPassword: false,
     triedTotp: false,
     triedAnotherWay: false,
@@ -831,6 +913,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
 
   const finish = (outcome: FlowOutcome): SignInResult => ({
     ...outcome,
+    credential_provider: opts.credentialProvider.id,
     provider: outcome.provider ?? flow.provider,
     message: scrubSecrets(outcome.message, flow.sensitiveValues),
     viewer: opts.viewer,
@@ -865,7 +948,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     return finish(result);
   }
 
-  if (flow.startedPasskey) return finish(passkeyPending(lastUrl));
+  if (flow.startedPasskey) return finish(passkeyPending(lastUrl, opts.credentialProvider.title));
   return finish({
     status: "needs_user_action",
     account: flow.expectedAccount,

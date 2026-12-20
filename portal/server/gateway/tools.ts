@@ -1,9 +1,12 @@
+import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { ToolContext } from "../../../agent/src/providers/types.ts";
 import { lockSeat, privateAccess, sharedGeneration } from "./desktops/privacy.ts";
 import { assertDesktopAccess } from "./desktops/manager.ts";
 import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
+import { createBrowserAuthTools } from "./auth/tools.ts";
+import type { CredentialProvider } from "./auth/providers.ts";
 import { createComputerUseTools } from "./tools/computer_use.ts";
 import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinTools } from "../../../agent/src/tools/core.ts";
 import { type CronJob, createCronTools } from "./tools/cron.ts";
@@ -19,6 +22,9 @@ import { createWakeTools } from "./tools/wake.ts";
 /** Portal tools that load on demand through tool_search instead of being sent with every request. */
 const DEFERRED = new Set([
   "browser_vault",
+  "browser_list_logins",
+  "browser_sign_in",
+  "browser_register_passkey",
   "computer_use",
   "image_generate",
   "message_log",
@@ -45,11 +51,12 @@ export type PortalToolDeps = {
   portalApiCall?: PortalApiCall;
   onSendMessage?: SendMessageFn;
   slackHistory?: SlackHistory;
+  credentialProviders?: (config: AppConfig) => CredentialProvider[];
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
 /** Browser, computer use and image generation: integrations the Portal machine provides. */
-function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions): RegisteredTool[] {
+function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions, portal: PortalToolDeps): RegisteredTool[] {
   const env = core.env ?? process.env;
   const browserCfg = core.config?.browser ?? {};
   const chats = core.sessions && chatLiveness(core.sessions);
@@ -91,6 +98,13 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
       chromePath: typeof browserCfg.chrome_path === "string" ? browserCfg.chrome_path : undefined,
       desktopEndpoint,
     }),
+    ...createBrowserAuthTools({
+      rootHome: core.rootHome,
+      vault: core.vault,
+      getConfig: async () => (core.liveConfig ? await core.liveConfig() : core.config),
+      credentialProviders: portal.credentialProviders,
+      chats,
+    }),
     ...createComputerUseTools({ rootHome: core.rootHome }),
     ...createImageGenTools({ rootHome: core.rootHome, env, providerKey: core.providerKey, config: core.config?.image_gen }),
   ];
@@ -113,7 +127,7 @@ export function createPortalToolsFactory(portal: PortalToolDeps): (deps: CoreToo
   return (deps) => {
     const tools = createCoreTools({ ...deps, contextPolicy: portalContextPolicy(deps.sessions, portal.access) });
     const browserSessions = new BrowserSessions();
-    registerBuiltinTools(tools.registry, [...integrationTools(deps, browserSessions), ...portalTools(portal, deps)], DEFERRED);
+    registerBuiltinTools(tools.registry, [...integrationTools(deps, browserSessions, portal), ...portalTools(portal, deps)], DEFERRED);
     return {
       ...tools,
       shutdown: () => {

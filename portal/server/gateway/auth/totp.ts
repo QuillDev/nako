@@ -65,12 +65,19 @@ export function generateTotp(spec: string, nowMs = Date.now()): { code: string; 
   const buf = Buffer.alloc(8);
   buf.writeBigUInt64BE(BigInt(counter));
   const hmac = createHmac(params.algorithm, params.secret).update(buf).digest();
-  const offset = hmac[hmac.length - 1]! & 0x0f;
+  const lastByte = hmac[hmac.length - 1];
+  if (lastByte === undefined) return null;
+  const offset = lastByte & 0x0f;
+  const b0 = hmac[offset];
+  const b1 = hmac[offset + 1];
+  const b2 = hmac[offset + 2];
+  const b3 = hmac[offset + 3];
+  if (b0 === undefined || b1 === undefined || b2 === undefined || b3 === undefined) return null;
   const binary =
-    ((hmac[offset]! & 0x7f) << 24) |
-    ((hmac[offset + 1]! & 0xff) << 16) |
-    ((hmac[offset + 2]! & 0xff) << 8) |
-    (hmac[offset + 3]! & 0xff);
+    ((b0 & 0x7f) << 24) |
+    ((b1 & 0xff) << 16) |
+    ((b2 & 0xff) << 8) |
+    (b3 & 0xff);
   const code = String(binary % 10 ** params.digits).padStart(params.digits, "0");
   const remainingMs = periodMs - (nowMs % periodMs);
   return { code, remainingMs, periodMs };

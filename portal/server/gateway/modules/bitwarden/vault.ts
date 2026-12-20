@@ -1,43 +1,25 @@
+/** Bitwarden CLI-backed CredentialProvider for unified desktop browser sign-in. */
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { run, which } from "../api.ts";
-import { generateTotp } from "./totp.ts";
+import {
+  filterLogins,
+  generateTotp,
+  run,
+  sanitizeUri,
+  which,
+  type CredentialProvider,
+  type LoginMethod,
+  type LoginSecret,
+  type LoginSummary,
+  type ProviderListResult,
+} from "../api.ts";
 
-export type LoginMethod = "password" | "totp" | "passkey";
+export const BITWARDEN_PROVIDER_ID = "bitwarden";
+export const BITWARDEN_PROVIDER_TITLE = "Bitwarden";
+export const BITWARDEN_EXTENSION_ORIGIN = "chrome-extension://nngceckbapebfimnlniiiahkandclblb";
 
-/** Non-secret metadata cached in memory and returned by bitwarden_list_logins. */
-export type LoginSummary = {
-  id: string;
-  name: string;
-  username: string | null;
-  uris: string[];
-  methods: LoginMethod[];
-  passkey_rp_ids?: string[];
-};
-
-/** Secret material held strictly in local memory during a single sign-in call. */
-export type LoginSecret = {
-  id: string;
-  name: string;
-  username: string | null;
-  password: string | null;
-  totpSecret: string | null;
-  uris: string[];
-  passkeyRpIds: string[];
-};
-
-export type ListLoginsResult = {
-  logins: LoginSummary[];
-  total: number;
-  cached: boolean;
-  synced_at: number | null;
-};
-
-export type BitwardenVault = {
-  listLogins(options?: { query?: string; refresh?: boolean }): Promise<ListLoginsResult>;
-  getLoginSecret(itemId: string): Promise<LoginSecret>;
-  getTotpCode(itemId: string, totpSecret?: string | null): Promise<string | null>;
+export type BitwardenVault = CredentialProvider & {
   warm(): Promise<void>;
   refresh(): Promise<void>;
   close(): Promise<void>;
@@ -65,74 +47,12 @@ type RawBwItem = {
 
 const CACHE_TTL_MS = 10 * 60_000;
 const BW_TIMEOUT_MS = 60_000;
-const MAX_RETURNED_LOGINS = 50;
-
-const GOOGLE_SERVICE_HOSTS = new Set([
-  "accounts.google.com",
-  "calendar.google.com",
-  "cloud.google.com",
-  "console.cloud.google.com",
-  "docs.google.com",
-  "drive.google.com",
-  "gmail.com",
-  "google.com",
-  "mail.google.com",
-  "meet.google.com",
-  "myaccount.google.com",
-  "photos.google.com",
-  "play.google.com",
-  "www.google.com",
-  "www.youtube.com",
-  "youtu.be",
-  "youtube.com",
-]);
 
 export function findBwBinary(): string | null {
   const fromPath = which("bw");
   if (fromPath) return fromPath;
   const local = join(homedir(), ".local", "bin", "bw");
   return existsSync(local) ? local : null;
-}
-
-export function sanitizeUri(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const parsed = URL.parse(trimmed);
-  if (parsed && (parsed.protocol === "https:" || parsed.protocol === "http:")) {
-    const path = parsed.pathname && parsed.pathname !== "/" ? parsed.pathname : "";
-    return `${parsed.origin}${path}`;
-  }
-  // Hostname-only entries in Bitwarden (e.g. "google.com" or "acme.okta.com").
-  if (/^[a-z0-9.-]+\.[a-z]{2,}(?::\d+)?(?:\/[^?#]*)?$/i.test(trimmed)) {
-    return trimmed.replace(/[?#].*$/, "");
-  }
-  const stripped = trimmed.replace(/[?#].*$/, "");
-  return stripped || null;
-}
-
-export function extractHost(input: string): string | null {
-  const trimmed = input.trim().toLowerCase();
-  if (!trimmed) return null;
-  const parsed = URL.parse(trimmed.includes("://") ? trimmed : `https://${trimmed}`);
-  if (!parsed || !parsed.hostname) return null;
-  return parsed.hostname.toLowerCase();
-}
-
-export function baseDomain(host: string): string {
-  const clean = host.toLowerCase().replace(/^www\./, "");
-  const parts = clean.split(".").filter(Boolean);
-  if (parts.length <= 2) return clean;
-  // Handle common two-label public suffixes (e.g. co.uk, com.au).
-  const lastTwo = parts.slice(-2).join(".");
-  if (/^(?:co|com|org|net|gov|edu)\.[a-z]{2}$/.test(lastTwo) && parts.length >= 3) {
-    return parts.slice(-3).join(".");
-  }
-  return lastTwo;
-}
-
-export function isGooglePropertyHost(host: string): boolean {
-  const lower = host.toLowerCase();
-  return GOOGLE_SERVICE_HOSTS.has(lower) || lower.endsWith(".google.com") || lower.endsWith(".youtube.com");
 }
 
 function uniqueSanitizedUris(entries: Array<{ uri?: unknown }> | undefined): string[] {
@@ -172,6 +92,7 @@ function summarizeItem(raw: RawBwItem): LoginSummary | null {
   if (passkeyRpIds.length > 0) methods.push("passkey");
   const username = typeof login.username === "string" && login.username.trim() ? login.username.trim() : null;
   const summary: LoginSummary = {
+    provider: BITWARDEN_PROVIDER_ID,
     id: raw.id,
     name: typeof raw.name === "string" ? raw.name : "",
     username,
@@ -187,6 +108,7 @@ function parseLoginSecret(raw: RawBwItem): LoginSecret {
   if (!summary) throw new Error("Bitwarden item is not a login");
   const login = raw.login ?? {};
   return {
+    provider: BITWARDEN_PROVIDER_ID,
     id: summary.id,
     name: summary.name,
     username: summary.username,
@@ -194,55 +116,13 @@ function parseLoginSecret(raw: RawBwItem): LoginSecret {
     totpSecret: typeof login.totp === "string" && login.totp.trim().length > 0 ? login.totp.trim() : null,
     uris: summary.uris,
     passkeyRpIds: summary.passkey_rp_ids ?? [],
-  };
-}
-
-function scoreLoginMatch(item: LoginSummary, rawQuery: string): number {
-  const q = rawQuery.trim().toLowerCase();
-  if (!q) return 1;
-  const queryHost = extractHost(q);
-  const queryDomain = queryHost ? baseDomain(queryHost) : null;
-  const googleQuery = queryHost ? isGooglePropertyHost(queryHost) : false;
-
-  const hosts = item.uris.map(extractHost).filter((h): h is string => Boolean(h));
-  const rpIds = item.passkey_rp_ids ?? [];
-  const allHosts = [...hosts, ...rpIds];
-
-  if (queryHost) {
-    if (allHosts.some((h) => h === queryHost || h === queryHost.replace(/^www\./, "") || `www.${h}` === queryHost)) {
-      return 100;
-    }
-    if (queryDomain && allHosts.some((h) => baseDomain(h) === queryDomain)) {
-      return 80;
-    }
-    if (googleQuery && allHosts.some((h) => h === "google.com" || h === "accounts.google.com" || h === "www.google.com")) {
-      return 70;
-    }
-  }
-  const name = item.name.toLowerCase();
-  const username = (item.username ?? "").toLowerCase();
-  if (username === q || name === q) return 90;
-  if (username.includes(q) || name.includes(q) || item.uris.some((u) => u.toLowerCase().includes(q))) {
-    return 50;
-  }
-  return 0;
-}
-
-export function filterLogins(items: readonly LoginSummary[], query?: string): { logins: LoginSummary[]; total: number } {
-  if (!query?.trim()) {
-    return { logins: items.slice(0, MAX_RETURNED_LOGINS), total: items.length };
-  }
-  const scored = items
-    .map((item) => ({ item, score: scoreLoginMatch(item, query) }))
-    .filter((entry) => entry.score > 0)
-    .toSorted((a, b) => b.score - a.score || a.item.name.localeCompare(b.item.name));
-  return {
-    logins: scored.slice(0, MAX_RETURNED_LOGINS).map((entry) => entry.item),
-    total: scored.length,
+    passkeyExtensionOrigin: BITWARDEN_EXTENSION_ORIGIN,
   };
 }
 
 export class CliBitwardenVault implements BitwardenVault {
+  readonly id = BITWARDEN_PROVIDER_ID;
+  readonly title = BITWARDEN_PROVIDER_TITLE;
   readonly #appdataDir: string;
   readonly #getCredentials: () => BitwardenCredentials;
   readonly #bwPath: () => string;
@@ -396,7 +276,7 @@ export class CliBitwardenVault implements BitwardenVault {
     await this.#refreshCache(true);
   }
 
-  async listLogins(options: { query?: string; refresh?: boolean } = {}): Promise<ListLoginsResult> {
+  async listLogins(options: { query?: string; refresh?: boolean } = {}): Promise<ProviderListResult> {
     const fresh = this.#cache !== null && this.#syncedAt !== null && this.#now() - this.#syncedAt < CACHE_TTL_MS;
     const useCache = !options.refresh && fresh;
     if (!useCache) {
@@ -432,7 +312,6 @@ export class CliBitwardenVault implements BitwardenVault {
     if (totpSecret) {
       const local = generateTotp(totpSecret, this.#now());
       if (local) {
-        // If the current code is about to expire, wait briefly for the next window.
         if (local.remainingMs < 2000 && local.remainingMs > 0) {
           await Bun.sleep(local.remainingMs + 100);
           const fresh = generateTotp(totpSecret, this.#now());

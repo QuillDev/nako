@@ -194,6 +194,120 @@ ensure_wasm_bindgen() {
   printf '%s' "$wbg_bin"
 }
 
+prepare_target_dir() {
+  local platform=$1
+  local triple=$2
+  local plat_dir="$TARGET_DIR/$platform"
+  mkdir -p "$plat_dir"
+  if [ -d "$TARGET_DIR/$triple" ] && [ ! -e "$plat_dir/$triple" ]; then
+    log "Migrating warm Cargo cache for $platform ($triple)..."
+    mv "$TARGET_DIR/$triple" "$plat_dir/$triple"
+  fi
+  if [ -d "$TARGET_DIR/release" ] && [ ! -e "$plat_dir/release" ]; then
+    cp -a --reflink=auto "$TARGET_DIR/release" "$plat_dir/release" 2>/dev/null \
+      || cp -a "$TARGET_DIR/release" "$plat_dir/release"
+  fi
+}
+
+build_windows() {
+  local plat_target="$TARGET_DIR/windows-x64"
+  (
+    cd "$REPO_DIR/clients"
+    CARGO_TARGET_DIR="$plat_target" \
+    XWIN_ARCH=x86_64 \
+    XWIN_CACHE_DIR="$XWIN_CACHE_DIR" \
+    NAKO_DESKTOP_VERSION="$VERSION" \
+    cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin nako-desktop-rune
+  )
+  zip -j -q "$WIN_ZIP" "$plat_target/x86_64-pc-windows-msvc/release/nako-desktop-rune.exe"
+  log "Packaged $WIN_ZIP ($(stat -c %s "$WIN_ZIP") bytes)"
+}
+
+build_macos() {
+  local plat_target="$TARGET_DIR/macos-arm64"
+  (
+    cd "$REPO_DIR/clients"
+    CARGO_TARGET_DIR="$plat_target" \
+    PATH="$MAC_CROSS_ZIG_BIN:$PATH" \
+    SDKROOT="$MACOS_SDK_ROOT" \
+    MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
+    NAKO_DESKTOP_VERSION="$VERSION" \
+    cargo zigbuild --release --locked --target aarch64-apple-darwin --bin nako-desktop-rune
+  )
+  local macos_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-macos.sh")
+  if [ -z "${NAKO_MACOS_DEVELOPER_ID_KEY:-}" ]; then
+    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_KEY -- "${macos_pkg_cmd[@]}")
+  fi
+  if [ -z "${NAKO_MACOS_DEVELOPER_ID_CERT:-}" ]; then
+    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_CERT -- "${macos_pkg_cmd[@]}")
+  fi
+  VERSION="$VERSION" \
+  BIN_PATH="$plat_target/aarch64-apple-darwin/release/nako-desktop-rune" \
+  OUT_ZIP="$MAC_ZIP" \
+  "${macos_pkg_cmd[@]}"
+}
+
+build_web() {
+  local plat_target="$TARGET_DIR/web"
+  (
+    cd "$REPO_DIR/clients"
+    CARGO_TARGET_DIR="$plat_target" \
+    NAKO_DESKTOP_VERSION="$VERSION" \
+    cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
+  )
+  local web_stage="$WORK/web-dist"
+  mkdir -p "$web_stage"
+  "$WBG_BIN" --target web --remove-name-section --out-dir "$web_stage" --out-name app \
+    "$plat_target/wasm32-unknown-unknown/release/nako_desktop_rune.wasm"
+  local rune_web_assets
+  rune_web_assets=$(
+    cd "$REPO_DIR/clients" && cargo metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown | python3 -c '
+import json, os, sys
+m = json.load(sys.stdin)
+for p in m["packages"]:
+    if p["name"] == "rune":
+        d = os.path.join(os.path.dirname(p["manifest_path"]), "assets", "web")
+        if os.path.isdir(d):
+            print(d)
+            break
+'
+  )
+  if [ -n "$rune_web_assets" ]; then
+    cp "$rune_web_assets"/Inter-Regular.ttf "$rune_web_assets"/Inter-Medium.ttf "$rune_web_assets"/Inter-SemiBold.ttf "$web_stage/"
+  fi
+  cp "$REPO_DIR"/clients/web/public/* "$web_stage/"
+  (cd "$web_stage" && zip -r -q "$WEB_ZIP" .)
+  log "Packaged $WEB_ZIP ($(stat -c %s "$WEB_ZIP") bytes)"
+}
+
+build_android() {
+  local plat_target="$TARGET_DIR/android-arm64"
+  (
+    cd "$REPO_DIR/clients"
+    CARGO_TARGET_DIR="$plat_target" \
+    CC_aarch64_linux_android="$ANDROID_CC" \
+    AR_aarch64_linux_android="$NDK_BIN/llvm-ar" \
+    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_CC" \
+    NAKO_DESKTOP_VERSION="$VERSION" \
+    cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
+  )
+  local android_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-android.sh")
+  if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:-}" ]; then
+    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD -- "${android_pkg_cmd[@]}")
+  fi
+  if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE:-}" ]; then
+    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE -- "${android_pkg_cmd[@]}")
+  fi
+  VERSION="$VERSION" \
+  VERSION_CODE="$VERSION_CODE" \
+  SO_PATH="$plat_target/aarch64-linux-android/release/libnako_desktop_rune.so" \
+  OUT_APK="$ANDROID_APK" \
+  ANDROID_HOME="$ANDROID_HOME" \
+  ANDROID_NDK_HOME="$NDK" \
+  ANDROID_DEX_CACHE_DIR="$STATE_DIR/cache/android-dex" \
+  "${android_pkg_cmd[@]}"
+}
+
 main() {
   parse_args "$@"
 
@@ -222,7 +336,15 @@ main() {
   fi
 
   WORK=$(mktemp -d)
-  trap 'rm -rf "$WORK"' EXIT
+  BUILD_PIDS=()
+  cleanup() {
+    local pid
+    for pid in "${BUILD_PIDS[@]}"; do
+      kill "$pid" 2>/dev/null || true
+    done
+    rm -rf "$WORK"
+  }
+  trap cleanup EXIT
 
   REPO_DIR="$STATE_DIR/repo"
   TARGET_DIR="$STATE_DIR/target"
@@ -274,79 +396,22 @@ main() {
   WEB_ZIP="$DIST_DIR/nako-desktop-rune-${VERSION}-web.zip"
   ANDROID_APK="$DIST_DIR/nako-desktop-rune-${VERSION}-android-arm64.apk"
 
-  export CARGO_INCREMENTAL=0
   export CARGO_NET_RETRY=5
-  export CARGO_TARGET_DIR="$TARGET_DIR"
 
-  log "Building $VERSION (notes: $NOTES)"
-
-  # 1. Windows x64
-  log "Building windows-x64..."
-  (
-    cd "$REPO_DIR/clients"
-    XWIN_ARCH=x86_64 \
-    XWIN_CACHE_DIR="$XWIN_CACHE_DIR" \
-    NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo xwin build --release --locked --target x86_64-pc-windows-msvc --bin nako-desktop-rune
-  )
-  zip -j -q "$WIN_ZIP" "$TARGET_DIR/x86_64-pc-windows-msvc/release/nako-desktop-rune.exe"
-  log "Packaged $WIN_ZIP ($(stat -c %s "$WIN_ZIP") bytes)"
-
-  # 2. macOS arm64 (cross-built)
-  log "Building macos-arm64..."
-  (
-    cd "$REPO_DIR/clients"
-    PATH="$MAC_CROSS_ZIG_BIN:$PATH" \
-    SDKROOT="$MACOS_SDK_ROOT" \
-    MACOSX_DEPLOYMENT_TARGET="$MACOSX_DEPLOYMENT_TARGET" \
-    NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo zigbuild --release --locked --target aarch64-apple-darwin --bin nako-desktop-rune
-  )
-  macos_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-macos.sh")
-  if [ -z "${NAKO_MACOS_DEVELOPER_ID_KEY:-}" ]; then
-    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_KEY -- "${macos_pkg_cmd[@]}")
+  prepare_target_dir "windows-x64" "x86_64-pc-windows-msvc"
+  prepare_target_dir "macos-arm64" "aarch64-apple-darwin"
+  prepare_target_dir "web" "wasm32-unknown-unknown"
+  prepare_target_dir "android-arm64" "aarch64-linux-android"
+  if [ -d "$TARGET_DIR/release" ] \
+    && [ ! -d "$TARGET_DIR/x86_64-pc-windows-msvc" ] \
+    && [ ! -d "$TARGET_DIR/aarch64-apple-darwin" ] \
+    && [ ! -d "$TARGET_DIR/wasm32-unknown-unknown" ] \
+    && [ ! -d "$TARGET_DIR/aarch64-linux-android" ]; then
+    rm -rf "$TARGET_DIR/release"
   fi
-  if [ -z "${NAKO_MACOS_DEVELOPER_ID_CERT:-}" ]; then
-    macos_pkg_cmd=(nako secret run NAKO_MACOS_DEVELOPER_ID_CERT -- "${macos_pkg_cmd[@]}")
-  fi
-  VERSION="$VERSION" \
-  BIN_PATH="$TARGET_DIR/aarch64-apple-darwin/release/nako-desktop-rune" \
-  OUT_ZIP="$MAC_ZIP" \
-  "${macos_pkg_cmd[@]}"
 
-  # 3. Web (wasm32)
-  log "Building web..."
   WBG_BIN=$(ensure_wasm_bindgen)
-  (
-    cd "$REPO_DIR/clients"
-    NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo rustc --release --locked --target wasm32-unknown-unknown --lib --crate-type cdylib
-  )
-  WEB_STAGE="$WORK/web-dist"
-  mkdir -p "$WEB_STAGE"
-  "$WBG_BIN" --target web --remove-name-section --out-dir "$WEB_STAGE" --out-name app \
-    "$TARGET_DIR/wasm32-unknown-unknown/release/nako_desktop_rune.wasm"
-  RUNE_WEB_ASSETS=$(
-    cd "$REPO_DIR/clients" && cargo metadata --format-version 1 --offline --filter-platform wasm32-unknown-unknown | python3 -c '
-import json, os, sys
-m = json.load(sys.stdin)
-for p in m["packages"]:
-    if p["name"] == "rune":
-        d = os.path.join(os.path.dirname(p["manifest_path"]), "assets", "web")
-        if os.path.isdir(d):
-            print(d)
-            break
-'
-  )
-  if [ -n "$RUNE_WEB_ASSETS" ]; then
-    cp "$RUNE_WEB_ASSETS"/Inter-Regular.ttf "$RUNE_WEB_ASSETS"/Inter-Medium.ttf "$RUNE_WEB_ASSETS"/Inter-SemiBold.ttf "$WEB_STAGE/"
-  fi
-  cp "$REPO_DIR"/clients/web/public/* "$WEB_STAGE/"
-  (cd "$WEB_STAGE" && zip -r -q "$WEB_ZIP" .)
-  log "Packaged $WEB_ZIP ($(stat -c %s "$WEB_ZIP") bytes)"
 
-  # 4. Android arm64
-  log "Building android-arm64..."
   NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
   if [ -z "$NDK" ] && [ -d "$ANDROID_HOME/ndk" ]; then
     NDK="$(ls -1d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1)"
@@ -360,29 +425,55 @@ for p in m["packages"]:
   if [ ! -x "$ANDROID_CC" ]; then
     ANDROID_CC="$(ls -1 "$NDK_BIN"/aarch64-linux-android*-clang 2>/dev/null | sort -V | head -n 1)"
   fi
-  (
-    cd "$REPO_DIR/clients"
-    CC_aarch64_linux_android="$ANDROID_CC" \
-    AR_aarch64_linux_android="$NDK_BIN/llvm-ar" \
-    CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ANDROID_CC" \
-    NAKO_DESKTOP_VERSION="$VERSION" \
-    cargo rustc --release --locked --target aarch64-linux-android --lib --crate-type cdylib
-  )
 
-  android_pkg_cmd=(bash "$REPO_DIR/scripts/release/package-desktop-rune-android.sh")
-  if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD:-}" ]; then
-    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE_PASSWORD -- "${android_pkg_cmd[@]}")
+  log "Building $VERSION in parallel: windows-x64, macos-arm64, web, android-arm64 (notes: $NOTES)"
+
+  LOG_DIR="$WORK/logs"
+  mkdir -p "$LOG_DIR"
+  PLATFORMS=(windows-x64 macos-arm64 web android-arm64)
+  BUILD_FUNCS=(build_windows build_macos build_web build_android)
+
+  for i in "${!PLATFORMS[@]}"; do
+    plat="${PLATFORMS[$i]}"
+    fn="${BUILD_FUNCS[$i]}"
+    (
+      t0=$SECONDS
+      trap 'printf "%s\n" "$((SECONDS - t0))" > "$LOG_DIR/${plat}.secs"' EXIT
+      "$fn"
+    ) >"$LOG_DIR/${plat}.log" 2>&1 &
+    BUILD_PIDS+=("$!")
+  done
+
+  BUILD_FAILED=0
+  TIMING_PARTS=()
+  for i in "${!PLATFORMS[@]}"; do
+    plat="${PLATFORMS[$i]}"
+    pid="${BUILD_PIDS[$i]}"
+    if wait "$pid"; then
+      rc=0
+    else
+      rc=$?
+      BUILD_FAILED=1
+    fi
+    secs=$(cat "$LOG_DIR/${plat}.secs" 2>/dev/null || echo "?")
+    if [ "$rc" -eq 0 ]; then
+      TIMING_PARTS+=("${plat}=${secs}s")
+    else
+      TIMING_PARTS+=("${plat}=FAILED(${rc},${secs}s)")
+    fi
+  done
+  BUILD_PIDS=()
+
+  for plat in "${PLATFORMS[@]}"; do
+    log "--- ${plat} ---"
+    cat "$LOG_DIR/${plat}.log" >&2
+  done
+  log "Parallel build timings: ${TIMING_PARTS[*]}"
+
+  if [ "$BUILD_FAILED" -ne 0 ]; then
+    log "One or more platform builds failed"
+    exit 1
   fi
-  if [ -z "${NAKO_RUNE_ANDROID_KEYSTORE:-}" ]; then
-    android_pkg_cmd=(nako secret run NAKO_RUNE_ANDROID_KEYSTORE -- "${android_pkg_cmd[@]}")
-  fi
-  VERSION="$VERSION" \
-  VERSION_CODE="$VERSION_CODE" \
-  SO_PATH="$TARGET_DIR/aarch64-linux-android/release/libnako_desktop_rune.so" \
-  OUT_APK="$ANDROID_APK" \
-  ANDROID_HOME="$ANDROID_HOME" \
-  ANDROID_NDK_HOME="$NDK" \
-  "${android_pkg_cmd[@]}"
 
   if [ "$DRY_RUN" = "1" ]; then
     log "DRY_RUN=1: verifying minisign key against clients/pubkey.txt"

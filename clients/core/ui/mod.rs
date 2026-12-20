@@ -1,28 +1,28 @@
-pub(crate) mod attachment_preview;
+pub(crate) use nako_client_ui_files::attachment_preview;
 mod chat;
-pub(crate) mod chat_files;
+pub(crate) use nako_client_ui_files::chat_files;
 mod composer;
-mod connect;
-pub(crate) mod desktop_viewer;
-mod desktops;
+use nako_client_ui_sidebar::connect;
+pub(crate) use nako_client_ui_desktops::desktop_viewer;
+use nako_client_ui_desktops::desktops;
 mod dialogs;
-mod docs;
-mod requests;
+use nako_client_ui_docs::docs;
+use nako_client_ui_docs::requests;
 mod group_dock;
-pub(crate) mod lightbox;
+pub(crate) use nako_client_ui_files::lightbox;
 pub(crate) use nako_rune_ui::modal;
-mod preset_picker;
+use nako_client_ui_common::preset_picker;
 mod settings;
-mod sidebar;
-mod skeleton;
-mod video;
+use nako_client_ui_sidebar::sidebar;
+use nako_client_ui_common::skeleton;
+use nako_client_ui_files::video;
 use nako_rune_ui::slide_confirm;
 
 use crate::config::DEFAULT_SIDEBAR_WIDTH;
 use crate::icons;
 use crate::model::{AppUpdateState, short_build_label};
 use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, Screen, SettingsPage};
-use rune::{Cx, El, Key, KeyEvent, SurfaceFit, Tx, col, el, icon, row, text};
+use rune::{Cx, El, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, KitCx, WindowTitlebar};
 use nako_rune_ui::{PHONE_BREAKPOINT, is_phone};
 use nako_rune_ui::drawer::{self, clear_excluded_rect as clear_composer_rect, excluded_rect_writer as composer_rect_writer};
@@ -251,7 +251,7 @@ fn main_shell(
     let right_pane = match s.route {
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
-        ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible),
+        ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible, composer::view),
         ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
@@ -364,163 +364,7 @@ fn main_shell(
     )
 }
 
-pub fn avatar_el(s: &AppState, size: f32) -> El {
-    el().size(size, size)
-        .radius(size * 0.25)
-        .clip_rounded(size * 0.25)
-        .pixels_fit(s.avatar_image.pixels(), SurfaceFit::Fit)
-}
-
-/// Borderless page header,
-/// built on `rune_kit::WindowTitlebar` on desktop and a safe-area-aware bar on mobile.
-pub fn page_header(
-    key: &'static str,
-    title: impl Into<String>,
-    s: &AppState,
-    k: &Kit,
-    cx: &Cx<AppState>,
-    trailing: Vec<El>,
-) -> El {
-    page_header_with_back(key, title, s, k, cx, None::<fn(&mut AppState)>, trailing)
-}
-
-pub fn page_header_with_back(
-    key: &'static str,
-    title: impl Into<String>,
-    s: &AppState,
-    k: &Kit,
-    cx: &Cx<AppState>,
-    on_back: Option<impl Fn(&mut AppState) + 'static>,
-    trailing: Vec<El>,
-) -> El {
-    let safe = cx.safe_area();
-    if is_phone(cx) {
-        let leading = if let Some(back) = on_back {
-            IconButton::new(&icons::CHEVRON_LEFT)
-                .variant(IconButtonVariant::Ghost)
-                .label("Back")
-                .on_press(back)
-                .build(k)
-                .key("mobile-back-btn")
-        } else {
-            IconButton::new(&icons::MENU)
-                .variant(IconButtonVariant::Ghost)
-                .label("Chats")
-                .on_press(|s: &mut AppState| s.open_mobile_drawer())
-                .build(k)
-                .key("mobile-menu-btn")
-        };
-
-        let mut bar = row()
-            .key(key)
-            .w_full()
-            .h(46.0 + safe[0])
-            .pt(safe[0])
-            .pl(8.0 + safe[3])
-            .pr(8.0 + safe[1])
-            .center_y()
-            .gap(4.0)
-            .fill(k.c.bg_base)
-            .child(leading)
-            .child(
-                text(title.into())
-                    .key("page-header-title")
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base)
-                    .px(4.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-
-        for item in trailing {
-            bar = bar.child(item);
-        }
-        return bar;
-    }
-
-    let mut insets = cx.chrome_insets();
-    // The traffic lights and toggle stay fixed while the title moves with the chat.
-    insets.leading = (insets.leading + TOGGLE_SIZE + 4.0) * (1.0 - sidebar::progress(s, cx));
-
-    if s.files_open(cx.window_size().0) {
-        // The files panel owns the right edge of the window.
-        insets.trailing = 0.0;
-    }
-
-    let mut bar = WindowTitlebar::from_insets(insets)
-        .key(key)
-        .height(insets.height.max(46.0))
-        .leading_padding(12.0)
-        .trailing_padding(10.0)
-        .gap(4.0)
-        .fill(k.c.bg_base);
-
-    bar = bar.tabs(
-        text(title.into())
-            .font(k.ty.body_medium)
-            .color(k.c.text_base)
-            .px(4.0)
-            .truncate(),
-    );
-
-    for item in trailing {
-        bar = bar.trailing(item);
-    }
-
-    if let Some(controls) = window_controls(k, !s.files_open(cx.window_size().0) && needs_custom_window_controls()) {
-        bar = bar.trailing(controls);
-    }
-
-    bar.build(k)
-}
-
-/// Thin 10px Windows/Linux caption buttons for frameless windows (hidden on macOS native chrome).
-pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
-    if !show_controls {
-        return None;
-    }
-    let btn = |key: &'static str, glyph: &'static rune::Icon, label: &'static str, danger: bool| {
-        let hover_fill = if danger {
-            crate::theme::rgb(0xe81123)
-        } else {
-            k.c.hover
-        };
-        el().key(key)
-            .role("button")
-            .label(label)
-            .focusable(true)
-            .size(34.0, 28.0)
-            .radius(6.0)
-            .center()
-            .hover_fill(hover_fill)
-            .child(icon(glyph, 10.0).color(k.c.icon_muted))
-    };
-
-    Some(
-        row()
-            .key("window-controls")
-            .center_y()
-            .gap(2.0)
-            .pl(4.0)
-            .child(
-                btn("win-min", &icons::WIN_MINIMIZE, "Minimize", false)
-                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.minimize()),
-            )
-            .child(
-                btn("win-max", &icons::WIN_MAXIMIZE, "Maximize", false)
-                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.toggle_maximized()),
-            )
-            .child(
-                btn("win-close", &icons::WIN_CLOSE, "Close", true)
-                    .on_press(|_: &mut AppState, tx: &mut rune::Tx| tx.close_window()),
-            ),
-    )
-}
-
-pub fn needs_custom_window_controls() -> bool {
-    !cfg!(target_os = "macos") && !cfg!(target_arch = "wasm32") && !cfg!(target_os = "android")
-}
+pub use nako_client_ui_common::chrome::{needs_custom_window_controls, page_header, page_header_with_back, window_controls};
 
 fn updating_screen(note: &str, k: &Kit, cx: &Cx<AppState>) -> El {
     let reduced = cx.is_reduced_motion() || cx.system_reduced_motion();

@@ -1,5 +1,5 @@
-use crate::icons;
-use crate::state::{AppState, Video, VideoPlayback as Playback};
+use nako_client_ui_common::icons;
+use nako_client_state::{AppState, Video, VideoPlayback as Playback};
 use nako_rune_ui::lightbox::GalleryKind;
 use rune::{
     Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el,
@@ -17,7 +17,7 @@ fn button(glyph: &'static Icon, label: &str) -> IconButton {
         .side(34.)
 }
 
-pub(super) fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+pub fn fullscreen(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let Some(v) = &s.chat_files.video else { return };
     let [top, right, bottom, left] = cx.safe_area();
     let chrome = cx.chrome_insets();

@@ -8,7 +8,7 @@ pub use nako_client_backend as backend;
 pub use nako_client_config as config;
 pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
-mod icons;
+pub use nako_client_ui_common::icons;
 pub use nako_client_links as links;
 pub use nako_client_state::machines;
 pub use nako_client_model as model;

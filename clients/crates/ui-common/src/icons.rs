@@ -1,5 +1,5 @@
 pub use nako_rune_ui::icons::*;
-use crate::state::AppState;
+use nako_client_state::AppState;
 use rune::{El, Icon, SurfaceFit, el, icon};
 use rune_kit::Kit;
 
@@ -80,7 +80,7 @@ pub fn provider_mark(s: &AppState, slug: &str, size: f32, k: &Kit) -> Option<El>
     if slug.starts_with("custom-") {
         return Some(icon(&PLUG, size).color(k.c.icon_muted));
     }
-    let key = crate::model::model_provider_key(slug);
+    let key = nako_client_model::model_provider_key(slug);
     match key {
         "anthropic" | "claude-subscription" | "claude-subscription-directsdk-experimental" => {
             Some(icon(&PROVIDER_CLAUDE, size))
@@ -109,7 +109,7 @@ pub fn source_mark(s: &AppState, platform: &str, size: f32, k: &Kit) -> Option<E
         "discord" => Some(icon(&SOURCE_DISCORD, size).color(k.c.text_muted)),
         "drive" => Some(icon(&SOURCE_DRIVE, size).color(k.c.text_muted)),
         "github" => Some(icon(&SOURCE_GITHUB, size).color(k.c.text_muted)),
-        "portal" => Some(crate::ui::avatar_el(s, size)),
+        "portal" => Some(crate::chrome::avatar_el(s, size)),
         _ => None,
     }
 }

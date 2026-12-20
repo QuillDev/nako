@@ -1,10 +1,11 @@
 mod sign_in;
 mod skydive;
 
-use super::{is_phone, sidebar};
-use crate::contracts::DesktopInput as Input;
-use crate::icons;
-use crate::state::{AppState, Prompt, Viewer, skydive_open};
+use nako_client_ui_common::layout as sidebar;
+use nako_rune_ui::is_phone;
+use nako_client_contracts::DesktopInput as Input;
+use nako_client_ui_common::icons;
+use nako_client_state::{AppState, Prompt, Viewer, skydive_open};
 use nako_rune_ui::TextInput;
 use rune::{Color, Cx, Drag, El, Icon, Phase, Pixels, SurfaceFit, TextEdit, Tx, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, IconButton, IconButtonVariant, Kit, Loader};
@@ -16,7 +17,7 @@ fn button(glyph: &'static Icon, label: &str, phone: bool) -> IconButton {
         .side(if phone { 40. } else { 34. })
 }
 
-pub(super) fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+pub fn show(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let Some(v) = &s.desktops.viewer else { return };
     let phone = is_phone(cx);
     let full = phone || v.maximized;

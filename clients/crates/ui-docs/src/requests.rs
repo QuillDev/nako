@@ -1,14 +1,21 @@
-use crate::contracts::{OwnerRequest, RequestDecision};
-use crate::icons;
-use crate::model::{format_datetime, format_time};
-use crate::state::AppState;
-use crate::ui::{composer, is_phone, page_header};
+use nako_client_contracts::{OwnerRequest, RequestDecision};
+use nako_client_ui_common::icons;
+use nako_client_model::{format_datetime, format_time};
+use nako_client_state::AppState;
+use nako_client_ui_common::{is_phone, page_header};
 use rune::{Cx, Edge, El, ScrollSpec, Transition, Tx, col, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Collapsible, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar,
 };
 
-pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>, width: f32) -> El {
+pub fn view(
+    s: &AppState,
+    k: &Kit,
+    cx: &mut Cx<AppState>,
+    layer: &mut Vec<El>,
+    width: f32,
+    composer_view: fn(&AppState, &Kit, &Cx<AppState>, &mut Vec<El>) -> El,
+) -> El {
     let refresh = IconButton::new(&icons::REFRESH)
         .variant(IconButtonVariant::Ghost)
         .label("Refresh requests")
@@ -31,7 +38,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>, w
             list = list.child(note("No pending requests.", k).py(12.0));
         }
         for item in items.iter().filter(|i| i.decision.is_none() && !i.expired) {
-            list = list.child(pending_request(s, item, k, cx, layer, list_width));
+            list = list.child(pending_request(s, item, k, cx, layer, list_width, composer_view));
         }
         let mut history = items
             .iter()
@@ -63,7 +70,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &mut Cx<AppState>, layer: &mut Vec<El>, w
             list = list.child(section.build(k));
         }
     } else if s.requests.error.is_none() {
-        list = list.child(super::skeleton::list_rows(4, true, k).pt(12.0));
+        list = list.child(nako_client_ui_common::skeleton::list_rows(4, true, k).pt(12.0));
     }
     let viewport = col()
         .key("requests-scroll")
@@ -284,7 +291,15 @@ fn history_row(s: &AppState, item: &OwnerRequest, k: &Kit, phone: bool) -> El {
         .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
 }
 
-fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, width: f32) -> El {
+fn pending_request(
+    s: &AppState,
+    item: &OwnerRequest,
+    k: &Kit,
+    cx: &Cx<AppState>,
+    layer: &mut Vec<El>,
+    width: f32,
+    composer_view: fn(&AppState, &Kit, &Cx<AppState>, &mut Vec<El>) -> El,
+) -> El {
     let phone = is_phone(cx);
     let expanded = s.requests.expanded.as_ref() == Some(&item.id);
     let header = row()
@@ -410,7 +425,7 @@ fn pending_request(s: &AppState, item: &OwnerRequest, k: &Kit, cx: &Cx<AppState>
         body = body.child(expiry(until, false, k));
     }
     if open {
-        body = body.child(composer::view(s, k, cx, layer).transition(Transition::reveal(Edge::Top)));
+        body = body.child(composer_view(s, k, cx, layer).transition(Transition::reveal(Edge::Top)));
     }
     body
 }

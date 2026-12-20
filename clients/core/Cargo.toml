@@ -23,6 +23,11 @@ nako-client-links = { path = "../crates/links" }
 nako-client-model = { path = "../crates/model" }
 nako-client-preview = { path = "../crates/preview" }
 nako-client-state = { path = "../crates/state" }
+nako-client-ui-common = { path = "../crates/ui-common" }
+nako-client-ui-desktops = { path = "../crates/ui-desktops" }
+nako-client-ui-docs = { path = "../crates/ui-docs" }
+nako-client-ui-files = { path = "../crates/ui-files" }
+nako-client-ui-sidebar = { path = "../crates/ui-sidebar" }
 nako-rune-ui.workspace = true
 rune = { workspace = true, features = ["accessibility", "embedded-fonts", "metal-backend", "macos-media", "windows-media", "png", "jpeg", "gif", "webp", "svg", "uber-shaders", "layer-effects", "retained-paint", "partial-damage", "cpu-boot", "desktop-shell", "text-edit", "text-selection", "virtual-list", "animated", "svg-raster", "wgsl-compiler", "metal-wgsl-compiler", "macos-standard-menus", "spellcheck", "devtools"] }
 rune-kit.workspace = true

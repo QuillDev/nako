@@ -1,9 +1,9 @@
-use crate::contracts::{SkydiveActivity, SkydiveState};
-use crate::icons;
-use crate::state::{
+use nako_client_contracts::{SkydiveActivity, SkydiveState};
+use nako_client_ui_common::icons;
+use nako_client_state::{
     AppState, Prompt, SkydiveControls, skydive_open, skydive_send, skydive_stop, skydive_voice,
 };
-use crate::ui::sidebar;
+use nako_client_ui_common::layout as sidebar;
 use nako_rune_ui::TextInput;
 use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};

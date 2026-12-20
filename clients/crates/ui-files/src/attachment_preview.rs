@@ -1,9 +1,10 @@
 #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]
 mod html;
 
-use super::{lightbox, modal::Modal};
-use crate::icons;
-use crate::state::{AppState, Preview, PreviewContent as Content, Thumbnail};
+use crate::lightbox;
+use nako_rune_ui::modal::Modal;
+use nako_client_ui_common::icons;
+use nako_client_state::{AppState, Preview, PreviewContent as Content, Thumbnail};
 use nako_client_preview::{COLS, ROWS, Table};
 use rune::{Cx, El, col, row, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit};
@@ -169,7 +170,7 @@ fn table_grid(table: &Table, k: &Kit) -> (El, f32) {
         (body, width)
     }
 
-pub(super) fn render_thumbnail(thumb: &Thumbnail, k: &Kit, w: f32, h: f32, _grid: bool) -> El {
+pub fn render_thumbnail(thumb: &Thumbnail, k: &Kit, w: f32, h: f32, _grid: bool) -> El {
         let base = col().size(w, h).clip_rounded(8.0).fill(k.c.layer_01);
         match thumb {
             #[cfg(any(target_arch = "wasm32", target_os = "macos", target_os = "windows"))]

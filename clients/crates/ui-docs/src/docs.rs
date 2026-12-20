@@ -1,8 +1,8 @@
-use crate::backend::BackendCmd;
-use crate::icons;
-use crate::model::{DocContentResponse, DocSummary};
-use crate::state::AppState;
-use crate::ui::{chat, is_phone, page_header, page_header_with_back, skeleton};
+use nako_client_backend_types::BackendCmd;
+use nako_client_ui_common::icons;
+use nako_client_model::{DocContentResponse, DocSummary};
+use nako_client_state::AppState;
+use nako_client_ui_common::{is_phone, markdown as chat, page_header, page_header_with_back, skeleton};
 use nako_rune_ui::TextInput;
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{

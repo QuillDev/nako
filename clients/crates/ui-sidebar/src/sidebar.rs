@@ -1,133 +1,21 @@
-use crate::backend::BackendCmd;
-use crate::config::{DEFAULT_FILES_WIDTH, DEFAULT_SIDEBAR_WIDTH};
-use crate::contracts::{ChatStatus, EnvironmentStatus, GroupStatus, UpdateGroup};
-use crate::icons;
-use crate::model::{
+use nako_client_backend_types::BackendCmd;
+use nako_client_contracts::{ChatStatus, EnvironmentStatus, GroupStatus, UpdateGroup};
+use nako_client_ui_common::icons;
+use nako_client_model::{
     AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, LOAD_CRITICAL_AT, LoadAlertKind,
     MachineLoad, ReleaseCheckStatus, SessionRow, SidebarEntry, app_version, build_kind,
     group_target_and_child_count, load_alert, partition_sidebar_buckets, version_label,
 };
-use crate::state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
-use crate::theme::group_color;
-use crate::ui::skeleton;
-use rune::{Color, Cursor, Cx, Drag, El, Phase, TextStyle, Tx, col, el, icon, row, text};
+use nako_client_state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
+use nako_rune_ui::theme::group_color;
+use nako_client_ui_common::skeleton;
+use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MenuItem, Placement, Popover, Sidebar, SidebarRow,
     WindowTitlebar, context_menu,
 };
 
-const MIN_FILES_WIDTH: f32 = 264.0;
-const MIN_WIDTH: f32 = 200.0;
-const MAX_WIDTH: f32 = 480.0;
-const MIN_CHAT_WIDTH: f32 = 480.0;
-
-pub fn fits(s: &AppState, viewport: f32) -> bool {
-    !s.files_open(viewport) || viewport >= super::BOTH_SIDEBARS_WIDTH
-}
-
-fn max_files_width(s: &AppState, viewport: f32) -> f32 {
-    let chats = if s.sidebar_open && fits(s, viewport) { MIN_WIDTH } else { 0.0 };
-    (viewport - chats - MIN_CHAT_WIDTH).clamp(MIN_FILES_WIDTH, MAX_WIDTH)
-}
-
-pub fn files_width(s: &AppState, viewport: f32) -> f32 {
-    s.chat_files.drag_width.unwrap_or(s.config.files_width)
-        .clamp(MIN_FILES_WIDTH, max_files_width(s, viewport))
-}
-
-fn max_width(s: &AppState, viewport: f32) -> f32 {
-    let dock = if s.files_open(viewport) { files_width(s, viewport) } else { 0.0 };
-    (viewport - dock - MIN_CHAT_WIDTH).clamp(MIN_WIDTH, MAX_WIDTH)
-}
-
-pub fn width(s: &AppState, viewport: f32) -> f32 {
-    s.sidebar_drag_width.unwrap_or(s.config.sidebar_width).clamp(MIN_WIDTH, max_width(s, viewport))
-}
-
-pub fn progress(s: &AppState, cx: &Cx<AppState>) -> f32 {
-    if !fits(s, cx.window_size().0) {
-        0.0
-    } else if cx.is_reduced_motion() || cx.system_reduced_motion() {
-        f32::from(s.sidebar_open)
-    } else {
-        s.sidebar_progress()
-    }
-}
-
-#[derive(Clone, Copy)]
-pub enum Panel {
-    Chats,
-    Files,
-}
-
-impl Panel {
-    fn drag_width(self, s: &mut AppState) -> &mut Option<f32> {
-        match self {
-            Self::Chats => &mut s.sidebar_drag_width,
-            Self::Files => &mut s.chat_files.drag_width,
-        }
-    }
-
-    fn save(self, s: &mut AppState, width: f32, tx: &mut Tx) {
-        match self {
-            Self::Chats => s.config.sidebar_width = width,
-            Self::Files => s.config.files_width = width,
-        }
-        s.save_sidebar_layout(tx);
-    }
-
-    pub fn divider(self, s: &AppState, k: &Kit, viewport: f32) -> El {
-        let (key, label, width, min, max, default, dragging) = match self {
-            Self::Chats => (
-                "sidebar-divider", "Resize chats", width(s, viewport), MIN_WIDTH,
-                max_width(s, viewport), DEFAULT_SIDEBAR_WIDTH, s.sidebar_drag_width.is_some(),
-            ),
-            Self::Files => (
-                "chat-files-divider", "Resize chat files", files_width(s, viewport), MIN_FILES_WIDTH,
-                max_files_width(s, viewport), DEFAULT_FILES_WIDTH, s.chat_files.drag_width.is_some(),
-            ),
-        };
-        let (x, direction) = match self {
-            Self::Chats => (width - 6.0, 1.0),
-            Self::Files => (viewport - width - 5.0, -1.0),
-        };
-        let line = if dragging {
-            el().w(3.0).fill(k.c.bg_accent)
-        } else {
-            el().w(1.0).group_fill(k.c.text_faint)
-        };
-        el().key(key)
-            .role("separator")
-            .label(label)
-            .orientation(rune::Orientation::Vertical)
-            .range_value(width.into(), min.into(), max.into())
-            .absolute(x, 0.0)
-            .w(11.0)
-            .h_full()
-            .cursor(Cursor::ResizeEw)
-            .hover_group()
-            .center()
-            .child(line.h_full())
-            .on_drag(move |s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
-                match d.phase {
-                    Phase::Down => d.data = width,
-                    Phase::Move => {
-                        *self.drag_width(s) = Some((d.data + direction * d.dx).round().clamp(min, max));
-                        s.sidebar_layout_changed(tx);
-                    }
-                    Phase::Up => {
-                        if let Some(width) = self.drag_width(s).take() && !d.cancelled() {
-                            self.save(s, width, tx);
-                        }
-                    }
-                }
-            })
-            .on_double_press(move |s: &mut AppState, tx: &mut Tx| self.save(s, default, tx))
-            .on_step(move |s: &mut AppState, steps, tx| {
-                self.save(s, (width + steps as f32 * 8.0).clamp(min, max), tx);
-            })
-    }
-}
+pub use nako_client_ui_common::layout::{Panel, dot, files_width, fits, progress, section_label, width};
 
 pub fn view(
     s: &AppState,
@@ -285,20 +173,6 @@ pub fn view(
         .child(sb.build(k))
 }
 
-pub(super) fn section_label(label: &str, k: &Kit) -> El {
-    let mut r = row()
-        .key(format!("sb-sec-{label}"))
-        .w_full()
-        .center_y()
-        .gap(5.0)
-        .px(8.0)
-        .pt(10.0)
-        .pb(3.0);
-    if label == "pinned" {
-        r = r.child(icon(&icons::PIN, 11.0).color(k.c.icon_faint));
-    }
-    r.child(text(label).font(k.ty.small).color(k.c.text_faint))
-}
 
 fn inbox_row(r: &SessionRow, selected: bool, k: &Kit) -> El {
     let id = r.id.clone();
@@ -620,9 +494,6 @@ fn status_dot(r: &SessionRow, selected: bool, k: &Kit) -> Option<El> {
     None
 }
 
-pub(super) fn dot(color: Color) -> El {
-    el().size(7.0, 7.0).radius(3.5).fill(color)
-}
 
 fn small_dot(color: Color) -> El {
     el().size(6.0, 6.0).radius(3.0).fill(color)

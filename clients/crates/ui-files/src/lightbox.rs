@@ -1,5 +1,5 @@
-use crate::icons;
-use crate::state::{ActiveModal, AppState};
+use nako_client_ui_common::icons;
+use nako_client_state::{ActiveModal, AppState};
 use nako_rune_ui::lightbox::{CORNER_SIZE, Lightbox, floating_circle};
 use rune::{Cx, El, Tx};
 use rune_kit::Kit;

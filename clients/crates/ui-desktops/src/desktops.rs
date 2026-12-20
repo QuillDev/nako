@@ -1,10 +1,10 @@
-pub(super) mod machines;
+pub mod machines;
 
-use super::{is_phone, page_header, sidebar};
-use crate::icons;
-use crate::model::{DesktopInfo, DesktopState, format_uptime};
-use crate::state::{ActivePopover, AppState, SettingsPage};
-use rune::{Cx, El, Icon, ScrollSpec, SurfaceFit, Tx, col, el, icon, row, text};
+use nako_client_ui_common::{is_phone, layout as sidebar, page_header};
+use nako_client_ui_common::icons;
+use nako_client_model::{DesktopInfo, DesktopState, format_uptime};
+use nako_client_state::{ActivePopover, AppState, SettingsPage};
+use rune::{Cx, El, Icon, ScrollSpec, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Loader, Menu, MenuItem,
     Placement, Skeleton, scroll_bar,
@@ -345,33 +345,7 @@ fn description(
     info
 }
 
-#[derive(Clone)]
-pub(super) enum Primary {
-    Open(String, String),
-    Start(String),
-}
-impl Primary {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Open(..) => "Open",
-            Self::Start(_) => "Start",
-        }
-    }
-    pub(super) fn run(&self, s: &mut AppState, tx: &mut Tx) {
-        s.close_popovers();
-        match self {
-            Self::Start(name) => s.start_desktop(name.clone()),
-            Self::Open(name, instance) => s.open_viewer(name.clone(), instance.clone(), tx),
-        }
-    }
-}
-pub(super) fn primary_action(d: &DesktopInfo) -> Option<Primary> {
-    match d.state {
-        DesktopState::Stopped => Some(Primary::Start(d.name.clone())),
-        DesktopState::Running => Some(Primary::Open(d.name.clone(), d.instance.clone()?)),
-        DesktopState::Starting => None,
-    }
-}
+pub use nako_client_ui_common::desktop_actions::{Primary, primary_action};
 
 fn actions(
     s: &AppState,

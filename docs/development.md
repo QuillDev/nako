@@ -30,7 +30,7 @@ The Rune clients share `clients/core` and keep platform code in `clients/desktop
 
 ## Development
 
-From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server static checks and tests. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. Tests in this project are for local verification only; CI runs static checks only (contracts, typecheck, lint, and Rune wasm compile) and never runs tests. Run `cargo test --locked` in `clients/` for Rune changes.
+From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setup`, then `bun run check`. The root check runs the agent and portal server static checks and tests. Set `NAKO_TEST_POSTGRES_URL` to a disposable test database to include Postgres integration tests. All checks and tests in this project are for local verification only; there is no PR CI. Run `cargo test --locked` and `cargo check --locked --lib --target wasm32-unknown-unknown` in `clients/` for Rune changes.
 
 ## Client contracts
 
@@ -39,7 +39,7 @@ From the repository root on Linux or macOS, install Bun 1.4.2. Run `bun run setu
 1. Add the operation in its domain under `portal/server/contracts/`. Export named schemas for JSON bodies, queries and replies. Use `.optional()` for an omitted key and `.nullable()` for a required key that can be `null`. Mark binary, streaming and redirect responses explicitly. Register any new domain in `index.ts`.
 2. Implement the matching route. Check access before reading input. Use `readBody` for JSON and `json` for replies. Portal checks successful JSON before returning it, without stripping extra keys. Startup compares the assembled routes in both directions, including in server tests.
 3. Run `bun run contracts` at the root. Commit `clients/core/{contracts,api}.rs` and Android's `WakeContracts.kt` with the schema. Use the generated operation rather than building URLs or JSON in the client. Extend the generator and decoder together for any unsupported shape.
-4. Run `bun run check` and `(cd clients && cargo test --locked)`. CI checks for stale bindings and hand-written API paths and compiles the shared client for web.
+4. Run `bun run check` and `(cd clients && cargo test --locked && cargo check --locked --lib --target wasm32-unknown-unknown)` locally to catch stale bindings, hand-written API paths, and web compilation errors.
 
 Clients ignore extra object keys. Add optional fields first and keep old keys until older clients and servers have rolled over. New enum variants also need a coordinated rollout.
 

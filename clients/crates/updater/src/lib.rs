@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+#![cfg(not(target_arch = "wasm32"))]
+
 //! Native self-updater for `nako-desktop-rune`.
 //!
 //! Fetches the channel manifest (`latest.json`), downloads the platform archive,
@@ -51,7 +54,7 @@ const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 /// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling
 /// back to `Cargo.toml`'s package version for local dev builds.
 pub fn current_version() -> &'static str {
-    crate::app_version()
+    nako_client_model::app_version()
 }
 
 /// Platform key in `latest.json` for this build target.
@@ -598,7 +601,7 @@ fn check_dir_writable(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn cleanup_dir_artifacts(target: &Path) {
+pub fn cleanup_dir_artifacts(target: &Path) {
     let old = old_binary_path(target);
     if old.exists() {
         for _ in 0..8 {

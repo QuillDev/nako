@@ -3590,7 +3590,7 @@ async fn run_load_poll(
             if tick % LOAD_POLL_CACHE_EVERY == 0
                 && let Ok(model) = c.call(api::get_model()).await
             {
-                emit(BackendEvent::CacheWarningsLoaded(model.cache_warnings()));
+                emit(BackendEvent::CacheWarningsLoaded(crate::model::cache_warnings(model)));
             }
             tick = tick.wrapping_add(1);
         }

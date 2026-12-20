@@ -9,7 +9,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 )]
 mod platform;
 
-pub(crate) struct Call {
+pub struct Call {
     device: platform::Device,
     pub muted: bool,
     pub started: bool,

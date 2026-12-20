@@ -1563,23 +1563,71 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743fb55ba31b18fb1ecef6bdc9aa2743314978ac084044301a7eee33fb99a20d"
 
 [[package]]
+name = "nako-client-api"
+version = "0.1.0"
+dependencies = [
+ "nako-client-contracts",
+ "reqwest",
+ "serde_json",
+ "url",
+]
+
+[[package]]
+name = "nako-client-audio"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "cpal",
+ "js-sys",
+ "nako-client-model",
+ "rune",
+ "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "nako-client-config"
+version = "0.1.0"
+dependencies = [
+ "dirs 6.0.0",
+ "nako-rune-ui",
+ "rune",
+ "serde",
+ "serde_json",
+ "url",
+ "web-sys",
+]
+
+[[package]]
+name = "nako-client-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "nako-client-core"
 version = "0.1.0-canary.1"
 dependencies = [
  "base64 0.22.1",
  "calamine",
  "chrono",
- "cpal",
  "crc32fast",
  "csv",
  "dirs 6.0.0",
- "flate2",
  "futures-util",
  "hayro",
  "image",
  "jni 0.22.4",
  "js-sys",
- "minisign-verify",
+ "nako-client-api",
+ "nako-client-audio",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-model",
+ "nako-client-updater",
  "nako-local-driver",
  "nako-rune-ui",
  "rand 0.9.5",
@@ -1599,6 +1647,33 @@ dependencies = [
  "web-sys",
  "wry",
  "zip",
+]
+
+[[package]]
+name = "nako-client-model"
+version = "0.1.0-canary.1"
+dependencies = [
+ "chrono",
+ "csv",
+ "image",
+ "nako-client-contracts",
+ "serde_json",
+]
+
+[[package]]
+name = "nako-client-updater"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "crc32fast",
+ "dirs 6.0.0",
+ "flate2",
+ "minisign-verify",
+ "nako-client-model",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

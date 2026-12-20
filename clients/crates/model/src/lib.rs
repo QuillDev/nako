@@ -1,22 +1,22 @@
-pub use crate::contracts::{
+#![forbid(unsafe_code)]
+
+pub use nako_client_contracts::{
     AgentBuild, ArchivedSession, ChatGroup, HistoryMessage, Live, LiveMessage, LiveTool, Me,
-    OpenSession, PortalRequest, QueuedMessage, SessionRow, SnoozedSession,
+    ModelChoice, OpenSession, PortalRequest, QueuedMessage, SessionRow, SnoozedSession,
+    compact_model_name, last_row_id, model_provider_key,
 };
-pub use crate::contracts::{ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection};
-use crate::contracts::{DefaultModel, GroupStatus, ModelRoute, SaveModelPreset, SessionModel, SlackJudge, ToolState};
+pub use nako_client_contracts::{
+    ModelPicks, ModelPreset, ModelPresetPick, ModelProvider, ModelSelection,
+};
+use nako_client_contracts::{DefaultModel, GroupStatus, ToolState};
 use chrono::Datelike;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::OnceLock;
 
-impl crate::contracts::CreatedSession {
-    pub fn into_session(self) -> String {
-        use crate::contracts::CreatedDelivery::*;
-        match self {
-            Self::CreatedConfirmation(confirmation) => confirmation.session,
-            Self::CreatedDelivery(
-                Queued { session, .. } | Started { session, .. } | Stopped { session } | Sent { session },
-            ) => session,
-        }
-    }
+static APP_VERSION: OnceLock<&'static str> = OnceLock::new();
+
+pub fn set_app_version(version: &'static str) {
+    let _ = APP_VERSION.set(version);
 }
 
 pub const GROUP_COLORS: &[&str] = &[
@@ -74,7 +74,7 @@ pub fn build_kind(version: &str) -> Option<&'static str> {
 
 /// Running app version stamped at build time (`NAKO_DESKTOP_VERSION`), falling back to Cargo.toml.
 pub fn app_version() -> &'static str {
-    crate::app_version()
+    APP_VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
 pub fn build_commit(version: &str) -> Option<&str> {
@@ -148,7 +148,7 @@ pub enum AppUpdateState {
 }
 
 /// Installed Nako server/portal release state from `GET /api/release`.
-pub use crate::contracts::ServerReleaseState;
+pub use nako_client_contracts::ServerReleaseState;
 
 /// Short-lived status for a manual server release check (`GET /api/release?check=1`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,31 +167,9 @@ pub struct RunningServerUpdate {
     pub to: Option<String>,
 }
 
-pub use crate::contracts::{
+pub use nako_client_contracts::{
     BackgroundProcess, GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread,
 };
-
-impl From<crate::contracts::GroupSummary> for ChatGroup {
-    fn from(group: crate::contracts::GroupSummary) -> Self {
-        ChatGroup {
-            id: group.id,
-            name: group.name,
-            color: group.color,
-            goal: group.goal,
-            lead_session: group.lead_session,
-        }
-    }
-}
-
-impl SessionRow {
-    pub fn is_pinned(&self) -> bool {
-        self.pinned
-    }
-
-    pub fn is_notifications(&self) -> bool {
-        self.notifications
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnoozePresetKind {
@@ -208,29 +186,7 @@ pub struct SnoozePreset {
     pub until: f64,
 }
 
-pub use crate::contracts::CommandItem;
-
-impl PortalRequest {
-    pub fn id(&self) -> &str {
-        match self {
-            Self::Approval { id, .. } | Self::Secret { id, .. } | Self::Clarify { id, .. } => id,
-        }
-    }
-
-    pub fn is_secret(&self) -> bool {
-        matches!(self, Self::Secret { .. })
-    }
-}
-
-impl HistoryMessage {
-    pub fn row_id_i64(&self) -> Option<i64> {
-        match self {
-            Self::User { row_id, .. }
-            | Self::Assistant { row_id, .. }
-            | Self::Tool { row_id, .. } => *row_id,
-        }
-    }
-}
+pub use nako_client_contracts::CommandItem;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutboxDelivery {
@@ -440,39 +396,6 @@ pub fn pending_sending<'a>(
         .collect()
 }
 
-impl OpenSession {
-    pub fn merge_chat_titles(&mut self, titles: Option<HashMap<String, String>>) {
-        if let Some(titles) = titles {
-            self.chat_titles.get_or_insert_default().extend(titles);
-        }
-    }
-
-    pub fn is_read_only(&self) -> bool {
-        !matches!(self.source.as_deref(), None | Some("" | "portal" | "google-private-active"))
-    }
-
-    pub fn is_private_google_chat(&self) -> bool {
-        matches!(self.source.as_deref(), Some("google-private" | "google-private-active"))
-    }
-
-    /// Cursor for fetching the next older page, matching Portal web (`cursor ?? start`).
-    pub fn older_cursor(&self) -> Option<i64> {
-        let pos = self.cursor.unwrap_or(self.start);
-        (pos > 0).then_some(pos)
-    }
-
-    /// Row id to pass as `since=` on incremental refresh so loaded older pages are preserved.
-    pub fn effective_refresh_from(&self) -> Option<i64> {
-        self.refresh_from
-            .filter(|&id| id > 0)
-            .or_else(|| last_row_id(&self.messages))
-    }
-}
-
-pub fn last_row_id(messages: &[HistoryMessage]) -> Option<i64> {
-    messages.iter().rev().find_map(HistoryMessage::row_id_i64)
-}
-
 /// Merges an incremental `?since=` page onto the loaded transcript tail (matching `mergePage` in
 /// Portal web), preserving all earlier loaded pages and replacing any trailing optimistic copy.
 pub fn merge_session_page(
@@ -511,156 +434,21 @@ pub fn merge_session_page(
     prefix
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct ModelChoice {
-    pub provider: String,
-    pub model: String,
-    pub preset_id: Option<String>,
-    pub providers: Option<Vec<ModelProvider>>,
-    pub effort: Option<String>,
-    pub speed: Option<String>,
-    pub overridden: Option<bool>,
-}
-
-impl From<DefaultModel> for ModelChoice {
-    fn from(m: DefaultModel) -> Self {
-        Self {
-            provider: m.provider,
-            model: m.model,
-            preset_id: m.preset_id,
-            providers: Some(m.providers),
-            effort: m.effort,
-            speed: Some(m.speed),
-            overridden: None,
-        }
-    }
-}
-
-impl From<SessionModel> for ModelChoice {
-    fn from(m: SessionModel) -> Self {
-        Self {
-            provider: m.provider,
-            model: m.model,
-            preset_id: m.preset_id,
-            providers: None,
-            effort: m.effort,
-            speed: Some(m.speed),
-            overridden: Some(m.overridden),
-        }
-    }
-}
-
-impl From<SlackJudge> for ModelChoice {
-    fn from(j: SlackJudge) -> Self {
-        Self {
-            provider: j.provider,
-            model: j.model,
-            preset_id: j.preset_id,
-            providers: Some(j.providers),
-            ..Default::default()
-        }
-    }
-}
-
-impl From<ModelPreset> for SaveModelPreset {
-    fn from(p: ModelPreset) -> Self {
-        Self {
-            id: p.id,
-            name: p.name,
-            icon: Some(p.icon),
-            instructions: p.instructions,
-            pick: ModelRoute {
-                provider: p.pick.provider,
-                model: p.pick.model,
-                effort: Some(p.pick.effort),
-                speed: Some(p.pick.speed),
-            },
-        }
-    }
-}
-
-impl ModelPresetPick {
-    pub fn catalog_model<'a>(
-        &self,
-        default: Option<&'a ModelChoice>,
-    ) -> Option<&'a crate::contracts::CatalogModel> {
-        let key = model_provider_key(&self.provider);
-        default?
-            .providers
-            .as_ref()?
-            .iter()
-            .find(|p| model_provider_key(&p.provider) == key)?
-            .catalog
-            .iter()
-            .find(|m| m.id == self.model)
-    }
-
-    pub fn select_model(&mut self, provider: &str, model: &str, default: Option<&ModelChoice>) {
-        provider.clone_into(&mut self.provider);
-        model.clone_into(&mut self.model);
-        let options = self.catalog_model(default);
-        if !options.is_some_and(|m| m.efforts.contains(&self.effort)) {
-            self.effort.clear();
-        }
-        if !options.is_some_and(|m| m.speeds.len() > 1 && m.speeds.contains(&self.speed)) {
-            self.speed.clear();
-        }
-    }
-}
-
-impl ModelPreset {
-    pub fn details(&self) -> String {
-        let mut parts = vec![self.pick.model.clone()];
-        if !self.pick.effort.is_empty() {
-            parts.push(self.pick.effort.clone());
-        }
-        if !self.pick.speed.is_empty() {
-            parts.push(self.pick.speed.clone());
-        }
-        parts.join(" · ")
-    }
-
-    pub fn compact_details(&self) -> String {
-        let mut parts = vec![compact_model_name(&self.pick.model)];
-        if !self.pick.effort.is_empty() {
-            parts.push(self.pick.effort.clone());
-        }
-        if !self.pick.speed.is_empty() {
-            parts.push(self.pick.speed.clone());
-        }
-        parts.join(" · ")
-    }
-}
-
-pub fn compact_model_name(raw: &str) -> String {
-    let base = raw.rsplit('/').next().unwrap_or(raw);
-    base.strip_prefix("claude-").unwrap_or(base).to_owned()
-}
-
-pub fn model_provider_key(provider: &str) -> &str {
-    match provider {
-        "claude-subscription-directsdk-experimental" | "claude-code" => "claude-subscription",
-        "antigravity-oauth" | "google-antigravity" | "agy-oauth" => "antigravity",
-        "codex" => "openai-codex",
-        other => other,
-    }
-}
-
-pub use crate::contracts::SearchHit;
+pub use nako_client_contracts::SearchHit;
 
 // ── Settings data models ─────────────────────────────────────────────────────
 
-pub use crate::contracts::Passkey;
+pub use nako_client_contracts::Passkey;
 
-pub use crate::contracts::SecretInfo;
+pub use nako_client_contracts::SecretInfo;
 
-pub use crate::contracts::{
+pub use nako_client_contracts::{
     AgentErrorRow, ErrorPage, GatewayLogPage, GatewayLogRow, TimingsPage, TurnStep, TurnTimeline,
     TurnTimingRow, UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption,
     UsageResets, UsageWindow,
 };
 
-pub use crate::contracts::{ProviderAccount, ProviderInfo};
+pub use nako_client_contracts::{ProviderAccount, ProviderInfo};
 
 /// Saved custom provider icons are PNGs of at most this many bytes.
 pub const PROVIDER_ICON_MAX_BYTES: usize = 64 * 1024;
@@ -681,24 +469,24 @@ pub fn provider_icon_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("That icon is too detailed to fit in 64 KB.".to_owned())
 }
 
-pub use crate::contracts::{ModuleField, ModuleFieldKind, ModuleValue};
+pub use nako_client_contracts::{ModuleField, ModuleFieldKind, ModuleValue};
 
-pub use crate::contracts::ModuleInfo;
+pub use nako_client_contracts::ModuleInfo;
 
-pub use crate::contracts::{McpAuth, McpServer, McpStatus};
+pub use nako_client_contracts::{McpAuth, McpServer, McpStatus};
 
-pub use crate::contracts::McpList;
-
-
-pub use crate::contracts::McpCatalogEntry;
+pub use nako_client_contracts::McpList;
 
 
-pub use crate::contracts::McpTestResult;
+pub use nako_client_contracts::McpCatalogEntry;
 
-pub use crate::contracts::{DesktopInfo, DesktopState};
+
+pub use nako_client_contracts::McpTestResult;
+
+pub use nako_client_contracts::{DesktopInfo, DesktopState};
 
 /// Memory and CPU use of the machine the portal runs on (`/api/machine-load`).
-pub use crate::contracts::MachineLoad;
+pub use nako_client_contracts::MachineLoad;
 
 /// Past this, a memory or CPU warning turns from amber to red.
 pub const LOAD_CRITICAL_AT: f64 = 90.0;
@@ -713,26 +501,24 @@ pub struct CacheRate {
     pub label: String,
 }
 
-impl DefaultModel {
-    /// Providers below the warning line, lowest first, with their display names.
-    pub fn cache_warnings(self) -> Vec<CacheRate> {
-        let mut low: Vec<CacheRate> = self
-            .cache_rates6h
-            .into_iter()
-            .filter(|r| r.rate < CACHE_WARN_BELOW)
-            .map(|r| CacheRate {
-                label: self
-                    .providers
-                    .iter()
-                    .find(|p| p.provider == r.provider && !p.label.is_empty())
-                    .map(|p| p.label.clone())
-                    .unwrap_or(r.provider),
-                rate: r.rate,
-            })
-            .collect();
-        low.sort_by(|a, b| a.rate.total_cmp(&b.rate));
-        low
-    }
+/// Providers below the warning line, lowest first, with their display names.
+pub fn cache_warnings(model: DefaultModel) -> Vec<CacheRate> {
+    let mut low: Vec<CacheRate> = model
+        .cache_rates6h
+        .into_iter()
+        .filter(|r| r.rate < CACHE_WARN_BELOW)
+        .map(|r| CacheRate {
+            label: model
+                .providers
+                .iter()
+                .find(|p| p.provider == r.provider && !p.label.is_empty())
+                .map(|p| p.label.clone())
+                .unwrap_or(r.provider),
+            rate: r.rate,
+        })
+        .collect();
+    low.sort_by(|a, b| a.rate.total_cmp(&b.rate));
+    low
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -747,20 +533,6 @@ pub enum LoadAlertKind {
 pub struct LoadAlert {
     pub kind: LoadAlertKind,
     pub critical: bool,
-}
-
-impl MachineLoad {
-    pub fn cpu_percent(&self) -> f64 {
-        self.cpu.percent.unwrap_or(0.0)
-    }
-
-    pub fn memory_high(&self) -> bool {
-        self.memory.percent >= self.warn_at
-    }
-
-    pub fn cpu_high(&self) -> bool {
-        self.cpu.percent.is_some_and(|p| p >= self.warn_at)
-    }
 }
 
 /// The alert the footer icon shows, or none when nothing needs a look.
@@ -784,43 +556,18 @@ pub fn load_alert(load: Option<&MachineLoad>, cache: &[CacheRate]) -> Option<Loa
     })
 }
 
-pub use crate::contracts::EnvironmentsData;
+pub use nako_client_contracts::EnvironmentsData;
 
-pub use crate::contracts::{
-    DictationModel, DictationState, DictationStatus, DictationUpdate,
-    VoiceProviderInfo, VoiceSettings,
+pub use nako_client_contracts::{
+    DictationModel, DictationState, DictationStatus, DictationUpdate, VoiceProviderInfo,
+    VoiceSettings,
 };
-
-impl DictationState {
-    pub fn is_active(&self) -> bool {
-        self.available && self.enabled
-    }
-
-    pub fn is_preparing(&self) -> bool {
-        matches!(
-            self.status,
-            DictationStatus::Downloading | DictationStatus::Verifying | DictationStatus::Loading
-        )
-    }
-}
 
 // ── Docs models ──────────────────────────────────────────────────────────────
 
-pub use crate::contracts::{
+pub use nako_client_contracts::{
     DocContentResponse, DocSearchHit, DocSummary, DocsListResponse, DocsSearchResponse,
 };
-
-impl DocContentResponse {
-    pub fn doc(&self) -> &DocSummary {
-        match self {
-            Self::Markdown { doc, .. }
-            | Self::Slides { doc, .. }
-            | Self::Sheet { doc, .. }
-            | Self::Text { doc, .. }
-            | Self::Unsupported { doc } => doc,
-        }
-    }
-}
 
 // ── Transcript rendering models ──────────────────────────────────────────────
 
@@ -1827,12 +1574,12 @@ mod tests {
 
     fn load(memory: f64, cpu: Option<f64>) -> MachineLoad {
         MachineLoad {
-            memory: crate::contracts::MemoryLoad {
+            memory: nako_client_contracts::MemoryLoad {
                 used: 0.0,
                 total: 0.0,
                 percent: memory,
             },
-            cpu: crate::contracts::CpuLoad { percent: cpu },
+            cpu: nako_client_contracts::CpuLoad { percent: cpu },
             warn_at: 75.0,
         }
     }
@@ -1840,7 +1587,7 @@ mod tests {
     #[test]
     fn cache_warns_only_below_95_percent_with_provider_names() {
         let raw = r#"{"provider":"beta","model":"b1","speed":"","efforts":[],"speeds":[],"contextWindow":200000,"cacheRates6h":[{"provider":"alpha","rate":0.97},{"provider":"beta","rate":0.92},{"provider":"gamma","rate":0.5}],"providers":[{"provider":"beta","label":"Beta Cloud","models":["b1"],"catalog":[{"id":"b1","name":"B1","contextWindow":200000,"efforts":[],"speeds":[]}]}]}"#;
-        let warnings = serde_json::from_str::<DefaultModel>(raw).unwrap().cache_warnings();
+        let warnings = cache_warnings(serde_json::from_str::<DefaultModel>(raw).unwrap());
         let shown: Vec<(&str, f64)> = warnings.iter().map(|w| (w.label.as_str(), w.rate)).collect();
         assert_eq!(shown, vec![("gamma", 0.5), ("Beta Cloud", 0.92)]);
     }

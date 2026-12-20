@@ -287,8 +287,8 @@ async function write(path: string, content: string) {
   }
 }
 
-await write("core/contracts.rs", source);
-await write("core/api.rs", api);
+await write("crates/contracts/src/contracts.rs", source);
+await write("crates/api/src/api.rs", api);
 await write("android/src/bot/nako/rune/WakeContracts.kt", generateWake());
 // The push worker runs even when the WASM client is closed.
 const me = [...routes].find(([, endpoint]) => endpoint.name === "get_me");

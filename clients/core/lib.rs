@@ -2,23 +2,21 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 mod auth;
-#[path = "transport.rs"]
-mod api;
+pub use nako_client_api as api;
 mod access;
 mod backend;
-mod config;
-#[allow(dead_code)]
-mod contracts;
-mod dictation;
+pub use nako_client_config as config;
+pub use nako_client_contracts as contracts;
+pub use nako_client_audio::dictation;
 mod icons;
 mod links;
 mod machines;
-mod model;
-mod skydive_audio;
+pub use nako_client_model as model;
+pub use nako_client_audio::skydive_audio;
 mod state;
 use nako_rune_ui::theme;
 mod ui;
-mod wire;
+pub use nako_client_contracts::wire;
 #[cfg(target_arch = "wasm32")]
 #[path = "../web/src/auth.rs"]
 mod web_auth;
@@ -26,30 +24,21 @@ mod web_auth;
 #[path = "../web/src/push.rs"]
 mod web_push;
 #[cfg(not(target_arch = "wasm32"))]
-#[path = "../desktop/updater.rs"]
-pub mod updater;
+pub use nako_client_updater as updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests;
 
 use crate::backend::BackendBridge;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
 use rune::{AppHandle, AppSpec, TextEdit};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::state::NAKO_AVATAR_PNG;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
 
-static APP_VERSION: OnceLock<&'static str> = OnceLock::new();
-
-pub fn set_app_version(version: &'static str) {
-    let _ = APP_VERSION.set(version);
-}
-
-pub fn app_version() -> &'static str {
-    APP_VERSION.get().copied().unwrap_or(env!("CARGO_PKG_VERSION"))
-}
+pub use nako_client_model::{app_version, set_app_version};
 
 // Android can create a new Rune host without restarting the process.
 static WAKE_SLOT: Mutex<Option<AppHandle<AppState>>> = Mutex::new(None);

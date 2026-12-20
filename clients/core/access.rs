@@ -1,10 +1,10 @@
 use crate::api;
 use crate::backend::{BackendCmd, SessionCreds, Setting};
 use crate::contracts::{
-    AccountStatus, ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection,
-    GithubToken, GoogleAccess, GoogleProduct, InviteUser, MemberRole, PortalRole, PortalUser,
-    PortalUsers, SelectService, ServiceApplication, SetConnection, UserPrompt, WorkAccount,
-    WorkService, WorkStatus,
+    ChangeRole, ChatConnection, ChatContact, ChatPlatform, ClaimConnection, GithubToken,
+    GoogleAccess, GoogleProduct, InviteUser, MemberRole, PortalRole, PortalUser, PortalUsers,
+    SelectService, ServiceApplication, SetConnection, UserPrompt, WorkAccount, WorkService,
+    WorkStatus,
 };
 use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
@@ -261,12 +261,6 @@ impl AccessState {
             client_id: self.client_id.text.trim().to_owned(),
             client_secret: secret.text.trim().to_owned(),
         }))
-    }
-}
-
-impl PortalUser {
-    pub fn active_member(&self) -> bool {
-        self.status == AccountStatus::Active && self.role != PortalRole::Owner
     }
 }
 

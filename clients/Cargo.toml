@@ -29,6 +29,12 @@ members = [
     ".",
     "core",
     "core/backend/local_driver",
+    "crates/api",
+    "crates/audio",
+    "crates/config",
+    "crates/contracts",
+    "crates/model",
+    "crates/updater",
 ]
 
 [workspace.package]

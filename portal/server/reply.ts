@@ -161,7 +161,7 @@ function sameHost(request: Request, portal: Origin) {
   }
 }
 
-// Stable across installations via the public key in extensions/nako-passkeys/manifest.json.
+// nakopass retains the original extension ID so existing installations use the same Portal session.
 const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego";
 
 function isExtensionPasskeyPath(path: string) {

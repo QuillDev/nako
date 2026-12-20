@@ -20,7 +20,10 @@ import { desktops } from "../modules/desktops/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { NakoRuntime } from "../runtime.ts";
 
-const EXTENSION_DIR = resolve(import.meta.dir, "../../../../extensions/nako-passkeys");
+// Keep the public suite runnable without a separate checkout. Set this to check a candidate build.
+const EXTENSION_DIR = process.env.NAKOPASS_EXTENSION_DIR
+  ? resolve(process.env.NAKOPASS_EXTENSION_DIR)
+  : resolve(import.meta.dir, "fixtures/passkeys-v0");
 const CHROME = ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"]
   .map((name) => Bun.which(name))
   .find(Boolean);

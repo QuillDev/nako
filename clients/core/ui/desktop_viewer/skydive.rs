@@ -1,202 +1,21 @@
-use super::*;
-use crate::contracts::{SkydiveActivity, SkydiveCommand, SkydiveState, SkydiveStatus};
-use crate::skydive_audio::Call;
-use rune::{ScrollSpec, icon};
-use rune_kit::{Button, ButtonVariant, ControlSize};
+use crate::contracts::{SkydiveActivity, SkydiveState};
+use crate::icons;
+use crate::state::{
+    AppState, Prompt, SkydiveControls, skydive_open, skydive_send, skydive_stop, skydive_voice,
+};
+use crate::ui::sidebar;
+use nako_rune_ui::TextInput;
+use rune::{El, ScrollSpec, Tx, col, el, icon, row, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};
 
-#[derive(Clone, Copy, PartialEq)]
-pub(super) enum Prompt {
-    Dive,
-    PrivateChat,
-}
-
-#[derive(Default)]
-pub(super) struct Controls {
-    pub status: Option<SkydiveStatus>,
-    pub pending: Option<SkydiveCommand>,
-    pub prompt: Option<Prompt>,
-    input: TextEdit,
-    waiting: bool,
-    call: Option<Call>,
-    error: Option<String>,
-}
-
-pub(super) fn open(s: &mut AppState, prompt: Prompt, tx: &mut Tx) {
-    s.remote(tx, |v| {
-        if v.skydive.open() || (prompt != v.primary_prompt() && !v.local_dive) {
-            return;
-        }
-        v.cancel_focus_check();
-        v.keyboard = None;
-        v.skydive.prompt = Some(prompt);
-    });
-    tx.focus_when_shown("skydive-prompt", false);
-}
-
-pub(super) fn stop(s: &mut AppState, tx: &mut Tx) {
-    s.remote(tx, |v| v.skydive.stop());
-}
-
-fn send(s: &mut AppState, tx: &mut Tx) {
-    s.remote(tx, |v| {
-        let c = &mut v.skydive;
-        let text = c.input.text.trim().to_owned();
-        if text.is_empty() || c.pending.is_some() || c.waiting || !c.open() {
-            return;
-        }
-        if c.call.as_ref().is_some_and(|call| !call.ready) {
-            return;
-        }
-        c.error = None;
-        c.pending = Some(if c.private_chat() {
-            SkydiveCommand::Nako { text }
-        } else {
-            SkydiveCommand::Direct { text }
-        });
-        c.waiting = true;
-    });
-    tx.focus_when_shown("skydive-prompt", false);
-}
-
-fn voice(s: &mut AppState, tx: &mut Tx) {
-    let now = tx.clock();
-    s.remote(tx, |v| {
-        let c = &mut v.skydive;
-        if let Some(call) = &mut c.call {
-            if let Err(error) = call.toggle_mute() {
-                c.failed(error);
-            }
-        } else if c.prompt == Some(Prompt::Dive)
-            && !c.waiting
-            && c.pending.is_none()
-            && c.status.as_ref().is_some_and(|status| !status.active)
-        {
-            c.error = None;
-            match Call::open(now) {
-                Ok(call) => c.call = Some(call),
-                Err(error) => c.error = Some(error),
-            }
-        }
-        v.next = now;
-    });
-}
-
-impl Controls {
-    pub fn open(&self) -> bool {
-        self.prompt.is_some()
-    }
-
-    pub fn private_chat(&self) -> bool {
-        self.prompt == Some(Prompt::PrivateChat)
-    }
-
-    pub fn takeover(&self) -> bool {
-        self.status
-            .as_ref()
-            .is_some_and(|s| s.active && s.takeover == Some(true))
-    }
-
-    pub(super) fn stop(&mut self) {
-        self.call = None;
-        self.prompt = None;
-        self.error = None;
-        self.waiting = false;
-        self.input = TextEdit::default();
-        self.pending = Some(SkydiveCommand::Stop);
-    }
-
-    pub(super) fn handoff(&mut self) {
-        if !matches!(self.pending, Some(SkydiveCommand::Stop)) {
-            self.pending = None;
-        }
-        self.input = TextEdit::default();
-        self.waiting = false;
-        if let Some(call) = &mut self.call {
-            // Drain any mic samples captured before the handoff boundary.
-            if let Err(error) = call.exchange(0., None) {
-                self.failed(error);
-            }
-        }
-    }
-
-    fn failed(&mut self, error: String) {
-        self.call = None;
-        self.waiting = false;
-        self.error = Some(error);
-        self.pending = Some(SkydiveCommand::Stop);
-    }
-
-    pub fn interval(&self) -> f64 {
-        if self.call.is_some() { 0.06 } else if self.open() { 0.3 } else { 2. }
-    }
-
-    pub fn next_command(&mut self, now: f64) -> Option<SkydiveCommand> {
-        let Some(call) = self.call.as_mut() else {
-            return self.pending.take();
-        };
-        let text = match self.pending.take() {
-            Some(SkydiveCommand::Direct { text }) => Some(text),
-            _ => None,
-        };
-        let audio = self.status.as_mut()?.audio.take();
-        match call.exchange(now, audio) {
-            Ok(None) => None,
-            Ok(Some(_)) if !call.started => {
-                call.started = true;
-                Some(SkydiveCommand::Call)
-            }
-            Ok(Some(pcm)) => Some(SkydiveCommand::Audio {
-                pcm: (!call.muted).then_some(pcm),
-                text,
-            }),
-            Err(error) => {
-                self.failed(error);
-                self.pending.take()
-            }
-        }
-    }
-
-    pub fn receive(&mut self, status: Option<SkydiveStatus>) {
-        if status.is_none() {
-            *self = Self::default();
-            return;
-        }
-        if self.call.as_ref().is_some_and(|call| call.started) && !status.as_ref().unwrap().active {
-            self.call = None;
-            self.pending = None;
-        }
-        if self.waiting && self.pending.is_none() {
-            self.waiting = false;
-            if status.as_ref().is_some_and(|s| s.active) {
-                self.input = TextEdit::default();
-            }
-        }
-        self.status = status;
-    }
-
-    pub fn activity(&self) -> Option<&[SkydiveActivity]> {
-        let status = self.status.as_ref().filter(|s| self.open() && s.active)?;
-        status.activity.as_deref().filter(|items| !self.private_chat() || !items.is_empty())
-    }
-
-    pub fn height(&self, narrow: bool) -> f32 {
-        if !self.open() {
-            0.
-        } else if narrow {
-            138.
-        } else {
-            100.
-        }
-    }
-
-    pub fn button(&self, k: &Kit, entry: Prompt) -> El {
-        let live = self.call.is_some() || self.waiting
-            || (self.open() && self.status.as_ref().is_some_and(|s| s.active));
-        let mut button = Button::new(if self.call.is_some() {
+pub fn button(c: &SkydiveControls, k: &Kit, entry: Prompt) -> El {
+        let live = c.call.is_some() || c.waiting
+            || (c.open() && c.status.as_ref().is_some_and(|s| s.active));
+        let mut button = Button::new(if c.call.is_some() {
             "Hang up"
         } else if live {
-            if self.private_chat() { "Stop Nako" } else { "Stop Dive" }
-        } else if self.open() {
+            if c.private_chat() { "Stop Nako" } else { "Stop Dive" }
+        } else if c.open() {
             "Cancel"
         } else if entry == Prompt::PrivateChat {
             "Ask Nako"
@@ -204,10 +23,10 @@ impl Controls {
             "Dive"
         })
         .variant(ButtonVariant::Outline);
-        button = if self.open() {
-            button.on_press(stop)
+        button = if c.open() {
+            button.on_press(skydive_stop)
         } else {
-            button.on_press(move |s: &mut AppState, tx: &mut Tx| open(s, entry, tx))
+            button.on_press(move |s: &mut AppState, tx: &mut Tx| skydive_open(s, entry, tx))
         };
         if live {
             button = button.leading(icon(&icons::STOP_SQUARE, 12.).color(k.c.danger.fg));
@@ -215,12 +34,12 @@ impl Controls {
         button.build(k)
     }
 
-    pub fn composer(&self, k: &Kit, width: f32, private: bool) -> El {
-        let status = self.status.as_ref().unwrap();
-        let connecting = self.call.as_ref().is_some_and(|call| !call.ready);
+pub fn composer(c: &SkydiveControls, k: &Kit, width: f32, private: bool) -> El {
+        let status = c.status.as_ref().unwrap();
+        let connecting = c.call.as_ref().is_some_and(|call| !call.ready);
         let mut options = row().gap(4.).center_y().w_full();
-        if !self.private_chat() && (self.call.is_some() || !status.active) {
-            let label = match &self.call {
+        if !c.private_chat() && (c.call.is_some() || !status.active) {
+            let label = match &c.call {
                 None => "Call",
                 Some(call) if call.muted => "Unmute",
                 Some(_) => "Mute",
@@ -230,33 +49,33 @@ impl Controls {
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .leading(icon(&icons::MIC, 14.).color(
-                        if self.call.as_ref().is_some_and(|c| !c.muted) {
+                        if c.call.as_ref().is_some_and(|c| !c.muted) {
                             k.c.success.icon
                         } else {
                             k.c.icon_muted
                         },
                     ))
                     .disabled(
-                        self.call.as_ref().is_some_and(|c| !c.started)
-                            || (self.call.is_none() && self.waiting),
+                        c.call.as_ref().is_some_and(|c| !c.started)
+                            || (c.call.is_none() && c.waiting),
                     )
-                    .on_press(voice)
+                    .on_press(skydive_voice)
                     .build(k),
             );
         }
-        let takeover = self.takeover();
+        let takeover = c.takeover();
         let guided;
-        let message = if let Some(error) = &self.error {
+        let message = if let Some(error) = &c.error {
             error
         } else if takeover {
-            if self.call.as_ref().is_some_and(|c| c.muted) {
+            if c.call.as_ref().is_some_and(|c| c.muted) {
                 if status.message.is_empty() {
                     "Nako took over · Mic muted"
                 } else {
                     guided = format!("Mic muted · {}", status.message);
                     &guided
                 }
-            } else if self.call.is_some() {
+            } else if c.call.is_some() {
                 if status.message.is_empty() {
                     "Mic live · Nako · Dive paused"
                 } else {
@@ -276,13 +95,13 @@ impl Controls {
             } else {
                 "Sharing paused · Only Nako handles the login"
             }
-        } else if self.private_chat() && status.message.is_empty() {
+        } else if c.private_chat() && status.message.is_empty() {
             "Start a private chat with access to this computer."
         } else if connecting {
             "Connecting…"
-        } else if self.call.as_ref().is_some_and(|c| c.muted) {
+        } else if c.call.as_ref().is_some_and(|c| c.muted) {
             if status.message.starts_with("Unmute") { &status.message } else { "Mic muted" }
-        } else if self.call.is_some() {
+        } else if c.call.is_some() {
             guided = format!("Mic live · OpenAI · {}", status.message);
             &guided
         } else if status.message.is_empty() {
@@ -305,35 +124,34 @@ impl Controls {
             .variant(IconButtonVariant::Submit)
             .side(32.)
             .label("Send instruction")
-            .disabled(connecting || self.waiting || self.input.text.trim().is_empty())
-            .on_press(send)
+            .disabled(connecting || c.waiting || c.input.text.trim().is_empty())
+            .on_press(skydive_send)
             .build(k);
         let width = (width - 24.).clamp(1., 680.);
-        let field = TextInput::new("skydive-prompt", &self.input)
+        let field = TextInput::new("skydive-prompt", &c.input)
             .width(Some(width))
             .height(44.)
-            .label(if self.private_chat() || takeover { "Nako instruction" } else { "Dive instruction" })
+            .label(if c.private_chat() || takeover { "Nako instruction" } else { "Dive instruction" })
             .placeholder(if takeover {
                 "Message Nako (or type cancel)"
             } else if private {
                 "Answer Nako"
-            } else if self.private_chat() {
+            } else if c.private_chat() {
                 "Ask Nako to do something"
             } else {
                 "Tell Dive what to do"
             })
             .on_edit(|s: &mut AppState| &mut s.desktops.viewer.as_mut().unwrap().skydive.input)
-            .on_submit(send)
-            .read_only(self.waiting)
+            .on_submit(skydive_send)
+            .read_only(c.waiting)
             .trailing(submit)
             .build(k);
         col()
             .w_full()
-            .h(self.height(narrow))
+            .h(c.height(narrow))
             .center()
             .child(col().w(width).gap(6.).child(options).child(field))
     }
-}
 
 pub(super) fn activity_panel(
     k: &Kit,

@@ -249,7 +249,7 @@ pub(super) fn render_mini_transcript(
     k: &Kit,
 ) -> El {
     let blocks = build_transcript_blocks(messages, &[]);
-    let refs = Rc::new(RefLookup::from_state(s).with_files(session_id, &blocks));
+    let refs = Rc::new(s.ref_lookup().with_files(session_id, &blocks));
     let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
     for block in blocks {
         stream = stream.child(render_block(s, session_id, block, None, &refs, false, k));
@@ -642,7 +642,7 @@ fn transcript_view(
         );
     }
 
-    let refs = Rc::new(RefLookup::from_state(s).with_files(&cur.session, &blocks));
+    let refs = Rc::new(s.ref_lookup().with_files(&cur.session, &blocks));
 
     for block in blocks {
         stream = stream.child(render_block(

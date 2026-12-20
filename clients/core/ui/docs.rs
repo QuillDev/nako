@@ -1,6 +1,5 @@
 use crate::backend::BackendCmd;
 use crate::icons;
-use crate::links::RefLookup;
 use crate::model::{DocContentResponse, DocSummary};
 use crate::state::AppState;
 use crate::ui::{chat, is_phone, page_header, page_header_with_back, skeleton};
@@ -513,7 +512,7 @@ fn render_doc_content(s: &AppState, mut col_el: El, content: &DocContentResponse
     | DocContentResponse::Slides { markdown: md, .. } = content
         && !md.trim().is_empty()
     {
-        let refs = Rc::new(RefLookup::from_state(s));
+        let refs = Rc::new(s.ref_lookup());
         col_el = col_el.child(
             chat::portal_markdown(
                 md, false, None, false, &refs, k,

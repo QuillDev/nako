@@ -3,17 +3,17 @@
 #[cfg(not(target_arch = "wasm32"))]
 pub use nako_client_auth::native as auth;
 pub use nako_client_api as api;
-mod access;
+pub use nako_client_state::access;
 pub use nako_client_backend as backend;
 pub use nako_client_config as config;
 pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
 mod icons;
-mod links;
-mod machines;
+pub use nako_client_links as links;
+pub use nako_client_state::machines;
 pub use nako_client_model as model;
 pub use nako_client_audio::skydive_audio;
-mod state;
+pub use nako_client_state as state;
 use nako_rune_ui::theme;
 mod ui;
 pub use nako_client_contracts::wire;
@@ -26,23 +26,19 @@ pub use nako_client_updater as updater;
 #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
 mod tests;
 
+use crate::state::runtime::app_handle;
 use crate::state::{ActiveRoute, AppState, SettingsPage};
-use rune::{AppHandle, AppSpec, TextEdit};
-use std::sync::{Arc, Mutex};
+use nako_client_demo as demo;
+use nako_client_events::apply_event;
+use rune::{AppSpec, TextEdit};
+use std::sync::Arc;
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 use crate::state::NAKO_AVATAR_PNG;
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-use rune::{Titlebar, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec};
+use rune::{AppHandle, Titlebar, Tray, TrayEvent, TrayIcon, TraySpec};
 
 pub use nako_client_model::{app_version, set_app_version};
-
-// Android can create a new Rune host without restarting the process.
-static WAKE_SLOT: Mutex<Option<AppHandle<AppState>>> = Mutex::new(None);
-
-fn app_handle() -> Option<AppHandle<AppState>> {
-    WAKE_SLOT.lock().unwrap().clone()
-}
 
 #[cfg(target_arch = "wasm32")]
 pub fn set_visible_bottom(bottom: Option<f32>) {
@@ -78,36 +74,36 @@ pub fn start() {
 
     let spec = AppSpec::<AppState> {
         scenes: &[
-            ("connect", |s| s.load_demo_connect()),
-            ("chat", |s| s.load_demo_chat(false, false)),
-            ("chat-light", |s| s.load_demo_chat(false, true)),
-            ("streaming", |s| s.load_demo_chat(true, false)),
-            ("dictation-recording", |s| s.load_demo_dictation_recording()),
+            ("connect", |s| demo::load_demo_connect(s)),
+            ("chat", |s| demo::load_demo_chat(s, false, false)),
+            ("chat-light", |s| demo::load_demo_chat(s, false, true)),
+            ("streaming", |s| demo::load_demo_chat(s, true, false)),
+            ("dictation-recording", |s| demo::load_demo_dictation_recording(s)),
             ("search", |s| {
-                s.load_demo_chat(false, false);
+                demo::load_demo_chat(s, false, false);
                 s.open_search();
                 s.search_input = TextEdit::new("Rune");
                 s.trigger_search();
             }),
-            ("settings-general", |s| s.load_demo_settings(SettingsPage::General)),
-            ("settings-models", |s| s.load_demo_settings(SettingsPage::Models)),
-            ("settings-providers", |s| s.load_demo_settings(SettingsPage::Providers)),
-            ("settings-secrets", |s| s.load_demo_settings(SettingsPage::Secrets)),
-            ("settings-usage", |s| s.load_demo_settings(SettingsPage::Usage)),
-            ("settings-logs", |s| s.load_demo_settings(SettingsPage::Logs)),
-            ("settings-mcp", |s| s.load_demo_settings(SettingsPage::Mcp)),
-            ("settings-modules", |s| s.load_demo_settings(SettingsPage::Modules)),
+            ("settings-general", |s| demo::load_demo_settings(s, SettingsPage::General)),
+            ("settings-models", |s| demo::load_demo_settings(s, SettingsPage::Models)),
+            ("settings-providers", |s| demo::load_demo_settings(s, SettingsPage::Providers)),
+            ("settings-secrets", |s| demo::load_demo_settings(s, SettingsPage::Secrets)),
+            ("settings-usage", |s| demo::load_demo_settings(s, SettingsPage::Usage)),
+            ("settings-logs", |s| demo::load_demo_settings(s, SettingsPage::Logs)),
+            ("settings-mcp", |s| demo::load_demo_settings(s, SettingsPage::Mcp)),
+            ("settings-modules", |s| demo::load_demo_settings(s, SettingsPage::Modules)),
             ("module-settings", |s| {
-                s.load_demo_settings(SettingsPage::Modules);
+                demo::load_demo_settings(s, SettingsPage::Modules);
                 s.open_module_settings("review".into(), false);
             }),
             ("desktops", |s| {
-                s.load_demo_chat(false, false);
+                demo::load_demo_chat(s, false, false);
                 s.route = ActiveRoute::Desktops;
             }),
-            ("docs", |s| s.load_demo_docs()),
-            ("lightbox", |s| s.load_demo_lightbox(false)),
-            ("lightbox-gallery", |s| s.load_demo_lightbox(true)),
+            ("docs", |s| demo::load_demo_docs(s)),
+            ("lightbox", |s| demo::load_demo_lightbox(s, false)),
+            ("lightbox-gallery", |s| demo::load_demo_lightbox(s, true)),
         ],
         poll: Some(|s, now, tx| {
             s.poll_machines(tx);
@@ -197,7 +193,7 @@ pub fn start() {
     });
 
     let handle = app.handle();
-    *WAKE_SLOT.lock().unwrap() = Some(handle.clone());
+    crate::state::runtime::set_app_handle(Some(handle.clone()));
 
     // Web: follow the address when it changes outside the app (back, forward, a pasted link).
     #[cfg(target_arch = "wasm32")]
@@ -235,7 +231,7 @@ pub fn start() {
     // Wire background HTTP + WebSocket bridge into Rune's UI state.
     let backend_handle = handle.clone();
     let bridge = Arc::new(crate::backend::spawn_backend(move |event| {
-        backend_handle.update(move |s, tx| s.apply_event(event, tx));
+        backend_handle.update(move |s, tx| apply_event(s, event, tx));
     }));
 
     let attach_handle = handle.clone();
@@ -262,73 +258,10 @@ pub fn start() {
 }
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-fn tray_menu(sharing: bool) -> Vec<TrayItem> {
-    let mut menu = vec![
-        TrayItem::Action {
-            id: "show".into(),
-            label: "Show Nako".into(),
-            enabled: true,
-        },
-        TrayItem::Action {
-            id: "new".into(),
-            label: "New Chat".into(),
-            enabled: true,
-        },
-    ];
-    if sharing {
-        menu.push(TrayItem::Action {
-            id: "stop-sharing".into(),
-            label: "Stop Sharing This Computer".into(),
-            enabled: true,
-        });
-    }
-    menu.extend([
-        TrayItem::Separator,
-        TrayItem::Action {
-            id: "signout".into(),
-            label: "Sign Out".into(),
-            enabled: true,
-        },
-        TrayItem::Action {
-            id: "quit".into(),
-            label: "Quit Nako".into(),
-            enabled: true,
-        },
-    ]);
-
-    menu
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-fn update_tray(tray: &Tray, sharing: bool) {
-    tray.set_menu(tray_menu(sharing));
-    tray.set_tooltip(if sharing { "Nako is sharing this computer" } else { "Nako" });
-    if let Ok(mut icon) = TrayIcon::from_png(NAKO_AVATAR_PNG) {
-        if sharing {
-            // Recording dot with a dark rim so it stays visible on either taskbar theme.
-            let size = icon.width.min(icon.height) as i32;
-            let center = size * 3 / 4;
-            for (i, pixel) in icon.rgba.chunks_exact_mut(4).enumerate() {
-                let x = (i as u32 % icon.width) as i32 - center;
-                let y = (i as u32 / icon.width) as i32 - center;
-                let d = x * x + y * y;
-                if d <= (size / 4).pow(2) {
-                    pixel.copy_from_slice(if d <= (size / 5).pow(2) {
-                        &[248, 70, 76, 255]
-                    } else {
-                        &[24, 24, 27, 255]
-                    });
-                }
-            }
-        }
-        let _ = tray.set_icon(icon);
-    }
-}
-
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
 fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
     let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
-    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon).menu(tray_menu(false));
+    let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon)
+        .menu(crate::state::runtime::tray_menu(false));
     Tray::new(spec, move |event| match event {
         TrayEvent::Activate { .. } => {
             if handle.is_visible() {

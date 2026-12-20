@@ -1,67 +1,8 @@
 use crate::icons;
 use crate::state::{ActiveModal, AppState};
-pub use nako_rune_ui::lightbox::{LIGHTBOX_KEY, LightboxState};
-use nako_rune_ui::lightbox::{CORNER_SIZE, Lightbox, LightboxHost, floating_circle};
+use nako_rune_ui::lightbox::{CORNER_SIZE, Lightbox, floating_circle};
 use rune::{Cx, El, Tx};
 use rune_kit::Kit;
-
-impl LightboxHost for AppState {
-    fn lightbox_mut(&mut self) -> &mut LightboxState {
-        &mut self.lightbox
-    }
-
-    fn step_lightbox(&mut self, delta: isize) {
-        if matches!(self.modal, ActiveModal::Video) {
-            self.step_video(delta);
-        } else {
-            AppState::step_lightbox(self, delta);
-        }
-    }
-}
-
-#[cfg(target_os = "android")]
-pub(super) struct Original {
-    preview: rune::ImageId,
-    image: rune::Image,
-    ready: bool,
-}
-
-#[cfg(target_os = "android")]
-impl AppState {
-    // Keep just the selected original alive. The preview stays on screen until
-    // the upload wakes us for a layout pass with the original dimensions.
-    pub fn poll_original(&mut self) -> bool {
-        let selected = match &self.modal {
-            ActiveModal::Lightbox { items, index } => items.get(*index),
-            _ => None,
-        };
-        let Some((preview, bytes)) = selected.and_then(|item| {
-            self.fetched_images
-                .get(&item.url)
-                .zip(self.fetched_image_bytes.get(&item.url))
-        }) else {
-            return self.chat_files.original.take().is_some();
-        };
-        let slot = &mut self.chat_files.original;
-        slot.take_if(|o| o.preview != preview.id());
-        let original = slot.get_or_insert_with(|| Original {
-            preview: preview.id(),
-            image: self.image_cache.load_keyed(preview.id(), bytes.clone()),
-            ready: false,
-        });
-        let image = &original.image;
-        if !image.is_ready() || image.error().is_some() {
-            return false;
-        }
-        let ready = image.is_resident() || image.is_animated() || rune::gpu_ready_instant().is_none();
-        if !ready {
-            image.warm();
-        }
-        let changed = original.ready != ready;
-        original.ready = ready;
-        changed
-    }
-}
 
 pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     let (image, key, index, count, item) = match &s.modal {

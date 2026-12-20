@@ -6,7 +6,7 @@ mod modules;
 pub use modules::module_dialog;
 mod observability;
 
-use crate::backend::{BackendCmd, BackendEvent, Setting};
+use crate::backend::{BackendCmd, Setting};
 use crate::config::ThemePref;
 use crate::icons;
 use crate::model::{build_commit, build_kind, is_semver_core};
@@ -377,7 +377,7 @@ fn save_name(s: &mut AppState, tx: &mut rune::Tx) {
         return;
     }
     if s.demo_mode {
-        s.apply_event(BackendEvent::NameSaved(name), tx);
+        s.apply_name_saved(name, tx);
     } else {
         s.settings.feedback.insert(Setting::Name, Feedback::Pending);
         s.send_cmd(BackendCmd::SetName { name });

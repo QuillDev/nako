@@ -1,135 +1,14 @@
 use crate::icons;
-use crate::state::{ActiveModal, AppState, LightboxItem, Screen};
+use crate::state::{AppState, Video, VideoPlayback as Playback};
 use nako_rune_ui::lightbox::GalleryKind;
 use rune::{
-    Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el, icon, row, text,
+    Color, Cursor, Cx, Drag, El, Icon, Key, Phase, Player, PlayerState, SurfaceFit, Tx, col, el,
+    icon, row, text,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Slider, WindowTitlebar,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, Slider,
+    WindowTitlebar,
 };
-use std::sync::Arc;
-use std::time::Duration;
-
-pub(crate) struct Video {
-    pub file: LightboxItem,
-    reel: Arc<[LightboxItem]>,
-    index: usize,
-    playback: Playback,
-    pub(super) speed_open: bool,
-    last: Option<(PlayerState, f64, Option<f64>)>,
-}
-
-enum Playback {
-    #[cfg(not(target_arch = "wasm32"))]
-    Fetching(Arc<()>),
-    #[cfg(not(target_arch = "wasm32"))]
-    Unavailable,
-    Loaded(Player),
-}
-
-impl Playback {
-    fn start(player: Player) -> Self {
-        player.set_muted(false);
-        player.play();
-        Self::Loaded(player)
-    }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Video {
-    pub fn waiting_for(&self, request: &Arc<()>) -> bool {
-        matches!(&self.playback, Playback::Fetching(r) if Arc::ptr_eq(r, request))
-    }
-}
-
-impl AppState {
-    pub fn play_video(&mut self, file: LightboxItem, reel: Arc<[LightboxItem]>) {
-        if !crate::api::is_file(&file.url) || !matches!(self.screen, Screen::Main) {
-            return;
-        }
-        // The browser sends its same-origin cookie. Native decoders get only the
-        // bytes from the signed-in client, never a session cookie or local path.
-        #[cfg(target_arch = "wasm32")]
-        let playback = Playback::start(Player::url(format!("{}{}", self.origin_str(), file.url)));
-        #[cfg(not(target_arch = "wasm32"))]
-        let playback = {
-            let request = Arc::new(());
-            self.send_cmd(crate::backend::BackendCmd::FetchPreview {
-                url: file.url.clone(),
-                thumbnail: false,
-                request: request.clone(),
-            });
-            Playback::Fetching(request)
-        };
-        self.lightbox.reset();
-        self.chat_files.video = Some(Video {
-            index: reel.iter().position(|f| f == &file).unwrap_or(0),
-            file,
-            reel,
-            playback,
-            speed_open: false,
-            last: None,
-        });
-        self.modal = ActiveModal::Video;
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn receive_video(&mut self, bytes: Option<Vec<u8>>) {
-        if let Some(v) = &mut self.chat_files.video {
-            v.playback = match (bytes, crate::model::video_format(&v.file.name)) {
-                (Some(data), Some((mime, ext))) => Playback::start(Player::stream(
-                    rune::MediaStream::from_bytes(data.into(), mime, ext),
-                )),
-                _ => Playback::Unavailable,
-            };
-        }
-    }
-
-    fn set_speed_menu(&mut self, open: bool) {
-        if let Some(v) = &mut self.chat_files.video {
-            v.speed_open = open;
-        }
-    }
-
-    pub(super) fn step_video(&mut self, delta: isize) {
-        let Some(v) = &self.chat_files.video else { return };
-        let Some(next) = v.index.checked_add_signed(delta).and_then(|i| v.reel.get(i)) else { return };
-        self.play_video(next.clone(), v.reel.clone());
-    }
-
-    pub fn hide_video(&mut self) {
-        if matches!(self.modal, ActiveModal::Video) {
-            self.close_modal();
-        } else {
-            self.chat_files.video = None;
-        }
-    }
-
-    pub fn poll_video(&mut self, tx: &mut Tx) -> bool {
-        let Some(v) = &mut self.chat_files.video else {
-            return false;
-        };
-        if !matches!(self.screen, Screen::Main) || !matches!(self.modal, ActiveModal::Video) {
-            self.hide_video();
-            return true;
-        }
-        let player = match &v.playback {
-            Playback::Loaded(player) => player,
-            #[cfg(not(target_arch = "wasm32"))]
-            _ => return false,
-        };
-        let state = player.state();
-        if matches!(state, PlayerState::Loading | PlayerState::Playing) || player.is_seeking() {
-            tx.wake_after(Duration::from_millis(33));
-        }
-        let current = (state, player.time(), player.duration());
-        if v.last.as_ref() == Some(&current) {
-            return false;
-        }
-        v.last = Some(current);
-        true
-    }
-}
 
 fn button(glyph: &'static Icon, label: &str) -> IconButton {
     IconButton::new(glyph)

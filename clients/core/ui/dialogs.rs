@@ -849,7 +849,7 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
         }
         ActiveModal::DesktopViewer => super::desktop_viewer::show(s, k, cx, layer),
         ActiveModal::Video => super::video::fullscreen(s, k, cx, layer),
-        ActiveModal::Attachment(preview) => preview.build(s, k, cx, layer),
+        ActiveModal::Attachment(preview) => super::attachment_preview::build(preview, s, k, cx, layer),
         ActiveModal::Lightbox { .. } => crate::ui::lightbox::build_lightbox(s, k, cx, layer),
 
         ActiveModal::UpdateReady => {

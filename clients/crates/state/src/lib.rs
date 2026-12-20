@@ -1,28 +1,41 @@
-use crate::backend::{
-    BackendBridge, BackendCmd, BackendEvent, DesktopAction, MessageDelivery, Setting, UploadFile, sent_image_url,
+#![forbid(unsafe_code)]
+
+pub mod access;
+pub mod files;
+pub mod machines;
+pub mod runtime;
+pub mod viewer;
+
+pub use files::{ChatFiles, Content as PreviewContent, Playback as VideoPlayback, Preview, Thumbnail, Video, chat_file_item, inline_key};
+pub use nako_client_links::{ActiveRoute, SettingsPage};
+pub use viewer::{Login, Prompt, SkydiveControls, Viewer, login_point, skydive_open, skydive_send, skydive_stop, skydive_voice};
+
+pub const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../../../assets/provider-marks/antigravity-color.svg");
+
+use nako_client_backend_types::{
+    BackendBridge, BackendCmd, DesktopAction, Setting, UploadFile, sent_image_url,
 };
-use crate::contracts::{
-    self, AccountSigninPrompt, AccountSigninState, ApprovalParams, ChatStatus, CustomProviderInput, GroupStatus,
-    ProviderKind, RequestAnswer, ToolState, UpdateGroup,
+use nako_client_contracts as contracts;
+use nako_client_contracts::{
+    ChatStatus, CustomProviderInput, RequestAnswer, UpdateGroup,
 };
-use crate::config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
-use crate::dictation::append_transcript;
-use crate::icons::ANTIGRAVITY_SVG;
-use crate::model::{
+use nako_client_config::{AppConfig, DEFAULT_ORIGIN, ThemePref, normalize_origin};
+use nako_client_audio::dictation::append_transcript;
+use nako_client_model::{
     AgentBuild, AgentErrorRow, CacheRate, MachineLoad, AppUpdateState, ArchivedSession, BackgroundProcess, ChatGroup,
     CommandItem, CommandNote, DesktopInfo, DesktopState, DictationModel, DictationState, DictationStatus, DictationUpdate,
     DocContentResponse, DocSearchHit, DocsListResponse, EnvironmentsData, GatewayLogRow,
-    GroupArchiveIdleResult, GroupCounts, GroupOverviewData, GroupThread, HistoryMessage, Live,
-    LiveMessage, LiveTool, McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
-    ModelPreset, ModelPresetPick, ModelProvider, ModelSelection, ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue, OpenSession, OutboxDelivery,
-    OutboxItem, Passkey, PortalRequest, ProviderAccount, ProviderInfo,
+    GroupArchiveIdleResult, GroupOverviewData, HistoryMessage, Live,
+    McpCatalogEntry, McpList, McpTestResult, Me, ModelChoice, ModelPicks,
+    ModelPreset, ModelPresetPick, ModelSelection, ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue, OpenSession, OutboxDelivery,
+    OutboxItem, Passkey, ProviderInfo,
     QueuedMessage, ReleaseCheckStatus, RunningServerUpdate, SearchHit, SecretInfo,
-    ServerReleaseState, SessionRow, SnoozedSession, TurnStep, TurnTimeline, TurnTimingRow,
-    UsageAccount, UsageCredits, UsageData, UsageProvider, UsageResetOption, UsageResets, UsageWindow,
-    VoiceProviderInfo, VoiceSettings, default_snooze_inputs, is_image_path, latest_mini_messages,
-    parse_custom_snooze, promote_steered_message, prune_outbox, upsert_queued,
+    ServerReleaseState, SessionRow, SnoozedSession, TurnTimeline, TurnTimingRow,
+    UsageAccount, UsageData, UsageProvider,
+    VoiceSettings, default_snooze_inputs, is_image_path,
+    parse_custom_snooze, upsert_queued,
 };
-use crate::ui::lightbox::{LIGHTBOX_KEY, LightboxState};
+pub use nako_rune_ui::lightbox::{LIGHTBOX_KEY, LightboxState};
 use rune::{
     ClipboardContent, FileDialogOptions, FileHandle, Image, ImageCache, PointerPress, TextEdit, Tx,
 };
@@ -32,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const NAKO_AVATAR_PNG: &[u8] = include_bytes!("../assets/nako.png");
+pub const NAKO_AVATAR_PNG: &[u8] = include_bytes!("../../../assets/nako.png");
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Screen {
@@ -43,59 +56,9 @@ pub enum Screen {
     ApproveDesktop,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SettingsPage {
-    General,
-    Notifications,
-    Account,
-    Connections,
-    Users,
-    Models,
-    Errors,
-    Performance,
-    Usage,
-    Logs,
-    Providers,
-    Secrets,
-    Mcp,
-    Modules,
-    Environments,
-}
-
-impl SettingsPage {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Notifications => "Notifications",
-            Self::Account => "Account",
-            Self::Connections => "Connected accounts",
-            Self::Users => "Users",
-            Self::Models => "Models",
-            Self::Errors => "Errors",
-            Self::Performance => "Performance",
-            Self::Usage => "Usage",
-            Self::Logs => "Logs",
-            Self::Providers => "Providers",
-            Self::Secrets => "Secrets",
-            Self::Mcp => "MCP servers",
-            Self::Modules => "Modules",
-            Self::Environments => "Environments",
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ActiveRoute {
-    NewChat,
-    Chat(String),
-    Settings(SettingsPage),
-    Desktops,
-    Requests,
-    Docs,
-}
-
 /// Thumbnail edge for image attachments waiting in the composer, in points.
 pub const ATTACHMENT_THUMB_PT: f32 = 120.0;
+pub const BOTH_SIDEBARS_WIDTH: f32 = nako_rune_ui::PHONE_BREAKPOINT + nako_client_config::DEFAULT_SIDEBAR_WIDTH;
 
 #[derive(Clone, Debug)]
 pub struct PendingAttachment {
@@ -164,14 +127,14 @@ pub enum AccountSignin {
 }
 
 impl AccountSignin {
-    fn attempt(&self) -> Option<&str> {
+    pub fn attempt(&self) -> Option<&str> {
         match self {
             Self::Paste { attempt, .. } | Self::Device { attempt, .. } | Self::Finishing(attempt) => Some(attempt),
             Self::Starting(_) | Self::Failed(_) => None,
         }
     }
 
-    fn schedule_poll(&mut self, tx: &mut Tx) {
+    pub fn schedule_poll(&mut self, tx: &mut Tx) {
         if let Self::Device { interval, poll_at, .. } = self {
             let due = tx.clock() + *interval;
             *poll_at = Some(due);
@@ -247,7 +210,7 @@ pub enum ActiveModal {
     ChatFiles,
     Video,
     DesktopViewer,
-    Attachment(Box<crate::ui::attachment_preview::Preview>),
+    Attachment(Box<files::Preview>),
     Lightbox {
         items: Vec<LightboxItem>,
         index: usize,
@@ -296,20 +259,20 @@ pub struct DictationUiState {
     pub server: Option<DictationState>,
     pub models: Vec<DictationModel>,
     pub phase: DictationPhase,
-    pending: Option<PendingDictation>,
+    pub pending: Option<PendingDictation>,
     pub elapsed_secs: u32,
     pub level: f32,
     pub level_falling: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum ComposerTarget {
+pub enum ComposerTarget {
     Chat(String),
     Request(String),
 }
 
 #[derive(Clone, Debug)]
-struct PendingDictation {
+pub struct PendingDictation {
     target: ComposerTarget,
     send: Option<(String, Vec<String>, Option<ModelSelection>)>,
 }
@@ -409,7 +372,7 @@ pub struct SettingsState {
     pub page_error: Option<String>,
     pub form_error: Option<String>,
     pub saving: bool,
-    form: u64,
+    pub form: u64,
     // General
     pub name_input: TextEdit,
     pub editing_server: bool,
@@ -449,7 +412,7 @@ pub struct SettingsState {
     pub usage: Option<UsageData>,
     pub usage_error: Option<String>,
     pub usage_resetting: Option<Setting>,
-    usage_generation: u64,
+    pub usage_generation: u64,
     // Gateway Logs
     pub log_rows: Vec<GatewayLogRow>,
     pub log_before: Option<f64>,
@@ -457,7 +420,7 @@ pub struct SettingsState {
     pub log_platform: String,
     pub log_picker: ComboboxState,
     pub log_sources: Vec<contracts::GatewayLogSource>,
-    log_generation: u64,
+    pub log_generation: u64,
     pub log_kind: String,
     pub log_text: TextEdit,
     pub log_to_nako: bool,
@@ -482,7 +445,7 @@ pub struct SettingsState {
     pub custom_error: Option<String>,
     pub custom_saving: bool,
     pub custom_icon_loading: bool,
-    custom_form: u64,
+    pub custom_form: u64,
     // Secrets
     pub secrets: Option<Vec<SecretInfo>>,
     pub secrets_unavailable: bool,
@@ -520,13 +483,13 @@ pub struct SettingsState {
 
 #[derive(Default)]
 pub struct DesktopsState {
-    pub viewer: Option<crate::ui::desktop_viewer::Viewer>,
+    pub viewer: Option<viewer::Viewer>,
     pub position: Option<[f32; 2]>,
     pub chat_bottom: f32,
     pub session: Option<String>,
     pub active: Option<String>,
     pub minimized: bool,
-    decoding: Option<Image>,
+    pub decoding: Option<Image>,
     pub rows: Vec<DesktopInfo>,
     pub previews: HashMap<String, Image>,
     pub loaded: bool,
@@ -535,13 +498,13 @@ pub struct DesktopsState {
     pub new_desktop_error: Option<String>,
     pub load_error: Option<String>,
     pub error: Option<String>,
-    generation: u64,
-    loading: bool,
-    refresh_at: f64,
+    pub generation: u64,
+    pub loading: bool,
+    pub refresh_at: f64,
 }
 
 #[derive(Default)]
-struct ComposerDraft {
+pub struct ComposerDraft {
     text: String,
     attachments: Vec<PendingAttachment>,
     model: Option<ModelSelection>,
@@ -555,14 +518,14 @@ pub struct RequestsState {
     pub items: Option<Vec<contracts::OwnerRequest>>,
     pub full_asks: HashSet<String>,
     pub responding: Option<String>,
-    drafts: HashMap<String, ComposerDraft>,
+    pub drafts: HashMap<String, ComposerDraft>,
     chat: ComposerDraft,
     pub sending: bool,
     pub error: Option<String>,
     pub expanded: Option<String>,
     pub lines: Option<Vec<String>>,
-    seq: u64,
-    conversation_seq: u64,
+    pub seq: u64,
+    pub conversation_seq: u64,
 }
 
 pub struct DocsState {
@@ -648,9 +611,9 @@ pub struct AppState {
     pub signing_in: bool,
     pub auth_error: Option<String>,
     /// Web: the sign-in address the page opened with (first-passkey setup or desktop approval).
-    pub auth_link: Option<crate::links::AuthLink>,
+    pub auth_link: Option<nako_client_links::AuthLink>,
     #[cfg(target_arch = "wasm32")]
-    pub service_return: Option<crate::web_auth::ServiceReturn>,
+    pub service_return: Option<nako_client_auth::web_auth::ServiceReturn>,
     /// The chat, settings page or docs to open once signed in: the web page's address, or a tapped notification.
     pub start_link: Option<String>,
     /// False while the app is in the background, when its chat isn't being read.
@@ -726,7 +689,7 @@ pub struct AppState {
     pub next_client_id: u64,
 
     // Explicit modal & popover state machines
-    pub chat_files: crate::ui::chat_files::ChatFiles,
+    pub chat_files: files::ChatFiles,
     pub modal: ActiveModal,
     pub popover: ActivePopover,
     pub version_trigger_hovered: bool,
@@ -773,8 +736,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(waker: Arc<dyn Fn() + Send + Sync>) -> Self {
         let config = AppConfig::load();
-        let drafts = crate::config::load_drafts();
-        let kit_theme = crate::theme::nako_theme(config.theme);
+        let drafts = nako_client_config::load_drafts();
+        let kit_theme = nako_rune_ui::theme::nako_theme(config.theme);
         let initial_origin = config
             .origin
             .clone()
@@ -786,19 +749,19 @@ impl AppState {
         let antigravity_image = image_cache.svg(Arc::<[u8]>::from(ANTIGRAVITY_SVG), 48.0, 2.0);
 
         #[cfg(target_arch = "wasm32")]
-        let service_return = crate::web_auth::take_service_return();
+        let service_return = nako_client_auth::web_auth::take_service_return();
         #[cfg(target_arch = "wasm32")]
-        let page_hash = crate::web_auth::page_hash();
+        let page_hash = nako_client_auth::web_auth::page_hash();
         #[cfg(not(target_arch = "wasm32"))]
         let page_hash = String::new();
-        let auth_link = crate::links::parse_auth_hash(&page_hash);
+        let auth_link = nako_client_links::parse_auth_hash(&page_hash);
         let start_link = (auth_link.is_none() && page_hash.starts_with("#/")).then_some(page_hash);
         let mut auth_error = None;
-        if auth_link == Some(crate::links::AuthLink::SignInFailed) {
+        if auth_link == Some(nako_client_links::AuthLink::SignInFailed) {
             auth_error = Some("That sign-in didn't go through. Try again.".to_owned());
         }
 
-        let screen = if matches!(auth_link, Some(crate::links::AuthLink::Setup(_))) {
+        let screen = if matches!(auth_link, Some(nako_client_links::AuthLink::Setup(_))) {
             Screen::SignIn
         } else if cfg!(target_arch = "wasm32")
             || (config.origin.is_some() && config.cookie.is_some())
@@ -930,7 +893,7 @@ impl AppState {
     pub fn attach_backend(&mut self, bridge: Arc<BackendBridge>) {
         self.backend = Some(bridge);
         if !self.demo_mode
-            && !matches!(self.auth_link, Some(crate::links::AuthLink::Setup(_)))
+            && !matches!(self.auth_link, Some(nako_client_links::AuthLink::Setup(_)))
             && let Some(origin) = self.config.origin.clone()
             && (cfg!(target_arch = "wasm32") || self.config.cookie.is_some())
         {
@@ -947,7 +910,7 @@ impl AppState {
         self.auth_error = None;
         let origin = self.origin_str();
         match self.auth_link.clone() {
-            Some(crate::links::AuthLink::Setup(token)) => self.send_cmd(BackendCmd::PasskeyCreate {
+            Some(nako_client_links::AuthLink::Setup(token)) => self.send_cmd(BackendCmd::PasskeyCreate {
                 origin,
                 setup: Some(token),
             }),
@@ -957,7 +920,7 @@ impl AppState {
 
     #[cfg(target_arch = "wasm32")]
     pub fn approve_desktop(&mut self) {
-        if let Some(crate::links::AuthLink::Desktop(Some(link))) = self.auth_link.clone() {
+        if let Some(nako_client_links::AuthLink::Desktop(Some(link))) = self.auth_link.clone() {
             self.signing_in = true;
             self.auth_error = None;
             let origin = self.origin_str();
@@ -971,7 +934,7 @@ impl AppState {
         self.signing_in = false;
         self.auth_error = None;
         #[cfg(target_arch = "wasm32")]
-        crate::web_auth::clear_page_hash();
+        nako_client_auth::web_auth::clear_page_hash();
         if self.screen == Screen::ApproveDesktop {
             self.screen = Screen::Main;
         }
@@ -982,7 +945,7 @@ impl AppState {
     fn show_route_in_address(&self) {
         #[cfg(target_arch = "wasm32")]
         if !self.demo_mode && !self.opening_address && self.screen == Screen::Main {
-            crate::web_auth::show_page_hash(&crate::links::route_hash(&self.route));
+            nako_client_auth::web_auth::show_page_hash(&nako_client_links::route_hash(&self.route));
         }
     }
 
@@ -1004,7 +967,7 @@ impl AppState {
 
     pub fn set_theme(&mut self, pref: ThemePref) {
         self.config.theme = pref;
-        self.kit_theme = crate::theme::nako_theme(pref);
+        self.kit_theme = nako_rune_ui::theme::nako_theme(pref);
         if !self.demo_mode {
             self.config.save();
         }
@@ -1175,13 +1138,13 @@ impl AppState {
         self.screen = Screen::Connect;
     }
 
-    fn clear_login(&mut self) {
+    pub fn clear_login(&mut self) {
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();
         #[cfg(target_arch = "wasm32")]
-        crate::web_auth::clear_page_hash();
-        crate::config::save_drafts(&HashMap::new());
+        nako_client_auth::web_auth::clear_page_hash();
+        nako_client_config::save_drafts(&HashMap::new());
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
         fresh.settings.usage_generation = self.settings.usage_generation + 1;
@@ -1212,7 +1175,7 @@ impl AppState {
         self.version_popover_hovered = false;
     }
 
-    fn confirm(&mut self, message: &'static str, tx: &mut Tx) {
+    pub fn confirm(&mut self, message: &'static str, tx: &mut Tx) {
         let (key, title, width) = match &self.modal {
             ActiveModal::AccountSignin { slug, .. } => ("account-signin", self.signin_title(slug), 440.0),
             ActiveModal::EditPreset(_) => ("preset-editor-dialog", "Model preset", 480.0),
@@ -1404,7 +1367,7 @@ impl AppState {
         if self.demo_mode {
             return;
         }
-        let saved = crate::config::SavedWindowPlacement::from(placement);
+        let saved = nako_client_config::SavedWindowPlacement::from(placement);
         if !saved.has_valid_size() {
             return;
         }
@@ -1517,7 +1480,7 @@ impl AppState {
         }
     }
 
-    fn account_signin_failed(&mut self, error: String) {
+    pub fn account_signin_failed(&mut self, error: String) {
         self.close_account_signin();
         if let ActiveModal::AccountSignin { step, .. } = &mut self.modal {
             *step = AccountSignin::Failed(error);
@@ -1552,7 +1515,7 @@ impl AppState {
         self.settings.form_error = None;
         let form = self.settings.form;
         if self.demo_mode {
-            self.apply_event(BackendEvent::FormSaved(form, Ok(())), tx);
+            self.apply_form_saved(form, Ok(()), tx);
         } else {
             self.send_cmd(BackendCmd::SetProviderKey { form, slug: slug.clone(), value });
         }
@@ -1681,7 +1644,7 @@ impl AppState {
     }
 
     /// Decodes the icons that provider and model rows carry so marks can draw them.
-    fn remember_provider_icons<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, &'a str)>) {
+    pub fn remember_provider_icons<'a>(&mut self, rows: impl IntoIterator<Item = (&'a str, &'a str)>) {
         use base64::Engine;
         for (slug, icon) in rows {
             if icon.is_empty() {
@@ -1704,7 +1667,7 @@ impl AppState {
         self.settings.form_error = None;
         let form = self.settings.form;
         if self.demo_mode {
-            self.apply_event(BackendEvent::SecretCreated(form, Ok(name)), tx);
+            self.apply_secret_created(form, Ok(name), tx);
         } else {
             self.send_cmd(BackendCmd::SaveSecret { name, value, note, form, create: false });
         }
@@ -1765,7 +1728,7 @@ impl AppState {
         });
     }
 
-    fn editing_module(&self, name: &str) -> bool {
+    pub fn editing_module(&self, name: &str) -> bool {
         matches!(&self.modal, ActiveModal::ModuleSettings { name: open } if open == name)
     }
 
@@ -1832,7 +1795,7 @@ impl AppState {
         }
     }
 
-    fn finish_new_secret(&mut self, name: String, tx: &mut Tx) {
+    pub fn finish_new_secret(&mut self, name: String, tx: &mut Tx) {
         if let ActiveModal::NewSecret {
             module_field: Some((_, field)),
         } = &self.modal
@@ -1896,7 +1859,7 @@ impl AppState {
     }
 
     pub fn download_chat_file(&mut self, url: String, name: String, tx: &mut Tx) {
-        if !crate::api::is_file(&url) {
+        if !nako_client_api::is_file(&url) {
             return;
         }
         let url = format!("{url}&download=1");
@@ -1917,7 +1880,7 @@ impl AppState {
         }
     }
 
-    fn download_failed(&mut self, error: String) {
+    pub fn download_failed(&mut self, error: String) {
         if matches!(
             self.modal,
             ActiveModal::ChatFiles | ActiveModal::Attachment(_) | ActiveModal::Lightbox { .. } | ActiveModal::Video
@@ -1938,7 +1901,7 @@ impl AppState {
         tx.pick_save_file(opts, move |s: &mut AppState, res, _| match res {
             Ok(Some(handle)) => {
                 let finish = |result: std::io::Result<()>| {
-                    if let Err(err) = result && let Some(app) = crate::app_handle() {
+                    if let Err(err) = result && let Some(app) = crate::runtime::app_handle() {
                         app.update(move |s, _| s.download_failed(format!("Could not save file: {err}")));
                     }
                 };
@@ -1954,7 +1917,7 @@ impl AppState {
         });
     }
 
-    fn clear_live_tool_expansions(&mut self, session: &str) {
+    pub fn clear_live_tool_expansions(&mut self, session: &str) {
         let prefix = format!("live-tools-{session}-");
         self.expanded_tools.retain(|key| !key.starts_with(&prefix));
     }
@@ -2121,7 +2084,7 @@ impl AppState {
     }
 
     /// The chat the Performance page shows, or None for every chat.
-    fn timings_session(&self) -> Option<String> {
+    pub fn timings_session(&self) -> Option<String> {
         self.last_chat_route
             .clone()
             .filter(|_| !self.settings.timings_all)
@@ -2273,7 +2236,7 @@ impl AppState {
 
     /// Opens the chat or page the address bar names, leaving the address as it is.
     pub fn open_address(&mut self, hash: &str, tx: &mut Tx) {
-        if crate::links::parse_portal_target(hash, &self.origin_str()).is_some() {
+        if nako_client_links::parse_portal_target(hash, &self.origin_str()).is_some() {
             self.opening_address = true;
             self.open_link(hash, tx);
             self.opening_address = false;
@@ -2305,26 +2268,26 @@ impl AppState {
 
     pub fn open_link(&mut self, url: &str, tx: &mut Tx) {
         let origin = self.origin_str();
-        if let Some((path, name)) = crate::links::preview_link(url, &origin) {
+        if let Some((path, name)) = nako_client_links::preview_link(url, &origin) {
             if !self.owner() {
                 return;
             }
-            if crate::model::is_video_path(&name) {
+            if nako_client_model::is_video_path(&name) {
                 self.play_video(LightboxItem { url: path, name }, Arc::default());
             } else {
                 self.preview_chat_file(path, name);
             }
             return;
         }
-        match crate::links::parse_portal_target(url, &origin) {
-            Some(crate::links::PortalTarget::Requests | crate::links::PortalTarget::Docs { .. } | crate::links::PortalTarget::Group(_)) if !self.owner() => {}
-            Some(crate::links::PortalTarget::Chat(id)) => self.open_session(id, tx),
-            Some(crate::links::PortalTarget::Group(id)) => self.open_group(&id, tx),
-            Some(crate::links::PortalTarget::NewChat) => self.open_new_chat(tx),
-            Some(crate::links::PortalTarget::Settings(page)) => self.open_settings(page, tx),
-            Some(crate::links::PortalTarget::Desktops) => self.open_desktops(tx),
-            Some(crate::links::PortalTarget::Requests) => self.open_requests(tx),
-            Some(crate::links::PortalTarget::Docs { id, tab }) => {
+        match nako_client_links::parse_portal_target(url, &origin) {
+            Some(nako_client_links::PortalTarget::Requests | nako_client_links::PortalTarget::Docs { .. } | nako_client_links::PortalTarget::Group(_)) if !self.owner() => {}
+            Some(nako_client_links::PortalTarget::Chat(id)) => self.open_session(id, tx),
+            Some(nako_client_links::PortalTarget::Group(id)) => self.open_group(&id, tx),
+            Some(nako_client_links::PortalTarget::NewChat) => self.open_new_chat(tx),
+            Some(nako_client_links::PortalTarget::Settings(page)) => self.open_settings(page, tx),
+            Some(nako_client_links::PortalTarget::Desktops) => self.open_desktops(tx),
+            Some(nako_client_links::PortalTarget::Requests) => self.open_requests(tx),
+            Some(nako_client_links::PortalTarget::Docs { id, tab }) => {
                 self.open_docs(tx);
                 if let Some(doc_id) = id {
                     self.docs.active_doc_id = Some(doc_id.clone());
@@ -2340,7 +2303,7 @@ impl AppState {
         }
     }
 
-    fn reload_usage(&mut self) {
+    pub fn reload_usage(&mut self) {
         self.settings.usage_generation += 1;
         self.settings.usage = None;
         self.settings.usage_error = None;
@@ -2372,7 +2335,7 @@ impl AppState {
             .find(|p| p.provider == provider)
     }
 
-    fn load_usage_providers(&mut self, mut usage: UsageData) {
+    pub fn load_usage_providers(&mut self, mut usage: UsageData) {
         // Older portals ignore the selector and already return full accounts.
         for row in usage.providers.iter_mut().filter(|p| p.accounts.is_empty()) {
             if let Some(prev) = self.usage_provider_mut(&row.provider) {
@@ -2386,7 +2349,7 @@ impl AppState {
         self.settings.usage = Some(usage);
     }
 
-    fn update_usage_provider(&mut self, provider: &str, result: Result<UsageData, (u16, String)>) {
+    pub fn update_usage_provider(&mut self, provider: &str, result: Result<UsageData, (u16, String)>) {
         let Some(row) = self.usage_provider_mut(provider) else {
             return;
         };
@@ -2510,14 +2473,14 @@ impl AppState {
         });
     }
 
-    pub(crate) fn composer_input_key(&self) -> String {
+    pub fn composer_input_key(&self) -> String {
         match &self.requests.responding {
             Some(id) => format!("instruction-{id}-input"),
             None => "composer-input".to_owned(),
         }
     }
 
-    pub(crate) fn composer_target(&self) -> Option<ComposerTarget> {
+    pub fn composer_target(&self) -> Option<ComposerTarget> {
         if self.route == ActiveRoute::Requests {
             return self.requests.responding.clone().map(ComposerTarget::Request);
         }
@@ -2731,7 +2694,7 @@ impl AppState {
             return;
         }
         let mut mentions = Vec::new();
-        crate::links::for_each_mention(&edit.text, |range, group, id| {
+        nako_client_links::for_each_mention(&edit.text, |range, group, id| {
             if edit.pills().any(|(p, _)| range.start < p.end && p.start < range.end) {
                 return;
             }
@@ -2762,7 +2725,7 @@ impl AppState {
         });
     }
 
-    fn save_current_draft(&mut self) {
+    pub fn save_current_draft(&mut self) {
         if self.dictation_is_capturing() {
             self.cancel_dictation();
         }
@@ -2801,7 +2764,7 @@ impl AppState {
                 drafts.insert(key, text);
             }
         }
-        crate::config::save_drafts(&drafts);
+        nako_client_config::save_drafts(&drafts);
     }
 
     /// Reopens the live socket; the portal answers with whether Nako is online right now.
@@ -2814,14 +2777,14 @@ impl AppState {
         self.set_composer_text(text);
     }
 
-    fn set_composer_text(&mut self, text: String) {
+    pub fn set_composer_text(&mut self, text: String) {
         self.composer = TextEdit::new(text);
         self.resolve_mentions();
         self.composer.clear_history();
         self.composer_menu_idx = 0;
     }
 
-    fn load_member_chat_model(&mut self) {
+    pub fn load_member_chat_model(&mut self) {
         if !self.owner()
             && let ActiveRoute::Chat(id) = &self.route
         {
@@ -3011,7 +2974,7 @@ impl AppState {
         }
     }
 
-    fn load_modules(&self) {
+    pub fn load_modules(&self) {
         if self.owner() {
             self.send_cmd(BackendCmd::LoadModules);
         }
@@ -3023,7 +2986,7 @@ impl AppState {
         })
     }
 
-    fn desktops_visible(&self, tx: &Tx) -> bool {
+    pub fn desktops_visible(&self, tx: &Tx) -> bool {
         self.screen == Screen::Main
             && self.owner()
             && match &self.route {
@@ -3112,7 +3075,7 @@ impl AppState {
         }
     }
 
-    fn chat_running(&self) -> bool {
+    pub fn chat_running(&self) -> bool {
         self.current
             .as_ref()
             .is_some_and(|c| c.running && self.desktops.session.as_ref() == Some(&c.session))
@@ -3142,7 +3105,7 @@ impl AppState {
         self.update_desktop_preview(tx);
     }
 
-    fn desktop_preview_visible(&self) -> bool {
+    pub fn desktop_preview_visible(&self) -> bool {
         !self.desktops.minimized
             && !self.desktop_dismissed()
             && !self.mobile_drawer_open
@@ -3158,7 +3121,7 @@ impl AppState {
         tx.request_poll();
     }
 
-    fn refresh_chat_desktops(&mut self, tx: &mut Tx) {
+    pub fn refresh_chat_desktops(&mut self, tx: &mut Tx) {
         if self.desktops.session.is_some() {
             self.update_desktop_preview(tx);
         }
@@ -3177,7 +3140,7 @@ impl AppState {
         false
     }
 
-    fn set_desktops(&mut self, mut rows: Vec<DesktopInfo>) {
+    pub fn set_desktops(&mut self, mut rows: Vec<DesktopInfo>) {
         use base64::Engine;
         self.desktops.load_error = None;
         let mut previews: HashMap<_, _> = rows
@@ -3562,7 +3525,7 @@ impl AppState {
     #[cfg(not(target_arch = "wasm32"))]
     fn attachment_snippet(path: &Path, name: &str) -> Option<String> {
         use std::io::Read;
-        if !crate::model::is_text_path(name) {
+        if !nako_client_model::is_text_path(name) {
             return None;
         }
         let mut buf = vec![0u8; 2048];
@@ -3765,7 +3728,7 @@ impl AppState {
         let result = match value {
             Some(value) => RequestAnswer::SecretAnswer(contracts::SecretAnswer { value }),
             None => RequestAnswer::DeclineSecret(contracts::DeclineSecret {
-                declined: crate::wire::True,
+                declined: nako_client_contracts::wire::True,
             }),
         };
         self.send_cmd(BackendCmd::AnswerRequest { request_id, result });
@@ -4173,1313 +4136,87 @@ impl AppState {
         self.send_cmd(BackendCmd::SaveModelPreset { form: self.settings.form, preset });
     }
 
-    pub fn apply_event(&mut self, event: BackendEvent, tx: &mut Tx) {
-        // Events already queued on the UI thread can arrive after sign-out.
-        if self.backend.is_some() && matches!(self.screen, Screen::SignIn | Screen::Connect) {
-            match event {
-                BackendEvent::SignInComplete { .. } | BackendEvent::SignInFailed(_)
-                | BackendEvent::SignInUrl { .. } if self.signing_in => {}
-                #[cfg(target_arch = "wasm32")]
-                BackendEvent::PasskeyDone if self.signing_in => {}
-                BackendEvent::AppUpdate(_) | BackendEvent::QuitForUpdate => {}
-                _ => return,
-            }
+
+    pub fn apply_form_saved(&mut self, form: u64, result: Result<(), String>, tx: &mut Tx) {
+        if self.settings.form != form || !self.settings.saving {
+            return;
         }
-        match event {
-            BackendEvent::Access(generation, result) => self.access_result(generation, result, tx),
-            BackendEvent::Services(generation, result) => self.services_loaded(generation, result, tx),
-            BackendEvent::MeLoaded { origin, me } => {
-                if let Some(old) = &self.me
-                    && old.signed_in
-                    && (!me.signed_in || old.role != me.role || old.account_id != me.account_id
-                        || self.origin_str() != origin)
-                {
-                    let cookie = self.config.cookie.take();
-                    self.clear_login();
-                    if me.signed_in {
-                        self.config.cookie = cookie;
-                    }
-                }
-                self.config.origin = Some(origin);
-                self.config.save();
-                self.connected = me.connected;
-                let signed_in = me.signed_in;
-                if let Some(ref name) = me.name {
-                    self.settings.name_input = TextEdit::new(name.clone());
-                }
-                self.me = Some(me);
-                if !self.can_attach() {
-                    self.attachments.clear();
-                }
-                if signed_in && matches!(self.auth_link, Some(crate::links::AuthLink::Desktop(_))) {
-                    self.screen = Screen::ApproveDesktop;
-                    self.signing_in = false;
-                } else if signed_in {
-                    if self.auth_link.is_some() {
-                        self.finish_auth_link();
-                    }
-                    self.screen = Screen::Main;
-                    self.signing_in = false;
-                    self.auth_error = None;
-                    #[cfg(target_arch = "wasm32")]
-                    if let Some(result) = self.service_return.take() {
-                        self.finish_service_return(result, tx);
-                    }
-                    if let Some(link) = self.start_link.take() {
-                        self.open_address(&link, tx);
-                    } else if self.route == ActiveRoute::Settings(SettingsPage::Usage) {
-                        self.reload_usage();
-                    }
-                } else {
-                    self.screen = Screen::SignIn;
-                }
-            }
-            BackendEvent::NameSaved(name) => {
-                if let Some(ref mut me) = self.me {
-                    me.name = Some(name.clone());
-                }
-                self.settings.name_input = TextEdit::new(name);
-                self.setting_result(Setting::Name, Ok(()), tx);
-            }
-            BackendEvent::SignedOut => {
-                self.send_cmd(BackendCmd::Disconnect);
-                self.clear_login();
-                tx.set_title("Nako");
-            }
-            BackendEvent::SignInUrl { url } => {
-                if let Err(err) = tx.open_url(&url) {
-                    self.auth_error =
-                        Some(format!("Open this link in your browser: {url} ({err})"));
-                }
-            }
-            BackendEvent::SignInComplete { origin, cookie } => {
-                self.signing_in = false;
-                self.auth_error = None;
-                self.config.origin = Some(origin.clone());
-                self.config.cookie = Some(cookie.clone());
-                self.config.save();
-                self.screen = Screen::Main;
-                self.send_cmd(BackendCmd::Connect {
-                    origin,
-                    cookie: Some(cookie),
-                });
-            }
-            BackendEvent::SignInFailed(err) => {
-                self.signing_in = false;
-                self.auth_error = Some(err);
-            }
-            #[cfg(target_arch = "wasm32")]
-            BackendEvent::PasskeyDone => {
-                self.signing_in = false;
-                if matches!(
-                    self.auth_link,
-                    Some(crate::links::AuthLink::Setup(_) | crate::links::AuthLink::SignInFailed)
-                ) {
-                    self.finish_auth_link();
-                }
-                self.screen = Screen::Main;
-                let origin = self.origin_str();
-                self.send_cmd(BackendCmd::Connect {
-                    origin,
-                    cookie: None,
-                });
-            }
-            BackendEvent::WsLinked(linked) => {
-                self.linked = linked;
-                self.machines.refresh_at = 0.0;
-            }
-            BackendEvent::HubConnected(build) => {
-                self.connected = true;
-                self.machines.refresh_at = 0.0;
-                self.connection_settled = true;
-                if build.is_some() {
-                    self.agent = build;
-                }
-                self.load_modules();
-                self.send_cmd(BackendCmd::RefreshSessions);
-                if let ActiveRoute::Chat(ref id) = self.route {
-                    self.refresh_session(id.clone());
-                    self.ensure_group_overview(true);
-                }
-            }
-            BackendEvent::HubDisconnected => {
-                self.connected = false;
-                self.hide_desktops();
-                self.connection_settled = true;
-                self.agent = None;
-            }
-            BackendEvent::AgentBuild(build) => {
-                self.agent = Some(build);
-            }
-            BackendEvent::SessionsLoaded(rows) => {
-                let first_load = !self.sessions_loaded;
-                self.sessions = rows;
-                self.resolve_mentions();
-                if let Some(cur) = self.current.as_mut()
-                    && matches!(&self.route, ActiveRoute::Chat(id) if id == &cur.session)
-                    && let Some(row) = self.sessions.iter().find(|r| r.id == cur.session)
-                {
-                    cur.title = row.title.clone();
-                    tx.set_title(format!("{} - Nako", row.title));
-                }
-                self.sessions_loaded = true;
-                self.connection_settled = true;
-                if first_load
-                    && !self.demo_mode
-                    && matches!(self.route, ActiveRoute::NewChat)
-                    && let Some(saved_id) = self.config.last_session.clone()
-                    && self.sessions.iter().any(|r| r.id == saved_id)
-                {
-                    self.open_session(saved_id, tx);
-                }
-                self.ensure_group_overview(false);
-            }
-            BackendEvent::SnoozedSessionsLoaded(rows) => {
-                self.snoozed_sessions = rows;
-            }
-            BackendEvent::ArchivedSessionsLoaded(rows) => {
-                self.archived_sessions = rows;
-            }
-            BackendEvent::CommandsLoaded(cmds) => {
-                self.commands = cmds;
-            }
-            BackendEvent::MachineLoadLoaded(load) => {
-                self.machine_load = load;
-            }
-            BackendEvent::CacheWarningsLoaded(warnings) => {
-                self.cache_warnings = warnings;
-            }
-            BackendEvent::DefaultModelLoaded(choice) => {
-                self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
-                    (p.provider.as_str(), p.icon.as_deref().unwrap_or_default())
-                }));
-                if self.default_model.is_some() {
-                    self.load_member_chat_model();
-                }
-                self.default_model = Some(choice);
-            }
-            BackendEvent::ModelPicksLoaded(picks) => {
-                self.model_picks = picks;
-            }
-            BackendEvent::SessionLoaded {
-                mut session,
-                refresh,
-                since,
-            } => {
-                let matches_route =
-                    matches!(&self.route, ActiveRoute::Chat(id) if id == &session.session);
-                if !matches_route {
-                    return;
-                }
-                self.loading_session = false;
-                if self.chat_running() != session.running {
-                    self.refresh_chat_desktops(tx);
-                }
-                if let Some(live) = session.live.clone() {
-                    if session.running {
-                        self.live = live;
-                    } else {
-                        self.live = Live::default();
-                        self.clear_live_tool_expansions(&session.session);
-                    }
-                } else if !session.running {
-                    self.live = Live::default();
-                    self.clear_live_tool_expansions(&session.session);
-                }
-                tx.set_title(format!("{} - Nako", session.title));
-                if let Some(from) = since
-                    && let Some(ref mut cur) = self.current
-                    && cur.session == session.session
-                {
-                    cur.messages =
-                        crate::model::merge_session_page(&cur.messages, session.messages, from);
-                    cur.refresh_from = session
-                        .refresh_from
-                        .or_else(|| crate::model::last_row_id(&cur.messages))
-                        .or(Some(from));
-                    cur.merge_chat_titles(session.chat_titles);
-                    cur.title = session.title;
-                    cur.source = session.source;
-                    cur.running = session.running;
-                    cur.status = session.status;
-                    cur.requests = session.requests;
-                    cur.live = session.live;
-                    cur.queued = session.queued;
-                    cur.prs = session.prs;
-                    cur.moved_to = session.moved_to;
-                    prune_outbox(
-                        &mut self.outbox,
-                        &cur.session,
-                        &cur.messages,
-                        cur.queued.as_deref().unwrap_or(&[]),
-                    );
-                    let snapshot = cur.clone();
-                    self.cache_session(snapshot);
-                } else {
-                    if session.refresh_from.is_none() {
-                        session.refresh_from = crate::model::last_row_id(&session.messages);
-                    }
-                    prune_outbox(
-                        &mut self.outbox,
-                        &session.session,
-                        &session.messages,
-                        session.queued.as_deref().unwrap_or(&[]),
-                    );
-                    let snapshot = session.clone();
-                    self.current = Some(session);
-                    self.cache_session(snapshot);
-                    if !refresh {
-                        self.chat_at_bottom = true;
-                        tx.settle();
-                        tx.scroll_to_bottom_instant("chat-scroll");
-                    }
-                }
-                self.sync_chat_files();
-            }
-            BackendEvent::OlderLoaded {
-                session_id,
-                before,
-                older,
-            } => {
-                if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
-                    self.loading_older = false;
-                }
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session_id
-                    && cur.older_cursor() == Some(before)
-                {
-                    if !self.chat_at_bottom {
-                        let notes = self
-                            .command_notes
-                            .get(&session_id)
-                            .map(Vec::as_slice)
-                            .unwrap_or(&[]);
-                        if let Some(anchor) =
-                            crate::model::first_anchor_block_key(&cur.messages, notes)
-                        {
-                            tx.keep_on_screen(anchor);
-                        }
-                    }
-                    let prepended = older.messages.len();
-                    cur.merge_chat_titles(older.chat_titles);
-                    let mut merged = older.messages;
-                    merged.append(&mut cur.messages);
-                    cur.messages = merged;
-                    if prepended > 0
-                        && let Some(notes) = self.command_notes.get_mut(&session_id)
-                    {
-                        for note in notes {
-                            note.at += prepended;
-                        }
-                    }
-                    cur.start = if older.cursor.is_none() && older.start >= before {
-                        0
-                    } else {
-                        older.start
-                    };
-                    cur.cursor = older.cursor.map(|c| if c >= before { 0 } else { c });
-                    if cur.refresh_from.is_none() {
-                        cur.refresh_from = crate::model::last_row_id(&cur.messages);
-                    }
-                    let snapshot = cur.clone();
-                    self.cache_session(snapshot);
-                    self.sync_chat_files();
-                }
-            }
-            BackendEvent::ProcessesLoaded {
-                session_id,
-                processes,
-            } => {
-                if matches!(&self.route, ActiveRoute::Chat(id) if id == &session_id) {
-                    self.processes = processes;
-                }
-            }
-            BackendEvent::ProcessLogLoaded { process_id, output } => {
-                self.modal = ActiveModal::ProcessLog {
-                    pid: process_id,
-                    output,
-                };
-            }
-            BackendEvent::SessionModelLoaded { session_id, choice } => {
-                self.remember_provider_icons(choice.providers.iter().flatten().map(|p| {
-                    (p.provider.as_str(), p.icon.as_deref().unwrap_or_default())
-                }));
-                self.session_models.insert(session_id, choice);
-            }
-            BackendEvent::ModelConfirmationNeeded {
-                session_id,
-                pick,
-                confirmation,
-                message,
-            } => {
-                self.modal = ActiveModal::ModelConfirm(ModelConfirmState {
-                    session_id,
-                    pick,
-                    confirmation,
-                    message,
-                });
-            }
-            BackendEvent::StatusChanged {
-                session,
-                status,
-                unread,
-            } => {
-                if session.is_empty() {
-                    self.send_cmd(BackendCmd::RefreshSessions);
-                    if let Some(ref cur) = self.current
-                        && !cur.running
-                    {
-                        self.refresh_session(cur.session.clone());
-                    }
-                    return;
-                }
-                let is_open = matches!(&self.route, ActiveRoute::Chat(id) if id == &session);
-                let mut needs_group_refresh = false;
-                if let Some(row) = self.sessions.iter_mut().find(|r| r.id == session) {
-                    row.status = status;
-                    row.finished = unread && !is_open;
-                    if row.group.is_some() {
-                        needs_group_refresh = true;
-                    }
-                } else {
-                    self.send_cmd(BackendCmd::RefreshSessions);
-                }
-                if needs_group_refresh {
-                    self.send_cmd(BackendCmd::RefreshSessions);
-                }
-            }
-            BackendEvent::RequestAdded { session, request } => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                    && !cur.requests.iter().any(|r| r.id() == request.id())
-                {
-                    cur.requests.push(request);
-                }
-            }
-            BackendEvent::RequestClosed { session, id } => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    cur.requests.retain(|r| r.id() != id);
-                }
-            }
-            BackendEvent::Alert {
-                session,
-                title,
-                body,
-            } => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-                if self.config.notifications && !rune_notify::app_focused() {
-                    let mut note = rune_notify::Notification::new(
-                        session.as_deref().unwrap_or("nako-alert"),
-                        &title,
-                    )
-                    .body(&body)
-                    .sound(true);
-                    if let Some(ref sid) = session {
-                        note = note.info("session", sid);
-                    }
-                    let _ = rune_notify::post(&note);
-                }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
-                let _ = (session, title, body);
-            }
-            BackendEvent::SessionMoved { from, to } => {
-                for item in &mut self.outbox {
-                    if item.session == from {
-                        item.session = to.clone();
-                    }
-                }
-                self.invalidate_cached_session(&from);
-                if matches!(&self.route, ActiveRoute::Chat(id) if id == &from) {
-                    #[cfg(target_arch = "wasm32")]
-                    crate::web_auth::replace_page_hash(&format!("{}{to}", crate::links::CHAT_HREF));
-                    self.open_session(to, tx);
-                }
-                self.send_cmd(BackendCmd::RefreshSessions);
-            }
-            BackendEvent::TurnStarted { session } => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    cur.running = true;
-                    self.refresh_chat_desktops(tx);
-                    self.live = Live::default();
-                    self.clear_live_tool_expansions(&session);
-                    self.send_cmd(BackendCmd::LoadProcesses {
-                        session: session.clone(),
-                    });
-                }
-            }
-            BackendEvent::LiveMessageUpdate { session, message } => {
-                if self.current.as_ref().is_some_and(|c| c.session == session) {
-                    let after = self.live.tools.len() as u32;
-                    if let Some(existing) =
-                        self.live.messages.iter_mut().find(|m| m.id == message.id)
-                    {
-                        if existing.text != message.text {
-                            existing.text = message.text;
-                            existing.after = Some(after);
-                        }
-                    } else {
-                        self.live.messages.push(LiveMessage {
-                            id: message.id,
-                            text: message.text,
-                            after: Some(after),
-                        });
-                    }
-                }
-            }
-            BackendEvent::LiveToolUpdate { session, tool } => {
-                if self.current.as_ref().is_some_and(|c| c.session == session) {
-                    if self.desktops.session.is_some()
-                        && self.desktops.active.is_none()
-                        && !self.desktops.loading
-                        && matches!(tool.name.as_str(), "desktop" | "browser_exec" | "tool_call")
-                    {
-                        self.update_desktop_preview(tx);
-                    }
-                    if !tool.id.is_empty() {
-                        if let Some(existing) = self.live.tools.iter_mut().find(|t| t.id == tool.id)
-                        {
-                            *existing = tool;
-                        } else {
-                            self.live.tools.push(tool);
-                        }
-                    } else {
-                        self.live.tools.push(tool);
-                    }
-                }
-            }
-            BackendEvent::MessageQueued { session, item } => {
-                self.outbox
-                    .retain(|o| !(o.session == session && o.id == item.id));
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    cur.running = true;
-                    upsert_queued(&mut cur.queued, item);
-                }
-            }
-            BackendEvent::MessageDelivered {
-                session,
-                client_id,
-                delivery,
-            } => match delivery {
-                MessageDelivery::Stopped => {
-                    self.outbox
-                        .retain(|o| !(o.session == session && o.id == client_id));
-                }
-                MessageDelivery::Queued {
-                    id,
-                    text,
-                    timestamp,
-                } => {
-                    // A queued event may already have arrived and been followed by a steer.
-                    let before = self.outbox.len();
-                    self.outbox
-                        .retain(|o| !(o.session == session && (o.id == client_id || o.id == id)));
-                    if let Some(ref mut cur) = self.current
-                        && cur.session == session
-                        && self.outbox.len() < before
-                    {
-                        cur.running = true;
-                        upsert_queued(
-                            &mut cur.queued,
-                            QueuedMessage {
-                                id,
-                                text,
-                                timestamp,
-                                images: None,
-                            },
-                        );
-                    }
-                }
-                MessageDelivery::Started { row_id, timestamp } => {
-                    if let Some(item) = self
-                        .outbox
-                        .iter_mut()
-                        .find(|o| o.session == session && o.id == client_id)
-                    {
-                        item.delivery = OutboxDelivery::Sent;
-                        item.row_id = row_id;
-                        if let Some(ts) = timestamp {
-                            item.timestamp = ts;
-                        }
-                    }
-                    if let Some(ref mut cur) = self.current
-                        && cur.session == session
-                    {
-                        cur.running = true;
-                        prune_outbox(
-                            &mut self.outbox,
-                            &cur.session,
-                            &cur.messages,
-                            cur.queued.as_deref().unwrap_or(&[]),
-                        );
-                    }
-                }
-            },
-            BackendEvent::MessageSendFailed {
-                session,
-                client_id,
-                error,
-            } => {
-                self.outbox
-                    .retain(|o| !(o.session == session && o.id == client_id));
-                self.banner_error = Some(error);
-            }
-            BackendEvent::SendNowFinished { session, error } => {
-                self.sending_now.remove(&session);
-                if let Some(error) = error {
-                    self.banner_error = Some(error);
-                }
-            }
-            BackendEvent::MessageSteered {
-                session,
-                id,
-                row_id,
-            } => {
-                let fallback = self
-                    .outbox
-                    .iter()
-                    .position(|o| o.session == session && o.id == id)
-                    .map(|pos| self.outbox.remove(pos));
-                if self.current.as_ref().is_some_and(|c| c.session == session) {
-                    self.refresh_session(session.clone());
-                    if let Some(ref mut cur) = self.current {
-                        promote_steered_message(cur, &id, row_id, fallback);
-                    }
-                }
-            }
-            BackendEvent::TurnSynced {
-                session,
-                live,
-                queued,
-            } => {
-                let queued_ids: HashSet<&str> = queued.iter().map(|q| q.id.as_str()).collect();
-                self.outbox
-                    .retain(|o| !(o.session == session && queued_ids.contains(o.id.as_str())));
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    let resumed = !cur.running;
-                    cur.running = true;
-                    cur.queued = Some(queued);
-                    if resumed {
-                        self.refresh_chat_desktops(tx);
-                    }
-                    if let Some(l) = live {
-                        self.live = l;
-                    }
-                }
-            }
-            BackendEvent::TurnCompleted { session } => {
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    cur.running = false;
-                    cur.queued = Some(Vec::new());
-                    self.refresh_chat_desktops(tx);
-                    // Keep `self.live` visible until `SessionLoaded` returns the persisted
-                    // assistant reply so the reply never flashes away.
-                    self.refresh_session(session.clone());
-                    self.send_cmd(BackendCmd::LoadProcesses {
-                        session: session.clone(),
-                    });
-                }
-                if self.group_dock.stage == GroupDockStage::Chat
-                    && self.group_dock.mini_id.as_deref() == Some(session.as_str())
-                {
-                    let since = self
-                        .mini_threads
-                        .get(&session)
-                        .and_then(|c| c.refresh_from);
-                    self.send_cmd(BackendCmd::LoadMiniThread {
-                        session: session.clone(),
-                        since,
-                    });
-                }
-                if self.current_session_group().is_some() {
-                    self.ensure_group_overview(true);
-                }
-            }
-            BackendEvent::SessionTitleChanged { session, title } => {
-                if let Some(row) = self.sessions.iter_mut().find(|r| r.id == session) {
-                    row.title = title.clone();
-                }
-                if let Some(ref mut cur) = self.current
-                    && cur.session == session
-                {
-                    cur.title = title.clone();
-                    tx.set_title(format!("{title} - Nako"));
-                }
-            }
-            BackendEvent::SessionCreated { session } => {
-                self.send_cmd(BackendCmd::RefreshSessions);
-                self.open_session(session, tx);
-            }
-            BackendEvent::CommandOutput { session, text } => {
-                let at = self
-                    .current
-                    .as_ref()
-                    .filter(|c| c.session == session)
-                    .map(|c| c.messages.len())
-                    .unwrap_or(0);
-                let notes = self.command_notes.entry(session).or_default();
-                let key = format!("note-{}", notes.len());
-                notes.push(CommandNote { key, at, text });
-                tx.scroll_to_bottom("chat-scroll");
-            }
-            BackendEvent::SearchResults { query, hits } => {
-                if self.search_input.text.trim() == query {
-                    self.search_hits = hits;
-                    self.search_loading = false;
-                }
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            BackendEvent::PreviewFetched { request, bytes }
-                if self.chat_files.video.as_ref().is_some_and(|v| v.waiting_for(&request)) =>
-            {
-                self.receive_video(bytes);
-            }
-            BackendEvent::PreviewFetched { request, bytes } => {
-                if self.chat_files.is_thumbnail(&request) {
-                    self.receive_thumbnail(request, bytes);
-                } else {
-                    self.receive_preview(request, bytes);
-                }
-            }
-            BackendEvent::DownloadFailed(error) => self.download_failed(error),
-            BackendEvent::FileFetched { url, bytes } => {
-                self.inflight_images.remove(&url);
-                self.failed_images.remove(&url);
-                let shared: Arc<[u8]> = Arc::from(bytes);
-                // Stay on Rune's shared image pages so large photos can't evict each
-                // other mid-scroll. Scaled loads need streaming enabled to animate.
-                #[cfg(target_os = "android")]
-                let img = self.image_cache.load_scaled_with_limits(
-                    Arc::clone(&shared),
-                    512.0,
-                    1.0,
-                    rune::ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
-                );
-                #[cfg(not(target_os = "android"))]
-                let img = self.image_cache.load(Arc::clone(&shared));
-                self.fetched_image_bytes.insert(url.clone(), shared);
-                self.fetched_images.insert(url, img);
-            }
-            BackendEvent::FileFailed { url } => {
-                self.inflight_images.remove(&url);
-                self.failed_images.insert(url);
-            }
-            BackendEvent::GroupsLoaded(groups) => {
-                self.groups = groups;
-                self.resolve_mentions();
-            }
-            BackendEvent::GroupOverviewLoaded { group, data } => {
-                self.group_overviews.insert(group, *data);
-            }
-            BackendEvent::GroupOverviewFailed { group, error } => {
-                let _ = (group, error);
-            }
-            BackendEvent::GroupArchiveIdleResult { group, result } => {
-                self.group_dock.archive_busy = false;
-                if self
-                    .current_session_group()
-                    .is_some_and(|g| g.id == group)
-                {
-                    if result.dry_run {
-                        self.group_dock.archive_preview = Some(result);
-                    } else {
-                        self.group_dock.archive_preview = None;
-                    }
-                }
-            }
-            BackendEvent::MiniThreadLoaded {
-                session,
-                opened,
-                since,
-            } => {
-                let entry = self.mini_threads.entry(session).or_default();
-                let merged = if let Some(from) = since {
-                    crate::model::merge_session_page(&entry.messages, opened.messages, from)
-                } else {
-                    opened.messages
-                };
-                entry.messages = latest_mini_messages(merged);
-                entry.refresh_from = opened
-                    .refresh_from
-                    .or_else(|| crate::model::last_row_id(&entry.messages))
-                    .or(since);
-                entry.running = opened.running;
-                entry.live = opened.live;
-                entry.loaded = true;
-                entry.error = None;
-            }
-            BackendEvent::MiniThreadFailed { session, error } => {
-                let entry = self.mini_threads.entry(session).or_default();
-                entry.loaded = true;
-                entry.error = Some(error);
-            }
-            BackendEvent::RemoteInvalidated(kind) => match kind {
-                "secrets" => self.send_cmd(BackendCmd::LoadSecrets),
-                "providers" => self.send_cmd(BackendCmd::LoadProviders),
-                "mcp" => self.send_cmd(BackendCmd::LoadMcp),
-                "prs" => {
-                    if let ActiveRoute::Chat(ref id) = self.route {
-                        self.refresh_session(id.clone());
-                    }
-                }
-                _ => {}
-            },
+        self.settings.saving = false;
+        if let Err(error) = result {
+            self.settings.form_error = Some(error);
+        } else if matches!(self.modal, ActiveModal::ProviderDetail { .. }) {
+            self.confirm("API key saved", tx);
+        } else if matches!(self.modal, ActiveModal::EditPreset(_)) {
+            self.confirm("Preset saved", tx);
+        }
+    }
 
-            // Settings events
-            BackendEvent::PasskeysLoaded(keys) => {
-                self.settings.passkeys = keys;
-                self.settings.passkeys_loaded = true;
-            }
-            BackendEvent::SlackJudgeLoaded(choice) => {
-                self.settings.slack_judge = choice;
-            }
-            BackendEvent::VoiceLoaded(v) => {
-                self.settings.voice = v;
-            }
-            BackendEvent::DictationLoaded(state) => {
-                if let Some(st) = state {
-                    if let Some(ref models) = st.models {
-                        self.dictation.models = models.clone();
-                    }
-                    self.dictation.server = Some(st);
-                } else {
-                    self.dictation.server = None;
-                    self.dictation.models.clear();
-                }
-            }
-            BackendEvent::DictationRecordingStarted => {
-                if self.dictation.phase != DictationPhase::Starting {
-                    return;
-                }
-                self.dictation.phase = DictationPhase::Recording;
-                self.dictation.elapsed_secs = 0;
-                self.dictation.level = 0.0;
-            }
-            BackendEvent::DictationRecordingTick {
-                elapsed_secs,
-                level,
-            } => {
-                if self.dictation.phase == DictationPhase::Recording {
-                    self.dictation.elapsed_secs = elapsed_secs;
-                    if level != self.dictation.level {
-                        self.dictation.level_falling = level < self.dictation.level;
-                        self.dictation.level = level;
-                    }
-                }
-            }
-            BackendEvent::DictationTranscribing => {
-                self.dictation.phase = DictationPhase::Transcribing;
-                self.dictation.level = 0.0;
-            }
-            BackendEvent::DictationTranscript(text) => self.complete_dictation(&text, tx),
-            BackendEvent::DictationCancelled => {
-                if self.dictation.phase != DictationPhase::Starting {
-                    self.reset_dictation();
-                }
-            }
-            BackendEvent::DictationFailed(msg) => {
-                self.reset_dictation();
-                self.banner_error = Some(msg);
-            }
-            BackendEvent::ErrorsLoaded { page, append } => {
-                self.settings.errors_loading = false;
-                if append {
-                    self.settings.errors.extend(page.errors);
-                } else {
-                    self.settings.errors = page.errors;
-                }
-                self.settings.errors_before = page.before;
-            }
-            BackendEvent::TimingsLoaded {
-                session,
-                page,
-                append,
-            } => {
-                if session != self.timings_session() {
-                    return;
-                }
-                self.settings.timings_loading = false;
-                if append {
-                    self.settings.timings.extend(page.turns);
-                } else {
-                    self.settings.timings = page.turns;
-                }
-                self.settings.timings_before = page.before;
-            }
-            BackendEvent::TurnTimelineLoaded(tl) => {
-                self.settings.timeline = Some(tl);
-            }
-            BackendEvent::UsageLoaded { generation, provider, result } => {
-                if generation != self.settings.usage_generation {
-                    return;
-                }
-                match (provider, result) {
-                    (Some(provider), result) => self.update_usage_provider(&provider, result),
-                    (None, Ok(usage)) => self.load_usage_providers(usage),
-                    (None, Err((status, error))) => {
-                        self.settings.usage = None;
-                        self.settings.usage_error = Some(if status == 404 {
-                            "Unavailable on this portal.".to_owned()
-                        } else {
-                            error
-                        });
-                    }
-                }
-            }
-            BackendEvent::UsageReset(generation, result) => {
-                if generation != self.settings.usage_generation {
-                    return;
-                }
-                let Some(key) = self.settings.usage_resetting.take() else { return };
-                match result {
-                    Ok(usage) => {
-                        self.settings.usage_generation += 1;
-                        self.settings.usage_error = None;
-                        self.settings.usage = Some(usage);
-                        self.setting_result(key, Ok(()), tx);
-                    }
-                    Err(error) => self.setting_result(key, Err(error), tx),
-                }
-            }
-            BackendEvent::GatewayLogLoaded { generation, result, append } => {
-                if generation != self.settings.log_generation {
-                    return;
-                }
-                self.settings.log_loading = false;
-                let page = match result {
-                    Ok(page) => page,
-                    Err(error) => {
-                        self.settings.page_error = Some(error);
-                        return;
-                    }
-                };
-                self.settings.log_sources = page.sources.unwrap_or_default();
-                let selected = &self.settings.log_platform;
-                if !selected.is_empty() && selected != "portal"
-                    && !self.settings.log_sources.iter().any(|source| source.id == *selected)
-                {
-                    self.settings.log_platform.clear();
-                    self.trigger_gateway_log_load(None);
-                    return;
-                }
-                if append {
-                    self.settings.log_rows.extend(page.rows);
-                } else {
-                    self.settings.log_rows = page.rows;
-                }
-                self.settings.log_before = page.before;
-            }
-            BackendEvent::AccountSigninStarted(form, slug, result) => {
-                if !matches!(self.modal, ActiveModal::AccountSignin { step: AccountSignin::Starting(id), .. } if id == form) {
-                    if let Ok(AccountSigninPrompt::Paste { attempt, .. } | AccountSigninPrompt::Code { attempt, .. }) = result {
-                        self.send_cmd(BackendCmd::CancelAccountSignin { slug, attempt });
-                    }
-                    return;
-                }
-                let mut step = match result {
-                    Ok(AccountSigninPrompt::Paste { attempt, url }) => AccountSignin::Paste { attempt, url, opened: false },
-                    Ok(AccountSigninPrompt::Code { attempt, verification_url, user_code, poll_interval }) => AccountSignin::Device {
-                        attempt,
-                        url: verification_url,
-                        code: user_code,
-                        interval: poll_interval.max(1) as f64,
-                        poll_at: None,
-                    },
-                    Err(error) => AccountSignin::Failed(error),
-                };
-                step.schedule_poll(tx);
-                // Browsers need a user gesture to open a new tab. Native Add can open the link directly.
-                let open = !cfg!(target_arch = "wasm32") && slug != "antigravity" && matches!(step, AccountSignin::Paste { .. });
-                self.modal = ActiveModal::AccountSignin { slug, step };
-                if open { self.open_account_link(tx); }
-            }
-            BackendEvent::AccountSigninProgress(attempt, result) => {
-                let ActiveModal::AccountSignin { step, .. } = &mut self.modal else { return };
-                if step.attempt() != Some(&attempt) { return; }
-                match result {
-                    Ok(AccountSigninState::Done { result }) => {
-                        let message = match result.outcome {
-                            contracts::AccountSigninOutcome::Refreshed if !self.owner() => {
-                                "Account refreshed"
-                            }
-                            _ => "Signed in",
-                        };
-                        self.confirm(message, tx);
-                        self.send_cmd(BackendCmd::LoadProviders);
-                        self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: true });
-                        self.reload_usage();
-                    }
-                    Ok(AccountSigninState::Error { error }) | Err(error) => self.account_signin_failed(error),
-                    Ok(AccountSigninState::Pending) => step.schedule_poll(tx),
-                }
-            }
-            BackendEvent::ProvidersLoaded(list) => {
-                if let Some(providers) = &list {
-                    self.provider_icons.clear();
-                    self.remember_provider_icons(providers.iter().map(|p| {
-                        (p.slug.as_str(), p.icon.as_deref().unwrap_or(""))
-                    }));
-                }
-                self.settings.providers_unavailable = list.is_none();
-                self.settings.providers = list;
-            }
-            BackendEvent::SecretsLoaded(list) => {
-                self.settings.secrets_unavailable = list.is_none();
-                self.settings.secrets = list;
-            }
-            BackendEvent::SecretCreated(form, result) => {
-                if let Ok(name) = &result {
-                    self.revealed_secrets.remove(name);
-                }
-                if form == self.settings.form && self.settings.saving
-                    && matches!(self.modal, ActiveModal::NewSecret { .. } | ActiveModal::SecretDetail { replacing: true, .. })
-                {
-                    self.settings.saving = false;
-                    match result {
-                        Ok(name) => self.finish_new_secret(name, tx),
-                        Err(error) => self.settings.form_error = Some(error),
-                    }
-                }
-            }
-            BackendEvent::SecretReadFailed(name, error) => {
-                if matches!(&self.modal, ActiveModal::SecretDetail { name: open, replacing: false } if *open == name) {
-                    self.settings.form_error = Some(error);
-                } else if !matches!(self.route, ActiveRoute::Settings(_)) {
-                    self.banner_error = Some(error);
-                }
-            }
-            BackendEvent::SecretRevealed { name, value, copy } => {
-                if matches!(&self.modal, ActiveModal::SecretDetail { name: open, replacing: false } if *open == name) {
-                    self.settings.form_error = None;
-                }
-                if copy {
-                    tx.copy(value);
-                    if matches!(self.modal, ActiveModal::SecretDetail { .. }) {
-                        self.setting_result(Setting::CopySecret(name), Ok(()), tx);
-                    }
-                } else {
-                    self.revealed_secrets.insert(name, value);
-                }
-            }
-            BackendEvent::ModulesLoaded(result) => {
-                match result {
-                    Ok(list) => {
-                        self.settings.modules_unavailable = list.is_none();
-                        self.settings.modules = list;
-                        tx.request_poll();
-                    }
-                    Err(error) => {
-                        self.settings.modules_unavailable = self.settings.modules.is_none();
-                        if self.route == ActiveRoute::Settings(SettingsPage::Modules) {
-                            self.settings.page_error = Some(error);
-                        }
-                    }
-                }
-            }
-            BackendEvent::ModuleAccountResolved(request, result) => {
-                let form = &mut self.settings.module_form;
-                if let Some((pending, field)) = &form.account_lookup
-                    && *pending == request
-                {
-                    match result {
-                        Ok(account) => {
-                            form.values.insert(field.clone(), Some(ModuleValue::Text(account.id.clone())));
-                            if let Some(accounts) = form.fields.iter_mut().find(|f| f.key == *field)
-                                .and_then(|f| f.accounts.as_mut())
-                            {
-                                accounts.retain(|a| a.id != account.id);
-                                accounts.push(account);
-                            }
-                        }
-                        Err(error) => form.error = Some(error),
-                    }
-                    form.account_lookup = None;
-                }
-            }
-            BackendEvent::ModuleSaved { form, name, list } => {
-                self.settings.modules = Some(list);
-                if form == self.settings.form && self.editing_module(&name) {
-                    self.settings.module_form.saving = false;
-                    self.confirm("Settings saved", tx);
-                }
-            }
-            BackendEvent::ModuleSaveFailed { form, name, turning_on, error } => {
-                if form.is_some_and(|id| id != self.settings.form) {
-                    return;
-                }
-                if self.editing_module(&name) {
-                    self.settings.module_form.saving = false;
-                    self.settings.module_form.error = Some(error);
-                } else if turning_on && matches!(self.modal, ActiveModal::None) {
-                    self.open_module_settings(name, true);
-                } else {
-                    self.settings.page_error = Some(error);
-                }
-            }
-            BackendEvent::McpLoaded(list) => {
-                self.settings.mcp_unavailable = list.is_none();
-                self.settings.mcp = list;
-            }
-            BackendEvent::McpCatalogLoaded(entries) => {
-                self.settings.mcp_catalog = entries;
-            }
-            BackendEvent::McpTested { name, result } => {
-                self.settings.mcp_testing.remove(&name);
-                self.settings.mcp_tests.insert(name, result);
-            }
-            BackendEvent::Machines(result) => self.machines.loaded(result, tx),
-            BackendEvent::ThisMachine { id, sharing, terminal, error } => {
-                self.machines.local(id, sharing, terminal, error);
-            }
-            BackendEvent::MachineChange(result) => self.machines.changed(result),
-            BackendEvent::DesktopVideoReady(id, pixels) => self.viewer_ready(id, pixels),
-            BackendEvent::DesktopReply(id, name, machine, result) => {
-                self.receive_viewer(id, name, machine, result, tx)
-            }
-            BackendEvent::DesktopsLoaded(generation, result) => {
-                if generation != self.desktops.generation {
-                    return;
-                }
-                self.desktops.loading = false;
-                if !self.desktops_visible(tx) || !self.desktops.busy.is_empty() {
-                    return;
-                }
-                let poll = match result {
-                    Ok(data) => {
-                        if data.active != self.desktops.active {
-                            self.desktops.position = None;
-                            self.desktops.previews.clear();
-                            self.desktops.minimized = false;
-                        }
-                        self.desktops.active = data.active;
-                        self.set_desktops(data.rows);
-                        let shown = self.desktops.active.is_some() && self.desktop_preview_visible();
-                        if shown && self.chat_running() {
-                            0.5
-                        } else if shown || self.chat_running() {
-                            2.0
-                        } else if self.desktops.session.is_some() && self.desktops.rows.is_empty() {
-                            self.desktops.refresh_at = f64::INFINITY;
-                            return;
-                        } else {
-                            5.0
-                        }
-                    }
-                    Err(error) => {
-                        self.desktops.previews.clear();
-                        self.desktops.decoding = None;
-                        self.desktops.active = None;
-                        self.desktops.load_error = Some(error);
-                        if self.desktops.session.is_none() {
-                            self.load_modules();
-                            5.0
-                        } else {
-                            15.0
-                        }
-                    }
-                };
-                self.desktops.refresh_at = tx.clock() + poll;
-                tx.wake_at(self.desktops.refresh_at);
-            }
-            BackendEvent::DesktopActionDone { name, action, result } => {
-                self.desktops.busy.remove(&name);
-                if let Err(error) = result {
-                    if action == DesktopAction::Create {
-                        self.desktops.rows.retain(|row| row.name != name);
-                    }
-                    self.desktops.error = Some(error);
-                }
-                self.desktops.refresh_at = 0.0;
-                tx.request_poll();
-            }
-            BackendEvent::EnvironmentsLoaded(data) => {
-                self.settings.environments = data;
-                self.settings.environments_loaded = true;
-            }
-            BackendEvent::CustomProviderSaved(form, result) => {
-                if result.is_ok() {
-                    self.send_cmd(BackendCmd::LoadDefaultModel { force_refresh: false });
-                }
-                if form != self.settings.custom_form || !matches!(self.modal, ActiveModal::CustomProvider { .. }) {
-                    return;
-                }
-                self.settings.custom_saving = false;
-                match result {
-                    Ok(()) => self.confirm("Provider saved", tx),
-                    Err(msg) => self.settings.custom_error = Some(msg),
-                }
-            }
-            BackendEvent::ProviderIconLoaded(form, res) => {
-                if form != self.settings.custom_form {
-                    return;
-                }
-                self.settings.custom_icon_loading = false;
-                match res {
-                    Ok(png) => {
-                        use base64::Engine;
-                        self.settings.custom_icon = base64::engine::general_purpose::STANDARD.encode(&png);
-                        self.settings.custom_icon_image = Some(self.image_cache.load(png));
-                        self.settings.custom_error = None;
-                    }
-                    Err(msg) => self.settings.custom_error = Some(msg),
-                }
-            }
-            BackendEvent::FormSaved(form, result) => {
-                if self.settings.form != form || !self.settings.saving { return; }
-                self.settings.saving = false;
-                if let Err(error) = result {
-                    self.settings.form_error = Some(error);
-                } else if matches!(self.modal, ActiveModal::ProviderDetail { .. }) {
-                    self.confirm("API key saved", tx);
-                } else if matches!(self.modal, ActiveModal::EditPreset(_)) {
-                    self.confirm("Preset saved", tx);
-                }
-            }
-            BackendEvent::SettingChanged(setting, result) => {
-                if let Setting::McpTool(name, tool) = &setting
-                    && result.is_err()
-                    && let Some(test) = self.settings.mcp_tests.get_mut(name)
-                    && let Some(tool) = test.tools.iter_mut().find(|t| t.name == *tool)
-                {
-                    tool.on = !tool.on;
-                }
-                if setting == Setting::AddServer && result.is_ok() {
-                    self.settings.mcp_custom_name = TextEdit::default();
-                    self.settings.mcp_custom_url = TextEdit::default();
-                    self.settings.mcp_custom_cmd = TextEdit::default();
-                    self.settings.mcp_custom_token = TextEdit::default();
-                }
-                self.setting_result(setting, result, tx);
-            }
-
-            BackendEvent::PollRequests => self.refresh_requests(),
-            BackendEvent::RequestCount(seq, count) => {
-                if self.owner() && seq == self.requests.seq && let Some(n) = count {
-                    self.requests.pending = n;
-                }
-            }
-            BackendEvent::RequestsLoaded(seq, result) => {
-                if !self.owner() || seq != self.requests.seq { return; }
-                self.requests.sending = false;
-                match result {
-                    Ok(inbox) => {
-                        self.requests.pending = inbox.pending;
-                        self.requests.error = None;
-                        let pending = |id: &String| inbox.items.iter().any(|r| r.id == *id && r.decision.is_none() && !r.expired);
-                        self.requests.full_asks.retain(pending);
-                        self.requests.history_details.retain(|id| inbox.items.iter().any(|r| r.id == *id));
-                        if self.requests.responding.as_ref().is_some_and(|id| !pending(id)) {
-                            self.save_current_draft();
-                        }
-                        self.requests.drafts.retain(|id, _| pending(id));
-                        self.requests.items = Some(inbox.items);
-                        if self.route == ActiveRoute::Requests && let Some(session) = inbox.reply_session {
-                            self.open_session(session, tx);
-                        }
-                    }
-                    Err(error) => {
-                        self.requests.error = Some(error);
-                    }
-                }
-            }
-            BackendEvent::RequestConversation(seq, result) => {
-                if self.owner() && seq == self.requests.conversation_seq {
-                    self.requests.lines = Some(result.map(|r| r.lines).unwrap_or_default());
-                }
-            }
-            // Docs events
-            BackendEvent::DocsListLoaded(list) => {
-                self.docs.loading_list = false;
-                self.docs.list = Some(list);
-            }
-            BackendEvent::DocsSearchLoaded(res) => {
-                self.docs.searching = false;
-                self.docs.search_hits = res.results;
-            }
-            BackendEvent::DocContentLoaded(doc) => {
-                self.docs.loading_doc = false;
-                self.docs.active_doc_id = Some(doc.doc().doc_id.clone());
-                self.docs.content = Some(doc);
-            }
-
-            BackendEvent::AppUpdate(update) => {
-                // A delayed reset from a manual check must not clear a newer download.
-                if update == AppUpdateState::Idle && self.app_update != AppUpdateState::UpToDate {
-                    return;
-                }
-                if matches!(self.app_update, AppUpdateState::Installing { .. })
-                    && let AppUpdateState::Error(ref msg) = update
-                {
-                    self.banner_error = Some(msg.clone());
-                }
-                self.app_update = update;
-            }
-            BackendEvent::QuitForUpdate => {
-                self.save_session_state();
-                tx.quit();
-            }
-            BackendEvent::ServerReleaseLoaded(release) => {
-                match &release {
-                    Some(rel) if rel.updating => {
-                        self.server_release_error = None;
-                        if self.running_server_update.is_none() {
-                            self.running_server_update = Some(RunningServerUpdate {
-                                from: rel.installed.clone().unwrap_or_default(),
-                                to: rel.latest.clone(),
-                            });
-                        }
-                    }
-                    Some(rel) => {
-                        self.running_server_update = None;
-                        if !rel.available {
-                            self.server_release_error = None;
-                        }
-                    }
-                    None => {
-                        self.running_server_update = None;
-                        self.server_release_error = None;
-                    }
-                }
-                self.server_release = release;
-                if matches!(self.modal, ActiveModal::UpdateReady) && !self.any_update_ready() {
-                    self.modal = ActiveModal::None;
-                }
-            }
-            BackendEvent::ServerReleaseCheckStatus(status) => {
-                self.server_release_check = status;
-            }
-            BackendEvent::ServerReleaseUpdateError(err) => {
-                self.server_release_error = err;
-            }
-
-            BackendEvent::Error(msg) => {
-                self.loading_session = false;
-                self.loading_older = false;
-                self.search_loading = false;
-                self.settings.errors_loading = false;
-                self.settings.timings_loading = false;
-                self.settings.log_loading = false;
-                self.docs.loading_list = false;
-                self.docs.loading_doc = false;
-                self.docs.searching = false;
-                if matches!(self.route, ActiveRoute::Settings(_)) {
-                    self.settings.page_error = Some(msg);
-                } else {
-                    self.banner_error = Some(msg);
-                }
+    pub fn apply_secret_created(&mut self, form: u64, result: Result<String, String>, tx: &mut Tx) {
+        if let Ok(name) = &result {
+            self.revealed_secrets.remove(name);
+        }
+        if form == self.settings.form
+            && self.settings.saving
+            && matches!(
+                self.modal,
+                ActiveModal::NewSecret { .. } | ActiveModal::SecretDetail { replacing: true, .. }
+            )
+        {
+            self.settings.saving = false;
+            match result {
+                Ok(name) => self.finish_new_secret(name, tx),
+                Err(error) => self.settings.form_error = Some(error),
             }
         }
     }
 
+    pub fn apply_name_saved(&mut self, name: String, tx: &mut Tx) {
+        if let Some(ref mut me) = self.me {
+            me.name = Some(name.clone());
+        }
+        self.settings.name_input = TextEdit::new(name);
+        self.setting_result(Setting::Name, Ok(()), tx);
+    }
+
+    pub fn ref_lookup(&self) -> nako_client_links::RefLookup {
+        let mut chat_titles = HashMap::new();
+        for open in self.session_cache.values().chain(&self.current) {
+            if let Some(titles) = &open.chat_titles {
+                chat_titles.extend(titles.clone());
+            }
+        }
+        for (id, cached) in &self.session_cache {
+            let t = cached.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(id.clone(), t.to_owned());
+            }
+        }
+        for ov in self.group_overviews.values() {
+            for th in &ov.threads {
+                let t = th.title.trim();
+                if !t.is_empty() {
+                    chat_titles.insert(th.id.clone(), t.to_owned());
+                }
+            }
+        }
+        for row in &self.sessions {
+            let t = row.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(row.id.clone(), t.to_owned());
+            }
+        }
+        if let Some(ref cur) = self.current {
+            let t = cur.title.trim();
+            if !t.is_empty() {
+                chat_titles.insert(cur.session.clone(), t.to_owned());
+            }
+        }
+        let mut groups = HashMap::new();
+        for g in &self.groups {
+            groups.insert(g.id.clone(), (g.name.clone(), g.color.clone()));
+        }
+        nako_client_links::RefLookup::new(&self.origin_str(), chat_titles, groups)
+    }
     pub fn dictation_enabled(&self) -> bool {
         self.dictation
             .server
@@ -5521,7 +4258,7 @@ impl AppState {
         self.send_cmd(BackendCmd::StartDictation);
     }
 
-    fn reset_dictation(&mut self) {
+    pub fn reset_dictation(&mut self) {
         self.dictation.phase = DictationPhase::Idle;
         self.dictation.elapsed_secs = 0;
         self.dictation.level = 0.0;
@@ -5538,7 +4275,7 @@ impl AppState {
         }
     }
 
-    fn dictation_draft(&self) -> (String, Vec<String>, Option<ModelSelection>) {
+    pub fn dictation_draft(&self) -> (String, Vec<String>, Option<ModelSelection>) {
         let files = self.attachments.iter().map(|file| file.key.clone()).collect();
         (self.composer_text(), files, self.new_chat_model.clone())
     }
@@ -5563,7 +4300,7 @@ impl AppState {
         }
     }
 
-    fn complete_dictation(&mut self, transcript: &str, tx: &mut Tx) {
+    pub fn complete_dictation(&mut self, transcript: &str, tx: &mut Tx) {
         let pending = self.dictation.pending.take();
         self.reset_dictation();
         let Some(pending) = pending else {
@@ -5621,955 +4358,6 @@ impl AppState {
         }
         self.send_cmd(BackendCmd::UpdateDictation { update });
     }
-
-    /// Populates realistic fixture data for headless visual verification & interactive tests.
-    pub fn load_demo_chat(&mut self, streaming: bool, light: bool) {
-        self.demo_mode = true;
-        self.sidebar_open = true;
-        self.config.origin = Some(DEFAULT_ORIGIN.to_owned());
-        self.config.theme = if light {
-            ThemePref::Light
-        } else {
-            ThemePref::Dark
-        };
-        self.kit_theme = crate::theme::nako_theme(self.config.theme);
-        self.screen = Screen::Main;
-        self.connected = true;
-        self.linked = true;
-        self.sessions_loaded = true;
-        self.me = Some(Me {
-            signed_in: true,
-            has_passkeys: true,
-            connected: true,
-            origin: Some(DEFAULT_ORIGIN.to_owned()),
-            name: Some("Alex".into()),
-            environments: Some(true),
-            machine_load: Some(true),
-            account_id: Some("default".into()),
-            role: Some(contracts::PortalRole::Owner),
-            attachments: None,
-        });
-        self.settings.name_input = TextEdit::new("Alex");
-        self.agent = Some(AgentBuild {
-            version: "0.4.12".into(),
-            build: "0.4.12+345d3b3".into(),
-            queued: None,
-            retiring: None,
-        });
-        let now = chrono::Utc::now().timestamp() as f64;
-        let grp = ChatGroup {
-            id: "grp-rune".into(),
-            name: "Rune Desktop".into(),
-            color: "purple".into(),
-            goal: Some("Native GPU desktop canary".into()),
-            lead_session: Some("ses-rune-1".into()),
-        };
-        self.groups = vec![grp.clone()];
-        self.group_overviews.insert(
-            grp.id.clone(),
-            GroupOverviewData {
-                group: grp.clone(),
-                lead_session: grp.lead_session.clone(),
-                lead: Some(GroupThread {
-                    id: "ses-rune-1".into(),
-                    title: "Rune desktop canary port".into(),
-                    status: if streaming {
-                        GroupStatus::Working
-                    } else {
-                        GroupStatus::Idle
-                    },
-                    task_state: None,
-                    reason: String::new(),
-                    activity: "polishing native group dock".into(),
-                    summary: String::new(),
-                    last_active: now - 120.0,
-                    started_at: now - 120.0,
-                    message_count: 0,
-                    pinned: false,
-                    archived: false,
-                    background: false,
-                    is_lead: true,
-                    prs: Vec::new(),
-                    previews: Vec::new(),
-                    branch: None,
-                    links: Vec::new(),
-                    parent: None,
-                }),
-                children: vec![GroupThread {
-                    id: "ses-rune-2".into(),
-                    title: "Verify tray & notifications".into(),
-                    status: GroupStatus::NeedsYou,
-                    task_state: None,
-                    reason: String::new(),
-                    activity: String::new(),
-                    summary: "waiting for passkey check on windows".into(),
-                    last_active: now - 900.0,
-                    started_at: now - 900.0,
-                    message_count: 0,
-                    pinned: false,
-                    archived: false,
-                    background: false,
-                    is_lead: false,
-                    prs: Vec::new(),
-                    previews: Vec::new(),
-                    branch: None,
-                    links: Vec::new(),
-                    parent: None,
-                }],
-                now,
-                read_only: false,
-                counts: GroupCounts {
-                    total: 2,
-                    active: 2,
-                    needs_you: 1,
-                    ..Default::default()
-                },
-                child_counts: GroupCounts {
-                    total: 1,
-                    active: 1,
-                    needs_you: 1,
-                    ..Default::default()
-                },
-                threads: Vec::new(),
-            },
-        );
-        self.mini_threads.insert(
-            "ses-rune-2".into(),
-            MiniThreadCache {
-                messages: vec![
-                    HistoryMessage::User {
-                        text: "can you check tray notifications on windows?".into(),
-                        row_id: Some(1),
-                        timestamp: Some(now - 900.0),
-                        images: None,
-                        steered: None,
-                        sender: None,
-                        origin: None,
-                    },
-                    HistoryMessage::Assistant {
-                        text: "ready for your check on windows toast notifications.".into(),
-                        row_id: Some(2),
-                        timestamp: Some(now - 880.0),
-                        reasoning: None,
-                        post: None,
-                        ended: None,
-                        label: None,
-                    },
-                ],
-                refresh_from: Some(2),
-                running: false,
-                live: None,
-                loaded: true,
-                error: None,
-            },
-        );
-        self.sessions = vec![
-            SessionRow {
-                id: "ses-inbox".into(),
-                title: "Notifications".into(),
-                started_at: now - 300.0,
-                notifications: true,
-                unread: true,
-                ..Default::default()
-            },
-            SessionRow {
-                id: "ses-pin-1".into(),
-                title: "Daily ops & deploys".into(),
-                started_at: now - 3600.0,
-                pinned: true,
-                finished: true,
-                ..Default::default()
-            },
-            SessionRow {
-                id: "ses-rune-1".into(),
-                title: "Rune desktop canary port".into(),
-                started_at: now - 120.0,
-                status: if streaming {
-                    Some(ChatStatus::Working)
-                } else {
-                    None
-                },
-                group: Some(grp.clone()),
-                ..Default::default()
-            },
-            SessionRow {
-                id: "ses-rune-2".into(),
-                title: "Verify tray & notifications".into(),
-                started_at: now - 900.0,
-                status: Some(ChatStatus::NeedsYou),
-                group: Some(grp),
-                ..Default::default()
-            },
-            SessionRow {
-                id: "ses-3".into(),
-                title: "Fix WMS kit swap reconciliation".into(),
-                started_at: now - 90_000.0,
-                ..Default::default()
-            },
-            SessionRow {
-                id: "ses-4".into(),
-                title: "ERP Q4 margin tie-out".into(),
-                started_at: now - 260_000.0,
-                finished: true,
-                ..Default::default()
-            },
-        ];
-        self.default_model = Some(ModelChoice {
-            provider: "anthropic".into(),
-            model: "claude-opus-4-6".into(),
-            preset_id: Some("preset-coding".into()),
-            effort: Some("high".into()),
-            speed: Some("fast".into()),
-            providers: Some(vec![
-                ModelProvider {
-                    provider: "anthropic".into(),
-                    label: "Anthropic".into(),
-                    models: vec!["claude-opus-4-6".into(), "claude-sonnet-4-6".into()],
-                    ..Default::default()
-                },
-                ModelProvider {
-                    provider: "google".into(),
-                    label: "Google".into(),
-                    models: vec!["gemini-4-neon".into(), "gemini-3-flash".into()],
-                    ..Default::default()
-                },
-            ]),
-            ..Default::default()
-        });
-        self.model_picks = ModelPicks {
-            presets: vec![
-                ModelPreset {
-                    id: "preset-coding".into(),
-                    name: "Daily coding".into(),
-                    icon: "*".into(),
-                    instructions: None,
-                    pick: ModelPresetPick {
-                        provider: "anthropic".into(),
-                        model: "claude-opus-4-6".into(),
-                        effort: "high".into(),
-                        speed: "fast".into(),
-                    },
-                },
-                ModelPreset {
-                    id: "preset-quick".into(),
-                    name: "Quick replies".into(),
-                    icon: String::new(),
-                    instructions: None,
-                    pick: ModelPresetPick {
-                        provider: "google".into(),
-                        model: "gemini-4-neon".into(),
-                        effort: String::new(),
-                        speed: "fast".into(),
-                    },
-                },
-            ],
-            favorites: Vec::new(),
-        };
-        self.commands = vec![
-            CommandItem {
-                name: "compact".into(),
-                description: "Summarize older turns to free context".into(),
-                skill: false,
-            },
-            CommandItem {
-                name: "model".into(),
-                description: "Inspect or switch the session model".into(),
-                skill: false,
-            },
-            CommandItem {
-                name: "writing-software".into(),
-                description: "Five steps, small diffs".into(),
-                skill: true,
-            },
-        ];
-        self.settings.voice = Some(VoiceSettings {
-            active: Some("voice-demo".into()),
-            speed: 1.0,
-            kinds: vec![],
-            providers: vec![VoiceProviderInfo {
-                id: "voice-demo".into(),
-                kind: "elevenlabs".into(),
-                secret: "ELEVENLABS_API_KEY".into(),
-                model: "eleven_flash_v2_5".into(),
-                voice: "demo-voice".into(),
-                voice_name: "Aria".into(),
-                has_key: Some(true),
-            }],
-        });
-        self.settings.passkeys = vec![Passkey {
-            id: "pk-1".into(),
-            label: "Windows Desktop".into(),
-            created_at: 1730000000.0,
-            last_used_at: Some(1730000000.0),
-            current: true,
-        }];
-        self.settings.passkeys_loaded = true;
-        self.settings.secrets = Some(vec![
-            SecretInfo {
-                name: "GITHUB_TOKEN".into(),
-                note: "read-only token for release lookups".into(),
-                origin: "you".into(),
-                created_at: now - 86400.0,
-                updated_at: now - 86400.0,
-            },
-            SecretInfo {
-                name: "OPENAI_API_KEY".into(),
-                note: "fallback key for tools".into(),
-                origin: "you".into(),
-                created_at: now - 172_800.0,
-                updated_at: now - 172_800.0,
-            },
-        ]);
-        self.settings.providers = Some(vec![
-            ProviderInfo {
-                slug: "claude-subscription-directsdk-experimental".into(),
-                label: "Claude Subscription".into(),
-                kind: ProviderKind::Cli,
-                connected: true,
-                description: Some("Claude Pro / Max account".into()),
-                command: None,
-                source: None,
-                env_var: None,
-                env_vars: None,
-                signup_url: None,
-                login: None,
-                accounts: Some(vec![ProviderAccount {
-                    id: "claude-1".into(),
-                    label: "Primary".into(),
-                    email: "alex@example.com".into(),
-                    plan: "Max".into(),
-                    signed_in: true,
-                    removable: Some(true),
-                }]),
-                base_url: None,
-                models: None,
-                icon: None,
-                has_key: None,
-            },
-            ProviderInfo {
-                slug: "openai-codex".into(),
-                label: "ChatGPT or Codex Subscription".into(),
-                kind: ProviderKind::Signin,
-                connected: true,
-                description: Some("GPT-5 and Codex account".into()),
-                command: None,
-                source: None,
-                env_var: None,
-                env_vars: None,
-                signup_url: None,
-                login: None,
-                accounts: Some(vec![ProviderAccount {
-                    id: "openai-1".into(),
-                    label: "Work".into(),
-                    email: "alex@work.example".into(),
-                    plan: "Pro".into(),
-                    signed_in: true,
-                    removable: Some(true),
-                }]),
-                base_url: None,
-                models: None,
-                icon: None,
-                has_key: None,
-            },
-            ProviderInfo {
-                slug: "antigravity".into(),
-                label: "Google Antigravity".into(),
-                kind: ProviderKind::Signin,
-                connected: true,
-                description: Some("Gemini 4 Neon and Flash".into()),
-                command: None,
-                source: None,
-                env_var: None,
-                env_vars: None,
-                signup_url: None,
-                login: None,
-                accounts: Some(vec![ProviderAccount {
-                    id: "agy-1".into(),
-                    label: "Personal".into(),
-                    email: "alex@personal.example".into(),
-                    plan: "Ultra".into(),
-                    signed_in: true,
-                    removable: Some(true),
-                }]),
-                base_url: None,
-                models: None,
-                icon: None,
-                has_key: None,
-            },
-            ProviderInfo {
-                slug: "openrouter".into(),
-                label: "OpenRouter".into(),
-                kind: ProviderKind::Key,
-                connected: true,
-                description: Some("Unified API key for open models".into()),
-                command: None,
-                source: Some("vault".into()),
-                env_var: Some("OPENROUTER_API_KEY".into()),
-                env_vars: None,
-                signup_url: Some("https://openrouter.ai/keys".into()),
-                login: None,
-                accounts: None,
-                base_url: None,
-                models: None,
-                icon: None,
-                has_key: None,
-            },
-            ProviderInfo {
-                slug: "elevenlabs".into(),
-                label: "ElevenLabs".into(),
-                kind: ProviderKind::Key,
-                connected: false,
-                description: Some("Voice synthesis API key".into()),
-                command: None,
-                source: None,
-                env_var: Some("ELEVENLABS_API_KEY".into()),
-                env_vars: None,
-                signup_url: Some("https://elevenlabs.io".into()),
-                login: None,
-                accounts: None,
-                base_url: None,
-                models: None,
-                icon: None,
-                has_key: None,
-            },
-        ]);
-        let reset_5h = (chrono::Utc::now() + chrono::Duration::hours(3)).to_rfc3339();
-        let reset_wk = (chrono::Utc::now() + chrono::Duration::days(4)).to_rfc3339();
-        self.settings.usage = Some(UsageData {
-            providers: vec![
-                UsageProvider {
-                    provider: "claude-subscription-directsdk-experimental".into(),
-                    label: "Claude".into(),
-                    accounts: vec![UsageAccount {
-                        label: "alex@example.com".into(),
-                        note: None,
-                        windows: vec![
-                            UsageWindow {
-                                label: "Current session".into(),
-                                used_percent: 28.0,
-                                resets_at: Some(reset_5h.clone()),
-                                scope: None,
-                            },
-                            UsageWindow {
-                                label: "Current week".into(),
-                                used_percent: 46.0,
-                                resets_at: Some(reset_wk.clone()),
-                                scope: None,
-                            },
-                            UsageWindow {
-                                label: "Current week".into(),
-                                used_percent: 71.0,
-                                resets_at: Some(reset_wk.clone()),
-                                scope: Some("Fable".into()),
-                            },
-                        ],
-                        credits: None,
-                        resets: Some(UsageResets {
-                            available: 2,
-                            usable: true,
-                            account: "demo@example.com".into(),
-                            options: Some(vec![UsageResetOption {
-                                id: "weekly".into(),
-                                label: "Weekly reset".into(),
-                                available: 2,
-                                usable: true,
-                                expires_at: None,
-                            }]),
-                        }),
-                    }],
-                },
-                UsageProvider {
-                    provider: "openai-codex".into(),
-                    label: "ChatGPT / Codex".into(),
-                    accounts: vec![UsageAccount {
-                        label: "alex@work.example".into(),
-                        note: None,
-                        windows: vec![
-                            UsageWindow {
-                                label: "Current session".into(),
-                                used_percent: 14.0,
-                                resets_at: Some(reset_5h.clone()),
-                                scope: None,
-                            },
-                            UsageWindow {
-                                label: "Current week".into(),
-                                used_percent: 22.0,
-                                resets_at: Some(reset_wk.clone()),
-                                scope: None,
-                            },
-                        ],
-                        credits: Some(UsageCredits {
-                            balance: 12345.67,
-                            in_use: false,
-                        }),
-                        resets: None,
-                    }],
-                },
-                UsageProvider {
-                    provider: "antigravity".into(),
-                    label: "Google Antigravity".into(),
-                    accounts: vec![UsageAccount {
-                        label: "alex@personal.example".into(),
-                        note: None,
-                        windows: vec![
-                            UsageWindow {
-                                label: "Current session".into(),
-                                used_percent: 19.0,
-                                resets_at: Some(reset_5h),
-                                scope: None,
-                            },
-                            UsageWindow {
-                                label: "Current week".into(),
-                                used_percent: 35.0,
-                                resets_at: Some(reset_wk),
-                                scope: None,
-                            },
-                        ],
-                        credits: None,
-                        resets: None,
-                    }],
-                },
-            ],
-        });
-        self.settings.log_rows = vec![
-            GatewayLogRow {
-                key: "log-1".into(),
-                platform: "slack".into(),
-                channel: "C01DEMO".into(),
-                channel_name: Some("#demo-project".into()),
-                message_id: "1700001000.001".into(),
-                user_name: Some("jules".into()),
-                nako: false,
-                text: "can nako check why demo#42 failed ci?".into(),
-                at: now - 420.0,
-                outcome: Some("answered".into()),
-                session: Some("ses-3".into()),
-                ..Default::default()
-            },
-            GatewayLogRow {
-                key: "log-2".into(),
-                platform: "discord".into(),
-                channel: "D01DM".into(),
-                channel_name: Some("DM · robin".into()),
-                message_id: "1700000500.002".into(),
-                user_name: Some("robin".into()),
-                nako: false,
-                text: "desktop rune canary looks way cleaner".into(),
-                at: now - 1100.0,
-                outcome: Some("answered".into()),
-                session: Some("ses-rune-1".into()),
-                ..Default::default()
-            },
-            GatewayLogRow {
-                key: "log-3".into(),
-                platform: "portal".into(),
-                channel: "portal".into(),
-                channel_name: Some("Portal".into()),
-                message_id: "1699999900.003".into(),
-                user_name: Some("Alex".into()),
-                nako: false,
-                text: "port the nako desktop ui onto rune".into(),
-                at: now - 1800.0,
-                outcome: Some("answered".into()),
-                session: Some("ses-rune-1".into()),
-                ..Default::default()
-            },
-        ];
-        self.settings.timings = vec![TurnTimingRow {
-            id: 42,
-            session: "ses-rune-1".into(),
-            title: Some("Rune desktop canary port".into()),
-            source: "portal".into(),
-            at: now - 90.0,
-            ms: 4820.0,
-            model: Some("claude-opus-4-6".into()),
-            rounds: 3,
-            outcome: "ok".into(),
-            phases: HashMap::new(),
-        }];
-        self.settings.timeline = Some(TurnTimeline {
-            id: 42,
-            session: "ses-rune-1".into(),
-            title: Some("Rune desktop canary port".into()),
-            at: now - 90.0,
-            ms: 4820.0,
-            model: Some("claude-opus-4-6".into()),
-            rounds: 3,
-            outcome: "ok".into(),
-            error: None,
-            steps: vec![
-                TurnStep {
-                    round: 1,
-                    phase: "model".into(),
-                    start: 0.0,
-                    ms: 1420.0,
-                    tool: None,
-                    waiting_on: None,
-                    failed: Some(false),
-                    error: None,
-                },
-                TurnStep {
-                    round: 1,
-                    phase: "tool".into(),
-                    start: 1420.0,
-                    ms: 1980.0,
-                    tool: Some("run_command".into()),
-                    waiting_on: None,
-                    failed: Some(false),
-                    error: None,
-                },
-                TurnStep {
-                    round: 2,
-                    phase: "model".into(),
-                    start: 3400.0,
-                    ms: 1420.0,
-                    tool: None,
-                    waiting_on: None,
-                    failed: Some(false),
-                    error: None,
-                },
-            ],
-        });
-        self.settings.errors = vec![AgentErrorRow {
-            id: 7,
-            session: "ses-3".into(),
-            title: Some("Fix WMS kit swap reconciliation".into()),
-            source: "portal".into(),
-            at: now - 3600.0,
-            tool: Some("run_command".into()),
-            kind: "tool_error".into(),
-            detail: "exit status 1: cargo clippy failed on unused import".into(),
-        }];
-        self.set_desktops(vec![
-            DesktopInfo {
-                name: "orders".into(),
-                state: DesktopState::Running,
-                since: Some(now - 12.0 * 60.0),
-                viewer: "https://orders.example.test/".into(),
-                cdp: String::new(),
-                owner: None,
-                instance: None,
-                owner_chat: None,
-                task: Some("Daily order check".into()),
-                stack: None,
-                preview: None,
-            },
-            DesktopInfo {
-                name: "checkout".into(),
-                state: DesktopState::Running,
-                since: Some(now - 7.0 * 60.0),
-                viewer: "https://checkout.example.test/".into(),
-                cdp: String::new(),
-                owner: None,
-                instance: None,
-                owner_chat: None,
-                task: None,
-                stack: Some("shop-pr-42".into()),
-                preview: None,
-            },
-            DesktopInfo {
-                name: "build-check".into(),
-                state: DesktopState::Running,
-                since: Some(now - 3.0 * 60.0),
-                viewer: "https://build-check.example.test/".into(),
-                cdp: String::new(),
-                owner: None,
-                instance: None,
-                owner_chat: Some("ses-3".into()),
-                task: None,
-                stack: None,
-                preview: None,
-            },
-            DesktopInfo {
-                name: "reports".into(),
-                state: DesktopState::Stopped,
-                since: None,
-                viewer: "https://reports.example.test/".into(),
-                cdp: String::new(),
-                owner: None,
-                instance: None,
-                owner_chat: None,
-                task: Some("Weekly reports".into()),
-                stack: None,
-                preview: None,
-            },
-        ]);
-        self.settings.environments_loaded = true;
-        let demo_models = vec![
-            DictationModel {
-                id: "parakeet-tdt-0.6b-v2-int8".into(),
-                name: "Parakeet TDT v2 (English)".into(),
-                installed: true,
-                verified: true,
-                download_bytes: 670_000_000,
-                languages: vec!["en".into()],
-                supports_language_detection: false,
-            },
-            DictationModel {
-                id: "whisper-large-v3-turbo".into(),
-                name: "Whisper Large v3 Turbo".into(),
-                installed: false,
-                verified: false,
-                download_bytes: 1_620_000_000,
-                languages: vec!["en".into(), "ja".into(), "es".into()],
-                supports_language_detection: true,
-            },
-        ];
-        self.dictation = DictationUiState {
-            server: Some(DictationState {
-                available: true,
-                enabled: true,
-                model: "parakeet-tdt-0.6b-v2-int8".into(),
-                language: "en".into(),
-                status: DictationStatus::Ready,
-                progress: None,
-                error: None,
-                models: Some(demo_models.clone()),
-            }),
-            models: demo_models,
-            ..Default::default()
-        };
-        self.settings.modules = Some(vec![ModuleInfo {
-            name: "desktops".into(),
-            title: "Desktops".into(),
-            enabled: true,
-            error: None,
-            fields: Vec::new(),
-            settings: HashMap::new(),
-        }, ModuleInfo {
-            name: "review".into(),
-            title: "Pull request reviews".into(),
-            enabled: true,
-            error: None,
-            fields: [
-                ("webhook_secret", "Webhook secret", ModuleFieldKind::Secret),
-                ("preset", "Preset", ModuleFieldKind::Preset),
-                ("repos", "Only these repos", ModuleFieldKind::List),
-                ("mention", "Tag that asks for a review", ModuleFieldKind::Text),
-                ("slack_replies", "Read Slack replies", ModuleFieldKind::Switch),
-                ("max_age_days", "Stop watching after (days)", ModuleFieldKind::Number),
-                ("brief", "Review brief", ModuleFieldKind::Longtext),
-            ]
-            .map(|(key, label, kind)| ModuleField {
-                key: key.into(),
-                label: label.into(),
-                kind,
-                setup_prompt: None,
-                destinations: None,
-                accounts: None,
-            })
-            .to_vec(),
-            settings: HashMap::from([
-                ("webhook_secret".into(), Some(ModuleValue::Text("GITHUB_TOKEN".into()))),
-                ("preset".into(), Some(ModuleValue::Text("preset-coding".into()))),
-                ("repos".into(), Some(ModuleValue::List(vec!["example/app".into(), "example/site".into()]))),
-                ("mention".into(), Some(ModuleValue::Text("@reviewer".into()))),
-                ("slack_replies".into(), Some(ModuleValue::Flag(true))),
-                ("max_age_days".into(), Some(ModuleValue::Number(60.0))),
-                ("brief".into(), Some(ModuleValue::Text("Review {repo}#{number} by {author} and post one review on GitHub.".into()))),
-            ]),
-        }]);
-        self.settings.mcp = Some(McpList {
-            codex: false,
-            servers: vec![crate::model::McpServer {
-                name: "nako".into(),
-                url: "http://127.0.0.1:4100/mcp".into(),
-                command: String::new(),
-                args: Vec::new(),
-                env: Vec::new(),
-                auth: crate::model::McpAuth::None,
-                enabled: true,
-                plugin: String::new(),
-                status: crate::model::McpStatus::Connected,
-                error: String::new(),
-                signed_in: true,
-                picked: false,
-                codex: String::new(),
-                installing: false,
-            }],
-        });
-        self.route = ActiveRoute::Chat("ses-rune-1".into());
-        self.last_chat_route = Some("ses-rune-1".into());
-        self.current = Some(OpenSession {
-            session: "ses-rune-1".into(),
-            title: "Rune desktop canary port".into(),
-            running: streaming,
-            messages: vec![
-                HistoryMessage::User {
-                    text: "port the nako desktop ui onto rune so i can test it against portal.nako.bot".into(),
-                    row_id: Some(1),
-                    timestamp: Some(now - 120.0),
-                    images: None,
-                    steered: None,
-                    sender: None,
-                    origin: None,
-                },
-                HistoryMessage::Tool {
-                    name: "read_file".into(),
-                    context: Some("clients/core/backend.rs".into()),
-                    tool_call_id: Some("tc-1".into()),
-                    row_id: Some(2),
-                },
-                HistoryMessage::Tool {
-                    name: "run_command".into(),
-                    context: Some("cargo check --manifest-path clients/Cargo.toml".into()),
-                    tool_call_id: Some("tc-2".into()),
-                    row_id: Some(3),
-                },
-                HistoryMessage::Assistant {
-                    text: if streaming {
-                        "built the native rust client in `clients` against the existing portal apis and websocket stream.".into()
-                    } else {
-                        "built the native rust client in `clients` against the existing portal apis and websocket stream.\n\n| layer | web portal | rune client |\n| --- | --- | --- |\n| renderer | browser + react | native gpu (wgpu / metal / d3d12) |\n| markdown | streamdown | rune-kit streaming markdown |\n| auth | passkeys | loopback pkce |\n\n```rust\nlet kit = theme::nako_kit(dark);\nMarkdown::new(&msg.text).selectable(true).build(&kit)\n```".into()
-                    },
-                    timestamp: Some(now - 60.0),
-                    reasoning: Some("checked portal api routes, csrf origin rules, and rune-kit streaming markdown.".into()),
-                    post: None,
-                    ended: None,
-                    label: None,
-                    row_id: Some(4),
-                },
-            ],
-            requests: if streaming {
-                vec![PortalRequest::Approval {
-                    id: "req-1".into(),
-                    answerable: true,
-                    params: ApprovalParams {
-                        description: Some("Build release binary for desktop testing".into()),
-                        command: Some("cargo build --release".into()),
-                        choices: vec!["once".into(), "session".into(), "deny".into()],
-                    },
-                }]
-            } else {
-                Vec::new()
-            },
-            ..Default::default()
-        });
-        if streaming {
-            self.live = Live {
-                tools: vec![
-                    LiveTool {
-                        id: "lt-1".into(),
-                        name: "cargo_test".into(),
-                        context: "clients".into(),
-                        state: ToolState::Done,
-                    },
-                    LiveTool {
-                        id: "lt-2".into(),
-                        name: "render_snapshot".into(),
-                        context: "chat-dark.png".into(),
-                        state: ToolState::Running,
-                    },
-                ],
-                messages: vec![LiveMessage {
-                    id: "lm-1".into(),
-                    text: "verifying live websocket streaming and headless snapshots now...".into(),
-                    after: Some(2),
-                }],
-            };
-        }
-    }
-
-    pub fn load_demo_settings(&mut self, page: SettingsPage) {
-        self.load_demo_chat(false, false);
-        self.route = ActiveRoute::Settings(page);
-        self.settings_mobile_detail = true;
-    }
-
-    pub fn load_demo_dictation_recording(&mut self) {
-        self.load_demo_chat(false, false);
-        self.dictation.phase = DictationPhase::Recording;
-        self.dictation.elapsed_secs = 14;
-        self.dictation.level = 0.68;
-    }
-
-    pub fn load_demo_docs(&mut self) {
-        self.load_demo_chat(false, false);
-        self.route = ActiveRoute::Docs;
-        let doc = crate::model::DocSummary {
-            doc_id: "doc-erp".into(),
-            name: "ERP MCP Documentation".into(),
-            doc_type: "doc".into(),
-            folder_path: "Finance / ERP".into(),
-            modified_time: "2026-12-07T18:00:00Z".into(),
-            last_synced_at: "2026-12-07T20:00:00Z".into(),
-            remotes: vec![],
-        };
-        self.docs.list = Some(DocsListResponse {
-            initialized: true,
-            docs: vec![doc.clone()],
-            synced_at: Some("2026-12-07T20:00:00Z".into()),
-            healthy: true,
-            sync_error: String::new(),
-        });
-        self.docs.active_doc_id = Some(doc.doc_id.clone());
-        self.docs.content = Some(DocContentResponse::Markdown {
-            doc,
-            markdown: "# ERP MCP Documentation\n\nAll ledger checks run read-only first.\n\n- Use Snowflake for historical reads\n- Keep the root guide lean".into(),
-        });
-    }
-
-    pub fn load_demo_lightbox(&mut self, gallery: bool) {
-        self.load_demo_chat(false, false);
-        let first_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-1.png", None);
-        let second_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-2.png", None);
-        let third_url = crate::backend::file_api_url("ses-demo-1", "demo-shot-3.png", None);
-        let icon_bytes: Arc<[u8]> = Arc::from(&include_bytes!("../icons/icon.png")[..]);
-        let avatar_bytes: Arc<[u8]> = Arc::from(NAKO_AVATAR_PNG);
-        self.fetched_image_bytes
-            .insert(first_url.clone(), Arc::clone(&avatar_bytes));
-        self.fetched_images.insert(
-            first_url.clone(),
-            self.image_cache.load(Arc::clone(&avatar_bytes)),
-        );
-        self.fetched_image_bytes
-            .insert(second_url.clone(), Arc::clone(&icon_bytes));
-        self.fetched_images.insert(
-            second_url.clone(),
-            self.image_cache.load(Arc::clone(&icon_bytes)),
-        );
-        self.fetched_image_bytes
-            .insert(third_url.clone(), Arc::clone(&avatar_bytes));
-        self.fetched_images
-            .insert(third_url.clone(), self.image_cache.load(avatar_bytes));
-        let (items, index) = if gallery {
-            (
-                vec![
-                    LightboxItem {
-                        url: first_url,
-                        name: "demo-shot-1.png".to_owned(),
-                    },
-                    LightboxItem {
-                        url: second_url,
-                        name: "demo-shot-2.png".to_owned(),
-                    },
-                    LightboxItem {
-                        url: third_url,
-                        name: "demo-shot-3.png".to_owned(),
-                    },
-                ],
-                1,
-            )
-        } else {
-            (
-                vec![LightboxItem {
-                    url: second_url,
-                    name: "demo-shot-2.png".to_owned(),
-                }],
-                0,
-            )
-        };
-        self.lightbox.reset();
-        self.modal = ActiveModal::Lightbox { items, index };
-    }
-
-    pub fn load_demo_connect(&mut self) {
-        self.demo_mode = true;
-        self.config.theme = ThemePref::Dark;
-        self.kit_theme = crate::theme::nako_theme(ThemePref::Dark);
-        self.screen = Screen::Connect;
-        self.origin_input = TextEdit::new(DEFAULT_ORIGIN);
-    }
 }
 
 pub fn short_model_name(raw: &str) -> String {
@@ -6598,4 +4386,28 @@ fn save_pasted_png(png: &[u8]) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("pasted-image-{ts}-{seq}.png"));
     std::fs::write(&path, png)?;
     Ok(path)
+}
+
+impl nako_rune_ui::modal::ModalHost for AppState {
+    fn close_modal(&mut self) {
+        AppState::close_modal(self);
+    }
+}
+
+impl nako_rune_ui::drawer::DrawerHost for AppState {
+    fn drawer_open(&self) -> bool {
+        self.mobile_drawer_open
+    }
+
+    fn set_drawer_open(&mut self, open: bool) {
+        if open {
+            self.open_mobile_drawer();
+        } else {
+            self.close_mobile_drawer();
+        }
+    }
+
+    fn drawer_mounted(&mut self) {
+        self.chat_files.docked = false;
+    }
 }

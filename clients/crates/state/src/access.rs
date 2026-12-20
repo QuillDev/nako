@@ -1,13 +1,13 @@
-use crate::backend::{BackendCmd, Setting};
-use crate::contracts::{
+use nako_client_backend_types::{BackendCmd, Setting};
+use nako_client_contracts::{
     ChatConnection, ChatContact, ChatPlatform, GithubToken, GoogleProduct, MemberRole, PortalRole,
     PortalUser, PortalUsers, ServiceApplication, UserPrompt, WorkAccount, WorkService, WorkStatus,
 };
-use crate::state::{ActiveModal, ActiveRoute, AppState, SettingsPage};
+use crate::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
 use rune_kit::ComboboxState;
 
-pub use crate::backend::access::{AccessRequest, AccessResult, Sensitive};
+pub use nako_client_backend_types::access::{AccessRequest, AccessResult, Sensitive};
 
 struct PendingLogin {
     service: WorkService,
@@ -244,8 +244,8 @@ impl AppState {
     }
 
     #[cfg(target_arch = "wasm32")]
-    pub fn finish_service_return(&mut self, result: crate::web_auth::ServiceReturn, tx: &mut Tx) {
-        use crate::web_auth::ServiceReturn;
+    pub fn finish_service_return(&mut self, result: nako_client_auth::web_auth::ServiceReturn, tx: &mut Tx) {
+        use nako_client_auth::web_auth::ServiceReturn;
         if !self.settings_allowed(SettingsPage::Connections) {
             self.banner_error = Some("Sign in with the account you started with.".into());
             return;

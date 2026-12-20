@@ -3,8 +3,6 @@ use crate::state::AppState;
 use rune::{El, Icon, SurfaceFit, el, icon};
 use rune_kit::Kit;
 
-pub const ANTIGRAVITY_SVG: &[u8] = include_bytes!("../assets/provider-marks/antigravity-color.svg");
-
 pub static INBOX: Icon = Icon {
     name: "inbox",
     view: 24.0,

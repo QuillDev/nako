@@ -94,9 +94,11 @@ class Session {
       this.client.stop();
     };
     lease.handoff.resume = notice => {
+      this.message = notice.startsWith("Nako:") ? notice : `Nako: ${notice}`;
+      // A Dive private takeover owns pausing/resuming the remote stream via skydive_report.
+      if (this.privateTask) return;
       this.paused = false;
       this.speech?.reset();
-      this.message = notice.startsWith("Nako:") ? notice : `Nako: ${notice}`;
       if (this.stopped) return;
       this.client = this.connect();
       this.client.send(`[Nako] ${notice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
@@ -190,7 +192,8 @@ class Session {
       request.desktopGrant = grantDesktopAccess(this.manager, desk, chat.id);
       this.tasks.set(request.chatId, request);
 
-      const text = privateBrief(desk.name, desk.kind, request.text, this.recentContext(), taskBrief);
+      const bitwardenEnabled = Boolean((await this.ctx.config()).modules?.bitwarden?.enabled);
+      const text = privateBrief(desk.name, desk.kind, request.text, this.recentContext(), taskBrief, bitwardenEnabled);
       const turn = this.ctx.chats.accept({
         platform: "portal", chatId: request.chatId, userId: "owner", title, text,
       });
@@ -612,7 +615,7 @@ export function createSkydive(connect = freefall) {
       });
       return { stop() { remove(); for (const signal of sessions.keys()) stop(signal); } };
     },
-    prompt: (_, chat) => {
+    prompt: async (ctx, chat) => {
       if (chat.source !== "portal" || !chat.chatId) return;
       const session = agents.get(chat.chatId);
       if (session) {
@@ -629,9 +632,11 @@ export function createSkydive(connect = freefall) {
       const task = owner?.tasks.get(chat.chatId);
       if (owner && task && owner.lease.desk && task.desktop) {
         const desk = owner.lease.desk;
+        const bitwardenEnabled = Boolean((await ctx.config()).modules?.bitwarden?.enabled);
+        const bwHint = bitwardenEnabled ? `, bitwarden_list_logins and bitwarden_sign_in(desktop="${desk.name}")` : "";
         return task.private
-          ? `Taken over Dive desktop "${desk.name}" (Dive remote stream to OpenAI is paused while the owner watches live). Use browser_exec(desktop="${desk.name}"), desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal skills/tools. Call skydive_report(message=..., progress=true) for live status, skydive_report(message=..., need_input=true) when waiting for the owner's reply, and skydive_report(message=...) when finished so Dive resumes.`
-          : `Attached to Dive desktop "${desk.name}". You can drive it directly with browser_exec(desktop="${desk.name}"), desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, or direct Dive via skydive_control. Call skydive_report when done.`;
+          ? `Taken over Dive desktop "${desk.name}" (Dive remote stream to OpenAI is paused while the owner watches live). Use browser_exec(desktop="${desk.name}")${bwHint}, desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal skills/tools. Call skydive_report(message=..., progress=true) for live status, skydive_report(message=..., need_input=true) when waiting for the owner's reply, and skydive_report(message=...) when finished so Dive resumes.`
+          : `Attached to Dive desktop "${desk.name}". You can drive it directly with browser_exec(desktop="${desk.name}")${bwHint}, desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, or direct Dive via skydive_control. Call skydive_report when done.`;
       }
     },
     tools: () => [defineTool({

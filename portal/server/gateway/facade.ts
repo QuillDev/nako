@@ -30,6 +30,8 @@ export type PortalOptions = Pick<AgentFacadeOptions, "connectMcp" | "fetch" | "b
   Omit<PortalToolDeps, "access"> & { modules?: ModulePolicy; githubFetch?: GitFetch };
 
 const TOOLSETS = {
+  bitwarden_list_logins: "browser",
+  bitwarden_sign_in: "browser",
   browser_vault: "browser",
   preset_manage: "presets",
   browser_exec: "browser",

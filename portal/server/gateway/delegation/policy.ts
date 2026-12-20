@@ -378,7 +378,7 @@ async function serviceTools(tools: RegisteredTool[], ctx: Delegation, config: Ap
   return scoped?.work;
 }
 
-const COWORKER_DISABLED_TOOLS = new Set(["secret_share", "secret_request"]);
+const COWORKER_DISABLED_TOOLS = new Set(["secret_share", "secret_request", "bitwarden_list_logins", "bitwarden_sign_in"]);
 
 export async function restrictedPolicy(runtime: NakoRuntime, request: TurnRequest, initial: AppConfig, scope: ChatAudience | "member",
   _modules?: ModulePolicy, send?: SendMessageFn, _workServers?: WorkServers): Promise<TurnPolicy> {

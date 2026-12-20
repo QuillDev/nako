@@ -141,6 +141,23 @@ export async function workGithubLogin(root: string, store: Store, account: strin
   return { id, label, access };
 }
 
+export async function workGoogleLogin(root: string, store: Store, account: string, revision: string) {
+  const login = await activeLogin(root, store, account, "google", revision);
+  if (!login.google) throw new LoginRefused();
+  return { label: login.label, access: login.access, expires: login.expires, products: login.google.products };
+}
+
+/** Read non-secret Google account metadata locally without refreshing tokens on unrelated turns. */
+export async function workGoogleInfo(root: string, store: Store, account: string, revision: string) {
+  try {
+    const home = await activeMemberHome(root, store, account);
+    if (!await current(root, store, account, "google", home, revision)) return null;
+    const login = secret(home, "google", revision);
+    if (!login?.google) return null;
+    return { label: login.label, products: login.google.products };
+  } catch { return null; }
+}
+
 export async function workBearer(root: string, store: Store, account: string, service: WorkService, revision: string): Promise<string> {
   if (service === "google") throw reconnect(service);
   try {

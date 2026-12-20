@@ -103,7 +103,6 @@ export type ToolContext = {
   restricted?: boolean;
   /** Verified coworker turn using the owner's resources, never an account change. */
   coworkerAccess?: boolean;
-  stageFile?: (name: string, bytes: Buffer<ArrayBuffer>) => { media: string } | { error: string };
   checkAccess?: () => Promise<void>;
   work?: WorkAccess;
   registry?: ToolRegistry;

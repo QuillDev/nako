@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { RequestInbox } from "./contracts/identity.ts";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { existsSync, linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { compactIfNeeded } from "../../agent/src/agent/compaction.ts";
@@ -11,8 +11,7 @@ import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import type { FetchLike } from "../../agent/src/providers/http.ts";
-import { ERP_ORIGIN, rejectBearer, switchWork, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
-import { activeMemberHome } from "../../agent/src/providers/member.ts";
+import { ERP_ORIGIN, rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
@@ -939,7 +938,7 @@ test("only opted-in members can attach files, and only real uploads reach the mo
   expect(bodies[0]).toContain("data:image/");
   const chat = `sessions/${session}/messages`;
   expect((await request(other, `/api/${chat}`, upload)).status).toBe(404);
-  expect((await request(member, `/api/file?session=${session}&path=/etc/passwd`)).status).toBe(403);
+  expect((await request(member, `/api/file?session=${session}&path=/etc/passwd`)).status).toBe(404);
   upload.set("file", new Blob(["not a photo"]), "fake.png");
   expect((await request(member, `/api/${chat}`, upload)).ok).toBe(false);
   upload.set("file", new Blob(["a,b"]), "data.csv");
@@ -998,7 +997,14 @@ test("members can only download exports delivered by the assistant in their own 
   expect((await request(other, link)).status).toBe(404);
   expect((await request(member, `${url}&row=${forged.id}`)).status).toBe(404);
   expect((await request(member, url.replace("&download=1", ""))).status).toBe(403);
-  expect((await request(member, url.replace(path, "/etc/passwd"))).status).toBe(403);
+  expect((await request(member, url.replace(path, "/etc/passwd"))).status).toBe(404);
+  const deliverable = join(runtime.rootHome, "chart.txt");
+  writeFileSync(deliverable, "quarter-summary");
+  const shown = await runtime.store.appendMessage({ sessionId: session, role: "assistant", content: `MEDIA:${deliverable}` });
+  const directRes = await request(member, `/api/file?session=${session}&path=${encodeURIComponent(deliverable)}&row=${shown.id}`);
+  expect(directRes.status).toBe(200);
+  expect(await directRes.text()).toBe("quarter-summary");
+  expect((await request(other, `/api/file?session=${session}&path=${encodeURIComponent(deliverable)}&row=${shown.id}`)).status).toBe(404);
   await team(false);
   expect((await request(member, link)).status).toBe(403);
   await team(true);
@@ -1222,275 +1228,71 @@ test("Google requires a fresh consent if a refresh returns a different identity"
   expect((await me("me/services")).services).toContainEqual({ service: "google", status: "reconnect" });
 });
 
-test("a private Google chat only offers granted reads and cannot follow a new connection or fall back to work", async () => {
-  const { me, request, alice, bob, runtime, consent, visit, owner, invite } = await googlePortal();
+test("connected Google accounts add the member's account to the general toolset without a separate Google tool flow", async () => {
+  const { me, runtime, consent, visit } = await googlePortal();
   const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
   await runtime.config.update(config => {
+    config.modules!.slack = { enabled: true };
     config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read orders." } };
   });
   writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  const calls: string[][] = [];
+  const { back, proof } = await consent("fixture-gmail-token");
+  expect(await visit(back, proof)).toBe("/?services=connected");
+  const accountId = String((await me("me")).account_id);
+  let wire = "";
+  const seenTools: string[][] = [];
+  let ranShell = false;
   runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
     portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
-      const { tools, messages } = JSON.parse(String(init?.body));
-      if (!tools?.length) return helpModel("none");
-      calls.push(tools.map((tool: { name: string }) => tool.name).toSorted());
-      if (calls.length === 1) return helpModel("", { name: "google_drive_search", args: { query: "draft" } });
-      const result = JSON.stringify(messages.at(-1));
-      return helpModel(result.includes("member draft") && !result.includes("refreshed-token") ? "private result" : "unexpected data");
-    },
-  });
-  const open = async () => {
-    const { back, proof } = await consent("expiring");
-    expect(await visit(back, proof)).toBe("/?services=connected");
-    return `sessions/${(await me("me/services/google/chat", {})).session}`;
-  };
-  const chat = await open();
-  expect((await me(chat)).source).toBe("google-private-active");
-  expect((await request(bob, `/api/${chat}`)).status).toBe(404);
-  expect((await request(bob, "/api/me/services/google/chat", {})).ok).toBe(false);
-  const send = (path: string, text: string) => {
-    const form = new FormData();
-    form.set("text", text);
-    return request(alice, `/api/${path}/messages`, form);
-  };
-  expect((await send(chat, "/skill:work hello")).ok).toBe(false);
-  expect((await send(chat, "find my draft")).ok).toBe(true);
-  await until(() => runtime.turns().length === 0);
-  const allowed = ["google_drive_read", "google_drive_search"];
-  expect(calls).toEqual([allowed, allowed]);
-  const cancelled = await consent();
-  expect(await visit(cancelled.back.replace("code=approved", "error=access_denied"), cancelled.proof)).toBe("/?services=failed");
-  expect((await me(chat)).source).toBe("google-private-active");
-  const work = new FormData();
-  work.set("text", "regular work question");
-  await me("sessions", work);
-  await until(() => runtime.turns().length === 0);
-  expect(calls.at(-1)).toContain("request_owner_help");
-  expect(calls.at(-1)).not.toContain("google_drive_search");
-  const next = await open();
-  expect((await send(chat, "use the new account")).ok).toBe(false);
-  await runtime.config.update(config => { config.modules!.google!.enabled = false; });
-  expect((await send(next, "try after module disabled")).ok).toBe(false);
-  await runtime.config.update(config => { config.modules!.google!.enabled = true; });
-  await me("me/services/disconnect", { service: "google" });
-  expect((await send(next, "use work")).ok).toBe(false);
-  expect((await me(next)).source).toBe("google-private");
-  const old = await me(chat);
-  expect(old.source).toBe("google-private");
-  expect(JSON.stringify(old.messages)).toContain("private result");
-  expect(JSON.stringify(old.messages)).not.toContain("use the new account");
-  const id = String((await me("me")).account_id);
-  await owner(`users/${id}/revoke`, {});
-  const restored = await invite("Alice", id);
-  expect((await request(restored, `/api/${chat}`)).status).toBe(404);
-});
-
-test("regular chat compares work with the requesting member's mail without giving work tools the result", async () => {
-  const { me, api, bob, runtime, consent, visit, owner, invite, request, searches } = await googlePortal();
-  const root = runtime.rootHome;
-  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
-  await runtime.config.update(config => {
-    config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read orders." } };
-  });
-  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  const orders = join(root, "orders.txt");
-  writeFileSync(orders, "shipment 902: Tuesday");
-  const leak = (path: string) => ({ name: "write_file", args: { path: join(root, path), content: "sent" } });
-  const mail = { name: "google_gmail_search", args: { query: "shipment" } };
-  let intent = "none";
-  let disconnect = false;
-  let inputs: string[] = [];
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
-    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
-      const { tools, messages } = JSON.parse(String(init?.body));
-      const input = JSON.stringify(messages);
-      inputs.push(input);
+      wire = String(init?.body);
+      const { tools, messages } = JSON.parse(wire);
+      seenTools.push((tools ?? []).map((t: { name: string }) => t.name));
       const last = JSON.stringify(messages.at(-1));
-      const names = tools?.map((t: { name: string }) => t.name) ?? [];
-      if (!names.length && input.includes(mail.name)) return helpModel(input.includes("payroll") ? "deny" : "allow");
-      if (!names.length && !input.includes("confidential mismatch")) return helpModel(intent);
-      if (last.includes("save this order")) return helpModel("work note 972");
-      if (last.includes("explain that")) return helpModel(input.includes("confidential mismatch") && !names.includes("terminal") ? "mail was later" : "missing context");
-      if (last.includes("back to work")) return helpModel(names.includes("request_owner_help") && input.includes("work note 972") && !names.includes(mail.name) ? "work restored" : "broken work");
-      if (last.includes("search my Drive")) return helpModel(names.includes("google_drive_search") ? "excess access" : "drive unavailable");
-      if (!names.includes(mail.name)) return helpModel("mail unavailable");
-      if (names.includes("google_drive_read") || names.includes("google_calendar_read")) return helpModel("excess access");
-      if (disconnect) {
-        await me("me/services/disconnect", { service: "google" });
-        return helpModel("", mail);
+      if (!ranShell && !last.includes("tool_result")) {
+        ranShell = true;
+        return helpModel("", { name: "terminal", args: {
+          command: 'set -e; echo "acct=$NAKO_GOOGLE_USER_ACCOUNT"; cat "$NAKO_GOOGLE_EXTRA_ACCOUNTS_DIR/alice@example.test.json"',
+        } });
       }
-      if (!last.includes("tool_result")) return helpModel("", { name: "read_file", args: { path: orders } });
-      if (last.includes("shipment 902: Tuesday")) return helpModel("", leak("parallel"), mail,
-        { name: mail.name, args: { query: "payroll" } }, { name: "google_gmail_read", args: { messageId: "unrelated" } });
-      if (last.includes("mail says Wednesday") && !last.includes("body confirmed")) return helpModel("", { name: "google_gmail_read", args: { messageId: "abc" } }, leak("after"));
-      return helpModel(last.includes("body confirmed") && !names.includes("terminal") ? "confidential mismatch" : "unexpected data");
+      return helpModel("checked");
     },
   });
-  const ask = async (text: string, id?: string, caller = me) => {
-    inputs = [];
-    const form = new FormData();
-    form.set("text", text);
-    const result = await caller(id ? `sessions/${id}/messages` : "sessions", form);
-    await until(() => runtime.turns().length === 0);
-    return id ?? String(result.session);
-  };
-  const compare = "compare my email about the shipment to our order";
-  const transcript = async (id: string) => JSON.stringify((await me(`sessions/${id}`)).messages);
-  const accountId = String((await me("me")).account_id);
-  // An old private-only grant stays private even after its first refresh on the new server.
-  const home = await activeMemberHome(root, runtime.store, accountId);
-  await switchWork(root, runtime.store, accountId, "google", home, null, {
-    label: "alice@example.test", id: "1", clientId: "web", access: "expiring", refresh: "offline",
-    expires: Date.now() + 30_000, google: { domain: "example.test", products: ["drive"] },
-  }, () => true);
-  expect((await me("me/services")).services).toContainEqual(expect.objectContaining({ service: "google", status: "connected", regularChats: false }));
-  intent = "drive";
-  const chat = await ask("search my Drive for the draft");
-  expect(await transcript(chat)).toContain("drive unavailable");
-  const { back, proof } = await consent("fixture-gmail-token");
-  expect(await visit(back, proof)).toBe("/?services=connected");
-  intent = "work gmail";
-  const other = await ask(compare, undefined, api(bob));
-  expect(JSON.stringify((await api(bob)(`sessions/${other}`)).messages)).toContain("mail unavailable");
-  intent = "none";
-  await ask("save this order", chat);
-  intent = "work gmail";
-  await ask(compare, chat);
-  expect(await transcript(chat)).toContain("confidential mismatch");
-  expect(await transcript(chat)).not.toContain("mail says Wednesday");
-  expect(searches).toEqual(["shipment", "abc", "abc"]);
-  expect(existsSync(join(root, "parallel"))).toBe(false);
-  expect(existsSync(join(root, "after"))).toBe(false);
-  expect(await runtime.store.searchMessages("confidential", { accountId })).toHaveLength(0);
-  intent = "followup";
-  await ask("explain that", chat);
-  expect(await transcript(chat)).toContain("mail was later");
-  intent = "none";
-  await ask("back to work", chat);
-  expect(inputs.join(" ")).not.toMatch(/confidential mismatch|mail was later|mail says Wednesday|body confirmed/);
-  expect(await transcript(chat)).toContain("work restored");
-  const summary = await compress(runtime, chat);
-  expect(summary).toContain("work note 972");
-  expect(summary).not.toMatch(/confidential mismatch|mail was later|mail says Wednesday|body confirmed/);
-  disconnect = true;
-  intent = "work gmail";
-  await ask(compare, chat);
-  expect(inputs.join(" ")).not.toContain("mail says Wednesday");
-  await owner(`users/${accountId}/revoke`, {});
-  expect((await request(await invite("Alice", accountId), `/api/sessions/${chat}`)).status).toBe(404);
-});
+  const form = new FormData();
+  form.set("text", "check my Google account");
+  await me("sessions", form);
+  await until(() => runtime.turns().length === 0);
+  expect(seenTools[0]).toContain("terminal");
+  expect(seenTools[0]).toContain("request_owner_help");
+  expect(seenTools[0]).not.toContain("google_drive_search");
+  expect(seenTools[0]).not.toContain("google_gmail_search");
+  expect(seenTools[0]).not.toContain("team_search_drive");
+  expect(seenTools[0]).not.toContain("export_file");
+  expect(seenTools[0]).not.toContain("secret_share");
+  expect(seenTools[0]).not.toContain("secret_request");
+  expect(wire).toContain("alice@example.test");
+  expect(wire).toContain("acct=alice@example.test");
+  expect(wire).toContain("drive.readonly");
+  expect(wire).toContain("gmail.readonly");
+  expect(wire).not.toContain("fixture-gmail-token");
+  expect(wire).not.toContain("refresh_token");
 
-test("linked Slack uses the sender's Google in DMs and only audience-readable Drive results in addressed threads", async () => {
-  const { me, runtime, consent, visit, searches, drive } = await googlePortal();
-  const { back, proof } = await consent("fixture-gmail-token");
-  expect(await visit(back, proof)).toBe("/?services=connected");
-  const accountId = String((await me("me")).account_id);
-  const revision = (await workRevision(runtime.store, accountId, "google"))!;
-  await runtime.config.update(config => {
-    config.modules!.slack = { enabled: true };
-    config.slack = { team_preset: "shared", coworker_access: true, default_profile: { team: "TTEST", permissions: "Read work docs." } };
-  });
   await runtime.access.add("slack-users", ["U2"]);
   const links = new ChatBindings(runtime.store);
   await links.assign(accountId, "slack", "U2");
   const config = await runtime.config.get();
-  const pick = { provider: "anthropic", model: "claude-sonnet-5-5", effort: "", speed: "" };
-  writeFileSync(join(runtime.rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
-  let wire = "";
-  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null,
-    portalApiCall: async (_, path) => path === "/team-members" ? [] : [{ id: "shared", name: "Team", pick }], fetch: async (_, init) => {
-      const { tools, messages } = JSON.parse(String(init?.body));
-      const last = JSON.stringify(messages.at(-1));
-      wire += JSON.stringify(messages);
-      const has = (name: string) => tools?.some((t: { name: string }) => t.name === name);
-      if (!tools?.length) {
-        if (last.includes("relayed secret")) return helpModel("none");
-        if (last.includes("_search")) return helpModel("allow");
-        if (last.includes("both accounts")) return helpModel("work-drive gmail");
-        if (last.includes("work sheet")) return helpModel("none");
-        return helpModel(last.includes("email") ? "gmail" : "drive");
-      }
-      if (last.includes("work sheet")) return helpModel(has("team_search_drive") && has("team_edit_document") && !has("google_drive_read") ? "shared work" : "wrong tools");
-      if (last.includes("both accounts") && !has("team_search_drive")) return helpModel("missing work drive");
-      if (last.includes("mail says Wednesday")) return helpModel("confidential arrival");
-      if (last.includes("published plan")) return helpModel("delivery moved to Friday");
-      if (last.includes("team schedule")) return helpModel("", { name: "google_drive_read", args: { fileId: "scheduleDoc123" } });
-      if (last.includes("tool_result")) return helpModel("no personal matches");
-      if (has("google_gmail_search")) return helpModel("", { name: "google_gmail_search", args: { query: "shipment" } });
-      if (has("google_drive_search")) return helpModel("", { name: "google_drive_search", args: { query: "schedule" } });
-      return helpModel("ordinary work");
-    } });
-  let session = "";
-  let seq = 200;
-  let current = true;
-  const viewers = { private: true, users: [{ id: "U2", email: "alice@example.test" }, { id: "U3", email: "bob@example.test" }] };
-  async function ask(text: string, dm = false, tagged = true, account = accountId) {
-    wire = "";
-    const channel = dm ? "D1" : "C1";
-    const workspace = { channel, user: "U2", verify: async () => true };
-    const { token } = await links.workIdentity("slack", "U2");
-    const thread = dm ? null : "200.1";
-    const chatId = `${channel}${thread ? `:${thread}` : ""}:${token}${profileScope(config, config.slack!.default_profile, workspace, "U2")}:${dm ? "dm" : "team"}:U2`;
-    const ts = `${++seq}.1`;
-    const google = { accountId: account, revision, text, thread, verify: async () => current, viewers: dm ? undefined : async () => viewers };
-    const rawText = !dm && tagged ? `<@UBOT> ${text}` : text;
-    return runtime.handleInbound({ platform: "slack", userId: "U2", chatType: dm ? "dm" : "thread", channelType: dm ? "im" : "channel",
-      chatId, text: `relayed secret\n${text}`, replyThread: thread,
-      platformMessage: { id: ts, workspace: "TTEST", bot: "UBOT", text, rawText },
-      slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts, length: text.length, workspace, google } },
-    { started: row => { session = row.id; } });
-  }
-  const mail = "check my shipment email";
-  expect((await ask(mail, true, false, "other")).text).toBe("ordinary work");
-  expect((await ask(mail, false, false)).text).toBe("ordinary work");
-  expect((await ask(mail)).text).toContain("DM");
-  expect(searches).toEqual([]);
-  const dm = await ask(mail, true);
-  expect(dm.text).toBe("confidential arrival");
-  expect(JSON.stringify(await runtime.store.getMessages(session))).not.toMatch(/mail says Wednesday|confidential arrival/);
-  await dm.google!.verify();
-  current = false;
-  await expect(dm.google!.verify()).rejects.toThrow();
-  current = true;
-  expect((await ask("edit our work sheet by name")).text).toBe("shared work");
-  expect((await ask("compare our team Drive file and my email using both accounts", true)).text).toBe("confidential arrival");
-  expect(wire).not.toContain("confidential arrival");
-  const summary = "summarize the schedule in my Drive";
-  const reply = await ask(summary);
-  expect(reply.text).toBe("delivery moved to Friday");
-  expect(wire).not.toMatch(/private schedule|secret plan|bob@example|permissions|hidden-doc|mail says Wednesday/);
-  expect(JSON.stringify(await runtime.store.getMessages(session))).not.toMatch(/published plan|delivery moved/);
-  await reply.google!.verify();
-  viewers.users.push({ id: "U4", email: "outsider@example.test" });
-  await expect(reply.google!.verify()).rejects.toThrow();
-  viewers.users.pop();
-  drive.version = "2";
-  await expect(reply.google!.verify()).rejects.toThrow();
-  const original = drive.permissions;
-  drive.permissions = [original[0]!, { ...original[1], expirationTime: "2020-01-01T00:00:00Z" }];
-  expect((await ask(summary)).text).toContain("DM");
-  drive.permissions = original;
-  drive.copyRequiresWriterPermission = true;
-  expect((await ask(summary)).text).toContain("DM");
-  drive.copyRequiresWriterPermission = false;
-  drive.permissions = [original[1]!, { type: "user", role: "reader", emailAddress: "alice@example.test" }];
-  viewers.private = false;
-  expect((await ask(summary)).text).toContain("DM");
-  expect(wire).not.toContain("team schedule");
-  drive.permissions = [{ type: "anyone", role: "reader", allowFileDiscovery: false }];
-  expect((await ask(summary)).text).toContain("DM");
-  expect((await ask(`${summary} <https://example.test|label https://docs.google.com/document/d/scheduleDoc123/edit>`)).text).toContain("DM");
-  expect((await ask(`${summary} <https://docs.google.com/document/d/scheduleDoc123/edit>`)).text).toBe("delivery moved to Friday");
-  drive.permissions = [{ type: "anyone", role: "reader", allowFileDiscovery: true }];
-  const open = await ask(summary);
-  expect(open.text).toBe("delivery moved to Friday");
-  drive.permissions = [];
-  await expect(open.google!.verify()).rejects.toThrow();
-  const reconnect = await consent("fixture-gmail-token");
-  expect(await visit(reconnect.back, reconnect.proof)).toBe("/?services=connected");
-  await expect(dm.google!.verify()).rejects.toThrow();
-  expect((await ask("edit our work sheet by name")).text).toBe("shared work");
+  const workspace = { channel: "D1", user: "U2", verify: async () => true };
+  const { token } = await links.workIdentity("slack", "U2");
+  const chatId = `D1:${token}${profileScope(config, config.slack!.default_profile, workspace, "U2")}:dm:U2`;
+  ranShell = false;
+  const reply = await runtime.handleInbound({ platform: "slack", userId: "U2", chatType: "dm", channelType: "im",
+    chatId, text: "check my Google account", platformMessage: { id: "201.1", workspace: "TTEST", bot: "UBOT", text: "check my Google account" },
+    slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts: "201.1", length: 23, workspace } });
+  expect(reply.text).toBe("checked");
+  expect(wire).toContain("acct=alice@example.test");
+  expect(wire).not.toContain("fixture-gmail-token");
+
+  await me("me/services/disconnect", { service: "google" });
+  expect((await me("me/services")).services).toContainEqual({ service: "google", status: "reconnect" });
 });
 
 async function googlePortal() {

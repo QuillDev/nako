@@ -1,10 +1,9 @@
 import { z } from "zod";
 import {
   DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME, defineModule, documentSettings, erpBaseUrl, erpConfigured, erpProvider,
-  scheduleDocuments, type AppConfig, type Delegation, type ModuleActions, type RegisteredTool,
+  scheduleDocuments, type AppConfig, type Delegation, type ModuleActions,
 } from "../api.ts";
 import { applicationFetch } from "./auth.ts";
-import { invoiceTools } from "./invoices.ts";
 
 const origin = z.string().trim().refine((value) => {
   const url = URL.parse(value);
@@ -60,16 +59,9 @@ export function erpDocuments(config: AppConfig, rootHome: string, env: Env, secr
   return erpProvider(rootHome, env, { serverName: legacy.serverName, apiUrl, application: auth });
 }
 
-export function erpTools(ctx: ModuleActions<z.output<typeof settings>>, scope: Delegation): RegisteredTool[] {
-  if (!ctx.settings.mcp_enabled || !scope.sessionId || !scope.requester || !scope.grant.erp?.length) return [];
-  const fetch = application(ctx, scope.check);
-  return fetch ? invoiceTools(scope, new URL(ctx.settings.api_url).origin, fetch) : [];
-}
-
 export const erp = defineModule({
   name: "erp",
   title: "ERP",
-  delegatedTools: erpTools,
   settings,
   validate(ctx, config) {
     const s = ctx.settings;

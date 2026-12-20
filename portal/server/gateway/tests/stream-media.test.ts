@@ -34,7 +34,7 @@ async function setup() {
 }
 
 describe("a finished chat reply with a MEDIA line", () => {
-  test("resumed teammate replies never upload or leak errors; revoked owners receive nothing", async () => {
+  test("resumed teammate replies upload MEDIA without leaking errors; revoked owners receive nothing", async () => {
     const { img, runtime } = await setup();
     const replies: unknown[] = [];
     const receive = (async (_url: string, init: RequestInit) => {
@@ -62,7 +62,7 @@ describe("a finished chat reply with a MEDIA line", () => {
       }
       expect(replies).toMatchObject([
         { content: expect.stringContaining("try again") },
-        { content: expect.stringContaining("report"), message_reference: { message_id: "123" } },
+        "upload",
       ]);
       expect(JSON.stringify(replies)).not.toMatch(/private error|thread_ts/);
     } finally { await runtime.close(); }

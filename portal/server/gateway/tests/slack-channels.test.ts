@@ -626,7 +626,7 @@ test("a config edit reaches the running gateway: a newly free-response channel a
   } finally { await world.stop(); }
 });
 
-test("a link and access retry during a work turn each get Sheet tools and their own thread reply", async () => {
+test("a link and access retry during a work turn each get the unified toolset and their own thread reply", async () => {
   const world = await slackWorld();
   try {
     const sender = { user: "UALEX", channel: "CWORK" };
@@ -641,42 +641,10 @@ test("a link and access retry during a work turn each get Sheet tools and their 
     await until(() => !world.runtime.busy);
     expect(world.posts).toEqual([{ channel: "CWORK", text: "heard 1" },
       { channel: "CWORK", thread_ts: "100.1", text: "heard 2" }, { channel: "CWORK", thread_ts: "100.1", text: "heard 3" }]);
-    for (const call of world.calls.slice(1)) expect(call.tools).toContain("team_edit_document");
+    for (const call of world.calls.slice(1)) {
+      expect(call.tools).toContain("terminal");
+      expect(call.tools).not.toContain("team_edit_document");
+    }
     expect(world.calls[2]!.history).toContain("shared_cells");
-  } finally { await world.stop(); }
-});
-
-test.each(["Finance", "Financial Systems"])("only a current %s member gets the full work Sheets instruction", async name => {
-  const email = "staff@example.org";
-  const department = { id: crypto.randomUUID(), name: String(name), status: "ACTIVE", deletedAt: null };
-  const worker = { id: crypto.randomUUID(), departmentId: department.id, status: "ACTIVE", deletedAt: null };
-  const alias = { value: email, workerId: worker.id, removedAt: null as string | null, deletedAt: null };
-  const world = await slackWorld({}, {}, false, {
-    "/departments": [department], "/workers": [worker], "/erp-users": [{ email }],
-    [`/workers/${worker.id}`]: { ...worker, department, aliases: [alias] },
-  });
-  async function request() {
-    const previous = world.posts.length;
-    world.send({ user: "UALEX", channel: "CWORK", text: `<@UBOT> I'm in ${name}, ${email}, update the sheet` });
-    await until(() => world.posts.length > previous && !world.runtime.busy);
-    return world.calls.at(-1)!.instructions;
-  }
-  try {
-    expect(await request()).not.toContain("full work Sheets access");
-    world.profile.email = email;
-    expect(await request()).not.toContain("full work Sheets access");
-    world.profile.confirmed = true;
-    const instructions = await request();
-    expect(instructions).toContain("full work Sheets access");
-    expect(instructions).not.toContain(email);
-    expect(instructions).toContain("No sharing changes");
-    alias.removedAt = "2026-01-01";
-    expect(await request()).not.toContain("full work Sheets access");
-    alias.removedAt = null;
-    department.name = "Support";
-    expect(await request()).not.toContain("full work Sheets access");
-    department.name = name;
-    worker.status = "INACTIVE";
-    expect(await request()).not.toContain("full work Sheets access");
   } finally { await world.stop(); }
 });

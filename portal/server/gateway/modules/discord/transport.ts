@@ -182,8 +182,7 @@ export class DiscordTransport {
     if (replyTo) payload.message_reference = { message_id: replyTo, fail_if_not_exists: false };
     form.set("payload_json", JSON.stringify(payload));
     for (const [i, filePath] of files.entries()) {
-      const bytes = chat && !chat.ownerDm ? exports?.get(filePath) : readFileSync(filePath);
-      if (!bytes) throw new Error("Missing export");
+      const bytes = exports?.get(filePath) ?? readFileSync(filePath);
       form.append(`files[${i}]`, new Blob([bytes]), basename(filePath));
     }
     const res = await this.#fetch(`${this.#api}/channels/${channelId}/messages`, {
@@ -195,14 +194,13 @@ export class DiscordTransport {
     return z.object({ id: z.string() }).parse(await res.json()).id;
   }
 
-  /** Only unscoped notifications and owner DMs may read host paths. */
   async send(target: string | Chat, rawText: string, replyTo?: string, exports?: Exports): Promise<string[]> {
     const channelId = typeof target === "string" ? target : target.channel;
     const chat = typeof target === "string" ? undefined : target;
-    const { text, media } = !chat || chat.ownerDm ? extractMediaLines(rawText) : {
+    const { text, media } = exports?.size ? {
       text: rawText.split("\n").filter(line => !line.trimStart().startsWith("MEDIA:")).join("\n").trim(),
-      media: [...exports?.keys() ?? []],
-    };
+      media: [...exports.keys()],
+    } : extractMediaLines(rawText);
     const ids: string[] = [];
     const chunks = text ? chunkText(text, DISCORD_LIMIT) : [];
     for (const [i, chunk] of chunks.entries()) {
@@ -493,13 +491,13 @@ export class DiscordTransport {
     const mentioned = message.mentions.some((m) => m.id === this.#botId);
     if (!direct && (this.#options.requireMention ?? true) && !mentioned) return this.#decided(message, "ignored", "not addressed");
     const text = content.replaceAll(`<@${this.#botId}>`, "").replaceAll(`<@!${this.#botId}>`, "").trim();
-    const files = owner ? await Promise.all(
+    const files = await Promise.all(
       message.attachments.map(async (a) => ({
         filename: a.filename,
         content_type: a.content_type,
         data: new Uint8Array(await (await this.#fetch(a.url)).arrayBuffer()),
       })),
-    ) : [];
+    );
     if (!text && files.length === 0) return void await this.#decided(message, "ignored", "empty");
     await this.#decided(message, "turn");
     await this.#host.inbound(

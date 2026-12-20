@@ -17,12 +17,16 @@ export async function workRevision(store: Store, accountId: string, service: Wor
 }
 
 export async function workAccounts(store: Store, accountId: string) {
-  const [github, erp] = await Promise.all([workRevision(store, accountId, "github"), workRevision(store, accountId, "erp")]);
-  return { github, erp };
+  const [github, erp, google] = await Promise.all([
+    workRevision(store, accountId, "github"),
+    workRevision(store, accountId, "erp"),
+    workRevision(store, accountId, "google"),
+  ]);
+  return { github, erp, google };
 }
 
 export type WorkAccounts = Awaited<ReturnType<typeof workAccounts>>;
 
-export function workScope({ github, erp }: WorkAccounts) {
-  return github || erp ? createHash("sha256").update(JSON.stringify([github, erp])).digest("hex") : "";
+export function workScope({ github, erp, google }: WorkAccounts) {
+  return github || erp || google ? createHash("sha256").update(JSON.stringify([github, erp, google])).digest("hex") : "";
 }

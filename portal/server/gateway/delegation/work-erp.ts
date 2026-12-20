@@ -21,7 +21,7 @@ async function erpStatus(response: Response): Promise<number> {
   return response.status;
 }
 
-export function workErp(ctx: Delegation, authorize: () => Promise<string>, reject: (token: string) => Promise<void>): ModuleMcpServer {
+export function workErp(ctx: Delegation, authorize: () => Promise<string>, reject: (token: string) => Promise<void>, name = DEFAULT_ERP_SERVER_NAME): ModuleMcpServer {
   const transport = (checkWrite?: Delegation["check"]): FetchLike => async (target, init) => {
     if (String(target) !== url) throw Error("Unexpected ERP endpoint");
     const token = await authorize().catch(() => null);
@@ -46,5 +46,5 @@ export function workErp(ctx: Delegation, authorize: () => Promise<string>, rejec
     }
     return response.ok ? response : new Response(null, { status: response.status });
   };
-  return { name: DEFAULT_ERP_SERVER_NAME, config: { url, auth: "header" }, fetch: transport(), writeFetch: transport };
+  return { name, config: { url, auth: "header" }, fetch: transport(), writeFetch: transport };
 }

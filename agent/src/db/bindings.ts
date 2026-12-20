@@ -238,7 +238,7 @@ export class ChatBindings {
     const state = decode(await this.#store.getKv(KEY));
     const link = await this.#resolve(state, platform, userId);
     const accountId = link?.accountId ?? null;
-    const accounts = accountId && platform === "slack" ? await workAccounts(this.#store, accountId) : { github: null, erp: null };
+    const accounts = accountId && platform === "slack" ? await workAccounts(this.#store, accountId) : { github: null, erp: null, google: null };
     // A previous link, an owner assignment, or Discord can prevent fallback, never grant access.
     const assigned = (await new ConfigStore(this.#store).get()).slack?.people?.find(person =>
       (platform === "slack" ? person.slack_id : person.discord_id) === userId)?.portal_account;

@@ -98,6 +98,14 @@ describe.if(ready)("desktops", () => {
     await store.setArchived(chat.id, true);
     expect(await reapDesktops(manager, chats)).toEqual({ stopped: [], purged: ["work"] });
     expect(manager.read("work")).toBeNull();
+
+    // Non-owner member chats also link and reap cleanly.
+    const member = await store.createSession({ source: "portal", chatId: "m1", accountId: "member-1", userId: "member" });
+    await manager.open("member-desk", member.id, { use: { sessionId: member.id, chatId: "m1", accountId: "member-1", platform: "portal" } });
+    expect((await manager.forChat("portal", "m1", member.id, false, chats)).active).toBe("member-desk");
+    await store.setArchived(member.id, true);
+    expect(await reapDesktops(manager, chats)).toEqual({ stopped: [], purged: ["member-desk"] });
+    expect(manager.read("member-desk")).toBeNull();
     await db.close();
   }, 90_000);
 

@@ -52,7 +52,7 @@ describe("personal service logins", () => {
   test("simultaneous shells and tracked jobs use each member's git author and HTTPS credential without changing the shared shell", async () => {
     const { ctx, call } = setup();
     const member = (user: string, id: string): ToolContext => ({ ...ctx, work: {
-      accounts: { github: user, erp: null }, scope: user, sources: new Set(),
+      accounts: { github: user, erp: null, google: null }, scope: user, sources: new Set(),
       login: async () => ({ id, label: `@${user}`, access: `fixture-${user}` }),
     } });
     const a = member("river", "101"), b = member("brook", "102");
@@ -84,8 +84,8 @@ describe("personal service logins", () => {
     const prior = { NAKO_ERP_TOKEN: process.env.NAKO_ERP_TOKEN, GH_TOKEN: process.env.GH_TOKEN };
     let current = true;
     const team = { ...ctx, checkJob: async () => { if (!current) throw Error("connection changed"); } };
-    const erp = { ...team, work: { accounts: { github: null, erp: "revision" }, scope: "erp", sources: new Set<string>() } };
-    const github = { ...team, work: { accounts: { github: "blocked", erp: null }, scope: "gh", sources: new Set<string>() } };
+    const erp = { ...team, work: { accounts: { github: null, erp: "revision", google: null }, scope: "erp", sources: new Set<string>() } };
+    const github = { ...team, work: { accounts: { github: "blocked", erp: null, google: null }, scope: "gh", sources: new Set<string>() } };
     try {
       process.env.NAKO_ERP_TOKEN = "fixture-erp";
       process.env.GH_TOKEN = "fixture-github";
@@ -111,7 +111,7 @@ describe("personal service logins", () => {
   test("browser scripts keep their session variables and login separate per connection", async () => {
     const { ctx, call } = setup();
     const run = async (name: string) => {
-      const work = { scope: name, accounts: { github: name, erp: null }, sources: new Set<string>(),
+      const work = { scope: name, accounts: { github: name, erp: null, google: null }, sources: new Set<string>(),
         login: async () => ({ id: "101", label: `@${name}`, access: `fixture-${name}` }) };
       return JSON.stringify(await call("browser_exec", { code: `import os
 print(globals().get('previous', 'fresh'), os.getenv('GIT_AUTHOR_NAME'), os.getenv('GH_TOKEN'))
@@ -127,7 +127,7 @@ previous = 'returning'` }, { ...ctx, work }));
   test("workers refresh credentials and disconnected logins still run ordinary commands without falling back", async () => {
     const { ctx, call } = setup();
     let token = "fixture-first";
-    const user = { ...ctx, work: { scope: "switched", accounts: { github: "revision", erp: null }, sources: new Set<string>(), login: async () => {
+    const user = { ...ctx, work: { scope: "switched", accounts: { github: "revision", erp: null, google: null }, sources: new Set<string>(), login: async () => {
       if (!token) throw Error("unavailable");
       return { id: "101", label: "@river", access: token };
     } } };
@@ -145,6 +145,38 @@ print(os.environ.get('GH_TOKEN'))` }, user);
       printf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 git credential fill >/dev/null || echo unavailable` }, user);
     expect(shell.output).toMatch(/running[\s\S]*unavailable/);
     expect(shell.output).not.toContain("bad boolean");
+  });
+
+  test("connected Google accounts add a scoped access-token file without exposing the token in output", async () => {
+    const { ctx, call } = setup();
+    let token = "ya29.fixture-google-token";
+    const user: ToolContext = {
+      ...ctx,
+      work: {
+        scope: "google-user",
+        accounts: { github: null, erp: null, google: "rev-1" },
+        sources: new Set(),
+        google: async () => {
+          if (!token) throw Error("disconnected");
+          return { label: "river@example.test", access: token, expires: Date.now() + 600_000, products: ["drive", "gmail"] };
+        },
+      },
+    };
+    const res = await call("terminal", {
+      command: `set -e
+        test "$NAKO_GOOGLE_USER_ACCOUNT" = "river@example.test"
+        file="$NAKO_GOOGLE_EXTRA_ACCOUNTS_DIR/river@example.test.json"
+        test -f "$file"
+        cat "$file"`,
+    }, user);
+    expect(res.output).toContain('"account":"river@example.test"');
+    expect(res.output).toContain("drive.readonly");
+    expect(res.output).not.toContain("refresh_token");
+    expect(res.output).not.toContain(token);
+    expect(res.output).toContain("[redacted]");
+    token = "";
+    const afterDisconnect = await call("terminal", { command: 'test -z "${NAKO_GOOGLE_EXTRA_ACCOUNTS_DIR:-}" && echo cleared' }, user);
+    expect(afterDisconnect.output.trim()).toBe("cleared");
   });
 });
 

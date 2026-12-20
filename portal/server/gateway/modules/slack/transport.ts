@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, GOOGLE_BLOCK, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -1448,39 +1448,6 @@ export class SlackTransport {
     if (verified.success && (verified.data.is_mpim || verified.data.is_channel || verified.data.is_group)) return verified.data;
   }
 
-  // Only enumerate for a Drive audience check. Reject a partial list rather than silently dropping a viewer.
-  async #googleMembers(channel: string, bot: string) {
-    const members = new Set<string>();
-    let pages = 0;
-    for await (const page of this.#members(channel)) {
-      if (++pages > 25) return;
-      for (const id of page) {
-        if (id === bot) continue;
-        if (!/^[UW][A-Z0-9]+$/.test(id) || members.has(id) || members.size >= 25) return;
-        members.add(id);
-      }
-    }
-    return members;
-  }
-
-  async #googleViewers(workspace: NonNullable<Workspace>, bot: string) {
-    const { channel, user } = workspace;
-    const members = await this.#googleMembers(channel, bot);
-    if (!members?.has(user)) return;
-    const users = [];
-    for (const id of members) {
-      const person = await this.#human(id);
-      if (!person?.email) return;
-      users.push({ id, email: person.email });
-    }
-    // Membership can change while resolving profiles. Never use an earlier, narrower audience.
-    if (!await workspace.verify()) return;
-    const current = await this.#googleMembers(channel, bot);
-    if (!current || current.size !== members.size || users.some(({ id }) => !current.has(id))) return;
-    const info = await this.#channelInfo(channel);
-    if (info && !info.is_mpim && this.#running && this.#botUserId === bot) return { private: info.is_private, users };
-  }
-
   async #internalChannel({ channel, user }: SlackMessage) {
     return await this.#verifiedChannel(channel) && await this.#member(user!, channel);
   }
@@ -1602,46 +1569,6 @@ export class SlackTransport {
     return { said, body };
   }
 
-  // A link preview can appear after the original delivery. A forwarded Slack message is not a preview.
-  #urlPreviews(attachments: unknown, text: string) {
-    if (attachments === undefined) return true;
-    const previews = z.array(z.object({ original_url: z.httpUrl(), is_msg_unfurl: z.literal(false).optional() })).safeParse(attachments);
-    return previews.success && previews.data.every(preview => text.includes(preview.original_url));
-  }
-
-  async #googleSource({ channel, ts, thread_ts }: SlackMessage) {
-    const signal = AbortSignal.timeout(10_000);
-    if (thread_ts) return this.#messageAt(channel, ts, thread_ts, signal);
-    const page = await this.#historyPage("conversations.history", new URLSearchParams({ channel, oldest: ts,
-      latest: ts, inclusive: "true", limit: "1" }), signal);
-    return page.messages.find(m => m.ts === ts && (!m.thread_ts || m.thread_ts === ts));
-  }
-
-  async #bindGoogle(event: SlackMessage, identity: string, chatId: string, text: string, slackEvent?: Inbound["slackEvent"]) {
-    if (!slackEvent?.workspace || slackEvent.draft || !text || /^[!/]/.test(text) || event.files.length || !this.#host.slackGoogle) return;
-    const { workspace, team, bot } = slackEvent;
-    const { user, channel } = workspace;
-    const dm = event.channel_type === "im";
-    const unquoted = event.text.replace(/^\s*(?:>|&gt;).*$/gm, "").replace(/`[^`]*`/g, "");
-    if (!dm && !this.#mentioned({ text: unquoted })) return;
-    const original = (m: Record<string, unknown>) => m.user === user && m.text === event.text && humanMessage(m) &&
-      !m.subtype && !m.edited && !m.hidden && !m.deleted && !m.message && !m.previous_message && !m.is_forwarded &&
-      (m.channel === undefined || m.channel === channel) && [m.team, m.user_team, m.source_team].every(id => id === undefined || id === team);
-    if (event.attachments || !original(event)) return;
-    const binding = await this.#host.slackGoogle(user, identity).catch(() => null);
-    if (!binding) return;
-    const verify = async () => {
-      const source = await this.#googleSource(event);
-      if (!source || !original(source) || !this.#urlPreviews(source.attachments, event.text)) return false;
-      if (!await workspace.verify() || !await this.#verifiedScope(chatId, { verified: workspace })) return false;
-      const current = await this.#host.slackGoogle?.(user, identity);
-      return this.#running && this.#team === team && this.#botUserId === bot &&
-        current?.accountId === binding.accountId && current.revision === binding.revision;
-    };
-    slackEvent.google = { ...binding, text, thread: event.thread_ts ?? (dm ? null : event.ts), verify: () => verify().catch(() => false),
-      viewers: dm ? undefined : () => this.#googleViewers(workspace, bot).catch(() => undefined) };
-  }
-
   async #route(event: SlackMessage, userId: string, identity: string, internal: boolean, team?: string, verified?: Workspace) {
     const route = await this.#conversation(event, userId, identity, internal, team, verified);
     if (!route) return;
@@ -1660,7 +1587,6 @@ export class SlackTransport {
     if (identity === "draft" && !slackEvent?.draft) return;
     const command = await this.#command(event, said, owner);
     if (command === "denied") return;
-    await this.#bindGoogle(event, identity, chatId, said, slackEvent);
     const text = command ? said : `${await this.#origin(event, displayName)}${body}`;
     const threadTs = event.thread_ts ?? (slackEvent?.draft ? event.ts : null);
     await this.#settled(
@@ -1834,19 +1760,6 @@ export class SlackTransport {
     return result.paused || result.outcome === "cancelled" || (silent && (!owesReply || this.#turnDelivery.getStore()?.sent));
   }
 
-  // Keep the answer out of notifications, upload/mention handling, logs, votes and future context.
-  async #postGoogle(channel: string, message: Inbound | undefined, result: TurnOutput, silent: boolean) {
-    const google = message?.slackEvent?.google;
-    if (!message || !google || !result.google || result.outcome !== "success" || silent) return;
-    const guard = result.google;
-    const chars = [...result.text];
-    const text = chars.length > 3000 ? `${chars.slice(0, 2999).join("")}…` : result.text;
-    await this.#call("chat.postMessage", {
-      channel, thread_ts: google.thread ?? undefined, ...plain(text, GOOGLE_BLOCK),
-      text: "Google reply", link_names: false,
-    }, { chatId: message.chatId, verify: () => guard.verify() }).catch(() => {});
-  }
-
   #sink(chatId: string, threadTs: string | null, message?: Inbound, owesReply = false, resumed?: Workspace): TurnSink {
     const sourceTs = message?.platformMessage?.id ?? null;
     const workspace = message?.slackEvent?.workspace ?? resumed;
@@ -1870,7 +1783,6 @@ export class SlackTransport {
           if (session.chat_id !== chatId || session.user_id !== REQUESTER_SUFFIX.exec(chatId)?.[1]) return;
           // Workspace deliveries check the live audience in #call, including every chunk and retry.
           if (!await canReply()) return;
-          if (result.google) return this.#postGoogle(channel, message, result, silent);
           if (result.outcome !== "success" || silent) {
             await decided("turn failed", result.text, session.id);
             const note = silent ? "i couldn’t produce an answer for this request." : TURN_FAILED_NOTE;
@@ -1878,7 +1790,7 @@ export class SlackTransport {
             return;
           }
           const ids = await this.post(channel, result.text, threadTs, {
-            uploads: owner, exports: workspace ? result.exports ?? new Map() : undefined, noPreviews, chatId, linkedTurn,
+            uploads: owner || !!workspace, exports: result.exports, noPreviews, chatId, linkedTurn,
           });
           const raw = draftReceipt(message);
           for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });

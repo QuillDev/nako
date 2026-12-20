@@ -7,7 +7,6 @@ export function chatLiveness(store: SessionStore): ChatLiveness {
   return {
     live: async (id) => {
       const row = await store.liveSession(id);
-      if (row && (row.account_id !== "default" || row.user_id === "member")) return undefined;
       return row && row.ended_at === null && !row.archived ? { id: row.id } : null;
     },
     lastActivity: (id) => store.lastShownTimestamp(id),

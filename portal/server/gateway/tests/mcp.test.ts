@@ -1,8 +1,7 @@
 import { workErp } from "../delegation/work-erp.ts";
 import { deliverErpWrite } from "../delegation/erp-write.ts";
 import { McpConnection } from "../../../../agent/src/mcp/client.ts";
-import { workTools } from "../delegation/slack-profiles.ts";
-import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
+import { personalErpTools } from "../delegation/slack-profiles.ts";
 import { z } from "zod";
 import { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { CoreAgent } from "../../../../agent/src/agent/facade.ts";
@@ -64,40 +63,6 @@ await server.connect(new StdioServerTransport());
 }
 
 describe("MCP stdio servers", () => {
-  test("team members can discover and call only selected operations on trusted command servers until access is revoked", async () => {
-    const home = tempDir();
-    const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(":memory:") });
-    cleanups.push(() => runtime.close());
-    const local = { command: process.execPath, args: [writeStdioServer(home)], disabled_tools: ["explode"] };
-    const shared = { ...local, team_stdio: true };
-    const config = {
-      slack: { work_tools: { calculator: ["add", "explode"], personal: ["add"], off: ["add"] } },
-      mcp_servers: { calculator: shared, personal: local, off: { ...shared, enabled: false } },
-    };
-    let active = true;
-    const scope = { runtime, sessionId: "s1", requester: "discord:member", grant: {},
-      check: async () => { if (!active) throw Error("Access revoked"); } };
-    const registry = new ToolRegistry();
-    registry.registerAll(workTools({ ...scope, teamWorkspace: true }, config, () => [], true));
-    const caller = ctx(home);
-    const found = await registry.call("tool_search", { queries: ["add two numbers"] }, caller);
-    expect(found).toMatchObject({ results: [{ tools: [{ name: "mcp__calculator__add" }] }] });
-    const args = { a: 4, b: 3 };
-    const call = () => registry.call("tool_call", { calls: [{ name: "mcp__calculator__add", arguments: args }] }, caller);
-    expect(await call()).toEqual({ results: ["7"] });
-    expect(await registry.call("work_read", { operation: "calculator/add", arguments: args }, caller)).toBe("7");
-    for (const [server, tool] of [["calculator", "greet-user"], ["calculator", "explode"], ["personal", "add"], ["off", "add"]] as const) {
-      const schema = await registry.call("tool_describe", { names: mcpToolName(server, tool) }, caller);
-      expect(schema).toMatchObject({ tools: [{ error: expect.any(String) }] });
-      expect(await registry.call("work_read", { operation: `${server}/${tool}` }, caller)).toHaveProperty("error");
-    }
-    const legacy = new ToolRegistry();
-    legacy.registerAll(workTools(scope, config, () => []));
-    expect(await legacy.call("work_read", { operation: "calculator/add", arguments: args }, caller)).toHaveProperty("error");
-    active = false;
-    expect(await call()).toMatchObject({ results: [{ error: expect.any(String) }] });
-  });
-
   test("connects, registers deferred tools, calls them, and enable/disable persists through onSaveEnabled", async () => {
     const home = tempDir();
     const script = writeStdioServer(home);
@@ -470,157 +435,16 @@ test("ERP tools and search share a renewable application login without disclosin
   await expect(agent.mcpSetEnabled(DEFAULT_ERP_SERVER_NAME, true)).rejects.toThrow();
 });
 
-async function sharedErp() {
-  const home = tempDir();
-  ensureRootDirs(home);
-  const writes: unknown[] = [];
-  const approvalId = crypto.randomUUID();
-  const receipt = JSON.stringify({ status: 202, body: { success: true, data: { status: "PENDING", approvalId } } });
-  const state = { active: true, revokeOnConnect: false, status: 200, receipt };
-  const token = `app.${Buffer.from(JSON.stringify({ exp: Date.now() / 1000 + 600 })).toString("base64url")}.token`;
-  const api = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
-    const { pathname } = new URL(req.url);
-    if (pathname === "/auth/token/application") return Response.json({ data: { token } });
-    const auth = req.headers.get("authorization");
-    const app = req.headers.get("x-agent-client-id") === "work" && req.headers.get("x-agent-client-secret") === "test-secret";
-    if (auth ? auth !== `Bearer ${token}` : !app) return new Response(null, { status: 403 });
-    if (pathname === "/payable-invoices" || pathname === "/erp-approvals") {
-      if (req.method === "POST") writes.push(await req.json());
-      return Response.json({ success: true, data: [], pageInfo: { total: 0, hasNextPage: false } });
-    }
-    if (state.revokeOnConnect) state.active = false;
-    let sent = false;
-    const mcp = new McpServer({ name: "erp", version: "1" });
-    mcp.registerTool("read_context", { inputSchema: {} }, async () => ({ content: [{ type: "text", text: "Review required" }] }));
-    mcp.registerTool("write", { inputSchema: { method: z.string(), path: z.string(), body: z.unknown(), query: z.unknown().optional() } }, async args => {
-      sent = true;
-      writes.push(args);
-      return { content: [{ type: "text", text: state.receipt }] };
-    });
-    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
-    await mcp.connect(transport);
-    const response = await transport.handleRequest(req);
-    return sent && state.status !== 200 ? new Response(null, { status: state.status }) : response;
-  } });
-  cleanups.push(() => api.stop(true));
-  writeFileSync(join(home, ".env"), "WORK_KEY=test-secret\n");
-  new McpTokenStore(join(home, "mcp-tokens"), "office").saveTokens({ access_token: "personal", token_type: "Bearer" });
-  async function open() {
-    const runtime = new NakoRuntime({ rootHome: home, database: await openDatabase(join(home, "state.db")) });
-    const host = new ModuleHost({ runtime, modules: MODULES, portal: async () => null, notify: async () => {}, post: async () => {}, judge: async () => null });
-    runtime.vault().put("APP", "app");
-    runtime.vault().put("KEY", "key");
-    const config = {
-      modules: { erp: { enabled: true, settings: { api_url: api.url.origin, client_id: "APP", client_secret: "KEY" } } },
-      mcp_servers: {
-        office: { url: `${api.url.origin}/erp-gpt/mcp/`, disabled_tools: ["write"], headers: { "x-agent-client-id": "work", "x-agent-client-secret": "${WORK_KEY}" } },
-        private: { url: `${api.url.origin}/erp-gpt/mcp`, headers: { Authorization: `Bearer ${token}` } },
-      },
-      slack: { work_tools: { office: ["read"] } },
-    };
-    const caller = { ...ctx(home), sessionId: crypto.randomUUID() };
-    const scope = { runtime, teamWorkspace: true, eventId: caller.sessionId, sessionId: caller.sessionId, requester: "portal:member", grant: { erp: ["invoice_submit"] }, check: async () => {},
-      checkWrite: async () => { if (!state.active) throw new Error("Workspace changed"); } };
-    const registry = new ToolRegistry();
-    registry.registerAll(workTools(scope, config, host.mcp.bind(host), true));
-    registry.registerAll(host.delegatedTools(config, scope));
-    return {
-      close: () => runtime.close(),
-      guide: (server: string) => registry.call(mcpToolName(server, "read_context"), {}, caller),
-      expense: (args: unknown) => registry.call("erp_submit_invoice", args, caller),
-      write: (args: unknown) => registry.call("mcp__office__write", args, caller),
-      exact: (args: unknown) => registry.call("work_read", { operation: `${DEFAULT_ERP_SERVER_NAME}/write`, arguments: args }, caller),
-    };
-  }
-  let session = await open();
-  cleanups.push(() => session.close());
-  async function restart() {
-    await session.close();
-    session = await open();
-    return session;
-  }
-  return { ...session, writes, state, receipt, restart };
-}
-
 const change = { method: "POST", path: "/vendor-receivables", body: { reference: "AR-1", amount: 42 } };
 
-test("shared ERP includes guides and sends changes once across discovery, exact calls and new chats after restart", async () => {
-  const { guide, write, exact, writes, receipt, restart } = await sharedErp();
-  expect(await guide("office")).toBe("Review required");
-  expect(await guide(DEFAULT_ERP_SERVER_NAME)).toBe("Review required");
-  expect(await guide("private")).toHaveProperty("error");
-  const repeat = { ...change, body: { amount: 42, reference: "AR-1" }, query: {} };
-  const results = await Promise.all([write(change), exact(repeat)]);
-  expect(results).toContain(receipt);
-  expect(results).toContainEqual({ error: expect.stringMatching(/reconcile/i) });
-  const next = await restart();
-  expect(await next.write({ ...repeat, body: { ...repeat.body, operationId: crypto.randomUUID() } })).toHaveProperty("error");
-  const another = { ...change, body: { ...change.body, reference: "AR-2" } };
-  expect(await next.write(another)).toBe(receipt);
-  expect(writes).toEqual([expect.objectContaining(change), another]);
-});
-
-test("shared ERP returns saved records for direct creates and updates without replaying them", async () => {
-  const { write, exact, state, writes } = await sharedErp();
-  const id = crypto.randomUUID();
-  const create = { method: "POST", path: "/erp-dashboards", body: { name: "Stock" } };
-  const update = { method: "PUT", path: `/erp-dashboards/${id}`, body: { name: "Inventory" } };
-  state.receipt = JSON.stringify({ status: 201, body: { success: true, data: { id, ...create.body } } });
-  expect(await write(create)).toBe(state.receipt);
-  expect(await exact(create)).toHaveProperty("error");
-  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: { id, ...update.body } } });
-  expect(await exact(update)).toBe(state.receipt);
-  expect(writes).toEqual([create, update]);
-});
-
-test("shared ERP refreshes previews and accepts a new dashboard save without replaying an uncertain one", async () => {
-  const { write, exact, state, writes, restart } = await sharedErp();
-  const preview = { method: "POST", path: "/erp-datasets/preview", body: { sql: "select 1" } };
-  const save = { method: "PUT", path: `/erp-dashboards/${crypto.randomUUID()}`, body: { name: "Stock" } };
-  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: [1] } });
-  expect(await write(preview)).toBe(state.receipt);
-  state.receipt = JSON.stringify({ status: 200, body: { success: true, data: [2] } });
-  expect(await exact(preview)).toBe(state.receipt);
-  expect(await exact(save)).toBe(state.receipt);
-  expect(await write(save)).toHaveProperty("error");
-  const next = await restart();
-  state.status = 503;
-  expect(await next.write(save)).toHaveProperty("error");
-  state.status = 200;
-  expect(await (await restart()).write(save)).toHaveProperty("error");
-  expect(writes).toEqual([preview, preview, save, save]);
-});
-
-test("shared ERP never repeats an interrupted write or treats a missing receipt as success", async () => {
-  const { exact, state, writes, restart } = await sharedErp();
-  const uncertain = { error: expect.stringMatching(/uncertain.*do not retry/i) };
-  state.status = 401;
-  expect(await exact(change)).toEqual(uncertain);
-  state.status = 200;
-  const next = await restart();
-  expect(await next.write(change)).toEqual(uncertain);
-  state.receipt = JSON.stringify({ status: 202, body: { success: true } });
-  const another = { ...change, path: "/other" };
-  expect(await next.write(another)).toEqual(uncertain);
-  expect(writes).toEqual([change, another]);
-});
-
-test("shared ERP rechecks the workspace before sending a write", async () => {
-  const { exact, state, writes } = await sharedErp();
-  state.revokeOnConnect = true;
-  expect(await exact(change)).toHaveProperty("error");
-  expect(writes).toEqual([]);
-});
-
-test("shared ERP and simple expenses cannot send the same invoice twice", async () => {
-  const { write, expense, receipt, writes } = await sharedErp();
-  const invoice = { reference: "EXP-1", description: "Staples", postedAt: "2026-01-01T00:00:00.000Z",
-    legalEntityId: crypto.randomUUID(), departmentId: crypto.randomUUID(),
-    items: [{ name: "Box", type: "OVERHEAD", quantity: 1, amount: 125 }] };
-  const request = { method: "POST", path: "/payable-invoices", body: { ...invoice, requestDepartmentApproval: true } };
-  expect(await write(request)).toBe(receipt);
-  expect(await expense({ ...invoice, totalCents: 125 })).toHaveProperty("error");
-  expect(writes).toEqual([request]);
+test("personal ERP tools register under standard mcp__ names without a work_read wrapper", async () => {
+  const { scope, server } = await memberErp();
+  const registry = new ToolRegistry();
+  registry.registerAll(personalErpTools(scope, server));
+  expect(registry.has("work_read")).toBe(false);
+  expect(registry.has(mcpToolName(DEFAULT_ERP_SERVER_NAME, "read"))).toBe(true);
+  expect(registry.has(mcpToolName(DEFAULT_ERP_SERVER_NAME, "write"))).toBe(true);
+  expect(registry.has(mcpToolName(DEFAULT_ERP_SERVER_NAME, "context_history"))).toBe(true);
 });
 
 async function memberErp() {

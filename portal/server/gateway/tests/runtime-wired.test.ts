@@ -345,18 +345,18 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
   expect(wire).not.toContain("Private owner notes");
   expect(wire).not.toContain("sk-ant-test-key");
   const offered = () => JSON.parse(wire).tools.map((tool: { name: string }) => tool.name);
-  expect(offered()).toContain("team_search_drive");
-  await say("review https://docs.google.com/spreadsheets/d/exampleWorkSheet/edit");
-  expect(offered()).toContain("team_read_document");
-  expect(offered()).toContain("team_edit_document");
-  expect(offered()).toContain("team_create_drive");
-  const relay = "message Jules: Please check the shipment";
-  calls.push({ name: "team_send_message", args: { recipient: "Jules", body: "Please check the shipment" } });
-  await say(relay);
-  expect(relays).toEqual([expect.stringMatching(/^slack:URELAY .*portal:work.*Please check the shipment/s)]);
-  calls.push({ name: "team_send_message", args: {} });
-  await say("repeat that");
-  expect(relays).toHaveLength(1);
+  expect(offered()).toContain("terminal");
+  expect(offered()).toContain("browser_exec");
+  expect(offered()).toContain("search_context");
+  expect(offered()).not.toContain("team_search_drive");
+  expect(offered()).not.toContain("team_read_document");
+  expect(offered()).not.toContain("team_edit_document");
+  expect(offered()).not.toContain("team_create_drive");
+  expect(offered()).not.toContain("team_send_message");
+  expect(offered()).not.toContain("export_file");
+  expect(offered()).not.toContain("secret_share");
+  expect(offered()).not.toContain("secret_request");
+  expect(relays).toEqual([]);
   expect((await requestInbox(runtime.store)).pending).toBe(0);
   calls.push({ name: "prepare_owner_help", args: {} });
   await say("Review this private return.");
@@ -426,7 +426,7 @@ test("switches a member's existing chat and linked Slack to personal service log
   await runtime.access.add("discord-users", ["22"]);
   await links.assign("work", "slack", "U2");
   await links.assign("work", "discord", "22");
-  const github = { name: "github_api", args: { path: "/user" } };
+  const github = { name: "terminal", args: { command: "echo author=$GIT_AUTHOR_NAME token=$GH_TOKEN" } };
   const calls: { name: string; args: object }[] = [];
   const original = globalThis.fetch;
   const sent: string[] = [];
@@ -474,15 +474,17 @@ test("switches a member's existing chat and linked Slack to personal service log
   writeFileSync(manifest, "current shipment");
   const local = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("network reached") });
   cleanups.push(() => local.stop(true));
-  calls.push(terminal, { name: "execute_code", args: { code: `from urllib.request import urlopen
+  calls.push(terminal, { name: "execute_code", args: { code: `import os
+from urllib.request import urlopen
 print(urlopen('${local.url}').read().decode())
-print(call_tool('github_api', path='/user'))` } });
+print('author=' + os.environ.get('GIT_AUTHOR_NAME', ''), 'token=' + os.environ.get('GH_TOKEN', ''))` } });
   expect((await say("who am i?")).text).toBe("ok");
   expect(wire).not.toMatch(/old host shipment|check our manifest|river-credential|test-secret/);
   expect(wire).toContain("current shipment");
   expect(wire).toContain("network reached");
-  expect(wire).toContain("river-account");
-  expect(offered()).toContain("team_search_drive");
+  expect(wire).toContain("author=river token=[redacted]");
+  expect(offered()).not.toContain("team_search_drive");
+  expect(offered()).not.toContain("github_api");
   expect(offered()).toContain("browser_exec");
   expect(offered()).toContain("search_context");
   const config = await runtime.config.get();
@@ -497,23 +499,23 @@ print(call_tool('github_api', path='/user'))` } });
       slackEvent: { team: "TTEST", internal: true, bot: "UBOT", ts: "200.1", length: text.length, workspace } });
   }
   expect((await slack()).text).toBe("ok");
-  expect(wire).toContain("river-account");
+  expect(wire).toContain("author=river token=[redacted]");
   const discord = teamDiscordToken(config, "22", (await links.workIdentity("discord", "22")).token);
   calls.push(github);
   expect((await runtime.handleInbound({ platform: "discord", userId: "22", chatId: `3:${discord}:dm:22`, chatType: "dm", text: "who am i?",
     platformMessage: { id: "445", workspace: null, bot: "55", text: "who am i?" } })).text).toBe("ok");
-  expect(offered()).not.toContain("github_api");
+  expect(wire).toContain("author=disconnected token=reconnect-GitHub");
   await links.unlink("work", "slack", "U2");
   expect((await slack()).text).toBe("ok");
-  expect(offered()).not.toContain("github_api");
+  expect(wire).toContain("author=disconnected token=reconnect-GitHub");
   await switchWork(root, store, "work", "github", home, await workRevision(store, "work", "github"), null, () => true);
-  expect(sent.splice(0)).toEqual(Array(2).fill("https://api.github.com/user Bearer river-credential"));
   await switchWork(root, store, "work", "erp", home, null, {
     clientId: "erp-client", access: "erp-credential", label: "River", expires: Date.now() + 3_600_000, id: "river",
   }, () => true);
-  const history = { name: "work_read", args: { operation: "whim-erp/context_history", arguments: {} } };
+  const history = { name: "tool_call", args: { calls: [{ name: "mcp__whim_erp__context_history", arguments: {} }] } };
   calls.push(history, { name: "execute_code", args: { code: `print(call_tool('mcp__whim_erp__read_context', id='one'))` } });
   expect((await say("read context history")).text).toBe("ok");
+  expect(offered()).not.toContain("work_read");
   expect(wire).toContain("river-context_history");
   expect(wire).toContain("river-read_context");
   expect(wire).not.toContain("erp-credential");
@@ -521,14 +523,14 @@ print(call_tool('github_api', path='/user'))` } });
   await switchWork(root, store, "work", "erp", home, await workRevision(store, "work", "erp"), null, () => true);
   calls.push(github, history);
   expect((await say("read context history")).text).toBe("ok");
-  expect(wire).toMatch(/reconnect GitHub/i);
+  expect(wire).toContain("token=reconnect-GitHub");
   expect(wire).toMatch(/reconnect (the |your )?ERP/i);
-  expect(wire).not.toMatch(/river-account|old host shipment/);
+  expect(wire).not.toMatch(/author=river|old host shipment/);
   expect(sent).toEqual([]);
 });
 
-function canEdit(prompt: string) {
-  return JSON.parse(prompt).tools?.some((tool: { name: string }) => tool.name === "team_edit_document") ?? false;
+function hasTool(prompt: string, name: string) {
+  return JSON.parse(prompt).tools?.some((tool: { name: string }) => tool.name === name) ?? false;
 }
 
 test("a member's private worker and background job report back across a handoff, not after access changes", async () => {
@@ -581,18 +583,20 @@ test("a member's private worker and background job report back across a handoff,
   call = { name: "thread_handoff", input: {} };
   expect((await say("continue in a fresh chat")).text).toBe("resumed");
   expect(prompts.at(-1)).toContain("continue in a fresh chat");
-  expect(canEdit(prompts.at(-1)!)).toBe(true);
+  expect(hasTool(prompts.at(-1)!, "terminal")).toBe(true);
   const live = (await runtime.findChat("portal", "shipping", "work"))!;
   expect(live.parent_session_id).toBe(first!.id);
   call = { name: "spawn_thread", input: { brief: "check the depot" } };
   await say("ask a worker to find the route");
   await reported.promise;
   const privateBrief = prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("Private worker brief"));
-  expect(canEdit(privateBrief!)).toBe(false);
-  expect(canEdit(prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("private route 7"))!)).toBe(true);
+  expect(hasTool(privateBrief!, "terminal")).toBe(true);
+  expect(hasTool(privateBrief!, "request_owner_help")).toBe(false);
+  expect(hasTool(prompts.find(prompt => JSON.stringify(JSON.parse(prompt).messages.at(-1)).includes("private route 7"))!, "terminal")).toBe(true);
   const job = await exit.promise;
   await processResult(runtime, job);
-  expect(canEdit(prompts.at(-1)!)).toBe(false);
+  expect(hasTool(prompts.at(-1)!, "terminal")).toBe(true);
+  expect(hasTool(prompts.at(-1)!, "request_owner_help")).toBe(false);
   expect(deliveries).toEqual([
     ["portal", "shipping", null, "work", live.id, "shipment routed"],
     ["portal", "shipping", null, "work", live.id, "shipment delayed"],

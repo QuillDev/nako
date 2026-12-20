@@ -118,7 +118,7 @@ export class NakoRuntime extends CoreRuntime {
   }
 
   async #checkUploads(message: InboundMessage, teamWorkspace: boolean) {
-    if (!teamWorkspace || message.platform === "discord") throw new Error("Send text only");
+    if (!teamWorkspace) throw new Error("Send text only");
     if (message.platform === "slack" && !await message.slackEvent?.workspace?.verify()) throw new Error("Chat unavailable");
     await prepareTeamUploads(message.files!);
   }

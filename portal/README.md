@@ -25,4 +25,4 @@ cargo run --release
 
 ## Releases
 
-Rune client canary releases (Windows, macOS, web WASM, and Android APK) are built and published locally from `develop` via `scripts/release/release-desktop-local.sh` (reusing `scripts/release/publish-desktop-rune.sh`). `.github/workflows/desktop-rune-canary.yml` remains as a manual `workflow_dispatch` backup, and `.github/workflows/desktop-rune-tag.yml` publishes stable `desktop-rune-v*` tags.
+Rune client releases (Windows, macOS, web WASM, and Android APK) are built and published locally from `develop` via `scripts/release/release-desktop-local.sh` (reusing `scripts/release/publish-desktop-rune.sh`).

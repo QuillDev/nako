@@ -97,19 +97,6 @@ require_cmd() {
   fi
 }
 
-check_ci_not_running() {
-  local phase=$1
-  local active_runs
-  active_runs=$(gh run list -R "$GH_REPO" -w desktop-rune-canary.yml --limit 10 --json status,databaseId,url \
-    --jq '[.[] | select(.status != "completed")]')
-  if [ "$(printf '%s' "$active_runs" | jq 'length')" -gt 0 ]; then
-    local info
-    info=$(printf '%s' "$active_runs" | jq -r 'map("\(.databaseId) (\(.status)) \(.url)") | join(", ")')
-    log "[$phase] Refusing to publish while CI Desktop Rune Release is active: $info"
-    exit 0
-  fi
-}
-
 check_live_release() {
   local phase=$1
   local manifest="$WORK/live-latest-${phase}.json"
@@ -365,9 +352,6 @@ main() {
   fi
   SHORT_SHA="${TARGET_SHA::7}"
 
-  if [ "$DRY_RUN" != "1" ]; then
-    check_ci_not_running "pre-build"
-  fi
   check_live_release "pre-build"
 
   log "Checking out clean tree at $SHORT_SHA"
@@ -503,8 +487,7 @@ main() {
     exit 0
   fi
 
-  # Re-check guards right before publishing so we never race CI or overwrite a newer build.
-  check_ci_not_running "pre-publish"
+  # Re-check right before publishing so we never overwrite a newer build.
   check_live_release "pre-publish"
 
   # Cache the freshly built web archive locally so install-portal-web.sh can verify and

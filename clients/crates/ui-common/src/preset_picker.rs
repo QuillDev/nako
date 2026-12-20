@@ -1,8 +1,8 @@
-use crate::backend::BackendCmd;
-use crate::contracts::{ModelRoute, ModelSelection};
+use nako_client_backend_types::BackendCmd;
+use nako_client_contracts::{ModelRoute, ModelSelection};
 use crate::icons;
-use crate::model::{ModelPreset, ModelProvider, model_provider_key};
-use crate::state::{ActivePopover, ActiveRoute, AppState, SettingsPage, short_model_name};
+use nako_client_model::{ModelPreset, ModelProvider, model_provider_key};
+use nako_client_state::{ActivePopover, ActiveRoute, AppState, SettingsPage, short_model_name};
 use nako_rune_ui::TextInput;
 use rune::{Color, El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit};

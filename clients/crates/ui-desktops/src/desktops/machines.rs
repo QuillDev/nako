@@ -1,17 +1,18 @@
-use crate::backend::BackendCmd;
-use crate::contracts::{LocalMachine, MachinePlatform, MachineState};
-use crate::icons;
-use crate::machines::MachineDialog;
-use crate::state::{ActiveModal, AppState};
-use crate::theme::danger_submit_kit;
-use crate::ui::{modal::Modal, settings::inline_error};
+use nako_client_backend_types::BackendCmd;
+use nako_client_contracts::{LocalMachine, MachinePlatform, MachineState};
+use nako_client_ui_common::icons;
+use nako_client_state::machines::MachineDialog;
+use nako_client_state::{ActiveModal, AppState};
+use nako_rune_ui::theme::danger_submit_kit;
+use nako_client_ui_common::settings_ui::inline_error;
+use nako_rune_ui::modal::Modal;
 use rune::{Cx, El, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, ControlSize, IconButton, IconButtonVariant, Kit, Skeleton,
     Switch,
 };
 
-pub(super) fn section(s: &AppState, k: &Kit, width: f32) -> El {
+pub fn section(s: &AppState, k: &Kit, width: f32) -> El {
     let m = &s.machines;
     let mut body = col()
         .w_full()
@@ -198,7 +199,7 @@ fn machine_row(s: &AppState, machine: &LocalMachine, k: &Kit, width: f32) -> El 
         .py(8.0)
 }
 
-pub(in crate::ui) fn dialog(
+pub fn dialog(
     s: &AppState,
     dialog: &MachineDialog,
     k: &Kit,

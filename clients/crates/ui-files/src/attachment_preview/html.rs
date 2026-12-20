@@ -1,10 +1,10 @@
-use crate::icons;
-use crate::state::AppState;
+use nako_client_ui_common::icons;
+use nako_client_state::AppState;
 use nako_client_preview::html::View;
 use rune::{Cx, El, Tx, col, el, text};
 use rune_kit::{IconButton, IconButtonVariant, Kit, WindowTitlebar};
 
-pub(super) fn fullscreen(view: &View, name: &str, k: &Kit, cx: &Cx<AppState>) -> El {
+pub fn fullscreen(view: &View, name: &str, k: &Kit, cx: &Cx<AppState>) -> El {
         let [top, right, bottom, left] = cx.safe_area();
         let chrome = cx.chrome_insets();
         let header = WindowTitlebar::from_insets(chrome)

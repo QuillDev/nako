@@ -1694,6 +1694,11 @@ dependencies = [
  "nako-client-model",
  "nako-client-preview",
  "nako-client-state",
+ "nako-client-ui-common",
+ "nako-client-ui-desktops",
+ "nako-client-ui-docs",
+ "nako-client-ui-files",
+ "nako-client-ui-sidebar",
  "nako-client-updater",
  "nako-rune-ui",
  "reqwest",
@@ -1831,6 +1836,82 @@ dependencies = [
  "tokio",
  "url",
  "wasm-bindgen-futures",
+]
+
+[[package]]
+name = "nako-client-ui-common"
+version = "0.1.0"
+dependencies = [
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-desktops"
+version = "0.1.0"
+dependencies = [
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-docs"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "nako-client-backend-types",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-files"
+version = "0.1.0"
+dependencies = [
+ "nako-client-api",
+ "nako-client-backend-types",
+ "nako-client-model",
+ "nako-client-preview",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
+name = "nako-client-ui-sidebar"
+version = "0.1.0"
+dependencies = [
+ "nako-client-backend-types",
+ "nako-client-config",
+ "nako-client-contracts",
+ "nako-client-links",
+ "nako-client-model",
+ "nako-client-state",
+ "nako-client-ui-common",
+ "nako-rune-ui",
+ "rune",
+ "rune-kit",
 ]
 
 [[package]]

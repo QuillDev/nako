@@ -1,4 +1,4 @@
-use crate::state::{AppState, Login, login_point};
+use nako_client_state::{AppState, Login, login_point};
 use rune::{El, ScrollSpec, Tx, col, text};
 use rune_kit::{Button, ButtonVariant, Kit};
 

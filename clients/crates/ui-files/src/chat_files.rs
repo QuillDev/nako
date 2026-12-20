@@ -1,11 +1,12 @@
-use super::modal::{MODAL_PADDING, Modal};
-use super::{desktops::primary_action, sidebar};
-use crate::backend::file_api_url;
-use crate::icons;
-use crate::model::{
+use nako_rune_ui::modal::{MODAL_PADDING, Modal};
+use nako_client_ui_common::desktop_actions::primary_action;
+use nako_client_ui_common::layout as sidebar;
+use nako_client_backend_types::file_api_url;
+use nako_client_ui_common::icons;
+use nako_client_model::{
     DesktopInfo, DesktopState, is_html_path, is_image_path, is_video_path, previewable_file,
 };
-use crate::state::{
+use nako_client_state::{
     ActiveModal, AppState, ChatFiles, LightboxItem, Thumbnail, chat_file_item, inline_key,
 };
 use nako_rune_ui::TextInput;
@@ -20,8 +21,8 @@ use std::sync::Arc;
 
 const DOCK_PADDING: f32 = 16.0;
 
-pub(super) fn trigger(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
-    let phone = super::is_phone(cx);
+pub fn trigger(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
+    let phone = nako_rune_ui::is_phone(cx);
     let wide = s.files_wide(cx.window_size().0);
     let mut images = s
         .chat_files
@@ -102,7 +103,7 @@ pub(super) fn trigger(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         })
 }
 
-pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
+pub fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
     let wide = s.files_wide(cx.window_size().0);
     let width = sidebar::files_width(s, cx.window_size().0);
     let mut insets = cx.chrome_insets();
@@ -127,7 +128,7 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
                 .build(k)
                 .key("chat-files-close"),
         );
-    if let Some(controls) = super::window_controls(k, super::needs_custom_window_controls()) {
+    if let Some(controls) = nako_client_ui_common::window_controls(k, nako_client_ui_common::needs_custom_window_controls()) {
         header = header.trailing(controls);
     }
     col()
@@ -162,14 +163,14 @@ pub(super) fn dock(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
         })
 }
 
-pub(super) fn sheet(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
+pub fn sheet(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) {
     Modal::new("chat-files", "Chat files")
         .child(content(s, k, cx))
         .build(k, cx, layer);
 }
 
 fn content(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> El {
-    let phone = super::is_phone(cx);
+    let phone = nako_rune_ui::is_phone(cx);
     let (vw, vh) = cx.window_size();
     let width = if phone {
         vw - 2.0 * MODAL_PADDING
@@ -339,14 +340,14 @@ fn preview_height(phone: bool, mini: bool, image_width: f32) -> f32 {
     preview_bar_height(phone) + if mini { 0. } else { image_width * 9. / 16. }
 }
 
-pub(super) fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
+pub fn floating_preview(s: &AppState, k: &Kit, cx: &Cx<AppState>) -> Option<El> {
     if s.mobile_drawer_open || !matches!(s.modal, ActiveModal::None) {
         return None;
     }
     let desk = live_desktop(s)?;
     let active = &desk.name;
     let action = primary_action(desk)?;
-    let phone = super::is_phone(cx);
+    let phone = nako_rune_ui::is_phone(cx);
     let (vw, vh) = cx.window_size();
     let [top, right, bottom, left] = cx.safe_area();
     let mini = s.desktops.minimized;
@@ -565,7 +566,7 @@ fn export_name<'a>(session: &str, path: &'a str) -> Option<&'a str> {
         .then_some(name)
 }
 
-pub(super) fn media_strip(
+pub fn media_strip(
     s: &AppState,
     session: &str,
     row_id: Option<i64>,
@@ -630,7 +631,7 @@ pub(super) fn media_strip(
         .scroll_edge_fade(20.0)
         .scroll_x_wheel(true);
     let videos: Arc<[_]> = files.iter()
-        .filter(|f| is_video_path(&f.name) && crate::api::is_file(&f.url))
+        .filter(|f| is_video_path(&f.name) && nako_client_api::is_file(&f.url))
         .cloned()
         .collect();
     for file in &files {
@@ -658,7 +659,7 @@ fn tile(
     };
     let grid = matches!(layout, Tile::Grid(..));
     let image = is_image_path(&file.name);
-    let video = is_video_path(&file.name) && crate::api::is_file(&file.url);
+    let video = is_video_path(&file.name) && nako_client_api::is_file(&file.url);
     let failed = s.failed_images.contains(&file.url)
         || s.fetched_images
             .get(&file.url)
@@ -701,11 +702,11 @@ fn tile(
             },
         )
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
-        super::attachment_preview::render_thumbnail(thumb, k, w, h, grid)
+        crate::attachment_preview::render_thumbnail(thumb, k, w, h, grid)
     } else if failed || !previewable_file(&file.name) {
-        super::attachment_preview::render_thumbnail(&Thumbnail::Unavailable, k, w, h, grid)
+        crate::attachment_preview::render_thumbnail(&Thumbnail::Unavailable, k, w, h, grid)
     } else {
-        if !image && crate::api::is_file(&file.url) {
+        if !image && nako_client_api::is_file(&file.url) {
             let pending = file.clone();
             tile = tile.on_visible(move |s: &mut AppState, visible, _| {
                 if visible {
@@ -785,7 +786,7 @@ fn tile(
             s.play_video(file.clone(), reel);
         } else if let Some(index) = images.iter().position(|img| img.url == file.url) {
             s.open_lightbox(images.as_ref().clone(), index, tx);
-        } else if crate::api::is_file(&file.url) {
+        } else if nako_client_api::is_file(&file.url) {
             s.open_link(&format!("{}{}", s.origin_str(), file.url), tx);
         }
         s.chat_files.return_to_grid = from_sheet

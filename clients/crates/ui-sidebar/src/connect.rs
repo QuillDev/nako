@@ -1,7 +1,7 @@
-use crate::icons;
-use crate::links::AuthLink;
-use crate::state::AppState;
-use crate::ui::{avatar_el, is_phone, needs_custom_window_controls, window_controls};
+use nako_client_ui_common::icons;
+use nako_client_links::AuthLink;
+use nako_client_state::AppState;
+use nako_client_ui_common::{avatar_el, is_phone, needs_custom_window_controls, window_controls};
 use nako_rune_ui::TextInput;
 use rune::{Align, Cx, El, Family, Span, TextStyle, col, el, icon, rich, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, WindowTitlebar};

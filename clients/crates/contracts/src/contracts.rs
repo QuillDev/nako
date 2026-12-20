@@ -140,6 +140,92 @@ pub struct AgentErrorRow {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AgentPasskeyAssert {
+    #[serde(deserialize_with = "nonempty")]
+    pub name: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub rp_id: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub challenge: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub cross_origin: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub allow_credentials: Option<Vec<String>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AgentPasskeyAssertion {
+    pub passkey: AgentPasskeyInfo,
+    #[serde(deserialize_with = "nonempty")]
+    pub credential_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub client_data_json: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub authenticator_data: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub signature: String,
+    #[serde(deserialize_with = "required")]
+    pub user_handle: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub authenticator_attachment: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AgentPasskeyInfo {
+    #[serde(deserialize_with = "nonempty")]
+    pub name: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub rp_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub origin: String,
+    #[serde(deserialize_with = "required")]
+    pub account: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub label: String,
+    #[serde(deserialize_with = "integer")]
+    pub sign_count: i64,
+    pub is_resident: bool,
+    pub created_at: f64,
+    #[serde(deserialize_with = "required")]
+    pub last_used_at: Option<f64>,
+    pub note: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct AgentPasskeyWrite {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub name: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub rp_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub label: Option<String>,
+    #[serde(deserialize_with = "nonempty")]
+    pub credential_id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub private_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub is_resident_credential: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_integer")]
+    pub sign_count: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub backup_eligibility: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub backup_state: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub user_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub user_display_name: Option<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
 pub enum AlertKind {
     #[serde(rename = "alert")]

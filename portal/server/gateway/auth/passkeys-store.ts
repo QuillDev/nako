@@ -1,4 +1,5 @@
 /** Encrypted Nako passkey storage layered on SecretsVault under the PASSKEY_ prefix. */
+import { createHash, createPrivateKey, sign } from "node:crypto";
 import { z } from "zod";
 import { checkSecretName, type SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { filterLogins, type CredentialProvider, type LoginSecret, type LoginSummary, type ProviderListResult } from "./providers.ts";
@@ -49,6 +50,51 @@ export type PasskeySummary = {
 };
 
 const IPV4_RE = /^\d{1,3}(?:\.\d{1,3}){3}$/;
+const BASE64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+
+function assertBase64(value: string, field: string): string {
+  const clean = value.trim();
+  if (!clean || clean.length % 4 !== 0 || !BASE64_RE.test(clean)) {
+    throw new Error(`Invalid base64 ${field}`);
+  }
+  return clean;
+}
+
+export const AgentPasskeyInputSchema = z.object({
+  name: z.string().min(1).max(64).optional(),
+  rp_id: z.string().min(1).max(255),
+  origin: z.string().min(1).max(512),
+  account: z.string().max(200).nullish(),
+  label: z.string().max(100).optional(),
+  credential_id: z.string().min(1).max(2048),
+  private_key: z.string().min(1).max(16_384),
+  user_handle: z.string().max(2048).nullish(),
+  is_resident_credential: z.boolean().optional(),
+  sign_count: z.number().int().min(0).optional(),
+  backup_eligibility: z.boolean().optional(),
+  backup_state: z.boolean().optional(),
+  user_name: z.string().max(200).optional(),
+  user_display_name: z.string().max(200).optional(),
+});
+
+export const AgentPasskeyAssertSchema = z.object({
+  name: z.string().min(1).max(64),
+  origin: z.string().min(1).max(512),
+  rp_id: z.string().min(1).max(255).optional(),
+  challenge: z.string().min(1).max(2048),
+  cross_origin: z.boolean().optional(),
+  allow_credentials: z.array(z.string().min(1).max(2048)).max(64).optional(),
+});
+
+export type PasskeyAssertion = {
+  passkey: PasskeySummary;
+  credential_id: string;
+  client_data_json: string;
+  authenticator_data: string;
+  signature: string;
+  user_handle: string | null;
+  authenticator_attachment: string;
+};
 
 export function isValidRpId(rpId: string): boolean {
   const clean = rpId.trim().toLowerCase();
@@ -141,6 +187,35 @@ function parseEntry(name: string, note: string, raw: string | null): PasskeyEntr
 function formatNote(rpId: string, account: string | null, label: string): string {
   const who = account ? ` (${account})` : "";
   return `Passkey for ${rpId}${who} - ${label}`.slice(0, 500);
+}
+
+function signAssertionBytes(privateKeyBase64: string, authData: Buffer, clientDataJSON: Buffer): Buffer {
+  try {
+    const key = createPrivateKey({
+      key: Buffer.from(privateKeyBase64, "base64"),
+      format: "der",
+      type: "pkcs8",
+    });
+    const signed = Buffer.concat([authData, createHash("sha256").update(clientDataJSON).digest()]);
+    if (key.asymmetricKeyType === "ec") return sign("sha256", signed, { key, dsaEncoding: "der" });
+    if (key.asymmetricKeyType === "rsa") return sign("sha256", signed, key);
+    throw new Error("Unsupported passkey algorithm");
+  } catch (err) {
+    if (err instanceof Error && err.message === "Unsupported passkey algorithm") throw err;
+    throw new Error("Could not sign passkey assertion", { cause: err });
+  }
+}
+
+function buildAssertionAuthData(rpId: string, record: StoredPasskey, nextSignCount: number): Buffer {
+  const be = record.backupEligibility === true;
+  const bs = be && record.backupState === true;
+  // The Portal session permits use of the vault, not a claim of WebAuthn user verification.
+  const flags = 0x01 | (be ? 0x08 : 0) | (bs ? 0x10 : 0);
+  const authData = Buffer.alloc(37);
+  createHash("sha256").update(rpId).digest().copy(authData, 0);
+  authData[32] = flags;
+  authData.writeUInt32BE(nextSignCount, 33);
+  return authData;
 }
 
 export class PasskeyStore implements CredentialProvider {
@@ -254,17 +329,26 @@ export class PasskeyStore implements CredentialProvider {
     userDisplayName?: string;
   }): PasskeySummary {
     if (!isValidRpId(input.rpId)) throw new Error(`Invalid WebAuthn RP ID: ${input.rpId}`);
+    const allowed = isAllowedPasskeyUrl(input.origin);
+    if (!allowed.ok) throw new Error(allowed.reason);
+    const rpId = input.rpId.trim().toLowerCase();
+    if (!rpIdMatchesHost(rpId, allowed.url.hostname)) {
+      throw new Error(`RP ID "${rpId}" does not match origin host "${allowed.url.hostname}"`);
+    }
+    const credentialId = assertBase64(input.credentialId, "credentialId");
+    const privateKey = assertBase64(input.privateKey, "privateKey");
+    const userHandle = input.userHandle ? assertBase64(input.userHandle, "userHandle") : null;
     const now = Date.now();
     const record: StoredPasskey = StoredPasskeySchema.parse({
       v: 1,
       kind: "nako_passkey",
-      rpId: input.rpId.trim().toLowerCase(),
-      origin: input.origin,
+      rpId,
+      origin: allowed.url.origin,
       account: input.account?.trim() || input.userName?.trim() || null,
       label: input.label.trim() || "nako agent",
-      credentialId: input.credentialId,
-      privateKey: input.privateKey,
-      userHandle: input.userHandle,
+      credentialId,
+      privateKey,
+      userHandle,
       isResidentCredential: input.isResidentCredential,
       signCount: Math.max(0, Math.trunc(input.signCount)),
       ...(input.backupEligibility !== undefined ? { backupEligibility: input.backupEligibility } : {}),
@@ -279,6 +363,28 @@ export class PasskeyStore implements CredentialProvider {
     return toPasskeySummary(secretName, note, record);
   }
 
+  saveFromApi(raw: unknown): PasskeySummary {
+    const parsed = AgentPasskeyInputSchema.safeParse(raw);
+    if (!parsed.success) throw new Error("Invalid passkey payload");
+    const d = parsed.data;
+    return this.save({
+      name: d.name,
+      rpId: d.rp_id,
+      origin: d.origin,
+      account: d.account ?? null,
+      label: d.label ?? "nako agent",
+      credentialId: d.credential_id,
+      privateKey: d.private_key,
+      userHandle: d.user_handle ?? null,
+      isResidentCredential: d.is_resident_credential ?? true,
+      signCount: d.sign_count ?? 0,
+      backupEligibility: d.backup_eligibility,
+      backupState: d.backup_state,
+      userName: d.user_name,
+      userDisplayName: d.user_display_name,
+    });
+  }
+
   updateSignCount(name: string, signCount: number, backupState?: boolean): PasskeySummary | null {
     const entry = this.get(name);
     if (!entry) return null;
@@ -290,5 +396,63 @@ export class PasskeyStore implements CredentialProvider {
     };
     this.#vault.put(entry.name, JSON.stringify(next), { origin: "agent", note: entry.note });
     return toPasskeySummary(entry.name, entry.note, next);
+  }
+
+  remove(name: string): boolean {
+    const entry = this.get(name);
+    if (!entry) return false;
+    return this.#vault.remove(entry.name);
+  }
+
+  assertFromApi(raw: unknown): PasskeyAssertion {
+    const parsed = AgentPasskeyAssertSchema.safeParse(raw);
+    if (!parsed.success) throw new Error("Invalid passkey assertion request");
+    const d = parsed.data;
+
+    const allowed = isAllowedPasskeyUrl(d.origin);
+    if (!allowed.ok) throw new Error(allowed.reason);
+
+    const entry = this.get(d.name);
+    if (!entry) throw new Error(`No Nako passkey stored as ${d.name}`);
+
+    const rpId = (d.rp_id ?? allowed.url.hostname).trim().toLowerCase();
+    if (!isValidRpId(rpId) || !rpIdMatchesHost(rpId, allowed.url.hostname)) {
+      throw new Error(`RP ID "${rpId}" does not match page host "${allowed.url.hostname}"`);
+    }
+    if (entry.record.rpId !== rpId) {
+      throw new Error(`Passkey RP ID "${entry.record.rpId}" does not match "${rpId}"`);
+    }
+
+    const challengeBytes = Buffer.from(d.challenge, "base64url");
+    if (challengeBytes.length === 0 || challengeBytes.length > 1024 || challengeBytes.toString("base64url") !== d.challenge) {
+      throw new Error("Invalid WebAuthn challenge");
+    }
+
+    const credentialId = Buffer.from(entry.record.credentialId, "base64").toString("base64url");
+    if (d.allow_credentials?.length && !d.allow_credentials.includes(credentialId)) {
+      throw new Error("This passkey does not match what the site requested");
+    }
+
+    const clientDataJSON = Buffer.from(JSON.stringify({
+      type: "webauthn.get",
+      challenge: d.challenge,
+      origin: allowed.url.origin,
+      crossOrigin: Boolean(d.cross_origin),
+    }), "utf8");
+
+    const nextSignCount = entry.record.signCount + 1;
+    const authData = buildAssertionAuthData(rpId, entry.record, nextSignCount);
+    const signature = signAssertionBytes(entry.record.privateKey, authData, clientDataJSON);
+    const updated = this.updateSignCount(entry.name, nextSignCount) ?? toPasskeySummary(entry.name, entry.note, entry.record);
+
+    return {
+      passkey: updated,
+      credential_id: credentialId,
+      client_data_json: clientDataJSON.toString("base64url"),
+      authenticator_data: authData.toString("base64url"),
+      signature: signature.toString("base64url"),
+      user_handle: entry.record.userHandle ? Buffer.from(entry.record.userHandle, "base64").toString("base64url") : null,
+      authenticator_attachment: "platform",
+    };
   }
 }

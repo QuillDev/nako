@@ -11,6 +11,51 @@ export const SecretInfo = z.object({ name: text, note: text, origin: text, creat
 export const SecretValue = z.object({ name: text, value: text });
 export const SecretWrite = z.object({ value: text, note: text.nullish() });
 export const SecretRemoval = z.object({ removed: flag });
+export const AgentPasskeyInfo = z.object({
+  name: id,
+  rp_id: id,
+  origin: id,
+  account: text.nullable(),
+  label: id,
+  sign_count: z.int(),
+  is_resident: flag,
+  created_at: time,
+  last_used_at: time.nullable(),
+  note: text,
+});
+export const AgentPasskeyWrite = z.object({
+  name: id.optional(),
+  rp_id: id,
+  origin: id,
+  account: text.nullish(),
+  label: text.optional(),
+  credential_id: id,
+  private_key: id,
+  user_handle: text.nullish(),
+  is_resident_credential: flag.optional(),
+  sign_count: z.int().optional(),
+  backup_eligibility: flag.optional(),
+  backup_state: flag.optional(),
+  user_name: text.optional(),
+  user_display_name: text.optional(),
+});
+export const AgentPasskeyAssert = z.object({
+  name: id,
+  origin: id,
+  rp_id: id.optional(),
+  challenge: id,
+  cross_origin: flag.optional(),
+  allow_credentials: text.array().optional(),
+});
+export const AgentPasskeyAssertion = z.object({
+  passkey: AgentPasskeyInfo,
+  credential_id: id,
+  client_data_json: id,
+  authenticator_data: id,
+  signature: id,
+  user_handle: text.nullable(),
+  authenticator_attachment: id,
+});
 
 export const ModuleFieldKind = z.enum(["text", "longtext", "number", "switch", "list", "secret", "preset"]);
 export const ModuleDestination = z.object({ target: text, label: text });
@@ -64,6 +109,10 @@ export const endpoints = {
   "POST /api/secrets/{name}": { name: "set_secret", body: SecretWrite, response: Acknowledged },
   "POST /api/secrets/{name}/create": { name: "create_secret", body: SecretWrite, response: Acknowledged },
   "POST /api/secrets/{name}/remove": { name: "remove_secret", response: SecretRemoval },
+  "GET /api/agent-passkeys": { name: "list_agent_passkeys", response: AgentPasskeyInfo.array() },
+  "POST /api/agent-passkeys": { name: "save_agent_passkey", body: AgentPasskeyWrite, response: AgentPasskeyInfo },
+  "POST /api/agent-passkeys/assert": { name: "assert_agent_passkey", body: AgentPasskeyAssert, response: AgentPasskeyAssertion },
+  "POST /api/agent-passkeys/{name}/remove": { name: "remove_agent_passkey", response: SecretRemoval },
   "GET /api/modules": { name: "list_modules", response: ModuleInfo.array() },
   "POST /api/modules/{name}": { name: "set_module", body: ModuleChange, response: ModuleInfo.array() },
   "POST /api/modules/{name}/account": { name: "module_account", body: ModuleAccountLookup, response: ModuleAccount },

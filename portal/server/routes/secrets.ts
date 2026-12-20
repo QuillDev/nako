@@ -2,13 +2,13 @@
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
-import { SecretWrite } from "../contracts/settings.ts";
+import { AgentPasskeyAssert, AgentPasskeyWrite, SecretWrite } from "../contracts/settings.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
 export const MISSING_SECRETS = "The agent-secrets plugin isn't installed";
 
-type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "createSecret" | "removeSecret">;
+type SecretsHub = Pick<Hub, "connected" | "secrets" | "secret" | "setSecret" | "createSecret" | "removeSecret" | "agentPasskeys" | "saveAgentPasskey" | "assertAgentPasskey" | "removeAgentPasskey">;
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
@@ -47,6 +47,25 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     "POST /api/secrets/{name}/remove": auth(async (_request, { name }) => {
       await available();
       return json({ removed: await hub.removeSecret(name) });
+    }),
+    "GET /api/agent-passkeys": auth(async () => {
+      await available();
+      return json(await hub.agentPasskeys());
+    }),
+    "POST /api/agent-passkeys": auth(async (request) => {
+      await available();
+      const body = await readBody(request, AgentPasskeyWrite);
+      const saved = await privateWrite(() => hub.saveAgentPasskey(body), body.private_key);
+      return json(saved);
+    }),
+    "POST /api/agent-passkeys/assert": auth(async (request) => {
+      await available();
+      const body = await readBody(request, AgentPasskeyAssert);
+      return json(await hub.assertAgentPasskey(body));
+    }),
+    "POST /api/agent-passkeys/{name}/remove": auth(async (_request, { name }) => {
+      await available();
+      return json({ removed: await hub.removeAgentPasskey(name) });
     }),
   };
 }

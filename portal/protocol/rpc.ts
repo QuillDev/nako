@@ -16,7 +16,7 @@ export const BACKEND_SYNC = [
   "thread_page", "thread_status", "chat_of", "chats_of", "title_of", "session_of", "sessions_of",
   "set_title", "set_archived", "is_archived", "set_pinned", "set_snooze", "is_snoozed", "set_yolo", "commands", "processes", "process_log",
   "models", "model", "usage", "use_reset",
-  "secrets", "secret", "set_secret", "create_secret", "remove_secret",
+  "secrets", "secret", "set_secret", "create_secret", "remove_secret", "agent_passkeys", "save_agent_passkey", "assert_agent_passkey", "remove_agent_passkey",
   "providers", "set_custom_provider", "set_provider_key", "remove_provider_key", "start_provider_signin", "provider_signin",
   "start_account_signin", "finish_account_signin", "account_signin", "cancel_account_signin", "remove_account",
   "mcp_servers", "mcp_catalog", "mcp_install", "mcp_add", "mcp_set_enabled", "mcp_remove", "mcp_test",

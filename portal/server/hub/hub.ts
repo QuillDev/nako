@@ -556,6 +556,20 @@ export class Hub {
     await this.secretsChanged();
     return removed;
   }
+  async agentPasskeys() { return this.backend("agent_passkeys"); }
+  async saveAgentPasskey(input: unknown) {
+    const saved = await this.backend("save_agent_passkey", input);
+    await this.secretsChanged();
+    return saved;
+  }
+  async assertAgentPasskey(input: unknown) {
+    return this.backend("assert_agent_passkey", input);
+  }
+  async removeAgentPasskey(name: unknown) {
+    const removed = await this.backend("remove_agent_passkey", strOr(name));
+    await this.secretsChanged();
+    return removed;
+  }
   async secretsChanged() { await this.broadcast({ kind: "secrets.changed" }); }
 
   async providers() { return this.backend("providers"); }

@@ -78,3 +78,11 @@ pub fn action_button(label: &'static str, variant: ButtonVariant, feedback: Opti
     }
 }
 
+
+pub fn role_label(role: nako_client_contracts::PortalRole) -> &'static str {
+    match role {
+        nako_client_contracts::PortalRole::Owner => "Owner",
+        nako_client_contracts::PortalRole::Admin => "Admin",
+        nako_client_contracts::PortalRole::User => "User",
+    }
+}

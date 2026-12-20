@@ -1,10 +1,10 @@
 use super::{section_heading, setting_row};
-use crate::backend::BackendCmd;
-use crate::dictation::{dictation_model_label, dictation_status_text};
-use crate::icons;
-use crate::model::{DictationState, DictationStatus, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
-use crate::state::{ActivePopover, AppState, short_model_name};
-use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
+use nako_client_backend_types::BackendCmd;
+use nako_client_audio::dictation::{dictation_model_label, dictation_status_text};
+use nako_client_ui_common::icons;
+use nako_client_model::{DictationState, DictationStatus, DictationUpdate, ModelChoice, ModelPreset, ModelSelection};
+use nako_client_state::{ActivePopover, AppState, short_model_name};
+use nako_client_ui_common::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use nako_rune_ui::{TextInput, dropdown_trigger};
 use rune::{Color, El, ScrollSpec, TextEdit, col, icon, row, text};
 use rune_kit::{
@@ -749,4 +749,23 @@ fn pick_slack_judge_preset(s: &mut AppState, preset: &ModelPreset) {
     } else {
         s.send_cmd(BackendCmd::SetSlackJudge { pick });
     }
+}
+
+pub fn manage_presets_dialog(
+    s: &AppState,
+    k: &Kit,
+    cx: &rune::Cx<AppState>,
+    layer: &mut Vec<El>,
+) {
+    let footer = Button::new("New preset")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Large)
+        .on_press(|s: &mut AppState| s.start_edit_preset(None))
+        .build(k)
+        .key("preset-new-btn");
+    nako_rune_ui::modal::Modal::new("presets-dialog", "Presets")
+        .width(480.0)
+        .child(presets_list(s, k))
+        .footer(footer)
+        .build(k, cx, layer);
 }

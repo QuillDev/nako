@@ -1,10 +1,10 @@
-use super::chat;
-use crate::backend::BackendCmd;
-use crate::dictation::format_elapsed;
-use crate::icons;
-use crate::model::{PortalRequest, source_display_name};
-use crate::state::{ATTACHMENT_THUMB_PT, ActivePopover, ActiveRoute, AppState, DictationPhase};
-use crate::ui::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
+use nako_client_ui_common::tags as chat;
+use nako_client_backend_types::BackendCmd;
+use nako_client_audio::dictation::format_elapsed;
+use nako_client_ui_common::icons;
+use nako_client_model::{PortalRequest, source_display_name};
+use nako_client_state::{ATTACHMENT_THUMB_PT, ActivePopover, ActiveRoute, AppState, DictationPhase};
+use nako_client_ui_common::preset_picker::{self, PresetPickerConfig, PresetPickerReset};
 use nako_rune_ui::{TextArea, TextInput};
 use rune::{
     Color, Cx, El, FileDialogOptions, Key, KeyEvent, Spring, SurfaceFit, TextEdit, TextStyle, Tx, col, el,
@@ -216,9 +216,9 @@ fn handle_composer_keys(s: &mut AppState, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
 }
 
-pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El {
+pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, render_mini: crate::RenderMini) -> El {
     let (vw, _) = cx.window_size();
-    let phone = super::is_phone(cx);
+    let phone = nako_rune_ui::is_phone(cx);
     let safe = cx.safe_area();
     let pad_x = if phone { 10.0 } else { 16.0 };
     let keyboard = cx.keyboard_inset();
@@ -235,7 +235,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     if let Some(cur) = matching_current
         && cur.is_read_only()
     {
-        super::clear_composer_rect();
+        nako_rune_ui::drawer::clear_excluded_rect();
         let raw_src = cur.source.as_deref().unwrap_or("external");
         let src = source_display_name(raw_src);
         let mut inner = row()
@@ -280,9 +280,9 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
 
     let private = s.route == ActiveRoute::Requests;
     let sending = private && s.requests.sending;
-    let mini_target = super::group_dock::active_mini_thread(s);
+    let mini_target = crate::group_dock::active_mini_thread(s);
     let running = if let Some((_, mt)) = mini_target {
-        mt.status == crate::contracts::GroupStatus::Working || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
+        mt.status == nako_client_contracts::GroupStatus::Working || s.mini_threads.get(&mt.id).is_some_and(|c| c.running)
     } else {
         matching_current.is_some_and(|cur| cur.running)
     };
@@ -456,7 +456,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     let mut swatches = std::collections::HashMap::new();
     for (_, token) in s.composer.pills() {
         if token.starts_with("@group:") {
-            crate::links::for_each_mention(token, |_, _, id| {
+            nako_client_links::for_each_mention(token, |_, _, id| {
                 let color = s.groups.iter().find(|g| g.id == id).map_or("", |g| &g.color);
                 swatches.insert(token.to_owned(), chat::group_swatch_pixels(color));
             });
@@ -631,7 +631,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     }
 
     let group_top =
-        super::group_dock::top_section(s, cx.is_reduced_motion() || cx.system_reduced_motion(), k);
+        crate::group_dock::top_section(s, cx.is_reduced_motion() || cx.system_reduced_motion(), k, render_mini);
     let pill = pill(
         k,
         "composer",
@@ -644,7 +644,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) -> El
     if private {
         return pill.on_drop_file_handles(|s: &mut AppState, handles, _| s.add_attachment_handles(handles));
     }
-    let set_composer_rect = super::composer_rect_writer();
+    let set_composer_rect = nako_rune_ui::drawer::excluded_rect_writer();
     let pill = pill.on_layout_any(move |rect, tx| {
         set_composer_rect(rect);
         tx.live_only();
@@ -795,7 +795,7 @@ fn pill(
 fn secret_dock_view(
     s: &AppState,
     id: &str,
-    params: &crate::contracts::SecretParams,
+    params: &nako_client_contracts::SecretParams,
     k: &Kit,
     pad_x: f32,
     safe: [f32; 4],
@@ -904,7 +904,7 @@ fn secret_dock_view(
         .child(eye)
         .child(save_btn);
 
-    let set_composer_rect = super::composer_rect_writer();
+    let set_composer_rect = nako_rune_ui::drawer::excluded_rect_writer();
     col()
         .key("secret-dock")
         .w_full()

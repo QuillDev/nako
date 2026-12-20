@@ -1,10 +1,12 @@
-use crate::backend::{BackendCmd, Setting};
-use crate::icons;
-use crate::model::{format_datetime, format_duration_ms};
-use crate::contracts::UsageWindow;
-use crate::state::{AppState, Feedback};
-use crate::theme::group_color;
-use crate::ui::skeleton;
+#![forbid(unsafe_code)]
+
+use nako_client_backend_types::{BackendCmd, Setting};
+use nako_client_ui_common::icons;
+use nako_client_model::{format_datetime, format_duration_ms};
+use nako_client_contracts::UsageWindow;
+use nako_client_state::{AppState, Feedback};
+use nako_rune_ui::theme::group_color;
+use nako_client_ui_common::skeleton;
 use nako_rune_ui::{TextInput, dropdown};
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{
@@ -360,14 +362,14 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
     let active_provider = s
         .default_model
         .as_ref()
-        .map(|m| crate::model::model_provider_key(&m.provider));
+        .map(|m| nako_client_model::model_provider_key(&m.provider));
 
     let mut out = col().w_full().gap(18.0);
     for (idx, prov) in usage.providers.iter().enumerate() {
         let agy = prov.provider == "antigravity";
         let is_last = idx + 1 == usage.providers.len();
         let is_active =
-            active_provider == Some(crate::model::model_provider_key(&prov.provider));
+            active_provider == Some(nako_client_model::model_provider_key(&prov.provider));
 
         let mut heading = row().w_full().center_y().gap(8.0);
         if let Some(mark) = icons::provider_mark(s, &prov.provider, 20.0, k) {
@@ -521,7 +523,7 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
                             .build(k),
                     );
                 }
-                acol = acol.child(rbar.child(btns)).children(super::action_error(feedback, k));
+                acol = acol.child(rbar.child(btns)).children(nako_client_ui_common::settings_ui::action_error(feedback, k));
             }
 
             section = section.child(acol);

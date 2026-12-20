@@ -1,12 +1,13 @@
-use super::{inline_error, note, setting_row, submit, two_lines};
-use crate::access::{AccessDialog, AccessRequest};
-use crate::backend::Setting;
-use crate::contracts::{
+use super::{note, submit, two_lines};
+use nako_client_ui_common::settings_ui::{inline_error, setting_row};
+use nako_client_state::access::{AccessDialog, AccessRequest};
+use nako_client_backend_types::Setting;
+use nako_client_contracts::{
     ChatPlatform, GoogleProduct, SelectService, WorkAccount, WorkService, WorkStatus,
 };
-use crate::icons;
-use crate::state::{ActiveModal, ActivePopover, AppState, Feedback};
-use crate::ui::skeleton;
+use nako_client_ui_common::icons;
+use nako_client_state::{ActiveModal, ActivePopover, AppState, Feedback};
+use nako_client_ui_common::skeleton;
 use nako_rune_ui::TextInput;
 use rune::{El, Icon, Span, col, el, icon, rich, row, text};
 use rune_kit::{

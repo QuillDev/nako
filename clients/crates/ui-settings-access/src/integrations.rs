@@ -1,10 +1,10 @@
-use super::{action_button, action_error, inline_error};
-use crate::backend::{BackendCmd, Setting};
-use crate::contracts::{EnvironmentItem, EnvironmentStatus, ProviderKind};
-use crate::icons;
-use crate::model::{McpStatus, format_datetime};
-use crate::state::{AppState, Feedback};
-use crate::ui::skeleton;
+use nako_client_ui_common::settings_ui::{action_button, action_error, inline_error};
+use nako_client_backend_types::{BackendCmd, Setting};
+use nako_client_contracts::{EnvironmentItem, EnvironmentStatus, ProviderKind};
+use nako_client_ui_common::icons;
+use nako_client_model::{McpStatus, format_datetime};
+use nako_client_state::{AppState, Feedback};
+use nako_client_ui_common::skeleton;
 use nako_rune_ui::TextInput;
 use rune::{El, col, el, icon, row, text};
 use rune_kit::{

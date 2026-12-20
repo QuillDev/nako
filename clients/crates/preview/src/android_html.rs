@@ -35,7 +35,7 @@ fn render<T>(
     })
 }
 
-pub(super) fn show(html: &[u8], name: &str) -> bool {
+pub fn show(html: &[u8], name: &str) -> bool {
     render(html, |env, host, bytes| {
         let title = env.new_string(name)?;
         env.call_method(
@@ -49,7 +49,7 @@ pub(super) fn show(html: &[u8], name: &str) -> bool {
     .unwrap_or(false)
 }
 
-pub(super) fn thumbnail(html: &[u8]) -> Option<Vec<u8>> {
+pub fn thumbnail(html: &[u8]) -> Option<Vec<u8>> {
     render(html, |env, host, bytes| {
         let frame = env
             .call_method(

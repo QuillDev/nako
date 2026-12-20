@@ -1,11 +1,11 @@
 use super::control_row;
-use crate::backend::BackendCmd;
-use crate::icons;
-use crate::model::{ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
-use crate::state::{ActiveModal, AppState};
-use crate::ui::modal::{MODAL_PADDING, Modal};
-use crate::ui::slide_confirm::slide_to_confirm;
-use crate::ui::{is_phone, skeleton};
+use nako_client_backend_types::BackendCmd;
+use nako_client_ui_common::icons;
+use nako_client_model::{ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
+use nako_client_state::{ActiveModal, AppState};
+use nako_rune_ui::modal::{MODAL_PADDING, Modal};
+use nako_rune_ui::slide_confirm::slide_to_confirm;
+use nako_client_ui_common::{is_phone, skeleton};
 use nako_rune_ui::{TextArea, TextInput, dropdown, dropdown_trigger};
 use rune::{Cx, El, InputMode, Key, TextEdit, col, el, icon, row, text};
 use rune_kit::headless::TextField;
@@ -37,7 +37,7 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
                 .truncate(),
         );
         if let Some(ref error) = module.error {
-            title = title.child(super::inline_error(error, k));
+            title = title.child(nako_client_ui_common::settings_ui::inline_error(error, k));
         }
         list = list.child(
             row()
@@ -92,7 +92,7 @@ pub fn module_dialog(
     let name = module.name.clone();
     let busy = form.saving || form.account_lookup.is_some();
     let save = move |s: &mut AppState| s.save_module_settings(name.clone());
-    let error = form.error.as_deref().map(|error| super::inline_error(error, k));
+    let error = form.error.as_deref().map(|error| nako_client_ui_common::settings_ui::inline_error(error, k));
     let footer = if is_phone(cx) {
         let label = if form.turn_on { "Slide to turn on" } else { "Slide to save" };
         let width = cx.window_size().0 - MODAL_PADDING * 2.0;

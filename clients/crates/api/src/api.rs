@@ -12,6 +12,11 @@ pub fn clear_location() -> Call<Acknowledged> {
     Call::new(Method::DELETE, path, Body::None)
 }
 
+pub fn list_agent_passkeys() -> Call<Vec<AgentPasskeyInfo>> {
+    let path = "/api/agent-passkeys".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn list_commands() -> Call<Vec<CommandItem>> {
     let path = "/api/commands".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -468,6 +473,21 @@ pub fn wake_stream(query: WakeStreamQuery) -> Call<Raw> {
     let query = params.finish();
     if !query.is_empty() { path.push('?'); path.push_str(&query); }
     Call::new(Method::GET, path, Body::None)
+}
+
+pub fn save_agent_passkey(body: AgentPasskeyWrite) -> Call<AgentPasskeyInfo> {
+    let path = "/api/agent-passkeys".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn assert_agent_passkey(body: AgentPasskeyAssert) -> Call<AgentPasskeyAssertion> {
+    let path = "/api/agent-passkeys/assert".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn remove_agent_passkey(name: &str) -> Call<SecretRemoval> {
+    let path = format!("/api/agent-passkeys/{}/remove", segment(name));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
 pub fn set_comment_judge(body: ModelSelection) -> Call<CommentJudge> {

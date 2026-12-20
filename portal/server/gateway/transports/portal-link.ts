@@ -22,6 +22,7 @@ import { UNTITLED } from "../../../../agent/src/db/sessions.ts";
 import type { MessageSender } from "../../../../agent/src/db/sessions.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { MAX_UPLOAD_BYTES, MAX_UPLOAD_FILES, prepareTeamUploads } from "../../../../agent/src/agent/team-uploads.ts";
+import { PasskeyStore } from "../auth/passkeys-store.ts";
 import { portalTeamWorkspace } from "../delegation/policy.ts";
 import { SkydiveCommand } from "../desktops/request.ts";
 import { machineControl, type Display } from "../machine-dive.ts";
@@ -1021,6 +1022,10 @@ export class PortalLink {
       create_secret: (name: string, value: string, note?: string | null) =>
         refusing(() => rt.vault().put(String(name), String(value ?? ""), { note: note ?? undefined, origin: "you", createOnly: true }) !== null),
       remove_secret: (name: string) => refusing(() => rt.vault().remove(String(name))),
+      agent_passkeys: () => new PasskeyStore(rt.vault()).list(),
+      save_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).saveFromApi(input)),
+      assert_agent_passkey: (input: unknown) => refusing(() => new PasskeyStore(rt.vault()).assertFromApi(input)),
+      remove_agent_passkey: (name: string) => refusing(() => new PasskeyStore(rt.vault()).remove(String(name))),
       providers: () => rt.facade.providers(),
       set_custom_provider: (body: unknown) => refusing(() => {
         if (!rt.facade.setCustomProvider) throw new ValueError("Saving custom providers isn't available here");

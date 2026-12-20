@@ -97,6 +97,10 @@ export interface Hub {
   setSecret(name: unknown, value: unknown, note?: unknown): Promise<void>;
   createSecret(name: string, value: string, note: string | null): Promise<boolean>;
   removeSecret(name: unknown): Promise<unknown>;
+  agentPasskeys(): Promise<unknown>;
+  saveAgentPasskey(input: unknown): Promise<unknown>;
+  assertAgentPasskey(input: unknown): Promise<unknown>;
+  removeAgentPasskey(name: unknown): Promise<unknown>;
   secretsChanged(): Promise<void>;
 
   providers(): Promise<unknown>;

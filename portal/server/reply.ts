@@ -161,9 +161,24 @@ function sameHost(request: Request, portal: Origin) {
   }
 }
 
+// Stable across installations via the public key in extensions/nako-passkeys/manifest.json.
+const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego";
+
+function isExtensionPasskeyPath(path: string) {
+  return path === "/api/agent-passkeys"
+    || path === "/api/agent-passkeys/assert"
+    || /^\/api\/agent-passkeys\/PASSKEY_[A-Z0-9_]+\/remove$/.test(path);
+}
+
 function guard(request: Request, path: string, portal: Origin) {
   const unsafe = !["GET", "HEAD"].includes(request.method) || path === "/ws";
   if (!unsafe || request.headers.get("Origin") === portal.origin) return null;
+  if (
+    request.method === "POST"
+    && isExtensionPasskeyPath(path)
+    && request.headers.get("Origin") === PASSKEY_EXTENSION_ORIGIN
+    && request.headers.get("X-Nako-Extension") === "1"
+  ) return null;
   const same = sameHost(request, portal);
   if (request.method === "POST" && path === "/api/logout" && same) return null;
   return same ? json(ApiError.parse({ error: `This portal moved to ${portal.origin}`, origin: portal.origin }), 403) : json(ApiError.parse({ error: "bad origin" }), 403);

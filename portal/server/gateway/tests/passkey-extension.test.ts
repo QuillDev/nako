@@ -596,6 +596,26 @@ function startExtensionTestPortal(store: Store, ownerToken: string, pkStore: Pas
   return portalOriginStr;
 }
 
+async function turnOnSuggestions(cdpPort: number) {
+  const version = await (await fetch(`http://127.0.0.1:${cdpPort}/json/version`)).json() as { webSocketDebuggerUrl: string };
+  const cdp = await RawCdp.open(version.webSocketDebuggerUrl);
+  cleanups.push(() => cdp.close());
+  const { id } = await cdp.send<{ id: string }>("Extensions.loadUnpacked", { path: EXTENSION_DIR });
+  const { targetId } = await cdp.send<{ targetId: string }>("Target.createTarget", { url: `chrome-extension://${id}/popup.html` });
+  await waitForReady(cdp, targetId);
+  const scripts = await evalInTarget(cdp, targetId, `(async () => {
+    await chrome.storage.local.set({ portalUrl: "http://127.0.0.1:9", vaultToken: "desk_test" });
+    for (let i = 0; i < 50; i++) {
+      const found = await chrome.scripting.getRegisteredContentScripts();
+      if (found.length === 2) return found.length;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    return 0;
+  })()`);
+  expect(scripts).toBe(2);
+  await cdp.send("Target.closeTarget", { targetId });
+}
+
 test.if(Boolean(CHROME))("Chrome extension click-to-arm saves passkey to Portal and Nako browser_sign_in asserts it on a fresh Chrome", async () => {
   const rootHome = tempDir("nako-ext-e2e-");
   ensureRootDirs(rootHome);
@@ -707,7 +727,9 @@ test.if(Boolean(CHROME))("Chrome extension click-to-arm saves passkey to Portal 
   expect(savedPasskey.label).toBe("my chrome");
 
   // 6. Now use Nako's browser_sign_in on a COMPLETELY FRESH Chrome B to sign into the RP with that passkey!
-  const chromeB = await launchChrome(tempDir("nako-ext-chrome-b-"));
+  // Its Nakopass suggestions are on, as on a hosted desktop, and must not hold the passkey request.
+  const chromeB = await launchChrome(tempDir("nako-ext-chrome-b-"), ["--enable-unsafe-extension-debugging"]);
+  await turnOnSuggestions(chromeB.cdpPort);
   writeDesktopEnv(rootHome, { name: "desk-b", cdpPort: chromeB.cdpPort, owner: "s1" });
   const host = new ModuleHost({
     runtime,

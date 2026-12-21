@@ -661,9 +661,10 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
 test("a pinned main desktop offers Skydive, shares only on request, and hands off login privately without sending it to Dive", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld();
   const handoff = Promise.withResolvers<{ sessionId: string; chatId: string; text: string }>();
+  const finish = Promise.withResolvers<void>();
   runtime.facade.runTurn = async request => {
     handoff.resolve({ sessionId: request.session.id, chatId: request.session.chat_id!, text: request.text });
-    await Bun.sleep(20);
+    await finish.promise;
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     await report.execute({ message: "Signed in to Google Docs." }, {
       sessionId: request.session.id, chatId: request.session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
@@ -673,9 +674,10 @@ test("a pinned main desktop offers Skydive, shares only on request, and hands of
   try {
     await host.set("desktops", { enabled: true });
     await host.set("skydive", { enabled: true });
-    const { ticket, skydive } = await open("main", "KIND=hypr\nPINNED=1");
+    const { ticket: first, skydive } = await open("main", "KIND=hypr\nPINNED=1");
     expect(skydive?.active).toBe(false);
     expect(sent).toEqual([]);
+    let ticket = first;
     const send = (text?: string) => viewDesktop(manager, "main", {
       action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
     });
@@ -688,6 +690,12 @@ test("a pinned main desktop offers Skydive, shares only on request, and hands of
     const prompt = await host.prompt(await runtime.config.get(), { session: turn.sessionId, source: "portal", chatId: turn.chatId, userId: "owner" });
     expect(prompt).toContain("main");
     expect(prompt).toContain("computer_use");
+    await viewDesktop(manager, "main", { action: "close", ticket });
+    const resumed = await open("main", "KIND=hypr\nPINNED=1");
+    expect(resumed.skydive).toMatchObject({ active: true, takeover: true, session: turn.sessionId });
+    await expect(send("stale input")).rejects.toThrow("Desktop viewer expired");
+    ticket = resumed.ticket;
+    finish.resolve();
     const deadline = Date.now() + 2000;
     while (Date.now() < deadline && !sent.some(line => line.includes("Signed in to Google Docs."))) await Bun.sleep(10);
     expect(sent).toEqual(["share main", "[Nako] Signed in to Google Docs. Do not retry sign-in or repeat earlier actions. Wait for the owner."]);
@@ -699,6 +707,7 @@ test("a pinned main desktop offers Skydive, shares only on request, and hands of
     expect(reopened.skydive?.session).toBe(turn.sessionId);
     await viewDesktop(manager, "main", { action: "close", ticket: reopened.ticket });
   } finally {
+    finish.resolve();
     await close();
   }
 });
@@ -711,6 +720,36 @@ async function waitFor(pred: () => Promise<boolean> | boolean) {
   }
   throw new Error("Timed out waiting for Dive handoff state");
 }
+
+test("stopping a reconnected takeover revokes desktop access", async () => {
+  const { host, runtime, open, manager, close } = await skydiveWorld();
+  const started = Promise.withResolvers<string>();
+  const finish = Promise.withResolvers<void>();
+  runtime.facade.runTurn = async ({ session }) => {
+    started.resolve(session.id);
+    await finish.promise;
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const settings = `KIND=wayland\nDESK_ID=${crypto.randomUUID()}`;
+    const { ticket } = await open("studio", settings);
+    await viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive: { kind: "nako", text: "login" } });
+    const session = await started.promise;
+    await viewDesktop(manager, "studio", { action: "close", ticket });
+    const desk = manager.read("studio")!;
+    expect(hasDesktopGrant(manager, desk, session)).toBe(true);
+    const resumed = await open("studio", settings);
+    expect(resumed.skydive).toMatchObject({ active: true, takeover: true, nako: true, session });
+    const stopped = await viewDesktop(manager, "studio", { action: "input", ticket: resumed.ticket, events: [], skydive: { kind: "stop" } });
+    expect(stopped.skydive?.active).toBe(false);
+    expect(hasDesktopGrant(manager, desk, session)).toBe(false);
+  } finally {
+    finish.resolve();
+    await close();
+  }
+});
 
 test("Dive gives only live owner turns normal tools and requires a takeover for sign-in", async () => {
   const { host, runtime, rootHome, open, manager, sent, reply, close } = await skydiveWorld();
@@ -1122,6 +1161,7 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     expect((await input(direct)).skydive).toBeUndefined();
     await host.set("skydive", { enabled: true });
     await input(direct);
+    await input({ kind: "stop" });
     await viewDesktop(manager, "studio", { action: "close", ticket: viewer.ticket });
     expect(sent.slice(-3)).toEqual(["share studio", "Pick mint", "stop"]);
     await expect(input(direct)).rejects.toThrow("expired");
@@ -1479,8 +1519,8 @@ test("Dive delegates a background task once per request, and only the linked job
     await delegate(5);
     const last = (await jobs()).find(t => t.id !== pending.id && t.id !== job.id)!;
     await viewDesktop(manager, "studio", { action: "close", ticket });
-    expect(await report.execute(update, { ...guide, sessionId: last.id, chatId: last.chat_id! })).toHaveProperty("error");
-    expect(sent.at(-1)).toBe("stop");
+    expect(await report.execute(update, { ...guide, sessionId: last.id, chatId: last.chat_id! })).toEqual({ sent: true });
+    expect(sent.at(-1)).toContain(update.message);
     expect((await messages(last.id))[0]).toContain(goal);
   } finally {
     await close();

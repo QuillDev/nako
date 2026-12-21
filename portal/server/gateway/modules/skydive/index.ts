@@ -32,6 +32,7 @@ type InputSource = SpeechSource | "typed" | "multiline";
 const cancelCommand = /^(?:stop|cancel|never ?mind)[.!]?$/i;
 const askNako = /^(?:(?:hey[, ]+)?dive[, ]+)?(?:(?:can|could|would) you )?(?:please )?ask nako[, ]+\S/i;
 const asking = "Asking Nako…";
+const driverGraceMs = 15_000;
 
 // Immediate feedback for clear requests, including typed input without a speech judge.
 function asksForHelp(text: string) {
@@ -89,6 +90,9 @@ class Session {
   busy = 0;
   stopped = false;
   private muted = false;
+  private watching = true;
+  private resumeNotice?: string;
+  private driverUntil = 0;
   private readonly history: string[] = [];
   private last = "";
   private paused = false;
@@ -139,6 +143,25 @@ class Session {
       onIdle: () => this.flushPendingHandoff(),
     });
     if (!lease.desk) return;
+    lease.handoff.working = () => {
+      if (this.takeover) return true;
+      if (this.client.activity().length) this.driverUntil = performance.now() + driverGraceMs;
+      if (this.busy || performance.now() < this.driverUntil) return true;
+      for (const task of this.tasks.values()) if (!task.finished) return true;
+      return !!this.request && !!this.guide && this.ctx.threadStates(new Set([this.guide])).has(this.guide);
+    };
+    lease.handoff.watching = watching => {
+      this.watching = watching;
+      if (!watching) {
+        this.muted = true;
+        this.client.audio?.();
+        this.voice?.interrupt();
+        this.speech?.reset();
+        this.pendingReply = this.pendingHandoff = undefined;
+      } else if (this.resumeNotice !== undefined && !this.takeover) {
+        this.resumeDive(this.resumeNotice);
+      }
+    };
     lease.handoff.pause = () => {
       this.paused = true;
       this.voice?.interrupt();
@@ -168,7 +191,7 @@ class Session {
   get message() { return this.statusMessage; }
   set message(value: string) {
     this.statusMessage = value;
-    if (this.voice && !this.stopped && value.startsWith("Nako: ")) {
+    if (this.voice && this.watching && !this.stopped && value.startsWith("Nako: ")) {
       const line = value.slice(6);
       if (!/\b(?:log|login|sign|signin|ask nako|password|passcode|credentials?|secret)\b/i.test(line)) this.voice.speak(line);
     }
@@ -241,6 +264,11 @@ class Session {
   }
 
   private resumeDive(notice: string) {
+    if (!this.watching) {
+      this.resumeNotice = notice;
+      return;
+    }
+    this.resumeNotice = undefined;
     try {
       this.client = this.connect(text => this.onDiveReply(text), () => {
         if (!this.nakoHasControl || this.stopped || this.takeover) return;
@@ -359,6 +387,7 @@ class Session {
       return { error: "Sign in manually on this computer with Dive off." };
     }
     if (this.privateTask) return { status: "Nako is already driving this desktop." };
+    this.driverUntil = 0;
     this.privateTask = request;
     this.request = request;
     request.mode = "private";
@@ -395,7 +424,7 @@ class Session {
           ? `, browser_list_logins and browser_sign_in(desktop="${desk.name}") (providers: ${providers.join(", ")})`
           : `, browser_list_logins and browser_sign_in(desktop="${desk.name}")`;
         return {
-          status: `Nako took over "${desk.name}" in this chat (Dive is paused while the owner watches live). Continue directly in this turn using browser_exec(desktop="${desk.name}")${authHint}, desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal tools. Post brief plain-text progress updates before meaningful steps (what you found and your next goal, not every click), call skydive_report(message=..., need_input=true) if you need the owner's reply, and call skydive_report(message=...) when done so Dive resumes.`,
+          status: `Nako took over "${desk.name}" in this chat (Dive is paused while you work). Continue directly in this turn using browser_exec(desktop="${desk.name}")${authHint}, desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal tools. Post brief plain-text progress updates before meaningful steps (what you found and your next goal, not every click), call skydive_report(message=..., need_input=true) if you need the owner's reply, and call skydive_report(message=...) when done so Dive resumes.`,
         };
       }
 
@@ -495,6 +524,8 @@ class Session {
       return;
     }
     this.request = this.route(text, speech, source);
+    // Freefall exposes actions, not a busy flag. Bridge the gaps while it thinks.
+    this.driverUntil = this.lease.desk && this.request && !this.nako && !this.request.direct ? performance.now() + driverGraceMs : 0;
     if (!this.request) return;
     void this.ask(text);
     if (note) this.relayReply(note);
@@ -777,6 +808,7 @@ class Session {
     this.speech?.reset();
     if (this.lease.desk) {
       const { handoff } = this.lease;
+      handoff.working = handoff.watching = undefined;
       handoff.pause = handoff.acquired = handoff.failed = handoff.resume = undefined;
     }
     this.client.stop();
@@ -966,6 +998,7 @@ export function createSkydive(connect = freefall) {
         const sessionId = session?.sessionId ?? primeSession(lease);
         return {
           active: !!session,
+          nako: lease.desk ? session?.nako : undefined,
           takeover: session?.takeover || undefined,
           waitingInput: session?.waitingInput || undefined,
           session: sessionId,
@@ -1024,7 +1057,7 @@ export function createSkydive(connect = freefall) {
         return takeoverSystemPrompt(desk.name, desk.kind, providers, session.privateTask?.taskLabel || undefined);
       }
       const login = session.lease.desk
-        ? `For sign-in, account switching, authentication or credential requests, call skydive_control({ request, delegate: true, mode: "private", task }) to pause Dive's remote stream and take over directly on "${session.lease.desk.name}" right here in this chat while the owner watches live.`
+        ? `For sign-in, account switching, authentication or credential requests, call skydive_control({ request, delegate: true, mode: "private", task }) to pause Dive's remote stream and take over directly on "${session.lease.desk.name}" right here in this chat while you work.`
         : "For sign-in on this computer, tell the owner to sign in manually with Dive off.";
       if (!session.nako) {
         const request = session.request;

@@ -29,6 +29,10 @@ pub struct Viewer {
     pub machine: Option<String>,
     pub login: Login,
     pub ticket: Option<String>,
+    instance: String,
+    retries: u8,
+    retry_at: Option<f64>,
+    stopping: bool,
     pub hash: String,
     pub frame: Option<Pixels>,
     pub stream: Option<tokio::sync::oneshot::Sender<()>>,
@@ -59,6 +63,16 @@ impl Viewer {
             id: self.id.clone(),
             request,
         }
+    }
+
+    fn close_request(&mut self) -> Option<BackendCmd> {
+        let ticket = self.ticket.take()?;
+        let stop = self.machine.is_none()
+            && (self.stopping || matches!(self.skydive.pending, Some(SkydiveCommand::Stop)));
+        Some(self.command(Request::Close {
+            ticket,
+            stop: stop.then_some(true),
+        }))
     }
 
     pub fn primary_prompt(&self) -> Prompt {
@@ -220,6 +234,7 @@ impl AppState {
         let viewer = Viewer {
             name,
             machine,
+            instance: instance.clone(),
             zoom: 1.,
             ..Viewer::default()
         };
@@ -231,9 +246,9 @@ impl AppState {
 
     pub fn disconnect_viewer(&mut self) {
         if let Some(mut v) = self.desktops.viewer.take()
-            && let Some(ticket) = v.ticket.take()
+            && let Some(cmd) = v.close_request()
         {
-            self.send_cmd(v.command(Request::Close { ticket }));
+            self.send_cmd(cmd);
         }
     }
 
@@ -242,6 +257,19 @@ impl AppState {
             return;
         };
         let Some(ticket) = v.ticket.clone() else {
+            if let Some(at) = v.retry_at
+                && tx.window_visible()
+            {
+                if tx.clock() < at {
+                    tx.wake_at(at);
+                } else {
+                    v.retry_at = None;
+                    let cmd = v.command(Request::Open {
+                        instance: v.instance.clone(),
+                    });
+                    self.send_cmd(cmd);
+                }
+            }
             return;
         };
         // Visible JPEG requests renew the lease. A stream or hidden pane needs
@@ -273,6 +301,7 @@ impl AppState {
             } else {
                 v.skydive.next_command(tx.clock())
             };
+            v.stopping = matches!(skydive, Some(SkydiveCommand::Stop));
             v.awaiting_focus = std::mem::take(&mut v.check_focus);
             let pointer = v.login.pointer.take();
             let cmd = v.command(Request::Input {
@@ -321,6 +350,7 @@ impl AppState {
                     id,
                     request: Request::Close {
                         ticket: reply.ticket,
+                        stop: None,
                     },
                 });
             }
@@ -329,16 +359,40 @@ impl AppState {
         let mut load_chat: Option<(String, Option<i64>)> = None;
         match result {
             Err(error) => {
-                v.skydive = Default::default();
-                v.stream = None;
-                if v.machine.is_some() {
-                    v.frame = None;
+                let close = v.close_request();
+                let retry = v.machine.is_none()
+                    && (close.is_some() || v.retries > 0)
+                    && v.retries < 6
+                    && (matches!(
+                        error.as_str(),
+                        "Desktop video disconnected"
+                            | "Desktop viewer expired"
+                            | "Desktop viewer closed"
+                            | "Desktop is in use"
+                            | "Desktop control unavailable"
+                            | "Private handoff in progress"
+                    ) || error.starts_with("Network error:"));
+                // Rotate the reply id and discard input and media from the old ticket.
+                *v = Viewer {
+                    name,
+                    machine,
+                    instance: std::mem::take(&mut v.instance),
+                    retries: v.retries,
+                    chat: std::mem::take(&mut v.chat),
+                    zoom: v.zoom,
+                    pan: v.pan,
+                    maximized: v.maximized,
+                    ..Viewer::default()
+                };
+                if retry {
+                    let at = tx.clock() + 0.25 * f64::from(1u32 << v.retries);
+                    v.retries += 1;
+                    v.retry_at = Some(at);
+                    tx.wake_at(at);
+                } else {
+                    v.error = Some(error);
                 }
-                v.login = Default::default();
-                v.error = Some(error);
-                v.pending.clear();
-                if let Some(ticket) = v.ticket.take() {
-                    let cmd = v.command(Request::Close { ticket });
+                if let Some(cmd) = close {
                     self.send_cmd(cmd);
                 }
             }
@@ -354,6 +408,11 @@ impl AppState {
                         }
                     } else {
                         v.receive_login(&reply, tx);
+                        if v.ticket.is_none()
+                            && reply.skydive.as_ref().is_some_and(|s| s.nako == Some(true))
+                        {
+                            v.skydive.prompt = Some(Prompt::PrivateChat);
+                        }
                     }
                     if let Some(ref status) = reply.skydive
                         && let Some(ref sid) = status.session
@@ -400,6 +459,7 @@ impl AppState {
                     }
                 } else {
                     v.sending = false;
+                    v.stopping = false;
                     if v.awaiting_focus {
                         v.set_keyboard(reply.editable.unwrap_or(false), tx);
                     }
@@ -418,6 +478,7 @@ impl AppState {
             && Arc::ptr_eq(&v.id, &id)
             && v.stream.is_some()
         {
+            v.retries = 0;
             v.frame = Some(pixels);
         }
     }

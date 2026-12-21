@@ -42,6 +42,7 @@ export const SkydiveAnnotations = z.object({
 export type SkydiveAnnotations = z.infer<typeof SkydiveAnnotations>;
 export const SkydiveStatus = z.object({
   active: z.boolean(),
+  nako: z.boolean().optional(),
   takeover: z.boolean().optional(),
   waitingInput: z.boolean().optional(),
   session: z.string().optional(),
@@ -58,7 +59,7 @@ export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open"), instance: z.string() }),
   z.object({ action: z.literal("frame"), ticket: z.string(), previous: z.string() }),
   z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array(), hidden: z.boolean().optional(), revision: z.uint32().optional(), pointer: AccountPointer.optional(), checkFocus: z.boolean().optional(), skydive: SkydiveCommand.optional() }),
-  z.object({ action: z.literal("close"), ticket: z.string() }),
+  z.object({ action: z.literal("close"), ticket: z.string(), stop: z.boolean().optional() }),
 ]);
 export const DesktopReply = z.object({
   localDive: z.boolean().optional(),

@@ -814,6 +814,8 @@ pub enum DesktopRequest {
     #[serde(rename = "close")]
     Close {
         ticket: String,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        stop: Option<bool>,
     },
 }
 
@@ -3642,6 +3644,8 @@ impl SkydiveState {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkydiveStatus {
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub nako: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub takeover: Option<bool>,
     #[serde(rename = "waitingInput", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

@@ -25,6 +25,9 @@ const RuntimeEvalResultSchema = z.object({
   }).optional(),
 });
 
+const FrameTreeSchema = z.object({ frameTree: z.object({ frame: z.object({ id: z.string() }) }) });
+const FrameSchema = z.object({ id: z.string(), loaderId: z.string() });
+
 const NavigateResultSchema = z.object({
   errorText: z.string().optional(),
 });
@@ -157,6 +160,55 @@ export class SignInCdp {
     };
   }
 
+  // The connection belongs to one sign-in run. close() removes these listeners.
+  async watchMainFrame(timeoutMs: number) {
+    const tree = FrameTreeSchema.parse(await this.cdp("Page.getFrameTree", {}, { timeoutMs }));
+    const id = tree.frameTree.frame.id;
+    let pending: string | undefined;
+    let revision = 0;
+    let wake: (() => void) | undefined;
+    const changed = () => {
+      revision++;
+      wake?.();
+    };
+    this.onEvent("Page.frameStartedNavigating", ({ frameId, loaderId, navigationType }) => {
+      if (frameId !== id || typeof loaderId !== "string") return;
+      // History and fragment updates do not commit a new loader.
+      if (navigationType !== "sameDocument" && navigationType !== "historySameDocument") pending = loaderId;
+      changed();
+    });
+    this.onEvent("Page.frameNavigated", ({ frame }) => {
+      const parsed = FrameSchema.safeParse(frame);
+      if (!parsed.success || parsed.data.id !== id) return;
+      // An older document can commit after the next navigation has started.
+      if (parsed.data.loaderId === pending) pending = undefined;
+      changed();
+    });
+    this.onEvent("Page.navigatedWithinDocument", ({ frameId }) => {
+      if (frameId === id) changed();
+    });
+    this.onEvent("Page.frameStoppedLoading", ({ frameId }) => {
+      if (frameId !== id || !pending) return;
+      pending = undefined;
+      changed();
+    });
+    return {
+      get revision() { return revision; },
+      get pending() { return pending !== undefined; },
+      waitForChange(ms: number) {
+        return new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            wake = undefined;
+            resolve();
+          };
+          const timer = setTimeout(done, ms);
+          wake = done;
+        });
+      },
+    };
+  }
+
   async cdp(method: string, params: Record<string, unknown> = {}, options: { ignoreAbort?: boolean; timeoutMs?: number } = {}): Promise<unknown> {
     if (!options.ignoreAbort) this.#signal?.throwIfAborted();
     const ws = this.#ws;
@@ -215,12 +267,12 @@ export class SignInCdp {
     await loaded;
   }
 
-  async evalRaw(expression: string): Promise<unknown> {
+  async evalRaw(expression: string, timeoutMs?: number): Promise<unknown> {
     const res = RuntimeEvalResultSchema.parse(await this.cdp("Runtime.evaluate", {
       expression,
       returnByValue: true,
       awaitPromise: true,
-    }));
+    }, { timeoutMs }));
     if (res.exceptionDetails) {
       throw new Error(res.exceptionDetails.exception?.description ?? res.exceptionDetails.text);
     }

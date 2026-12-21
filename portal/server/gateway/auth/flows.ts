@@ -348,8 +348,8 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
   };
 }`;
 
-async function inspectPage(cdp: SignInCdp, expectedAccount: string | null): Promise<DomState> {
-  const raw = await cdp.evalRaw(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
+async function inspectPage(cdp: SignInCdp, expectedAccount: string | null, timeoutMs?: number): Promise<DomState> {
+  const raw = await cdp.evalRaw(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`, timeoutMs);
   return DomStateSchema.parse(raw);
 }
 
@@ -525,6 +525,7 @@ type FlowContext = {
   expectedAccount: string | null;
   target: URL;
   asserted?: PasskeyEntry;
+  navigation?: Awaited<ReturnType<SignInCdp["watchMainFrame"]>>;
   passkey?: PasskeySummary;
   deadline: number;
   provider: SignInProvider;
@@ -545,9 +546,10 @@ async function submitForm(cdp: SignInCdp): Promise<void> {
 }
 
 async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue"> {
+  const revision = flow.navigation?.revision;
   const actual = state.hasYoutubeAvatar ? await verifyYoutubeAccount(flow, state) : state.signedInAccount;
   flow.opts.assertHold();
-  if (await flow.opts.cdp.currentUrl() !== state.url) return "continue";
+  if (await flow.opts.cdp.currentUrl() !== state.url || revision !== flow.navigation?.revision) return "continue";
   if (!actual) {
     return { status: "needs_user_action", account: null, verified: "unverified", url: state.url, reason: "account_unverified", message: "Could not verify the active destination account." };
   }
@@ -630,6 +632,8 @@ async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<Flow
   if (!prearm && !state.hasPasskeyOption && !state.hasPasskeyPrompt && !opts.selector && !opts.clickText) return null;
   const entry = matchingKey(flow, state);
   if (!entry) return null;
+  const navigation = await opts.cdp.watchMainFrame(Math.min(1000, flow.deadline - Date.now())).catch(() => undefined);
+  if (Date.now() >= flow.deadline) return "continue";
   const verified = await verifySecretTarget(flow, state, "passkey");
   if (!verified.ok) return verified.outcome;
   if (!rpIdMatchesHost(entry.record.rpId, state.hostname) || !originAllowedForItem(state.url, toLoginSummary(entry))) {
@@ -655,6 +659,7 @@ async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<Flow
   }).catch(() => ({ asserted: false as const, triggerError: "Could not complete the private passkey step." }));
   if (outcome.asserted) {
     flow.asserted = entry;
+    flow.navigation = navigation;
     flow.passkey = outcome.passkey;
     flow.performedAuthAction = true;
     flow.steps.push("nako_passkey");
@@ -849,11 +854,50 @@ async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowO
   return "continue";
 }
 
+function allowedPage(flow: FlowContext, state: DomState): boolean {
+  return state.url === "about:blank" || state.origin === flow.target.origin || originAllowedForItem(state.url, flow.secret) ||
+    (googleDestination(flow.target) && googleDestination(new URL(state.url)));
+}
+
+// A page can show an error before its script starts the next navigation. Only
+// confirm a quiet error; a pending load or a replaced document needs a fresh read.
+async function readSignInPage(flow: FlowContext): Promise<DomState | "retry" | null> {
+  const { cdp, assertHold } = flow.opts;
+  if (!flow.asserted || flow.triedPassword || flow.triedTotp) {
+    return inspectPage(cdp, flow.expectedAccount).catch(() => "retry" as const);
+  }
+  const nav = flow.navigation;
+  const until = Math.min(flow.deadline, Date.now() + 3000);
+  let confirmAt = 0;
+  let previousError: string | undefined;
+  while (Date.now() < until) {
+    assertHold();
+    const revision = nav?.revision;
+    const state = await inspectPage(cdp, flow.expectedAccount, until - Date.now()).catch(() => null);
+    assertHold();
+    if (state && !allowedPage(flow, state)) return state;
+    if (state && state.readyState !== "loading" && !nav?.pending && revision === nav?.revision) {
+      if (!state.hasError) return state;
+      const error = JSON.stringify([revision, state.url, state.errorSummary]);
+      if (error !== previousError) {
+        previousError = error;
+        confirmAt = Math.min(Date.now() + 1000, until - 100);
+      } else if (Date.now() >= confirmAt) {
+        return state;
+      }
+    } else {
+      previousError = undefined;
+    }
+    const ms = Math.min(100, until - Date.now());
+    if (ms > 0) await (nav ? nav.waitForChange(ms) : Bun.sleep(ms));
+  }
+  return null;
+}
+
 async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
   if (targetReached(state, flow.target)) return handleTargetReached(flow, state);
   if (state.url === "about:blank") return "idle";
-  if (state.origin !== flow.target.origin && !originAllowedForItem(state.url, flow.secret) &&
-    !(googleDestination(flow.target) && googleDestination(new URL(state.url)))) {
+  if (!allowedPage(flow, state)) {
     return { status: "origin_mismatch", account: null, verified: "unverified", url: state.url, reason: "origin_mismatch", message: "The page left the expected sign-in site." };
   }
   const blocked = await handleBlockersAndPrompts(flow, state);
@@ -946,10 +990,9 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
   let lastUrl = initialUrl;
   for (let iteration = 0; iteration < 20 && Date.now() < deadline; iteration++) {
     opts.assertHold();
-    let state: DomState;
-    try {
-      state = await inspectPage(opts.cdp, flow.expectedAccount);
-    } catch {
+    const state = await readSignInPage(flow);
+    if (!state) break;
+    if (state === "retry") {
       await Bun.sleep(100);
       continue;
     }

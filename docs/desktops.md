@@ -48,6 +48,6 @@ On a protected task desktop, Nakopass stops managed screen sharing and desktop i
 
 Hosted desktop chats, including Dive, use built-in Nakopass for passwords, authenticator codes and passkeys. No password manager setup or browser extension is needed on the desktop. For passkeys, use a task desktop that isn't `main` or pinned.
 
-Ask to sign in to a site with a specific account, or use the current tab. If the account is unclear, Nako asks. For multiple passkeys on the same account, Nakopass prefers the one last verified at that destination. It checks the signed-in account before reporting success. Say or type “cancel” to abort the handoff.
+Ask to sign in to a site with a specific account, or use the current tab. If the account is unclear, Nako asks. For multiple passkeys on the same account, Nakopass prefers the one last verified at that destination. After a passkey response, Nakopass follows redirects in the same tab and checks that an error persists before reporting it. It does not retry the key. It checks the signed-in account before reporting success. Say or type “cancel” to abort the handoff.
 
 On local macOS or Windows computers, stop Dive and sign in manually with Dive off.

@@ -6,8 +6,12 @@ import { join } from "node:path";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
+import { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { CborMap, loads as loadsCbor } from "../../cbor.ts";
 import { b64url, parseAuthData, unb64url, verifyAssertion } from "../../webauthn.ts";
+import { SignInCdp } from "../auth/cdp.ts";
+import { runSignInFlow } from "../auth/flows.ts";
+import { LoginStore } from "../auth/logins-store.ts";
 import { PasskeyStore } from "../auth/passkeys-store.ts";
 import { createBrowserAuthTools } from "../auth/tools.ts";
 import { desktops } from "../modules/desktops/index.ts";
@@ -222,6 +226,128 @@ function startWebAuthnServer() {
     get verifiedAssertions() { return verifiedAssertions; },
     resetSignedIn() { signedInAccount = null; },
   };
+}
+
+const youtube = "https://www.youtube.com/";
+const google = "https://accounts.google.com";
+const account = "viewer@example.test";
+const rejection = `${google}/v3/signin/rejected?token=private`;
+const app = "https://app.example.test/";
+
+// One synthetic tab, including a late commit from the page being replaced.
+class RedirectTab extends SignInCdp {
+  page: string;
+  assertions = 0;
+  error = false;
+  events = new Map<string, (params: Record<string, unknown>) => void>();
+
+  constructor(readonly start: string, readonly destination: string, readonly menu: string) {
+    super("");
+    this.page = start;
+  }
+
+  override async connect() {}
+  override async currentUrl() { return this.page; }
+  override async fillSelector() { return true; }
+  override async evalString() { return this.menu; }
+  override onEvent(method: string, handler: (params: Record<string, unknown>) => void) {
+    this.events.set(method, handler);
+    return () => { this.events.delete(method); };
+  }
+  override async cdp(method: string) {
+    if (method === "Page.getFrameTree") return { frameTree: { frame: { id: "main" } } };
+    return method === "WebAuthn.addVirtualAuthenticator" ? { authenticatorId: "test" } : {};
+  }
+  override async evalBool() {
+    if (this.page === youtube) {
+      this.page = `${google}/v3/signin/identifier`;
+      return true;
+    }
+    this.assertions++;
+    this.events.get("WebAuthn.credentialAsserted")?.({ authenticatorId: "test" });
+    this.error = true;
+    if (this.start === youtube) this.page = rejection;
+    if (this.destination === rejection) {
+      this.events.get("Page.frameStartedNavigating")?.({ frameId: "child", loaderId: "ad" });
+    } else if (this.destination === app) {
+      // The app can replace the error in place, without changing the URL.
+      setTimeout(() => { this.error = false; }, 500);
+    } else if (this.destination.endsWith("/pwd")) {
+      setTimeout(() => {
+        this.events.get("Page.frameStartedNavigating")?.({ frameId: "main", loaderId: "old", navigationType: "sameDocument" });
+        this.page = this.destination;
+        this.error = false;
+        this.events.get("Page.navigatedWithinDocument")?.({ frameId: "main", url: this.page });
+      }, 550);
+    } else {
+      const slow = this.start === app;
+      const start = () => this.events.get("Page.frameStartedNavigating")?.({ frameId: "main", loaderId: "next" });
+      if (slow) {
+        start();
+        this.events.get("Page.frameNavigated")?.({ frame: { id: "main", loaderId: "old" } });
+      } else {
+        setTimeout(start, 450);
+      }
+      setTimeout(() => {
+        this.page = this.destination;
+        this.error = false;
+        this.events.get("Page.frameNavigated")?.({ frame: { id: "main", loaderId: "next" } });
+      }, slow ? 1850 : 550);
+    }
+    return true;
+  }
+  override async evalRaw() {
+    const { origin, hostname, pathname } = new URL(this.page);
+    const signedIn = origin === new URL(app).origin && this.assertions > 0 && !this.error;
+    const avatar = this.page === youtube && this.assertions > 0;
+    return {
+      url: this.page, origin, hostname, pathname, title: "", readyState: "complete",
+      displayedAccount: null, signedInAccount: signedIn ? account : null, signedInHint: signedIn || avatar, hasYoutubeAvatar: avatar,
+      hasSignInLink: this.page === youtube && !avatar, hasAccountChooser: false, chooserHasExpected: false,
+      hasUseAnotherAccount: false, identifierSelector: pathname.endsWith("/identifier") ? "#identifierId" : null,
+      passwordSelector: pathname.endsWith("/pwd") ? "input[type=password]" : null, totpSelector: null,
+      hasOktaForm: false, hasGoogleForm: origin === google, hasPasswordOption: false, hasTotpOption: false,
+      hasTryAnotherWay: false, hasPasskeyOption: this.page === app && !this.assertions, hasPasskeyPrompt: false, hasDevicePrompt: false,
+      hasCaptcha: false, hasPostAuthNudge: false, hasError: this.error, errorSummary: this.error ? "Unable to sign in" : null,
+    };
+  }
+}
+
+for (const [outcome, destination, menu, expected] of [
+  ["waits for a pending navigation past an older error commit", `${app}home`, "", { status: "signed_in", account, verified: "account" }],
+  ["verifies the account after an in-place update", app, "", { status: "signed_in", account, verified: "account" }],
+  ["prefers the key after verifying the YouTube account", youtube, account, { status: "signed_in", account, verified: "account" }],
+  ["rejects the wrong YouTube account", youtube, "other@example.test", { status: "account_mismatch", reason: "wrong_signed_in_account" }],
+  ["stops on an ambiguous account menu", youtube, "ambiguous", { status: "needs_user_action", reason: "account_unverified" }],
+  ["reports a password challenge", `${google}/v3/signin/challenge/pwd`, "", { status: "needs_user_action", reason: "missing_password" }],
+  ["refuses an unexpected site", "https://other.example.test/login", "", { status: "origin_mismatch" }],
+  ["fails on a persistent rejection", rejection, "", { status: "failed", reason: "auth_error" }],
+] as const) {
+  test(`passkey redirect: ${outcome}`, async () => {
+    const start = destination.startsWith(app) ? app : youtube;
+    const origin = start === app ? new URL(app).origin : google;
+    const root = tempDir("passkey-redirect-");
+    const vault = new SecretsVault(root);
+    cleanups.push(() => vault.close());
+    const passkeys = new PasskeyStore(vault);
+    for (const id of ["first", "second"]) {
+      passkeys.save({
+        origin, rpId: start === app ? "app.example.test" : "google.com", account, label: id, credentialId: Buffer.from(id).toString("base64"),
+        privateKey: randomBytes(32).toString("base64"), userHandle: null, isResidentCredential: true, signCount: 0,
+      });
+    }
+    const site = new URL(start).origin;
+    const [preferred, alternate] = passkeys.signInCandidates(site);
+    const cdp = new RedirectTab(start, destination, menu);
+    const result = await runSignInFlow({
+      cdp, passkeys, credentialProvider: new LoginStore(root), entry: passkeys.get(alternate.id)!,
+      itemId: alternate.id, account, url: start, timeoutMs: 10_000, assertHold: () => {},
+    });
+    expect(result).toMatchObject(expected);
+    expect(result.url).toBe(destination === start ? site : destination.split("?")[0]);
+    expect(cdp.assertions).toBe(1);
+    expect(passkeys.signInCandidates(site)[0].id).toBe(expected.status === "signed_in" ? alternate.id : preferred.id);
+  });
 }
 
 test.if(Boolean(CHROME))("signs in directly or through a matching login and prefers verified keys only within the chosen account", async () => {

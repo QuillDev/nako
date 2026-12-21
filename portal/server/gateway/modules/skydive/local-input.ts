@@ -106,7 +106,7 @@ function click(display: Display, action: Extract<z.infer<typeof command>, { type
   return { events };
 }
 
-/** Only individual evdev edges and literal text leave this adapter, never a shell action. */
+/** Translate commands into input events, waits, drawings or replies, never shell actions. */
 export function desktopStep(display: Display, raw: unknown, held: Map<number, string>): Step {
   const action = command.parse(raw);
   const { platform } = display;
@@ -134,7 +134,7 @@ export function desktopStep(display: Display, raw: unknown, held: Map<number, st
 
 function overlayStep(action: z.infer<typeof overlay>): Step {
   switch (action.type) {
-    // Drawings and text replies render in the viewer overlay, never through keyboard input.
+    // Drawings can appear in the overlay. Text replies go to the driver, not the viewer or keyboard.
     case "annotations.clear": case "computer.annotations.clear": case "drawing.clear": return { events: [], clear: true };
     case "computer.confirm.cancel": return { events: [] };
     case "text1": case "computer.text1": case "drawing.text1": return { events: [], reply: action.text, draw: action };

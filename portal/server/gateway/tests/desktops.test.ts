@@ -114,7 +114,7 @@ describe.if(ready)("desktops", () => {
     const turn = new AbortController();
     const first = () => manager.forChat("portal", "first", "after-handoff");
     expect(await desktop("first", "reports", "open", labels, turn.signal)).toMatchObject({ state: "running", owner: null, ...labels });
-    // The chat keeps watching the desktop it used after its turn ends; other chats never see it.
+    // After the turn the desktop stays active for this chat, but isn't listed for an unrelated chat.
     turn.abort();
     expect((await first()).active).toBe("reports");
     expect(await manager.forChat("portal", "other", "other")).toEqual({ rows: [], active: null, preview: null });

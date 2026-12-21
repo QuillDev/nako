@@ -887,7 +887,7 @@ export class SessionStore {
     const privacyFilter = options?.excludeMachines ? sql`AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE ${MACHINE_CHAT_PREFIX + "%"})` : sql``;
     const googleFilter = sql`(s.source <> 'portal' OR (COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`}
       AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ${GOOGLE_HISTORY} || s.account_id || ':' || s.chat_id)))`;
-    // What someone said, not tool output or injected context.
+    // Filter by role only. User rows can include injected turn context.
     const roleFilter = options?.spokenOnly ? sql`AND m.role IN ('user', 'assistant')` : sql``;
 
     let rows: z.infer<typeof SearchHitRowSchema>[];

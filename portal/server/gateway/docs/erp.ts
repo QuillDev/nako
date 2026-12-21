@@ -155,7 +155,7 @@ export class RealErpContextBackend implements ErpContextBackend {
     const next: StoredTokens = {
       ...(current ?? { token_type: "Bearer" }),
       access_token: rotated.token,
-      // In FMS OAuth, the live session token is also the refresh token.
+      // The rotated ERP session token is also the refresh token.
       refresh_token: rotated.token,
       ...(rotated.maxAgeSeconds ? { expires_in: rotated.maxAgeSeconds } : {}),
     };

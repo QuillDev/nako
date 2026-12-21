@@ -1,10 +1,7 @@
 /**
- * The gateway's end of the Nako Portal link (`dashboard/portal/link.py` in nako-portal).
- *
- * The portal server listens on loopback at `<local-url>/gateway`; this dials in with the
- * server's local token and answers the hub's backend calls over one WebSocket, while telling
- * the hub what happens in portal threads. Frames are JSON: a call is `{id, call, args}`, its
- * answer `{id, result}` or `{id, error, type}` where `type` is "value", "connection" or "other".
+ * The gateway worker answers backend calls and sends thread events over one WebSocket.
+ * It connects to the Portal hub at `/gateway` directly or through the stable router.
+ * Both hops use the RPC protocol in `portal/protocol/portal-peer.ts`.
  */
 import { readThreadPage, readThreadStatus } from "../../../../agent/src/transcript/thread-page.ts";
 export { projectThread } from "../../../../agent/src/transcript/thread-page.ts";
@@ -61,7 +58,7 @@ type Method = (...args: never[]) => unknown;
 export const BunWebSocket = WebSocket as unknown as new (url: string, options: Bun.WebSocketOptions) => WebSocket;
 
 export type PortalLinkOptions = {
-  /** The portal server's data dir: holds `local-url`, `local-token` and `server.json`. */
+  /** Portal data directory containing `local-url` and `local-token`. */
   portalDir?: string;
   /** The loopback base URL (`http://127.0.0.1:<port+1>`); read from `<portalDir>/local-url` by default. */
   localUrl?: string;
@@ -223,9 +220,8 @@ export class PortalLink {
   }
 
   /**
-   * Hands this link over to a newer Nako: what this one tells the hub goes through `relay.hub`,
-   * hub calls still arriving here are answered by `relay.backend`, and the link isn't redialed once
-   * the portal moves to the newer one. With null it dials its own link again.
+   * Direct handover only. Forward incoming calls to the successor and use its hub connection
+   * once this socket closes. Passing null restores direct dialing if the takeover fails.
    */
   relayTo(relay: PortalLink["relay"]): void {
     this.#relay = relay;
@@ -236,8 +232,7 @@ export class PortalLink {
       clearTimeout(this.#snoozeTimer);
       this.#snoozeTimer = null;
     }
-    // The open link stays up until the portal closes it for the newer one, so the portal never
-    // sees the agent leave and keeps showing this Nako's running turns.
+    // Keep the old socket open until the hub accepts its replacement.
     if (!relay && !this.#ws) this.#dial();
   }
 
@@ -266,7 +261,7 @@ export class PortalLink {
       if (this.#ws !== ws) return;
       this.#attempt = 0;
       const methods = this.methods();
-      // Once a newer Nako took over, it answers the calls that still reach this link.
+      // Check the relay on each call: a direct handover can start while this peer is connected.
       const routed = Object.fromEntries(Object.entries(methods).map(([name, method]) =>
         [name, (...args: unknown[]) => this.#relay ? this.#relay.backend(name, args) : (method as (...a: unknown[]) => unknown)(...args)]));
       this.#peer = new Peer(

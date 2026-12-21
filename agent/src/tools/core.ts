@@ -32,7 +32,7 @@ export type CoreToolDeps = {
   providerKey?: (name: string) => string | undefined;
   skills?: SkillsStore;
   sessions?: SessionStore;
-  /** The SQLite file chats are kept in; search_context searches chats only when set. */
+  /** SQLite history for searching chats and any events registered by the host. */
   historyPath?: string;
   contextPolicy?: ContextPolicy;
   vault?: SecretsVault;
@@ -45,7 +45,7 @@ export type CoreToolDeps = {
 export type BuiltinTools = {
   registry: ToolRegistry;
   terminal: TerminalManager;
-  /** Kills background processes, code workers and any Chrome this process launched. */
+  /** Stop background processes and code workers. Hosts clean up any resources they add. */
   shutdown: () => void;
 };
 
@@ -63,7 +63,7 @@ function optionalTools(deps: CoreToolDeps): RegisteredTool[] {
   return out;
 }
 
-/** The tools a standalone agent has with no Portal: files, shell, web, vision, code, skills, chats and secrets. */
+/** Build the standalone registry. Portal extends it with integration tools rather than replacing it. */
 export function createCoreTools(deps: CoreToolDeps): BuiltinTools {
   const env = deps.env ?? process.env;
   const terminal = new TerminalManager({ rootHome: deps.rootHome, vault: deps.vault, defaultCwd: deps.config?.terminal?.cwd, onExit: deps.onProcessExit });

@@ -2719,8 +2719,8 @@ async fn enable_push(c: &SessionCreds) -> Result<(), String> {
     c.call(api::subscribe_push(subscription)).await.map(|_| ())
 }
 
-/// Keeps the footer's load alerts current while the app is on screen: memory and CPU every
-/// 15 seconds when the install reports them, cache hit rates every minute.
+/// Poll once immediately, then pause while Android is in the background. Check memory and CPU
+/// every 15 seconds when available, and cache hit rates every fourth poll.
 async fn run_load_poll(
     c: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,

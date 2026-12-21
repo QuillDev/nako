@@ -13,7 +13,7 @@ import { upgrade, upgradeDriveOutbox } from "../upgrades.ts";
 
 const CLI = resolve(import.meta.dir, "../../../../agent/bin/nako-bun.ts");
 
-/** Runs the installed command the way a user would, against `home` only. */
+/** Run the checkout's CLI against an isolated home. */
 function nako(home: string, ...args: string[]): string {
   const run = Bun.spawnSync([process.execPath, CLI, ...args], { env: { HOME: home, PATH: process.env.PATH, NAKO_BUN_HOME: home } });
   if (run.exitCode !== 0) throw new Error(run.stderr.toString());

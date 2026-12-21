@@ -418,6 +418,10 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   return toolsPolicy(ctx, request, messageId, tools, instructions, preset, checkJob, switched);
 }
 
+/**
+ * Workspace turns adjust the normal registry for the requester's accounts and remove
+ * disabled tools. Isolated guests get only delegated tools, each with an access check.
+ */
 async function toolsPolicy(ctx: Delegation, request: TurnRequest, messageId: number | undefined, tools: RegisteredTool[],
   instructions: string, sharedPresetId: string | undefined, checkJob: () => Promise<void>, work: TurnPolicy["work"], turnContext?: TurnPolicy["turnContext"]): Promise<TurnPolicy> {
   const policy = { instructions, turnContext, sharedPresetId, checkAccess: ctx.check };

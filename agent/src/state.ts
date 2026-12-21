@@ -23,7 +23,7 @@ export type { SessionRow } from "./db/schemas.ts";
 /** Portal-owned rows in the agent database, without the raw query handle. */
 export type PortalState = Omit<PortalStateStore, "db">;
 
-/** The session reads Portal needs; writes stay with the agent. */
+/** Portal can read sessions, update metadata and hide Google chats. */
 export type SessionReads = Pick<
   SessionStore,
   "kvWithPrefix" | "getKv" | "setKv" | "getSession" | "liveSession" | "chatsOf" | "liveSessionsOf" | "displayTitle" | "displayTitles" | "searchPortalSessions"
@@ -49,7 +49,7 @@ export type OpenStateOptions = PortalStateOptions & {
   portalDb?: BunSqlite;
 };
 
-/** Where the agent database for this root home lives (NAKO_DATABASE_URL or `<root>/state.db`). */
+/** Resolve the same database target as the agent for this root home. */
 export function stateTarget(rootHome: string): string {
   return resolveDatabaseTarget(rootHome);
 }

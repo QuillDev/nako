@@ -343,8 +343,7 @@ async function resolveByHost(
     if (chosen) return { ok: true, provider: chosen, loginId: pick.id };
   }
 
-  // If one external login and matching Nako passkey(s) exist for the same account, pick the
-  // external login so the unified flow automatically uses both the Nako passkey and password/TOTP.
+  // Prefer the matching external login so password and TOTP remain available alongside eligible Nako passkeys.
   const externalCandidates = candidates.filter((c) => c.provider !== NAKO_PROVIDER_ID);
   const nakoCandidates = candidates.filter((c) => c.provider === NAKO_PROVIDER_ID);
   if (

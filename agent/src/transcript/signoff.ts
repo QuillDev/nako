@@ -1,4 +1,4 @@
-/** Nako's sign-off tag (`<signoff>line</signoff>`), shared across server and web. */
+/** Parse Nako's `<signoff>line</signoff>` tag for the agent and Portal server. */
 
 export const SIGN_OFF_TAG = /\s*<signoff>((?:(?!<\/?signoff>)[\s\S])*?)<\/signoff>\s*/gi;
 export const SIGN_OFF_OPEN = /(?:^|\n)\s*(?:<signoff>[^<\n]*|<s(?:i(?:g(?:n(?:o(?:f(?:f)?)?)?)?)?)?)\n?$/i;

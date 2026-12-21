@@ -8,7 +8,7 @@ export const prKey = (repo: string, pr: number) => `${repo}#${pr}`;
 
 const TRUSTED = new Set(["OWNER", "MEMBER", "COLLABORATOR"]);
 
-/** Who wrote a PR, comment or review, when they may not start or steer a review. Settings decide which bots count. */
+/** Identify non-bot authors outside trusted repository associations. */
 export function stranger({ user, author_association: association }: Pick<Item, "user" | "author_association">): string | undefined {
   return user?.type === "Bot" || TRUSTED.has(association ?? "") ? undefined : user?.login ?? "someone";
 }

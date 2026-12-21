@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { GatewayState } from "./handover.ts";
 
-// Windows has no Unix sockets and Bun can't listen on a named pipe, so Nako listens on a loopback port there.
+// Use loopback TCP on Windows and a Unix socket elsewhere.
 export type Endpoint = { socket?: string; port?: number; token: string };
 type Method = (...args: never[]) => unknown;
 const endpointFile = (root: string) => join(root, "gateway-control.json");
@@ -119,10 +119,7 @@ export async function callEndpoint(endpoint: Endpoint, method: string, ...args: 
   return JSON.parse(res.body) as unknown;
 }
 
-/**
- * A supervisor from before in-place handover runs gateway workers, which this release doesn't
- * have. Point the release link it starts from at this release and restart its service once.
- */
+/** For supervisors that predate handover, repoint the release symlink and schedule a service restart. */
 function restartLegacy(endpoint: Endpoint, directory: string): string {
   const pid = /gateway-(\d+)\.sock$/.exec(endpoint.socket ?? "")?.[1];
   const unit = pid ? /\/([^/\n]+\.service)$/m.exec(readFileSync(`/proc/${pid}/cgroup`, "utf8"))?.[1] : undefined;

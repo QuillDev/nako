@@ -66,7 +66,10 @@ export type TurnContextUpdate = {
   ephemeral?: string;
 };
 
-/** Only the application resolves external identities. The core enforces the resulting scope. */
+/**
+ * The host verifies identity and supplies the turn's instructions, tools and access checks.
+ * Permission prompts guide the model; they don't isolate a shared workspace.
+ */
 export type TurnPolicy = {
   /** Use only these per-turn tools and keep their inputs and results out of storage. */
   machineTools?: RegisteredTool[];

@@ -12,7 +12,7 @@ const SWEEP_MS = 15 * 60_000;
 const DUE_MS = 10_000;
 /** A burst of webhooks on one PR is one check. */
 const GAP_MS = 60_000;
-/** Checks in a row a PR can't be read before the inbox hears. */
+/** Consecutive failed watch checks before notifying the inbox. */
 const READ_FAILS = 3;
 
 export function createReview(github: GitHub) {

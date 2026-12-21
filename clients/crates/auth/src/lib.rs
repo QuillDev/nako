@@ -7,7 +7,7 @@ pub mod web_auth;
 #[cfg(target_arch = "wasm32")]
 pub mod web_push;
 
-/// The desktop app's loopback sign-in request, checked the same way the server checks it.
+/// The browser checks the loopback port, state and challenge. Portal receives only the challenge.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopLink {
     pub port: u16,

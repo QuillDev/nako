@@ -22,7 +22,7 @@ const savedCatalog = z.object({
 type Entry = { expires: number; models?: CatalogModel[]; refresh?: Promise<void> };
 type Read = "list" | "force" | "cached";
 
-/** Never store a credential or reuse a different account's models. */
+/** Hash the provider identity. For the owner's Antigravity CLI the key tracks the command, not the login. */
 export class ModelCatalog {
   readonly #entries = new Map<string, Entry | Promise<Entry>>();
 
@@ -94,7 +94,7 @@ export class ModelCatalog {
       this.#entries.set(key, entry);
       if (this.#key(ctx, provider) !== key) return fallbackModels(provider);
     }
-    // A chat never waits for discovery or starts an unrelated provider CLI on a cold cache.
+    // Cached reads skip discovery on a cold cache and refresh stale model lists in the background.
     if (read === "force" || (Date.now() >= entry.expires && (read !== "cached" || entry.models))) {
       entry.refresh ??= this.#refresh(ctx, provider, key, entry).finally(() => { entry.refresh = undefined; });
       if (read !== "cached") {

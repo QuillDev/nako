@@ -83,7 +83,7 @@ impl Viewer {
         }
     }
 
-    /// Effective composer mode for the always-open side chat panel.
+    /// Effective composer mode for the viewer chat panel.
     pub fn active_prompt(&self) -> Prompt {
         if self.machine.is_some() && !self.local_dive {
             Prompt::PrivateChat
@@ -755,7 +755,7 @@ impl SkydiveControls {
         self.input = TextEdit::default();
         self.waiting = false;
         if let Some(call) = &mut self.call {
-            // Drain any mic samples captured before the handoff boundary.
+            // Discard mic samples available on this tick.
             if let Err(error) = call.exchange(0., None) {
                 self.failed(error);
             }

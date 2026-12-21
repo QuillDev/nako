@@ -105,7 +105,7 @@ pub struct SearchRow {
     pub at: f64,
 }
 
-/// Most rows one search section draws.
+/// Title match limit for each of the Chats and Archived sections.
 const SEARCH_SECTION_ROWS: usize = 50;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,7 +622,7 @@ pub struct AppState {
     pub service_return: Option<nako_client_auth::web_auth::ServiceReturn>,
     /// The chat, settings page or docs to open once signed in: the web page's address, or a tapped notification.
     pub start_link: Option<String>,
-    /// False while the app is in the background, when its chat isn't being read.
+    /// Tracks foreground visibility on Android. Stays true on other platforms.
     pub on_screen: bool,
     /// Web: set while opening what the address already names, so it isn't rewritten.
     opening_address: bool,

@@ -262,7 +262,7 @@ export function ensureRootDirs(rootHome: string): void {
   if (isNew && !existsSync(join(rootHome, "SOUL.md"))) writeFileSync(join(rootHome, "SOUL.md"), DEFAULT_SOUL, { mode: 0o600 });
 }
 
-/** Everything in SOUL.md after this line is for the owner's chats; a guest's chat stops reading here. */
+/** Teammates share the voice above this marker in SOUL.md. Without it they get the default voice. */
 export const OWNER_ONLY_MARK = "<!-- owner only below -->";
 
 /** Nako used to keep standing rules in memory files the agent could rewrite; their entries join SOUL.md once. */

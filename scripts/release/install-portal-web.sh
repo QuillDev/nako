@@ -7,6 +7,7 @@
 # Env overrides:
 #   GH_REPO              GitHub repo (default: QuillDev/nako)
 #   RELEASE_TAG          GitHub release tag (default: desktop-rune-canary)
+#   NAKO_PORTAL_WEB_CACHE_DIR  Check this cache before downloading the archive.
 set -euo pipefail
 
 : "${NAKO_PORTAL_WEB_DIR:?set it to the directory that holds the portal web builds}"
@@ -51,6 +52,6 @@ ln -s "web-$version" "$work/current"
 mv -T "$work/current" current
 echo "Portal web is now $version"
 
-# Keep the newest 3 builds.
+# Keep the selected build and up to two other builds by modification time.
 find . -maxdepth 1 -type d -name 'web-*' ! -name "web-$version" -printf '%T@ %f\n' \
   | sort -rn | tail -n +3 | cut -d' ' -f2- | xargs -r -d '\n' rm -rf --

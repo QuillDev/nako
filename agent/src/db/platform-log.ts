@@ -1,8 +1,6 @@
 /**
- * Everything Nako sees and does on Slack, Discord and GitHub, kept for later analysis: each incoming message
- * and later edit or delete, what Nako decided about it and why, every message Nako posted, edited or
- * deleted, and every reaction added or taken off. Rows are only ever added, so the log keeps the
- * order things happened in; the one exception is items integrations keep searchable through putItem.
+ * Integration events recorded for search and analysis. Transport events append as they arrive,
+ * including late backfills. Integrations can also maintain searchable items through putItem.
  */
 import { sql } from "kysely";
 import type { Database } from "./schemas.ts";
@@ -100,7 +98,7 @@ export class PlatformLog {
     return rows.map(logRow);
   }
 
-  /** One message with everything about it: the message, its edits and deletes, decisions, replies and reactions, oldest first. */
+  /** Up to 500 logged events for or targeting this message, oldest first. */
   async message(platform: string, channel: string, messageId: string): Promise<LogRow[]> {
     const rows = await this.#store.db.selectFrom("platform_events").selectAll()
       .where("profile", "=", "default").where("platform", "=", platform).where("channel", "=", channel)

@@ -27,7 +27,7 @@ pub fn group_swatch_pixels(name: &str) -> Pixels {
             return px.clone();
         }
         // 52x52 px (4x supersampled for a 13pt icon slot): 8.4x8.4pt rounded square, 2.5pt radius,
-        // shifted slightly right (+0.5pt) so the visual gap before the label matches the left pill pad.
+        // shifted slightly left of center to balance the spacing around the label.
         const SIZE: u32 = 52;
         const HALF: f32 = 16.8; // 8.4pt * 4 / 2
         const RAD: f32 = 10.0; // 2.5pt * 4

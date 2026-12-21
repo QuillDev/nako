@@ -1,4 +1,4 @@
-/** Browser WebSocket lifecycle and logout/passkey revocation routes. */
+/** Client WebSocket lifecycle and logout/passkey revocation routes. */
 import { Frame as FrameSchema, Watch } from "../contracts.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Frame, Hub, HubClient } from "../hub/api.ts";

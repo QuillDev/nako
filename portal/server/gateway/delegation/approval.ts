@@ -7,7 +7,7 @@ import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { type Origin, privateContent, readOrigin, snapshot } from "./request-source.ts";
 import type { Delegation } from "./types.ts";
 
-// Identifiers only: no commands, instructions, links or Markdown in the owner's inbox.
+// Exact action proposals use identifiers, not free-form instructions. Help requests have a separate schema.
 const identifier = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/);
 const repo = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/).toLowerCase();
 const sha = z.string().regex(/^[a-fA-F0-9]{40}$/).toLowerCase();

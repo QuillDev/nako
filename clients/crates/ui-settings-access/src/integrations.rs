@@ -13,7 +13,7 @@ use rune_kit::{
 };
 use std::collections::HashMap;
 
-/// Settings > Providers: flat list with real ProviderMark SVGs; clicking a row opens ProviderDetail dialog.
+/// Provider rows open setup or details for the selected provider.
 pub fn providers_page(s: &AppState, k: &Kit) -> El {
     if s.settings.providers_unavailable {
         return text("Unavailable on this portal.")

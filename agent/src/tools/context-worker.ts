@@ -1,4 +1,4 @@
-/** Runs one search_context read off the gateway's thread, so a slow scan can't stall chats. */
+/** Run each search in a worker so slow scans do not block turns in other chats. */
 import { randomBytes } from "node:crypto";
 import { Database, type SQLQueryBindings } from "bun:sqlite";
 import type { ContextReader, ContextSource } from "./context-core.ts";
@@ -15,7 +15,7 @@ export type ContextJob = {
   /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
   sources: ContextSource[];
   skipErp?: boolean;
-  /** The local doc store's index; only the owner gets it. */
+  /** Path to the local doc index, omitted for participant-scoped searches. */
   docsPath?: string;
   onlyUser?: string;
   portal?: ContextReader["portal"];
@@ -91,7 +91,7 @@ function scopedCopy(source: Database, userId: string, sources: ContextSource[]):
     fill("sessions", `id IN (${marks})`, ids);
     fill("messages", `session_id IN (${marks})`, ids);
   }
-  // Integration traffic: what they sent, plus everything in the DMs and threads they talk to Nako in.
+  // Include their own events and matching threads. Only DM ids without a thread suffix include the whole channel.
   if (sources.length && tables.some((t) => t.name === "platform_events")) {
     const names = sources.map((s) => s.name);
     const chats = ids.length ? source.query(`SELECT source, chat_type, chat_id FROM sessions WHERE id IN (${marks}) AND source IN (${names.map(() => "?").join(", ")})`).all(...ids, ...names) as { source: string; chat_type: string | null; chat_id: string | null }[] : [];
@@ -117,7 +117,10 @@ function scopedCopy(source: Database, userId: string, sources: ContextSource[]):
   return copy;
 }
 
-/** Only spoken Portal messages can cross accounts. Never include tools, injected prompts or the notification inbox. */
+/**
+ * Portal can include spoken messages from member accounts in context_chat. Exclude private
+ * desktop and Google chats, inboxes, tool calls and injected context from those results.
+ */
 function visibleChat(schema: string, portal: ContextJob["portal"]): string {
   if (!portal) return OWNER_CHAT;
   const member = `s.account_id NOT IN ('', 'default') AND s.user_id = 'member'
@@ -176,7 +179,10 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
   db.run(`CREATE TEMP VIEW context AS ${parts.length ? parts.join(" UNION ALL ") : empty}`);
 }
 
-/** Exposes owner-only views of the raw history tables and hides every other table in the attached database before user SQL runs. */
+/**
+ * Raw SQL views expose only searchable owner sessions, their messages and configured event sources.
+ * Member messages admitted by visibleChat stay in the context views, not the raw history tables.
+ */
 function scopeRawTables(db: Database, schema: string, sources: ContextSource[]): void {
   const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
   const names = new Set(rows.map((r) => r.name));
@@ -198,7 +204,7 @@ function scopeRawTables(db: Database, schema: string, sources: ContextSource[]):
 
 type Row = Omit<ContextHit, "rank">;
 
-/** Each source ranks its own matches; the lists merge by reciprocal rank, so no source's scoring drowns another's. */
+/** Merge chat, integration event and document results by reciprocal rank. All selected integrations rank together. */
 function search(db: Database, job: ContextJob, history: boolean, docs: boolean, schema: string): ContextHit[] {
   const match = escapeDocFtsQuery(job.query ?? "");
   if (!match) return [];

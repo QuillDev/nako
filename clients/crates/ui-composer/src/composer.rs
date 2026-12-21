@@ -310,7 +310,7 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, rende
             .child(inner);
     }
 
-    // 2. Pending secret request takes over the composer (matching Portal web SecretDock).
+    // 2. A pending secret request takes over the composer.
     if let Some(cur) = matching_current
         && let Some(PortalRequest::Secret { id, params, .. }) = cur.requests.iter().find(|r| r.is_secret())
     {

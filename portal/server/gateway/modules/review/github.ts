@@ -1,4 +1,4 @@
-/** Reads GitHub as the account `gh` is signed in with. Unchanged answers come back as 304s, which cost no rate limit. */
+/** Read GitHub with the `gh` account. Cached REST reads use ETags so unchanged pages can return 304. */
 import { z } from "zod";
 
 const API = "https://api.github.com";
@@ -8,7 +8,7 @@ const RETRY_MS = 5_000;
 export class RateLimited extends Error {}
 
 const Login = z.object({ id: z.int().positive().optional(), login: z.string(), type: z.string().optional() }).nullish();
-/** What its author is to the repo. A webhook calls a private org member a CONTRIBUTOR; the API tells another member the truth. */
+/** Webhook associations can hide private membership. Recheck uncertain authors on the live PR. */
 const Association = z.string().optional();
 export const PullSchema = z.object({
   number: z.number(), title: z.string(), html_url: z.string(), state: z.string(), draft: z.boolean().default(false), merged: z.boolean().optional(),

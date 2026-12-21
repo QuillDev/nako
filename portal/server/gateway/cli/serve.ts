@@ -95,7 +95,7 @@ async function serve(argv: string[], agentDir: string) {
   const directory = agentDir;
   const build = readBuildInfo();
 
-  // Network ingress and the cron clock belong to the newest Nako of a handover chain only.
+  // Routed workers already have a private API and Portal peer when they take over.
   let unlock: (() => void) | null = null;
   let listening = false;
   let dialed = false;

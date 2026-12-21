@@ -252,7 +252,7 @@ export class ClaudeCliClient implements ProviderClient {
     return ttl;
   }
 
-  /** Sends a chat's last request again for one token, on its login, and returns what it read from cache. */
+  /** Replay the last request for one token, preferring the chat's pinned login, and return usage. */
   private async keepAlive(req: CompletionRequest): Promise<UsageStats | undefined> {
     const key = `claude_account:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
     const account = await this.pickAccount(this.auth.claudeCredentials(), req.model, key);

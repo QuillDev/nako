@@ -265,7 +265,7 @@ async function handleWebAuthnCreate(msg, sender) {
   const who = saved?.account ? ` (${saved.account})` : "";
   await recordSuccess(tabId, `Saved ${saved?.rp_id || allowed.url.hostname}${who}`, saved);
 
-  // Return ONLY the public WebAuthn response to the page; private_key never leaves this worker.
+  // Portal gets the vault payload. The page gets only the public WebAuthn response.
   return { ok: true, publicResponse: created.publicResponse, passkey: saved };
 }
 

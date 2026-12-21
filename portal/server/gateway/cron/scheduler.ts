@@ -350,7 +350,7 @@ export type CronSchedulerOptions = {
   deliverers?: Record<string, Deliverer> | (() => Record<string, Deliverer>);
   /** Loads a skill's SKILL.md text by name for jobs with `skills` / `skill`. */
   loadSkill?: (name: string) => string | null;
-  /** Called when a job with `attach_to_session: true` delivers non-silent text to a chat. */
+  /** For successful jobs with `attach_to_session`, called after non-silent output reaches a chat. */
   onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
   now?: () => Date;
   tickMs?: number;

@@ -1,8 +1,6 @@
 /**
- * Credential loading for every provider, read from the shared Nako home:
- * `.env`, `auth.json` (openai-codex tokens + credential_pool), and `claude-logins/<id>/.credentials.json`.
- *
- * Secrets never leave this module except as request headers; status() reports sources, not values.
+ * Load credentials from the active home. Member API keys come from the member vault, not
+ * the owner environment. Callers can receive credentials; registry status reports metadata.
  */
 import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

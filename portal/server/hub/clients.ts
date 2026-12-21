@@ -1,4 +1,4 @@
-/** Browser WebSocket client registry, per-session subscriptions, and bounded-concurrency frame delivery. */
+/** WebSocket client registry, per-session subscriptions, and bounded-concurrency frame delivery. */
 import { Frame as FrameSchema } from "../contracts.ts";
 import type { Frame, HubClient } from "./api.ts";
 

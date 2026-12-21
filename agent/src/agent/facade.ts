@@ -376,15 +376,13 @@ export class CoreAgent implements CoreFacade {
   }
 
   /**
-   * An idle chat whose cache keep-alives ran out compacts now, while its next message has to write the
-   * prompt again anyway. Only a chat someone types into, with at least half the compaction threshold
-   * in context, as Hermes does at its cache edge.
+   * Compact a large idle owner chat when the next turn will have to rewrite the prompt anyway.
+   * Chats configured for handoff keep their history until the handoff.
    */
   async #compactAtCacheEdge(sessionId: string): Promise<void> {
     const session = await this.#runtime.store.getSession(sessionId);
     if (!session || !localOwnerChat(session)) return;
     const ctx = await this.getContext();
-    // A chat that hands off keeps its full history until then.
     if (MACHINE_SOURCES.has(session.source) || this.#handoffSettings(ctx, session.source)) return;
     const routes = this.#models.resolveRoutes(ctx, session.provider, session.model);
     if (routes.length === 0) return;
@@ -531,7 +529,7 @@ export class CoreAgent implements CoreFacade {
       return { reply: { text, outcome: "failure" as const } };
     }
 
-    // Never build the owner's tools, even when the first turn after startup is a member's.
+    // Isolated turns start with an empty registry. Only the tools supplied for this turn can run.
     const tools = new ToolRegistry();
     for (const tool of policy.machineTools ?? (policy.guest ? policy.delegatedTools ?? [] : [])) {
       if (tool.name === "search_context") throw new Error("Reserved delegated tool");

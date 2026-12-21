@@ -1,9 +1,8 @@
 /**
- * Rebuilds the gateway log from Slack history for every chat the bot posted in: a channel or DM where
- * it posted at the top level, from a day before its first post there, threads included; and any other
- * thread it posted in, from a day before its first reply there. Messages, the bot's own posts (linked
- * to the chat that sent them when that link was kept) and reactions as they stand now go in at their
- * original time, marked backfilled. Anything the log already has is skipped, so it can run again.
+ * Backfill Slack history starting a day before the bot's first top-level post in each channel
+ * or DM. Include threads in that window. For other threads identified as having bot replies,
+ * start a day before its first reply. Skip known messages and reactions. Backfilled reactions
+ * reflect current state and use the message timestamp, not the time the reaction was added.
  */
 import { z } from "zod";
 import { includesGoogleAnswer } from "../modules/api.ts";
@@ -35,10 +34,10 @@ const PageSchema = z.looseObject({
   response_metadata: z.looseObject({ next_cursor: z.string().optional() }).optional(),
 });
 
-/** Messages Slack keeps for housekeeping (joins, topic changes), not anything anyone said. */
-/** Seconds between Slack calls unless told otherwise: about 20 a minute, well under the history limit. */
+/** Default gap between calls, in seconds. Live reads share the same Slack rate limits. */
 const DEFAULT_PACE = 3;
 
+/** Skip Slack housekeeping messages such as joins and topic changes. */
 const HOUSEKEEPING = new Set(["channel_join", "channel_leave", "group_join", "group_leave", "channel_topic", "channel_purpose", "channel_name", "bot_add", "bot_remove"]);
 
 export type BackfillOptions = {
@@ -159,7 +158,7 @@ class Backfill {
     return m.user === this.#bot.user || (!!this.#bot.id && m.bot_id === this.#bot.id);
   }
 
-  /** The conversation's messages from a day before the bot's first top-level post, and each thread it took part in. */
+  /** Backfill the channel window and check threads with evidence of a bot reply outside it. */
   async conversation(channel: string, history: SlackMessage[]): Promise<void> {
     const firstTop = history.find((m) => this.mine(m));
     const start = firstTop ? Number(firstTop.ts) - DAY : null;
@@ -240,7 +239,7 @@ export async function backfillSlack(options: BackfillOptions): Promise<BackfillC
     .parse(await slack.call("auth.test", {}));
   if (!auth.ok || !auth.user_id) throw new Error(`Slack auth.test failed: ${auth.error ?? "no user"}`);
 
-  // Threads the bot answered in, as kept by its own chats, in case Slack's short list of repliers leaves it out.
+  // Legacy channel:timestamp chat ids can fill gaps in Slack's list of repliers.
   const knownThreads = new Set((await db.selectFrom("sessions").select("chat_id").where("source", "=", "slack").where("account_id", "=", "default").execute())
     .flatMap((r) => (r.chat_id?.includes(":") ? [r.chat_id] : [])));
   const linked = new Map((await db.selectFrom("reply_messages").select(["channel", "message_id", "session_id"]).where("platform", "=", "slack").execute())

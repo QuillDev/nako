@@ -1,4 +1,4 @@
-/** search_context: one search over chats, cached docs and whatever sources integrations log in, read through one row shape. */
+/** Text search and read-only SQL share one row format with links back to chats, logged events and cached docs. */
 import { existsSync } from "node:fs";
 import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
@@ -9,14 +9,17 @@ import { defineTool, type RegisteredTool } from "./registry.ts";
 
 const TIMEOUT_MS = 30_000;
 
-/** A source an integration logs into the context log; its name is the channel its rows read as. */
+/** The source name doubles as the search channel for its logged events. */
 export type ContextSource = {
   name: string;
   /** Rows link to the `url` the integration kept with each item instead of `<source>:<channel>/<id>`. */
   linkFromRawUrl?: boolean;
 };
 
-/** Host search or a participant in an integration chat. */
+/**
+ * `all` selects host history rather than a participant copy. `portal` separately enables
+ * eligible messages from member chats. Neither flag is a grant to disclose the results.
+ */
 export type ContextReader =
   | { all: true; portal?: "owner" }
   | { all: false; portal?: never; userId: string | null };
@@ -34,7 +37,7 @@ Every source reads as the same row: channel (chat or doc), at (unix seconds, UTC
 - sql: one read-only SQLite query over the view \`context\` (the columns above) for anything freeform: filters by person, place or time, LIKE, GROUP BY. With a query, the ranked matches are also in table \`hits\` (rank plus the same columns, snippet instead of text). Per-source views context_chat and context_doc add rid, the row id in messages_fts or docs.chunks_fts. The raw tables (sessions, messages, docs.docs, docs.chunks) stay readable for anything the view leaves out.
 - doc_id: read one cached doc in full. log_outcome (hit or miss) with doc_id records whether a doc search found the right doc.`;
 
-/** Core on its own: no integrations, and whoever runs it owns everything it keeps. */
+/** Standalone search covers local chats and cached docs. Private desktop chats stay out. */
 export const CORE_CONTEXT_POLICY: ContextPolicy = { sources: [], description: CORE_DESCRIPTION, reader: async () => ({ all: true }) };
 
 function run(job: ContextJob): Promise<ContextReply> {
@@ -72,15 +75,15 @@ function seconds(value: string | undefined): number | undefined | null {
 export type CoreContextDeps = {
   rootHome: string;
   env?: Record<string, string | undefined>;
-  /** The SQLite file chats are kept in; without it only docs are searched. */
+  /** SQLite history for chats and logged events. Without it, only cached docs are searchable. */
   path?: string;
-  /** Defaults to core alone: chats and docs, everything readable. */
+  /** Hosts can add event sources and choose a reader for each turn. */
   policy?: ContextPolicy;
 };
 
 type DocArgs = { doc_id?: string; log_outcome?: "hit" | "miss"; query?: string; how_found?: string; notes?: string; limit: number };
 
-/** Reading one cached doc in full, or recording whether a doc search found the right one. */
+/** Read up to the chunk limit from a cached document or record a search outcome. */
 function docAction(deps: CoreContextDeps, args: DocArgs, skipErp: boolean) {
   if (!args.doc_id) return { error: "doc_id is required with log_outcome" };
   if (skipErp && args.doc_id.startsWith("erp:")) return { error: "Use connected ERP tools for ERP context." };

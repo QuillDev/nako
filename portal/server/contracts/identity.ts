@@ -48,7 +48,7 @@ export const PasskeyCreationOptions = z.object({
   authenticatorSelection: AuthenticatorSelection, attestation: AttestationConveyance, excludeCredentials: PasskeyDescriptor.array(),
   timeout: z.int(),
 });
-/** `setup` is the one-time setup link token; a signed-in owner adding a passkey sends none. */
+/** Omit the one-time `setup` token to register a passkey for the signed-in account. */
 export const RegisterOptionsRequest = z.object({ setup: text.nullish() });
 export const RegisterOptions = z.object({ challenge_id: id, publicKey: PasskeyCreationOptions });
 export const PasskeyAttestation = z.object({ id: text, clientDataJSON: text, attestationObject: text });

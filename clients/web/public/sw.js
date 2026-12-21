@@ -1,5 +1,4 @@
-// Shows push notifications and opens the chat they belong to. No offline cache:
-// every page load comes fresh from this machine.
+// Show push notifications and open their chats without intercepting page requests.
 importScripts('/push-api.js')
 self.addEventListener('install', () => self.skipWaiting())
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))

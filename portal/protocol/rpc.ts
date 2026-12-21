@@ -1,8 +1,4 @@
-/**
- * Single source of truth for the WebSocket RPC contract between the Nako agent
- * and the Portal server. Both sides import method lists and argument tuples
- * from here so neither end can drift silently.
- */
+/** Shared method lists and argument types for the gateway and Portal server WebSocket link. */
 
 export const TEAM_SKILL = /^\/skill:[a-z0-9][a-z0-9_-]{0,63}(?:\s|$)/;
 export const MEMBER_COMMAND = /^(?:\/|!model(?:\s|$))/;
@@ -50,14 +46,14 @@ export const OFFLINE_READS = [
 ] as const;
 export type OfflineReadMethod = (typeof OFFLINE_READS)[number];
 
-/** Events the agent pushes to the Portal Hub (excluding release_queued, handled on GatewayLink itself). */
+/** Gateway events for the Hub. GatewayLink handles release_queued directly. */
 export const HUB_EVENT_CALLS = [
   "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
   "sessions_changed", "snooze_woke", "secrets_changed", "providers_changed", "mcp_changed",
 ] as const;
 export type HubEventCall = (typeof HUB_EVENT_CALLS)[number];
 
-/** Every RPC method the agent can invoke on the Portal server. */
+/** Calls from the gateway to the Portal server. */
 export const HUB_CALLS = [...HUB_EVENT_CALLS, "release_queued"] as const;
 export type HubCall = (typeof HUB_CALLS)[number];
 

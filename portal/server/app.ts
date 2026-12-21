@@ -1,5 +1,5 @@
 /**
- * Portal server assembly: wires one Store, the Hub, the agent WebSocket link,
+ * Portal server assembly: wires one Store, the Hub, the gateway WebSocket link,
  * all public HTTP/WS routes, and the loopback control API.
  */
 import type { Server } from "bun";

@@ -1,4 +1,7 @@
-/** What a module is and the only way it reaches the core. Modules import from here and their own folder, nothing else. */
+/**
+ * Contract between Portal integration modules and the gateway that hosts them.
+ * Within a module, the only permitted parent import is `../api.ts`.
+ */
 import type { Delegation } from "../delegation/types.ts";
 export type { Delegation };
 import type { z } from "zod";
@@ -88,7 +91,7 @@ export type RequestReply = RequestDestination & {
   claim(): Promise<boolean>;
 };
 
-/** How the core reaches a chat platform a module connects: cron and send_message deliver through it, and a resumed turn replies through its sink. */
+/** Portal uses this connector for scheduled deliveries, send_message and replies to resumed turns. */
 export type ChatConnector = {
   verifyRequest?(destination: RequestDestination): Promise<"blocked" | "queued" | { audience?: RequestAudience }>;
   replyToRequest?(reply: RequestReply): Promise<"sent" | "blocked" | "queued">;
@@ -156,9 +159,9 @@ export type ModuleActions<S = Record<string, unknown>> = {
   /** The last turn was this delivery and failed before the provider sent any events. */
   failedToStart(session: string, key: string, includeThreadStart: boolean): Promise<boolean>;
   /**
-   * Sends a message into a thread, or the thread it was handed off to. Resolves once the message is
-   * saved for delivery, which is retried; each key goes out once. A thread that refuses it for
-   * `giveUpAfterMs` loses it to the inbox. `notifyOnly` posts without starting a turn.
+   * Queue by key unless already queued or recently sent. Delivery follows handoffs and checks
+   * the thread for a prior delivery marker. After `giveUpAfterMs`, owner deliveries can fall
+   * back to the inbox. `notifyOnly` posts without starting a turn.
    */
   sendToThread(session: string, text: string, key: string, options?: { giveUpAfterMs?: number; notifyOnly?: boolean }): Promise<void>;
   /** Withdraw a queued message for this module. A turn already started must be stopped separately. */
@@ -169,13 +172,13 @@ export type ModuleActions<S = Record<string, unknown>> = {
   judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
   /** The config, read now. */
   config(): Promise<AppConfig>;
-  /** Titles of enabled credential provider modules (e.g. Bitwarden, 1Password). */
+  /** Titles of enabled credential provider modules. */
   credentialProviderTitles?(config: AppConfig): string[];
   /** Posts to the owner's inbox. */
   notify(text: string): Promise<void>;
   /** Posts to a send_message target, like slack:C123 or portal:inbox. */
   post(target: string, text: string): Promise<void>;
-  /** Adds a row to the gateway log, which context search reads too. A message already logged isn't logged again. */
+  /** Log an event. Search reads registered sources. Deduplicate `message` and `sent` ids separately. */
   log(event: LogEvent): Promise<void>;
 };
 
@@ -192,11 +195,11 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   recentEvents(channel: string, thread?: string): Promise<LogRow[]>;
   readonly noDocSync?: boolean;
   on(event: ThreadEvent, handler: (info: ThreadEventInfo) => void | Promise<void>): void;
-  /** Answers POST /modules/<module>/<path> on the local API. The request isn't authenticated: check its signature, and answer 401 when it's wrong. */
+  /** Handle POST /modules/<module>/<path>. Authenticate using provider-specific checks and return 401 on failure. */
   webhook(path: string, handler: (request: Request) => Promise<Response>): void;
   /** Runs a handler on a timer; a run still going is never overlapped. */
   every(ms: number, handler: () => Promise<void>): void;
-  /** Makes a chat platform reachable from the core until the module stops. `bot` names the platform's own account. */
+  /** Connect a platform to Portal until the module stops. `bot` names the platform's own account. */
   connect(platform: string, connector: ChatConnector): { bot(id: string): void };
   /** Runs a message through the agent and tells `sink` what the turn does. */
   inbound(message: Omit<InboundMessage, "accountId">, sink: TurnSink): Promise<TurnOutput>;
@@ -214,7 +217,7 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
 };
 
 export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
-  /** Its config key, its folder, and the prefix of its tool names. */
+  /** Config key, folder and tool name prefix. The desktops module may also expose `desktop`. */
   name: string;
   title: string;
   settings: T;
@@ -232,9 +235,9 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   delegatedTools?: (ctx: ModuleActions<z.output<T>>, scope: Delegation) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
   methods?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => Record<string, (...args: unknown[]) => Promise<unknown>>;
-  /** Text added to the system prompt of a chat; the module checks the chat's source itself. */
+  /** Supply instructions for matching chats. The host decides whether to cache them or include them per turn. */
   prompt?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => string | undefined | Promise<string | undefined>;
-  /** Whether a chat gets only guest tools and no owner-only instructions; asked whether or not the module is on. */
+  /** Return true to reject a chat that would otherwise proceed under owner policy. */
   restricted?: (ctx: ModuleActions<z.output<T>>, chat: ModuleChat) => boolean | Promise<boolean>;
   /**
    * Normally runs only in the serving process. A preparing socket waits for activation.

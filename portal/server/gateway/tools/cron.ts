@@ -223,7 +223,7 @@ export function createCronTools(deps: {
 }): RegisteredTool[] {
   const store = new CronJobStore(deps.rootHome);
   const now = deps.now ?? (() => new Date());
-  // Same match rule the scheduler uses when the job runs (facade #turnPreset): id, or name ignoring case.
+  // Match the preset as the scheduler does at run time: by id or case-insensitive name.
   const checkPreset = async (preset: string | undefined): Promise<void> => {
     if (!preset || !deps.listPresets) return;
     const presets = await deps.listPresets();

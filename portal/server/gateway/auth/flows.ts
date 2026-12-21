@@ -862,9 +862,8 @@ async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome
 }
 
 /**
- * Automated browser sign-in flow: runs credential lookup in parallel with page navigation,
- * verifies exact origin and account before every autofill, handles Google/Okta/generic
- * password, TOTP, Nako agent passkeys, and provider extension passkeys.
+ * Look up credentials while navigating. Before using a password, TOTP or passkey, check
+ * that the login allows the target and reject a visible mismatch with the expected account.
  */
 export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResult> {
   const startedAt = performance.now();

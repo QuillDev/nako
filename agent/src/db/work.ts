@@ -10,7 +10,8 @@ export const googleHistory = (account: string, chat: string) => `${GOOGLE_HISTOR
 type Store = Pick<SessionStore, "getKv">;
 export const workKey = (accountId: string, service: WorkService) => `portal:work:${accountId}:${service}`;
 
-// Only the absence of a revision allows a shared login. The revision outlives the member vault.
+// Revisions outlive the member vault. For GitHub and ERP they block fallback to shared logins.
+// A personal Google account sits alongside the shared accounts instead of replacing them.
 export async function workRevision(store: Store, accountId: string, service: WorkService) {
   const value = await store.getKv(workKey(accountId, service));
   return value === null ? null : z.uuidv4().parse(value);

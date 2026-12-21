@@ -296,7 +296,7 @@ export class GatewayView {
       ...rows.filter((r) => r.kind === "decision" && r.target_id === messageId && r.detail !== "replied")
         .map((r) => ({ kind: "decision", at: Number(r.at), detail: r.detail, reason: r.reason })),
       ...replies.map((r) => ({ kind: "replied", at: Number(r.at), text: r.text })),
-      // Outside Drive, Nako's own edits are a reply streaming in.
+      // Omit Nako's own edits outside Drive, including streamed reply updates.
       ...(nako && platform !== "drive" ? [] : rows.filter((r) => r.kind === "edited" && r.message_id === messageId).map((r) => ({ kind: "edited", at: Number(r.at), text: r.text }))),
       ...rows.filter((r) => r.kind === "deleted" && r.message_id === messageId).map((r) => ({ kind: "deleted", at: Number(r.at) })),
     ].toSorted((a, b) => a.at - b.at);

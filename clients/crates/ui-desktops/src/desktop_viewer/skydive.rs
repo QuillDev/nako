@@ -61,7 +61,6 @@ pub(super) fn chat_panel(
     let nako_driving = takeover || (live && mode == Prompt::PrivateChat);
     let session_id = v.chat.session.as_deref();
 
-    // Header: matches entry.png (You're in control / Skydive is driving) and chat.png (Nako is driving).
     let mut head = row()
         .w_full()
         .h(42.)

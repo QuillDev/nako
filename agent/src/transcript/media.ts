@@ -1,6 +1,4 @@
-/**
- * Shared MEDIA:/path and attached-image parsing across agent transports, portal server, and web UI.
- */
+/** MEDIA:/path and attached-image parsing for agent transports and the Portal server. */
 
 export const EXTS = [
   "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "svg", "mp4", "mov", "avi", "mkv", "webm", "3gp",

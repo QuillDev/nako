@@ -1,4 +1,4 @@
-/** Talks with people on Discord: one bot connection that a handover passes on without dropping a message. */
+/** Pass Discord session state to the next worker so it can request a resume on reconnect. */
 import { z } from "zod";
 import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
 import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuestHint, discordSenderHint } from "./transport.ts";

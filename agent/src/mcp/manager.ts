@@ -259,7 +259,7 @@ export class McpManager {
     return [...this.#servers.entries()].map(([name, e]) => this.#statusOf(name, e, null));
   }
 
-  /** Configured servers with their non-secret connection details. */
+  /** Omit environment and headers. Commands, arguments and URLs are returned without redaction. */
   list(): Array<{ name: string; transport: string; enabled: boolean; command?: string; args?: string[]; url?: string; deferred: boolean }> {
     return [...this.#servers.entries()].map(([name, e]) => {
       const row: { name: string; transport: string; enabled: boolean; command?: string; args?: string[]; url?: string; deferred: boolean } = {

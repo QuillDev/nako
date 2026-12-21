@@ -5,13 +5,13 @@ import { Acknowledged } from "../contracts.ts";
 const text = z.string();
 const id = text.min(1);
 
-/** `sent`: no phone has rung yet. `missed`: it rang until it gave up. `stopped`: the owner stopped it. */
+/** `sent` awaits a report. `missed` and `stopped` are final. Unanswered tests count as missed. */
 export const WakeState = z.enum(["sent", "ringing", "missed", "stopped"]);
 /** What a phone may say happened to an alarm. */
 export const WakeReport = z.enum(["ringing", "missed", "stopped"]);
 export const Wake = z.object({ id, title: text, body: text, state: WakeState, sent_at: z.int() });
 export const AlertKind = z.enum(["alert"]);
-/** `id` is a millisecond time, so it keeps growing across a restart. */
+/** `id` is a time-based cursor for replaying alerts after a reconnect. */
 export const PhoneAlert = z.object({ kind: AlertKind, id: z.int(), session: id, title: text, body: text });
 /** One `data:` frame on the wake stream. */
 export const WakeStreamEvent = z.union([PhoneAlert, Wake]);

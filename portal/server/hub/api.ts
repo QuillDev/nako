@@ -1,4 +1,4 @@
-/** Shared types for the portal Hub, browser WebSocket frames, and backend RPC methods. */
+/** Shared types for the Portal Hub, client WebSocket frames, and backend RPC methods. */
 import type { z } from "zod";
 import type * as wire from "../contracts.ts";
 import type { BackendMethod, HubEventCall, McpWrite } from "../../protocol/rpc.ts";

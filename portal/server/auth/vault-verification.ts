@@ -1,4 +1,4 @@
-/** One fresh owner passkey assertion per extension operation. Separate from Portal login. */
+/** For extension verification, bind the owner proof to the Portal login, operation, site and target. */
 import { createHash, randomBytes } from "node:crypto";
 import type { z } from "zod";
 import type { LoginFinish } from "../contracts/identity.ts";

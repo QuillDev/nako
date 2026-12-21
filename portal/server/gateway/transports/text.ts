@@ -2,7 +2,7 @@
 import { existsSync, statSync } from "node:fs";
 import { unquoteMediaPath } from "../../../../agent/src/transcript/media.ts";
 
-/** What a shared chat sees when its turn failed; the error itself goes to the home channel. */
+/** Generic failure notice for a shared chat, without the underlying error details. */
 export const TURN_FAILED_NOTE = "something went wrong on my end, try again in a minute.";
 const MEDIA_LINE_RE = /^\s*MEDIA:\s*(.+?)\s*$/;
 

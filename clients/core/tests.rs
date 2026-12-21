@@ -114,7 +114,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::General));
 
-    // Walk every single native SettingsPage and verify each renders cleanly without panicking.
+    // Walk the settings pages available in the demo.
     let all_pages = [
         SettingsPage::General,
         SettingsPage::Notifications,
@@ -202,7 +202,7 @@ fn interactive_composer_popups_model_picker_and_secret_dock() {
     rt.click("composer-popup-option-0");
     assert_eq!(rt.state.composer_text(), "check @group:grp-rune ");
 
-    // 4. Pending secret request takes over the composer with SecretDock.
+    // 4. The secret dock replaces the composer for a pending request.
     rt.update(|s, _| {
         if let Some(ref mut cur) = s.current {
             cur.requests.push(PortalRequest::Secret {
@@ -1732,7 +1732,7 @@ fn updater_verifies_minisign_extracts_zip_swaps_binary_and_rejects_tampering() {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    // Throwaway test-only minisign keypair + signed zip containing `nako-desktop-rune` ("#!/bin/sh\necho nako-v2\n").
+    // Test-only minisign public key and signed ZIP containing a stub `nako-desktop-rune`.
     const TEST_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEJDNzczREUxMzkwRTc4MEMKUldRTWVBNDU0VDEzdk5oYm5kTkZMQ3N3WWNoZDlCMFhBMU9FSXZydWNpbmQ4cTdDdDdpSU9rUkEK";
     const TEST_ZIP_B64: &str = "UEsDBBQAAAAIAOMliF2jCkw3GQAAABcAAAARAAAAbmFrby1kZXNrdG9wLXJ1bmVTVtRPyszTL87gSk3OyFfIS8zO1y0z4gIAUEsBAhQDFAAAAAgA4yWIXaMKTDcZAAAAFwAAABEAAAAAAAAAAAAAALSBAAAAAG5ha28tZGVza3RvcC1ydW5lUEsFBgAAAAABAAEAPwAAAEgAAAAAAA==";
     const TEST_SIG_B64: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRTWVBNDU0VDEzdkZ0VUh3TzF4Uk1FRG9FVXluQ1NSUVZEaHdDa1E5VHdQV2RqRFg2VmNVNDZlak50N3VaZVhJMi9RSVVFcVpaWCtTbTM5VGFFMzhldW5LZGFCbCthZFFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NzA1MjI3CWZpbGU6dXBkYXRlLnppcAl2ZXJzaW9uOjAuMi4wCjVvYTBIM0xBOVFVYnBtcCt5dUpTbmtiOGs4eng2dEo0d2NkcXpPak9Rd2xmMFVibXMxa1RKd3R4cmsrQmdmTEt4OUFmYUlxb0RQVERsUVI0NXZSVkR3PT0K";
@@ -2416,7 +2416,7 @@ fn backend_bridge_server_release_check_update_and_restart_recovery() {
 
     // Phase 0: initial installed build, up to date
     // Phase 1: after ?check=1, newer build is available with changes
-    // Phase 2: after POST /api/release/update, updating=true
+    // POST /api/release/update returns updating=true and advances directly to phase 3.
     // Phase 3: next GET /api/release returns 502 (portal restarting)
     // Phase 4: subsequent GET /api/release returns new installed build, updating=false
     let phase = Arc::new(AtomicUsize::new(0));
@@ -2708,7 +2708,7 @@ fn preset_picker_filters_picks_resets_and_opens_settings() {
     rt.click("mp-manage-presets");
     assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::Models));
 
-    // Settings Default model and Slack judge pickers share the preset picker and support reset.
+    // Both use the preset picker. Only the Slack judge offers reset.
     rt.click("default-model-trigger");
     assert_eq!(rt.state.popover, ActivePopover::DefaultModelPicker);
     assert!(rt.find("dm-preset-preset-quick").is_some());

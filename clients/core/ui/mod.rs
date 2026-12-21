@@ -2,7 +2,7 @@ use nako_client_ui_chat as chat;
 use nako_client_ui_composer as composer;
 use nako_client_ui_desktops::{desktop_viewer, desktops};
 use nako_client_ui_dialogs as dialogs;
-use nako_client_ui_docs::{docs, requests};
+use nako_client_ui_docs::requests;
 use nako_client_ui_files::{attachment_preview, chat_files, lightbox, video};
 use nako_client_ui_settings as settings;
 use nako_client_ui_settings_access as settings_access;
@@ -127,6 +127,12 @@ pub fn handle_global_keys(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool 
                 s.open_new_chat(tx);
                 return true;
             }
+            'f' if s.screen == Screen::Main && matches!(s.modal, ActiveModal::None)
+                && s.route == ActiveRoute::Settings(SettingsPage::Context)
+                && s.docs.active_doc_id.is_none() => {
+                tx.focus("settings-context-text", true);
+                return true;
+            }
             'f' if s.screen == Screen::Main && matches!(s.route, ActiveRoute::Chat(_)) => {
                 s.chat_find_open = !s.chat_find_open;
                 s.chat_find_idx = 0;
@@ -244,7 +250,6 @@ fn main_shell(
         ActiveRoute::Settings(page) => settings::view(s, page, k, cx, layer, render_extra_settings_page),
         ActiveRoute::Desktops => desktops::view(s, k, cx, layer),
         ActiveRoute::Requests => requests::view(s, k, cx, layer, vw - visible, composer_view),
-        ActiveRoute::Docs => docs::view(s, k, cx),
         ActiveRoute::NewChat | ActiveRoute::Chat(_) => {
             let main_col = col()
                 .key("main-column")
@@ -377,7 +382,7 @@ fn render_extra_settings_page(
         SettingsPage::Errors => settings_obs::errors_page(s, k),
         SettingsPage::Performance => settings_obs::performance_page(s, k),
         SettingsPage::Usage => settings_obs::usage_page(s, k),
-        SettingsPage::Logs => settings_obs::logs_page(s, k, layer),
+        SettingsPage::Context => settings_obs::context_page(s, k, phone, layer),
         _ => return None,
     })
 }

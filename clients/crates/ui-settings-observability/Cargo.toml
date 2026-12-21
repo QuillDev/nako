@@ -12,6 +12,7 @@ nako-client-contracts = { path = "../contracts" }
 nako-client-model = { path = "../model" }
 nako-client-state = { path = "../state" }
 nako-client-ui-common = { path = "../ui-common" }
+nako-client-ui-docs = { path = "../ui-docs" }
 nako-rune-ui.workspace = true
 chrono = { workspace = true, features = ["clock", "std"] }
 rune.workspace = true

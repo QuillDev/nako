@@ -1841,30 +1841,20 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::LoadGatewayLog {
-                generation,
-                platform,
-                kind,
-                text,
-                to_nako,
-                before,
-            } => {
+            BackendCmd::LoadGatewayFilters(generation) => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
-                    let append = before.is_some();
                     spawn_task(async move {
-                        let query = contracts::GatewayLogQuery {
-                            platform: platform.filter(|p| !p.is_empty()).map(|p| vec![p]),
-                            channel: None,
-                            user: None,
-                            kind: kind.filter(|k| !k.is_empty()).map(|k| vec![k]),
-                            text: text
-                                .map(|t| t.trim().to_owned())
-                                .filter(|t| !t.is_empty())
-                                .map(|t| vec![t]),
-                            to: to_nako.then(|| "nako".to_owned()),
-                            before: before.map(|b| b.to_string()),
-                        };
+                        let result = c.call(api::get_gateway_filters()).await;
+                        emit(BackendEvent::GatewayFiltersLoaded(generation, result));
+                    });
+                }
+            }
+            BackendCmd::LoadGatewayLog { generation, query } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    let append = query.before.is_some();
+                    spawn_task(async move {
                         let result = c.call(api::get_gateway_log(query)).await;
                         emit(BackendEvent::GatewayLogLoaded { generation, result, append });
                     });
@@ -2448,7 +2438,7 @@ async fn run_worker(
                 }
             }
 
-            BackendCmd::SearchDocs { query } => {
+            BackendCmd::SearchDocs { generation, query } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
                     spawn_task(async move {
@@ -2456,10 +2446,7 @@ async fn run_worker(
                             q: Some(query),
                             limit: Some("30".to_owned()),
                         });
-                        match c.call(call).await {
-                            Ok(res) => emit(BackendEvent::DocsSearchLoaded(res)),
-                            Err(e) => emit(BackendEvent::Error(e)),
-                        }
+                        emit(BackendEvent::DocsSearchLoaded(generation, c.call(call).await));
                     });
                 }
             }

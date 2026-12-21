@@ -311,13 +311,10 @@ pub enum BackendCmd {
         account: String,
         grant: String,
     },
+    LoadGatewayFilters(u64),
     LoadGatewayLog {
         generation: u64,
-        platform: Option<String>,
-        kind: Option<String>,
-        text: Option<String>,
-        to_nako: bool,
-        before: Option<f64>,
+        query: contracts::GatewayLogQuery,
     },
 
     // Settings: Providers, Secrets, MCP, Desktops, Environments
@@ -434,6 +431,7 @@ pub enum BackendCmd {
     // Docs
     LoadDocsList,
     SearchDocs {
+        generation: u64,
         query: String,
     },
     LoadDocItem {
@@ -707,6 +705,7 @@ pub enum BackendEvent {
         result: Result<UsageData, (u16, String)>,
     },
     UsageReset(u64, Result<UsageData, String>),
+    GatewayFiltersLoaded(u64, Result<contracts::GatewayFilters, String>),
     GatewayLogLoaded {
         generation: u64,
         result: Result<GatewayLogPage, String>,
@@ -780,7 +779,7 @@ pub enum BackendEvent {
     RequestConversation(u64, Result<contracts::RequestConversation, String>),
     // Docs events
     DocsListLoaded(DocsListResponse),
-    DocsSearchLoaded(DocsSearchResponse),
+    DocsSearchLoaded(u64, Result<DocsSearchResponse, String>),
     DocContentLoaded(DocContentResponse),
 
     // Native app self-updater

@@ -975,8 +975,16 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     Err(error) => s.setting_result(key, Err(error), tx),
                 }
             }
+            BackendEvent::GatewayFiltersLoaded(generation, result) => {
+                if generation == s.settings.context.filters_generation {
+                    match result {
+                        Ok(filters) => s.settings.context.set_filters(filters),
+                        Err(error) => s.settings.context.filter_error = Some(error),
+                    }
+                }
+            }
             BackendEvent::GatewayLogLoaded { generation, result, append } => {
-                if generation != s.settings.log_generation {
+                if generation != s.settings.log_generation || s.route != ActiveRoute::Settings(SettingsPage::Context) {
                     return;
                 }
                 s.settings.log_loading = false;
@@ -987,14 +995,8 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                         return;
                     }
                 };
-                s.settings.log_sources = page.sources.unwrap_or_default();
-                let selected = &s.settings.log_platform;
-                if !selected.is_empty() && selected != "portal"
-                    && !s.settings.log_sources.iter().any(|source| source.id == *selected)
-                {
-                    s.settings.log_platform.clear();
-                    s.trigger_gateway_log_load(None);
-                    return;
+                if let Some(sources) = page.sources {
+                    s.settings.log_sources = sources;
                 }
                 if append {
                     s.settings.log_rows.extend(page.rows);
@@ -1330,14 +1332,21 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 s.docs.loading_list = false;
                 s.docs.list = Some(list);
             }
-            BackendEvent::DocsSearchLoaded(res) => {
+            BackendEvent::DocsSearchLoaded(generation, result) => {
+                if generation != s.settings.context.docs_generation || s.route != ActiveRoute::Settings(SettingsPage::Context) {
+                    return;
+                }
                 s.docs.searching = false;
-                s.docs.search_hits = res.results;
+                match result {
+                    Ok(res) => s.docs.search_hits = res.results,
+                    Err(error) => s.settings.page_error = Some(error),
+                }
             }
             BackendEvent::DocContentLoaded(doc) => {
-                s.docs.loading_doc = false;
-                s.docs.active_doc_id = Some(doc.doc().doc_id.clone());
-                s.docs.content = Some(doc);
+                if s.docs.active_doc_id.as_deref() == Some(doc.doc().doc_id.as_str()) {
+                    s.docs.loading_doc = false;
+                    s.docs.content = Some(doc);
+                }
             }
 
             BackendEvent::AppUpdate(update) => {

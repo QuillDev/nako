@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod context;
 pub mod files;
 pub mod machines;
 pub mod runtime;
@@ -423,13 +424,9 @@ pub struct SettingsState {
     pub log_rows: Vec<GatewayLogRow>,
     pub log_before: Option<f64>,
     pub log_loading: bool,
-    pub log_platform: String,
-    pub log_picker: ComboboxState,
+    pub context: context::ContextSearch,
     pub log_sources: Vec<contracts::GatewayLogSource>,
     pub log_generation: u64,
-    pub log_kind: String,
-    pub log_text: TextEdit,
-    pub log_to_nako: bool,
     pub log_selected_key: Option<String>,
     // Providers
     pub providers: Option<Vec<ProviderInfo>>,
@@ -537,14 +534,13 @@ pub struct RequestsState {
 pub struct DocsState {
     pub list: Option<DocsListResponse>,
     pub loading_list: bool,
-    pub search_input: TextEdit,
+    pub search_query: String,
     pub search_hits: Vec<DocSearchHit>,
     pub searching: bool,
     pub folded_folders: HashSet<String>,
     pub active_doc_id: Option<String>,
     pub content: Option<DocContentResponse>,
     pub loading_doc: bool,
-    pub rail_open: bool,
 }
 
 impl Default for DocsState {
@@ -552,14 +548,13 @@ impl Default for DocsState {
         Self {
             list: None,
             loading_list: false,
-            search_input: TextEdit::default(),
+            search_query: String::new(),
             search_hits: Vec::new(),
             searching: false,
             folded_folders: HashSet::new(),
             active_doc_id: None,
             content: None,
             loading_doc: false,
-            rail_open: true,
         }
     }
 }
@@ -1154,6 +1149,9 @@ impl AppState {
         let mut fresh = Self::new(self.waker.clone());
         fresh.config = self.config.clone();
         fresh.settings.usage_generation = self.settings.usage_generation + 1;
+        fresh.settings.context.docs_generation = self.settings.context.docs_generation + 1;
+        fresh.settings.log_generation = self.settings.log_generation + 1;
+        fresh.settings.context.filters_generation = self.settings.context.filters_generation + 1;
         fresh.access.invalidate(&self.access);
         fresh.requests.seq = self.requests.seq + 1;
         fresh.requests.conversation_seq = self.requests.conversation_seq + 1;
@@ -2247,12 +2245,58 @@ impl AppState {
         }
     }
 
-    pub fn open_docs(&mut self, tx: &mut Tx) {
-        self.open_page(ActiveRoute::Docs, "Docs", tx);
-        if !self.demo_mode && self.docs.list.is_none() && !self.docs.loading_list {
-            self.docs.loading_list = true;
-            self.send_cmd(BackendCmd::LoadDocsList);
+    pub fn open_context_docs(&mut self, id: Option<String>, tab: Option<String>, tx: &mut Tx) {
+        if !self.owner() {
+            return;
         }
+        self.settings.context.open_docs();
+        self.close_context_doc();
+        self.open_settings(SettingsPage::Context, tx);
+        if let Some(doc_id) = id {
+            self.open_context_doc(doc_id, tab, tx);
+        }
+    }
+
+    pub fn open_context_doc(&mut self, id: String, tab: Option<String>, tx: &mut Tx) {
+        if !self.demo_mode && self.docs.content.as_ref().is_none_or(|c| c.doc().doc_id != id) {
+            self.docs.content = None;
+        }
+        self.docs.active_doc_id = Some(id.clone());
+        tx.settle();
+        if !self.demo_mode {
+            self.docs.loading_doc = true;
+            self.send_cmd(BackendCmd::LoadDocItem { id, tab });
+        }
+    }
+
+    pub fn close_context_doc(&mut self) {
+        self.docs.active_doc_id = None;
+        self.docs.loading_doc = false;
+    }
+
+    pub fn active_doc_title(&self) -> Option<&str> {
+        self.docs
+            .content
+            .as_ref()
+            .map(|c| c.doc().name.as_str())
+            .or_else(|| {
+                let id = self.docs.active_doc_id.as_deref()?;
+                self.docs
+                    .list
+                    .as_ref()?
+                    .docs
+                    .iter()
+                    .find(|d| d.doc_id == id)
+                    .map(|d| d.name.as_str())
+            })
+            .or_else(|| {
+                let id = self.docs.active_doc_id.as_deref()?;
+                self.docs
+                    .search_hits
+                    .iter()
+                    .find(|h| h.doc_id == id)
+                    .map(|h| h.name.as_str())
+            })
     }
 
     pub fn open_group(&mut self, group_id: &str, tx: &mut Tx) {
@@ -2328,14 +2372,7 @@ impl AppState {
             Some(nako_client_links::PortalTarget::Desktops) => self.open_desktops(tx),
             Some(nako_client_links::PortalTarget::Requests) => self.open_requests(tx),
             Some(nako_client_links::PortalTarget::Docs { id, tab }) => {
-                self.open_docs(tx);
-                if let Some(doc_id) = id {
-                    self.docs.active_doc_id = Some(doc_id.clone());
-                    if !self.demo_mode {
-                        self.docs.loading_doc = true;
-                        self.send_cmd(BackendCmd::LoadDocItem { id: doc_id, tab });
-                    }
-                }
+                self.open_context_docs(id, tab, tx);
             }
             None => {
                 let _ = tx.open_url(url);
@@ -2479,7 +2516,7 @@ impl AppState {
                     });
                 }
             }
-            SettingsPage::Logs => self.trigger_gateway_log_load(None),
+            SettingsPage::Context => self.load_context(manual),
             SettingsPage::Providers => {
                 self.send_cmd(BackendCmd::LoadProviders);
             }
@@ -2499,25 +2536,6 @@ impl AppState {
                 self.send_cmd(BackendCmd::LoadEnvironments);
             }
         }
-    }
-
-    pub fn trigger_gateway_log_load(&mut self, before: Option<f64>) {
-        self.settings.log_loading = true;
-        self.settings.log_generation += 1;
-        if before.is_none() {
-            self.settings.log_before = None;
-            self.settings.log_rows.clear();
-            self.settings.log_selected_key = None;
-        }
-        self.send_cmd(BackendCmd::LoadGatewayLog {
-            generation: self.settings.log_generation,
-            platform: (!self.settings.log_platform.is_empty())
-                .then(|| self.settings.log_platform.clone()),
-            kind: (!self.settings.log_kind.is_empty()).then(|| self.settings.log_kind.clone()),
-            text: Some(self.settings.log_text.text.clone()),
-            to_nako: self.settings.log_to_nako,
-            before,
-        });
     }
 
     pub fn composer_input_key(&self) -> String {
@@ -2544,7 +2562,7 @@ impl AppState {
         match &self.route {
             ActiveRoute::NewChat => Some("new".to_owned()),
             ActiveRoute::Chat(id) => Some(id.clone()),
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => None,
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests => None,
         }
     }
 
@@ -2905,7 +2923,7 @@ impl AppState {
                 }
                 Some(base)
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Docs => self.default_model.clone(),
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops => self.default_model.clone(),
         }
     }
 
@@ -3541,7 +3559,7 @@ impl AppState {
                 }
                 tx.scroll_to_bottom("chat-scroll");
             }
-            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => {}
+            ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests => {}
         }
     }
 

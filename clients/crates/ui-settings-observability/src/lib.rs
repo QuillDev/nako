@@ -7,11 +7,12 @@ use nako_client_contracts::UsageWindow;
 use nako_client_state::{AppState, Feedback};
 use nako_rune_ui::theme::group_color;
 use nako_client_ui_common::skeleton;
-use nako_rune_ui::{TextInput, dropdown};
+use nako_client_ui_docs::docs;
+use nako_rune_ui::SearchBar;
 use rune::{Color, El, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit, Progress, SegmentedControl,
-    ComboboxOption, IconButton, IconButtonVariant, Placement, Switch,
+    IconButton, IconButtonVariant, Switch,
 };
 
 pub fn errors_page(s: &AppState, k: &Kit) -> El {
@@ -119,6 +120,7 @@ pub fn errors_page(s: &AppState, k: &Kit) -> El {
             list = list.child(
                 row().pt(6.0).child(
                     Button::new("Load older")
+                        .disabled(s.settings.log_loading)
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -264,6 +266,7 @@ pub fn performance_page(s: &AppState, k: &Kit) -> El {
             list = list.child(
                 row().pt(6.0).child(
                     Button::new("Load older")
+                        .disabled(s.settings.log_loading)
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| {
@@ -533,121 +536,112 @@ pub fn usage_page(s: &AppState, k: &Kit) -> El {
     out
 }
 
-pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut options = vec![
-        ComboboxOption::new("", "All channels"),
-        ComboboxOption::new("portal", "Portal"),
-    ];
-    options.extend(s.settings.log_sources.iter().map(|source| {
-        ComboboxOption::new(&source.id, &source.label)
-    }));
-    let channel = dropdown(
-        k,
-        "gateway-channel",
-        "Platform filter",
-        Some(&s.settings.log_platform),
-        &s.settings.log_picker,
-        &options,
-        |s: &mut AppState| &mut s.settings.log_picker,
-    )
-    .configure(|menu| {
-        menu.placement(Placement::BottomStart)
-            .menu_width(220.0)
-            .search_placeholder("Search channels")
-            .on_choose(|s: &mut AppState, id, _| {
-                s.settings.log_platform = id.to_owned();
-                if !s.demo_mode {
-                    s.trigger_gateway_log_load(None);
-                }
+pub fn context_page(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> El {
+    if s.docs.active_doc_id.is_some() {
+        return docs::doc_reader_inline(s, k, phone);
+    }
+
+    let search = &s.settings.context;
+    let query = search.bar.query();
+    let is_docs = search.docs_only();
+    let mut bar = SearchBar::new("settings-context-text", &search.bar, |s: &mut AppState| &mut s.settings.context.bar)
+        .fields(s.settings.context_fields())
+        .phone(phone)
+        .placeholder(if is_docs { "Search docs..." } else { "Search context..." })
+        .option_icon(|key, option| match if key == "source" { &*option.id } else { &*option.detail } {
+            "slack" => Some(&icons::SOURCE_SLACK),
+            "discord" => Some(&icons::SOURCE_DISCORD),
+            "github" => Some(&icons::SOURCE_GITHUB),
+            "drive" => Some(&icons::SOURCE_DRIVE),
+            "docs" => Some(&icons::FILE_TEXT),
+            "portal" => Some(&icons::MESSAGE_SQUARE),
+            _ => None,
+        })
+        .on_change(|s, _, tx| s.context_changed(tx))
+        .on_submit(|s, _, _| s.trigger_context_load());
+    if is_docs && let Some(sync) = docs::sync_chip(s, k) {
+        bar = bar.trailing(sync);
+    }
+    let mut list = col().w_full().gap(2.0).child(bar.build(k, layer).key("context-filters"));
+    if let Some(error) = &search.filter_error {
+        list = list.child(text(error).font(k.ty.text_small).color(k.c.danger.fg).wrap());
+    }
+    if is_docs {
+        return list.child(docs::docs_browser(s, k).key("context-docs-browser"));
+    }
+
+    let q_raw = query.text.as_str();
+    let q = q_raw.to_ascii_lowercase();
+    let docs_query_active = if s.demo_mode {
+        q_raw.len() >= 2
+    } else {
+        !s.docs.search_query.is_empty() && s.docs.search_query.trim() == q_raw
+    };
+    let include_docs = search.show_docs() && docs_query_active;
+    let doc_hits: Vec<_> = if include_docs {
+        s.docs
+            .search_hits
+            .iter()
+            .filter(|hit| {
+                !s.demo_mode
+                    || hit.name.to_ascii_lowercase().contains(&q)
+                    || hit.snippet.to_ascii_lowercase().contains(&q)
+                    || hit.folder_path.to_ascii_lowercase().contains(&q)
             })
-    })
-    .build(k, layer);
+            .collect()
+    } else {
+        Vec::new()
+    };
 
-    let filters = col()
-        .w_full()
-        .gap(8.0)
-        .pb(6.0)
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .center_y()
-                .justify_between()
-                .gap(8.0)
-                .child(channel)
-                .child(
-                    row()
-                        .center_y()
-                        .gap(6.0)
-                        .child(
-                            text("Only to Nako")
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        )
-                        .child(
-                            Switch::new(s.settings.log_to_nako)
-                                .label("Only messages to Nako")
-                                .hide_label()
-                                .on_toggle(|s: &mut AppState| {
-                                    s.settings.log_to_nako = !s.settings.log_to_nako;
-                                    if !s.demo_mode {
-                                        s.trigger_gateway_log_load(None);
-                                    }
-                                })
-                                .build(k),
-                        ),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    el().grow(1.0).min_w(0.0).child(
-                        TextInput::new("settings-log-text", &s.settings.log_text)
-                            .width(None)
-                            .placeholder("Filter log text...")
-                            .label("Filter gateway log")
-                            .on_edit(|s: &mut AppState| &mut s.settings.log_text)
-                            .on_submit(|s: &mut AppState, _| {
-                                if !s.demo_mode {
-                                    s.trigger_gateway_log_load(None);
-                                }
-                            })
-                            .build(k),
-                    ),
-                )
-                .child(
-                    Button::new("Search")
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut AppState| {
-                            if !s.demo_mode {
-                                s.trigger_gateway_log_load(None);
-                            }
-                        })
-                        .build(k),
-                ),
-        );
+    let matched_logs: Vec<_> = s
+        .settings
+        .log_rows
+        .iter()
+        .filter(|row| !s.demo_mode || (
+            row.text.to_ascii_lowercase().contains(&q)
+            && query.value("source").is_none_or(|id| id == row.platform)
+            && query.value("channel").is_none_or(|id| id == row.channel)
+            && query.value("outcome").is_none_or(|id| row.outcome.as_ref().is_some_and(|v| v.eq_ignore_ascii_case(id)))
+            && (query.value("to").is_none() || !row.nako && (row.platform == "portal" || row.text.to_lowercase().contains("nako")))
+            && (query.value("from").is_none() || query.tags.iter().any(|t| t.key == "from" && match t.id.as_str() {
+                "nako" => row.nako,
+                "you" => !row.nako && row.platform == "portal",
+                id => id == format!("{}:{}", row.platform, row.user_id.as_ref().or(row.user_name.as_ref()).map_or("", String::as_str)),
+            }))
+        ))
+        .collect();
 
-    let mut list = col().w_full().gap(2.0).child(filters);
-    if s.settings.log_loading && s.settings.log_rows.is_empty() {
-        list = list.child(skeleton::gateway_log_rows(6, k));
-    } else if s.settings.log_rows.is_empty() {
+    let waiting_all = s.settings.log_loading && s.settings.log_rows.is_empty() && doc_hits.is_empty();
+
+    if waiting_all {
+        list = list.child(skeleton::gateway_log_rows(6, k).key("context-loading-all"));
+    } else if matched_logs.is_empty() && doc_hits.is_empty() && !(include_docs && s.docs.searching) && s.settings.page_error.is_none() {
         list = list.child(
-            text("No gateway log entries match.")
-                .font(k.ty.text_small)
-                .color(k.c.text_muted),
+            text(if q.is_empty() && query.tags.is_empty() {
+                "No context entries yet."
+            } else {
+                "No matching context found."
+            })
+            .font(k.ty.text_small)
+            .color(k.c.text_muted)
+            .key("context-empty"),
         );
     } else {
-        let q = s.settings.log_text.text.trim().to_ascii_lowercase();
-        for row_item in &s.settings.log_rows {
-            if !s.settings.log_platform.is_empty() && row_item.platform != s.settings.log_platform {
-                continue;
+        if include_docs {
+            if s.docs.searching && doc_hits.is_empty() {
+                list = list.child(skeleton::gateway_log_rows(2, k).key("context-loading-docs"));
+            } else {
+                for hit in doc_hits {
+                    list = list.child(docs::doc_hit_row(hit, k));
+                }
             }
-            if !q.is_empty() && !row_item.text.to_ascii_lowercase().contains(&q) {
-                continue;
-            }
+        }
+
+        if s.settings.log_loading && matched_logs.is_empty() {
+            list = list.child(skeleton::gateway_log_rows(3, k).key("context-loading-logs"));
+        }
+
+        for row_item in matched_logs {
             let selected =
                 s.settings.log_selected_key.as_deref() == Some(row_item.key.as_str());
             let key_toggle = row_item.key.clone();
@@ -694,7 +688,7 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
             let body = |shown: &str| {
                 text(shown)
-                    .font(k.ty.text_small)
+                    .font(if phone { k.ty.body } else { k.ty.text_small })
                     .color(k.c.text_base)
                     .wrap()
             };
@@ -728,6 +722,7 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
                 });
 
             let mut item = row()
+                .key(format!("ctx-log-{}", row_item.key))
                 .w_full()
                 .gap(8.0)
                 .px(8.0)
@@ -759,8 +754,9 @@ pub fn logs_page(s: &AppState, k: &Kit, layer: &mut Vec<El>) -> El {
 
         if let Some(before) = s.settings.log_before {
             list = list.child(
-                row().pt(6.0).child(
+                row().key("context-load-older").pt(6.0).child(
                     Button::new("Load older")
+                        .disabled(s.settings.log_loading)
                         .variant(ButtonVariant::Neutral)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut AppState| s.trigger_gateway_log_load(Some(before)))

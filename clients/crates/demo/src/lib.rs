@@ -542,7 +542,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 nako: false,
                 text: "can nako check why demo#42 failed ci?".into(),
                 at: now - 420.0,
-                outcome: Some("answered".into()),
+                outcome: Some("Replied".into()),
                 session: Some("ses-3".into()),
                 ..Default::default()
             },
@@ -556,7 +556,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 nako: false,
                 text: "desktop rune canary looks way cleaner".into(),
                 at: now - 1100.0,
-                outcome: Some("answered".into()),
+                outcome: Some("Ignored".into()),
                 session: Some("ses-rune-1".into()),
                 ..Default::default()
             },
@@ -570,11 +570,25 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 nako: false,
                 text: "port the nako desktop ui onto rune".into(),
                 at: now - 1800.0,
-                outcome: Some("answered".into()),
+                outcome: None,
                 session: Some("ses-rune-1".into()),
                 ..Default::default()
             },
         ];
+        s.settings.log_sources = vec![
+            contracts::GatewayLogSource { id: "slack".into(), label: "Slack".into() },
+            contracts::GatewayLogSource { id: "discord".into(), label: "Discord".into() },
+        ];
+        let messages = || s.settings.log_rows.iter().filter(|r| r.platform != "portal");
+        s.settings.context.set_filters(contracts::GatewayFilters {
+            channels: messages().map(|r| contracts::GatewayChannel {
+                platform: r.platform.clone(), channel: r.channel.clone(), name: r.channel_name.clone(),
+            }).collect(),
+            people: messages().map(|r| contracts::GatewayPerson {
+                platform: r.platform.clone(), user: r.user_name.clone().unwrap_or_default(), name: r.user_name.clone(),
+            }).collect(),
+            bots: vec![],
+        });
         s.settings.timings = vec![TurnTimingRow {
             id: 42,
             session: "ses-rune-1".into(),
@@ -885,7 +899,9 @@ pub fn load_demo_dictation_recording(s: &mut AppState) {
 
 pub fn load_demo_docs(s: &mut AppState) {
         load_demo_chat(s, false, false);
-        s.route = ActiveRoute::Docs;
+        s.route = ActiveRoute::Settings(SettingsPage::Context);
+        s.settings_mobile_detail = true;
+        s.settings.context.open_docs();
         let doc = nako_client_model::DocSummary {
             doc_id: "doc-erp".into(),
             name: "ERP MCP Documentation".into(),

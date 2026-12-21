@@ -578,7 +578,7 @@ pub struct CommandNote {
     pub text: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct ToolStep {
     pub key: String,
     pub name: String,
@@ -634,6 +634,21 @@ pub enum TranscriptBlock {
         key: String,
         text: String,
     },
+}
+
+impl TranscriptBlock {
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Day { key, .. }
+            | Self::User { key, .. }
+            | Self::Assistant { key, .. }
+            | Self::Tools { key, .. }
+            | Self::System { key, .. }
+            | Self::DiveHandoff { key, .. }
+            | Self::Handoff { key, .. }
+            | Self::Note { key, .. } => key,
+        }
+    }
 }
 
 pub fn format_time(unix_secs: f64) -> String {

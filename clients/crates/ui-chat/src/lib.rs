@@ -13,6 +13,7 @@ use nako_client_state::{ActivePopover, ActiveRoute, AppState};
 use nako_rune_ui::theme::{group_color, user_bubble};
 use nako_client_ui_common::{layout, page_header, skeleton};
 use nako_rune_ui::TextInput;
+use rune::memo::{digest, memo_with_hash};
 use rune::{
     Color, Cx, Easing, El, Link, LinkPaint, LoopSpec, ScrollSpec, Span, TextStyle, col, el, icon,
     rich, row, text,
@@ -641,16 +642,15 @@ fn transcript_view(
 
     let refs = Rc::new(s.ref_lookup().with_files(&cur.session, &blocks));
 
+    let look = digest(&(&cur.session, refs.rev, phone, k.c, k.ty, k.radius, k.roles)).0;
     for block in blocks {
-        stream = stream.child(render_block(
-            s,
-            &cur.session,
-            block,
-            find_q.as_deref(),
-            &refs,
-            phone,
-            k,
-        ));
+        let version = block_version(s, &block, find_q.as_deref(), look);
+        let key = block.key().to_owned();
+        let build = || render_block(s, &cur.session, block, find_q.as_deref(), &refs, phone, k);
+        stream = stream.child(match version {
+            Some(version) => memo_with_hash(key, version, build),
+            None => build(),
+        });
     }
 
     let live_tail = build_live_tail(&shown_messages, &s.live, cur.running);
@@ -766,6 +766,53 @@ fn transcript_view(
         .grow(1.0)
         .min_h(0.0)
         .w_full()
+}
+
+/// Hash of everything `render_block` reads for a block, so an unchanged one is reused.
+/// None for blocks with media, whose thumbnails load outside the block.
+fn block_version(
+    s: &AppState,
+    block: &TranscriptBlock,
+    find_q: Option<&str>,
+    look: u64,
+) -> Option<u64> {
+    let matched = |body: &str| find_q.is_some_and(|q| body.to_ascii_lowercase().contains(q));
+    let time = |at: &Option<f64>| at.map(format_time);
+    let copied = s.copied_code.as_ref().map(|(id, _)| *id);
+    let content = match block {
+        TranscriptBlock::Day { label, .. } => digest(&("day", label)),
+        TranscriptBlock::User { text, at, images, steered, .. } => {
+            if !images.is_empty() {
+                return None;
+            }
+            digest(&("user", text, time(at), steered, matched(text)))
+        }
+        TranscriptBlock::Assistant {
+            key, text, files, secrets, at, reasoning, label, sender_title, ..
+        } => {
+            if !files.is_empty() {
+                return None;
+            }
+            let revealed: Vec<_> = secrets.iter().map(|n| (n, s.revealed_secrets.get(n))).collect();
+            let open = reasoning.is_some() && s.expanded_reasoning.contains(&format!("reason-{key}"));
+            digest(&(
+                "assistant", text, revealed, time(at), reasoning, label, sender_title,
+                matched(text), open, copied,
+            ))
+        }
+        TranscriptBlock::Tools { key, steps } => {
+            digest(&("tools", steps, s.expanded_tools.contains(key)))
+        }
+        TranscriptBlock::System { key, first_line, rest, at } => {
+            digest(&("system", first_line, rest, time(at), s.expanded_system.contains(key)))
+        }
+        TranscriptBlock::DiveHandoff { text, at, .. } => digest(&("dive", text, time(at))),
+        TranscriptBlock::Handoff { key, note } => {
+            digest(&("handoff", note, s.expanded_handoff.contains(key), copied))
+        }
+        TranscriptBlock::Note { text, .. } => digest(&("note", text)),
+    };
+    Some(digest(&(look, content)).0)
 }
 
 fn render_block(

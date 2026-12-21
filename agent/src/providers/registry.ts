@@ -228,7 +228,7 @@ export class ProviderRegistry {
       const cred = this.#auth.peek(id);
       if (cred?.kind !== "cli") return [];
       models = this.#auth.member ? await listMemberAgyModels(this.#auth.rootHome, cred.command) : await listAgyModels(cred.command, 8000);
-    } else if (id === "claude-subscription" && !baseUrl) {
+    } else if (id === "claude-subscription") {
       models = await this.claude.listModels();
     } else {
       models = await httpModels(id, this.#auth, this.#fetch ?? fetch, baseUrl);
@@ -240,7 +240,7 @@ export class ProviderRegistry {
     const unique = new Map(models.map(row => [row.id, row]));
     const rows = Array.from(unique.values(), row => catalogModel(id, row));
     // The CLI can list only the plain model even when it accepts the 1M routing suffix.
-    if (id === "claude-subscription" && !this.#baseUrls[id] && rows.length) {
+    if (id === "claude-subscription" && rows.length) {
       for (const alias of fallbackModels(id)) {
         if (!alias.id.endsWith("[1m]") || unique.has(alias.id)) continue;
         const plain = unique.get(alias.id.slice(0, -4));
@@ -292,8 +292,8 @@ export class ProviderRegistry {
     const shared = { fetch: this.#fetch, baseUrl };
     switch (id) {
       case "claude-subscription":
-        if (!baseUrl) return this.claude;
-        return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
+        if (baseUrl) throw new Error("A Claude subscription only runs through Claude Code and can't use a base URL");
+        return this.claude;
       case "anthropic":
         return new AnthropicClient({ id, ...shared, credentials: this.#credentials(id) });
       case "openai":

@@ -122,7 +122,7 @@ test("replays a migrated tool call alongside a Bun call with inputs and result I
   const history = model.requests[0]!.messages;
   expect(estimateTokens(history)).toBeGreaterThan(0);
   expect(history[1]?.toolCalls?.[1]?.signature).toBe("retain-me");
-  const wire = toAnthropicMessages(history, false).messages;
+  const wire = toAnthropicMessages(history).messages;
   expect(wire[1]?.content).toEqual([
     { type: "tool_use", id: "old", name: "read_file", input: { path: "a" } },
     { type: "tool_use", id: "new", name: "read_file", input: { path: "b" } },
@@ -140,7 +140,7 @@ test("a message saved between a tool call and its result, or a call with no resu
   await store.appendMessage({ sessionId, role: "assistant", content: "", toolCalls: JSON.stringify([{ id: "lost", name: "terminal", arguments: {} }]) });
   const model = new ScriptedModel([[text("Done"), done()]]);
   await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "continue?", toolContext });
-  const wire = toAnthropicMessages(model.requests[0]!.messages, false).messages;
+  const wire = toAnthropicMessages(model.requests[0]!.messages).messages;
   const summary = wire.map(m => `${m.role}: ${m.content.map(b => b.type === "text" ? b.text : `${b.type} ${b.id ?? b.tool_use_id}`).join(" | ")}`);
   expect(summary).toEqual([
     "user: Check it",
@@ -167,7 +167,7 @@ test("a job report posted into the chat while a tool runs doesn't end the turn",
   });
   const result = await runAgentTurn({ store, sessionId, routes: [route(model)], systemPrompt: "sys", userMessage: "go", executor, toolContext });
   expect(result).toMatchObject({ status: "completed", text: "Done" });
-  const wire = toAnthropicMessages(model.requests[1]!.messages, false).messages;
+  const wire = toAnthropicMessages(model.requests[1]!.messages).messages;
   expect(wire.at(-1)).toMatchObject({ role: "user", content: [{ type: "tool_result", tool_use_id: "run" }] });
   // With thinking on, the message holding the call must still open with its thinking block.
   expect(wire.at(-2)?.content.map(block => block.type)).toEqual(["thinking", "text", "tool_use"]);
@@ -652,7 +652,7 @@ test("sends an image tool result back to the model as an image, not as its base6
   expect(result.status).toBe("completed");
   const history = model.requests[1]!.messages;
   expect(estimateTokens(history)).toBeLessThan(1_000);
-  const wire = toAnthropicMessages(history, false).messages;
+  const wire = toAnthropicMessages(history).messages;
   expect(wire.at(-1)?.content).toEqual([{ type: "tool_result", tool_use_id: "v", content: [
     { type: "text", text: "source: cat.png" },
     { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },

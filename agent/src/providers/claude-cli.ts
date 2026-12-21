@@ -302,7 +302,7 @@ export class ClaudeCliClient implements ProviderClient {
   }
 
   private async *streamAccount(req: CompletionRequest, account: Credential, ttl: CacheTtl, firstOnly = false): AsyncIterable<StreamEvent> {
-    const history = toAnthropicMessages(await fitAnthropicImages(req.messages), false);
+    const history = toAnthropicMessages(await fitAnthropicImages(req.messages));
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
     const env = loginEnvironment(this.auth, account, req.maxTokens);
     // The first request lets the CLI cache shared tools and system instructions.

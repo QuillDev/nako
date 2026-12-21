@@ -1,3 +1,33 @@
+import type { Desktop } from "./manager.ts";
+import { privateDisplay } from "./privacy.ts";
+
+export async function capturePng({ cmd, env }: { cmd: string[]; env: Record<string, string | undefined> }) {
+  const maxBuffer = 32 * 1024 * 1024;
+  const proc = Bun.spawn(cmd, {
+    env, stdin: "ignore", stdout: "pipe", stderr: "ignore", timeout: 2000, killSignal: "SIGKILL", maxBuffer,
+  });
+  const [bytes, code] = await Promise.all([Bun.readableStreamToBytes(proc.stdout), proc.exited]);
+  if (code || !bytes.length || bytes.length > maxBuffer) throw new Error("Desktop capture unavailable");
+  return bytes;
+}
+
+// Waymote is off during sign-in. Only the open Portal video ticket gets these
+// independent Annex B keyframes, never a shared socket, file or tool result.
+export async function ownerFrame(desk: Desktop, valid: () => boolean) {
+  const png = await capturePng({ cmd: ["grim", "-c", "-t", "png", "-l", "0", "-"], env: privateDisplay(desk) });
+  if (!valid()) return "";
+  const limit = 4 * 1024 * 1024;
+  const encoder = Bun.spawn([
+    "ffmpeg", "-nostdin", "-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0",
+    "-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "2",
+    "-preset", "ultrafast", "-profile:v", "baseline", "-f", "h264", "pipe:1",
+  ], {
+    env: {}, stdin: png, stdout: "pipe", stderr: "ignore", timeout: 2000, killSignal: "SIGKILL", maxBuffer: limit,
+  });
+  const bytes = await Bun.readableStreamToBytes(encoder.stdout);
+  return await encoder.exited === 0 && bytes.length <= limit ? Buffer.from(bytes).toString("base64") : "";
+}
+
 // Waymote v2: each binary message carries one Annex B access unit after a
 // 40-byte header. Never resume on a delta frame after dropping its references.
 export class DesktopVideo {

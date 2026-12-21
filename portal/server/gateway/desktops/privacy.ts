@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { accessSync, constants, existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Desktop, DesktopManager } from "./manager.ts";
@@ -62,6 +62,7 @@ type HeldDesktop = {
   generation: string;
   sessionId: string;
   label: string;
+  credentials?: boolean;
   check: () => boolean;
 };
 
@@ -78,7 +79,8 @@ export function activeHold(manager: DesktopManager, d: Desktop) {
 export function privateAccess(manager: DesktopManager, d: Desktop, sessionId?: string) {
   if (!d.instance || !sessionId) return;
   const entry = heldDesktops.get(holdKey(manager.root, d.name));
-  if (!entry || entry.instance !== d.instance || entry.sessionId !== sessionId || !entry.check()) return;
+  // A sign-in must not grant parallel screenshot or browser tools access to the form.
+  if (!entry || entry.credentials || entry.instance !== d.instance || entry.sessionId !== sessionId || !entry.check()) return;
   return { generation: entry.generation, check: entry.check };
 }
 
@@ -136,9 +138,12 @@ export function privateDisplay(d: Desktop) {
   if (!base || !d.streamPort) throw unavailable();
   const socket = readFileSync(join(runtime(d), "display"), "utf8").trim();
   if (!/^[a-zA-Z0-9_-]+$/.test(socket)) throw unavailable();
+  const dir = join(base, `w${d.streamPort}`);
+  const path = realpathSync(join(dir, socket));
+  if (path !== join(runtime(d), socket) || !statSync(path).isSocket()) throw unavailable();
   return {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
-    XDG_RUNTIME_DIR: join(base, `w${d.streamPort}`),
+    XDG_RUNTIME_DIR: dir,
     WAYLAND_DISPLAY: socket,
     WAYLAND_SOCKET: undefined,
   };

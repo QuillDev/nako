@@ -144,7 +144,17 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
     expect(await run(other.id)).toMatchObject({ error: expect.stringContaining("another chat") });
     expect(desktopManager(config, rootHome).read("reports")?.lastUsed).toBe(1);
     // A newly allocated desktop can have the same name and port as a deleted one.
-    writeFileSync(join(dir, "env"), `KIND=wayland\nOWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\n`);
+    writeFileSync(join(dir, "env"), `KIND=wayland\nOWNER_SESSION=${other.id}\nCDP_PORT=12345\nDESK_ID=${crypto.randomUUID()}\nLAST_USED=1\n`);
+    const manager = desktopManager(config, rootHome);
+    const signIn = registerHold(manager, manager.read("reports")!, {
+      generation: "private", sessionId: next.id, credentials: true, label: "Signing in", check: () => true,
+    });
+    try {
+      expect(await run(next.id)).toMatchObject({ error: expect.stringContaining("another chat") });
+      expect(manager.read("reports")?.lastUsed).toBe(1);
+    } finally {
+      signIn.release();
+    }
     expect(await run(other.id)).toMatchObject({ stdout: "empty\n" });
     writeFileSync(join(dir, "env"), idle);
     await w.host.set("desktops", { enabled: false });

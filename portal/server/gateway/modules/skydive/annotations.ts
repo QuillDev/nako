@@ -25,7 +25,7 @@ const MAX_POINTS = 256;
 const MAX_TEXT = 500;
 
 export function isControlLabel(text: string | undefined) {
-  return !!text && /NAKO_(?:HANDOFF|TASK|HELP|LOGIN)/i.test(text);
+  return !!text && /NAKO_(?:AGENT|HANDOFF|TASK|HELP|LOGIN)/i.test(text);
 }
 
 export function parseColor(raw: unknown): string {

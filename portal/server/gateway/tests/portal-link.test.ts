@@ -559,3 +559,26 @@ describe("PortalLink chat deletion", () => {
     expect(left.filter((row) => row.chat_id !== "inbox").map((row) => row.id).toSorted()).toEqual([pinned, recent, normal].toSorted());
   });
 });
+
+describe("PortalLink spawned thread hierarchy", () => {
+  test("sessions list includes spawned_from resolved to the live parent session", async () => {
+    const { portal, runtime } = await setup();
+    const { store } = runtime;
+    const parent = await portal.result("new_thread", "parent-chat", "Parent investigation") as string;
+    await portal.result("inbound", "parent-chat", "investigate issue", [], "m-p1", { type: "user", id: "owner" });
+    await portal.waitFor((c) => c.call === "turn_finished" && c.args[0] === "parent-chat");
+
+    const child = await portal.result("new_thread", "child-chat", "Follow-up task") as string;
+    await portal.result("inbound", "child-chat", "implement fix", [], "m-c1", { type: "thread", id: parent });
+    await portal.waitFor((c) => c.call === "turn_finished" && c.args[0] === "child-chat");
+
+    const listed = (await portal.result("sessions")) as Array<{ id: string; spawned_from?: string }>;
+    expect(listed.find((r) => r.id === parent)?.spawned_from).toBeUndefined();
+    expect(listed.find((r) => r.id === child)?.spawned_from).toBe(parent);
+
+    // After the parent hands off, the child points to the parent's new live session.
+    const parentNext = (await store.handOff(parent))!.id;
+    const afterHandoff = (await portal.result("sessions")) as Array<{ id: string; spawned_from?: string }>;
+    expect(afterHandoff.find((r) => r.id === child)?.spawned_from).toBe(parentNext);
+  });
+});

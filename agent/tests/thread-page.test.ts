@@ -90,3 +90,58 @@ test("paging through a handoff never includes another member's history on the sa
     await db.close();
   }
 });
+
+test("firstMessageMeta resolves spawned portal parents across child and parent handoffs without crossing accounts", async () => {
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const parent = await store.createSession({ source: "portal", chatId: "p-chat", title: "Parent" });
+    await store.appendMessage({ sessionId: parent.id, role: "user", content: "Investigate" });
+
+    const child = await store.createSession({ source: "portal", chatId: "c-chat", title: "Child" });
+    await store.appendMessage({
+      sessionId: child.id,
+      role: "user",
+      content: `[From another thread, not typed by the user: "Parent" (session ${parent.id})]\n\nDo the work`,
+      sender: { type: "thread", id: parent.id },
+    });
+
+    const legacyChild = await store.createSession({ source: "portal", chatId: "l-chat", title: "Legacy" });
+    await store.appendMessage({
+      sessionId: legacyChild.id,
+      role: "user",
+      content: `[From another thread, not typed by the user: "Parent" (session ${parent.id})]\n\nLegacy brief`,
+    });
+
+    const slackParent = await store.createSession({ source: "slack", chatId: "C123" });
+    const fromSlack = await store.createSession({ source: "portal", chatId: "s-chat", title: "From Slack" });
+    await store.appendMessage({
+      sessionId: fromSlack.id,
+      role: "user",
+      content: "Handle slack ask",
+      sender: { type: "thread", id: slackParent.id },
+    });
+
+    const memberChild = await store.createSession({ source: "portal", chatId: "m-chat", userId: "member", accountId: "teammate" });
+    await store.appendMessage({
+      sessionId: memberChild.id,
+      role: "user",
+      content: "Cross account",
+      sender: { type: "thread", id: parent.id },
+    });
+
+    // Hand off both parent and child; spawnedFrom should follow both handoffs.
+    const parentNext = (await store.handOff(parent.id))!;
+    const childNext = (await store.handOff(child.id))!;
+    await store.appendMessage({ sessionId: childNext.id, role: "user", content: "Handoff note", sender: { type: "process", id: "handoff" } });
+
+    const meta = await store.firstMessageMeta([parentNext, childNext, legacyChild, fromSlack, memberChild]);
+    expect(meta.get(parentNext.id)).toEqual({ preview: "Investigate", spawnedFrom: null });
+    expect(meta.get(childNext.id)).toEqual({ preview: "Do the work", spawnedFrom: parentNext.id });
+    expect(meta.get(legacyChild.id)).toEqual({ preview: "Legacy brief", spawnedFrom: parentNext.id });
+    expect(meta.get(fromSlack.id)).toEqual({ preview: "Handle slack ask", spawnedFrom: null });
+    expect(meta.get(memberChild.id)).toEqual({ preview: "Cross account", spawnedFrom: null });
+  } finally {
+    await db.close();
+  }
+});

@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { sql } from "kysely";
-import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
+import { FROM_THREAD, FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
 import { GOOGLE_CHAT, GOOGLE_HISTORY, googleHistory } from "./work.ts";
 import { MACHINE_CHAT_PREFIX } from "./machine-chat.ts";
@@ -515,20 +515,58 @@ export class SessionStore {
       .execute();
   }
 
-  /** Each chat's first message on one line, read from the thread the chat started in. */
-  async firstMessages(rows: readonly TitledRow[]): Promise<Map<string, string>> {
+  /** Each chat's first user message preview and (if spawned from another portal thread) the parent's current live session id. */
+  async firstMessageMeta(rows: readonly TitledRow[]): Promise<Map<string, { preview: string; spawnedFrom: string | null }>> {
     if (rows.length === 0) return new Map();
     const firsts = new Map(await Promise.all(rows.map(async (r) => [r.id, await this.#firstThread(r)] as const)));
     const ids = [...new Set(firsts.values())];
-    const messages = await this.#appDb.db.selectFrom("messages").select(["session_id", "content"])
+    const messages = await this.#appDb.db.selectFrom("messages").select(["session_id", "content", "sender_type", "sender_id"])
       .where("id", "in", this.#appDb.db.selectFrom("messages").select((eb) => eb.fn.min("id").as("id"))
         .where("session_id", "in", ids).where("role", "=", "user")
         .where(eb => eb.or([eb("display_kind", "is", null), eb("display_kind", "<>", "turn_context")]))
         .groupBy("session_id"))
       .execute();
-    const text = new Map(messages.map((m) => [m.session_id, (m.content ?? "").replace(FROM_THREAD_PREVIEW, "").replace(TRANSPORT_HEADER, "")
-      .replace(ATTACHMENT_LINE, "").replace(/\s+/g, " ").trim().slice(0, 120)]));
-    return new Map(rows.map((r) => [r.id, text.get(firsts.get(r.id)!) ?? ""]));
+    const byFirst = new Map(messages.map((m) => {
+      const content = m.content ?? "";
+      const preview = content.replace(FROM_THREAD_PREVIEW, "").replace(TRANSPORT_HEADER, "")
+        .replace(ATTACHMENT_LINE, "").replace(/\s+/g, " ").trim().slice(0, 120);
+      let rawSpawner: string | null = null;
+      if (m.sender_type === "thread" && typeof m.sender_id === "string" && m.sender_id) {
+        rawSpawner = m.sender_id;
+      } else if (m.sender_type === null || m.sender_type === undefined) {
+        rawSpawner = FROM_THREAD.exec(content)?.[2] ?? null;
+      }
+      return [m.session_id, { preview, rawSpawner }] as const;
+    }));
+    const spawnersByAccount = new Map<string, Set<string>>();
+    for (const r of rows) {
+      const spawner = byFirst.get(firsts.get(r.id)!)?.rawSpawner;
+      if (!spawner) continue;
+      let set = spawnersByAccount.get(r.account_id);
+      if (!set) {
+        set = new Set();
+        spawnersByAccount.set(r.account_id, set);
+      }
+      set.add(spawner);
+    }
+    const resolvedByAccount = new Map<string, Map<string, string>>();
+    for (const [accountId, spawners] of spawnersByAccount) {
+      resolvedByAccount.set(accountId, await this.liveSessionsOf([...spawners], { source: "portal", accountId }));
+    }
+    return new Map(rows.map((r) => {
+      const info = byFirst.get(firsts.get(r.id)!);
+      const liveParent = info?.rawSpawner ? (resolvedByAccount.get(r.account_id)?.get(info.rawSpawner) ?? null) : null;
+      return [r.id, {
+        preview: info?.preview ?? "",
+        spawnedFrom: liveParent && liveParent !== r.id ? liveParent : null,
+      }];
+    }));
+  }
+
+  /** Each chat's first message on one line, read from the thread the chat started in. */
+  async firstMessages(rows: readonly TitledRow[]): Promise<Map<string, string>> {
+    const meta = await this.firstMessageMeta(rows);
+    return new Map(rows.map((r) => [r.id, meta.get(r.id)?.preview ?? ""]));
   }
 
   /** What each chat is called: its name, else its first message. */

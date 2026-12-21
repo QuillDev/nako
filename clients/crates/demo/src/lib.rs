@@ -205,6 +205,23 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 title: "Fix WMS kit swap reconciliation".into(),
                 started_at: now - 90_000.0,
                 temporary: Some(true),
+                finished: true,
+                ..Default::default()
+            },
+            SessionRow {
+                id: "ses-3a".into(),
+                title: "Plan: tighten kit swap guardrails".into(),
+                started_at: now - 86_000.0,
+                status: Some(ChatStatus::Working),
+                spawned_from: Some("ses-3".into()),
+                ..Default::default()
+            },
+            SessionRow {
+                id: "ses-3b".into(),
+                title: "Back office: show swap origin".into(),
+                started_at: now - 85_000.0,
+                status: Some(ChatStatus::Working),
+                spawned_from: Some("ses-3".into()),
                 ..Default::default()
             },
             SessionRow {

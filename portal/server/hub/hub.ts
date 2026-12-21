@@ -183,6 +183,7 @@ export class Hub {
       const chat = field(row, "chat_id") ?? null;
       if (typeof chat === "string" && CHANNELS.has(chat)) inboxes.add(session);
       const previewText = typeof field(row, "preview") === "string" ? (field(row, "preview") as string) : "";
+      const spawnedFrom = field(row, "spawned_from");
       rows.push({
         id: session,
         chat,
@@ -196,6 +197,7 @@ export class Hub {
         ...(field(row, "temporary") ? { temporary: true } : {}),
         status: this.status.get(session) ?? null,
         finished: this.unread.has(session),
+        ...(typeof spawnedFrom === "string" && spawnedFrom ? { spawned_from: spawnedFrom } : {}),
       });
     }
     if (memberAccountId === undefined) this.inboxes = inboxes;

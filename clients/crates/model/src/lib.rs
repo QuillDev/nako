@@ -1429,8 +1429,13 @@ pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) 
     }
 }
 
+pub struct SidebarChatNode<'a> {
+    pub row: &'a SessionRow,
+    pub children: Vec<SidebarChatNode<'a>>,
+}
+
 pub enum SidebarEntry<'a> {
-    Chat(&'a SessionRow),
+    Chat(SidebarChatNode<'a>),
     Group(ChatGroup, Vec<&'a SessionRow>),
 }
 
@@ -1439,35 +1444,164 @@ pub struct SidebarBuckets<'a> {
     pub sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)>,
 }
 
-/// Pinned chats appear individually at the top. Each group takes the age bucket
-/// of its first unpinned chat in the supplied order.
+fn tree_root<'a>(
+    id: &'a str,
+    parent_of: &HashMap<&'a str, &'a str>,
+    eligible: &HashMap<&'a str, &'a SessionRow>,
+) -> &'a SessionRow {
+    let mut cur = id;
+    while let Some(&pid) = parent_of.get(cur) {
+        cur = pid;
+    }
+    eligible[cur]
+}
+
+fn build_chat_node<'a>(
+    row: &'a SessionRow,
+    children_of: &HashMap<&'a str, Vec<&'a SessionRow>>,
+) -> SidebarChatNode<'a> {
+    let children = children_of
+        .get(row.id.as_str())
+        .map(|kids| {
+            kids.iter()
+                .map(|kid| build_chat_node(kid, children_of))
+                .collect()
+        })
+        .unwrap_or_default();
+    SidebarChatNode { row, children }
+}
+
+fn subtree_max_started_at(node: &SidebarChatNode<'_>) -> f64 {
+    node.children
+        .iter()
+        .map(subtree_max_started_at)
+        .fold(node.row.started_at, f64::max)
+}
+
+/// Pinned chats (with any ungrouped spawned descendants) appear at the top. Each group
+/// takes the age bucket of its first unpinned chat; each ungrouped chat tree takes the
+/// newest `started_at` bucket in its subtree and appears at its first-seen position.
 pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBuckets<'a> {
     let inbox = sessions.iter().find(|s| s.is_notifications());
     let mut sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)> = Vec::new();
 
-    let pinned: Vec<_> = sessions
+    let eligible: HashMap<&'a str, &'a SessionRow> = sessions
         .iter()
-        .filter(|r| !r.is_notifications() && r.is_pinned())
-        .map(SidebarEntry::Chat)
+        .filter(|r| !r.is_notifications() && r.group.is_none())
+        .map(|r| (r.id.as_str(), r))
         .collect();
+
+    // Link each eligible child to its spawned parent while preventing cycles.
+    let mut parent_of: HashMap<&'a str, &'a str> = HashMap::new();
+    for row in sessions
+        .iter()
+        .filter(|r| !r.is_notifications() && r.group.is_none())
+    {
+        let Some(pid) = row.spawned_from.as_deref() else {
+            continue;
+        };
+        if pid == row.id || !eligible.contains_key(pid) {
+            continue;
+        }
+        let mut cur = pid;
+        let mut creates_cycle = false;
+        while let Some(&next) = parent_of.get(cur) {
+            if next == row.id {
+                creates_cycle = true;
+                break;
+            }
+            cur = next;
+        }
+        if !creates_cycle {
+            parent_of.insert(row.id.as_str(), pid);
+        }
+    }
+
+    // If a child is pinned while none of its ancestors are pinned, detach it so it becomes
+    // its own root in "pinned" (bringing any of its own descendants along).
+    let detach_pinned: Vec<&'a str> = parent_of
+        .keys()
+        .copied()
+        .filter(|&id| {
+            if !eligible[id].is_pinned() {
+                return false;
+            }
+            let mut cur = id;
+            while let Some(&pid) = parent_of.get(cur) {
+                if eligible[pid].is_pinned() {
+                    return false;
+                }
+                cur = pid;
+            }
+            true
+        })
+        .collect();
+    for id in detach_pinned {
+        parent_of.remove(id);
+    }
+
+    let mut children_of: HashMap<&'a str, Vec<&'a SessionRow>> = HashMap::new();
+    for row in sessions {
+        if let Some(&pid) = parent_of.get(row.id.as_str()) {
+            children_of.entry(pid).or_default().push(row);
+        }
+    }
+
+    let mut placed_roots: HashSet<&'a str> = HashSet::new();
+    let mut pinned: Vec<SidebarEntry<'a>> = Vec::new();
+    for row in sessions.iter().filter(|r| !r.is_notifications()) {
+        if row.group.is_some() {
+            if row.is_pinned() {
+                pinned.push(SidebarEntry::Chat(SidebarChatNode {
+                    row,
+                    children: Vec::new(),
+                }));
+            }
+            continue;
+        }
+        let root = tree_root(row.id.as_str(), &parent_of, &eligible);
+        if root.is_pinned() && placed_roots.insert(root.id.as_str()) {
+            pinned.push(SidebarEntry::Chat(build_chat_node(root, &children_of)));
+        }
+    }
     if !pinned.is_empty() {
         sections.push(("pinned", pinned));
     }
 
     let mut group_pos: BTreeMap<String, (usize, usize)> = BTreeMap::new();
-    for row in sessions
-        .iter()
-        .filter(|r| !r.is_notifications() && !r.is_pinned())
-    {
-        if let Some(ref grp) = row.group
-            && let Some(&(sec_idx, entry_idx)) = group_pos.get(&grp.id)
-        {
-            if let SidebarEntry::Group(_, ref mut rows) = sections[sec_idx].1[entry_idx] {
-                rows.push(row);
+    for row in sessions.iter().filter(|r| !r.is_notifications()) {
+        if let Some(ref grp) = row.group {
+            if row.is_pinned() {
+                continue;
             }
+            if let Some(&(sec_idx, entry_idx)) = group_pos.get(&grp.id) {
+                if let SidebarEntry::Group(_, ref mut rows) = sections[sec_idx].1[entry_idx] {
+                    rows.push(row);
+                }
+                continue;
+            }
+            let label = format_age_bucket(row.started_at);
+            let sec_idx = match sections.iter().position(|(l, _)| *l == label) {
+                Some(i) => i,
+                None => {
+                    sections.push((label, Vec::new()));
+                    sections.len() - 1
+                }
+            };
+            let entry_idx = sections[sec_idx].1.len();
+            sections[sec_idx]
+                .1
+                .push(SidebarEntry::Group(grp.clone(), vec![row]));
+            group_pos.insert(grp.id.clone(), (sec_idx, entry_idx));
             continue;
         }
-        let label = format_age_bucket(row.started_at);
+
+        let root = tree_root(row.id.as_str(), &parent_of, &eligible);
+        if root.is_pinned() || !placed_roots.insert(root.id.as_str()) {
+            continue;
+        }
+        let node = build_chat_node(root, &children_of);
+        let label = format_age_bucket(subtree_max_started_at(&node));
         let sec_idx = match sections.iter().position(|(l, _)| *l == label) {
             Some(i) => i,
             None => {
@@ -1475,15 +1609,7 @@ pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBucke
                 sections.len() - 1
             }
         };
-        if let Some(ref grp) = row.group {
-            let entry_idx = sections[sec_idx].1.len();
-            sections[sec_idx]
-                .1
-                .push(SidebarEntry::Group(grp.clone(), vec![row]));
-            group_pos.insert(grp.id.clone(), (sec_idx, entry_idx));
-        } else {
-            sections[sec_idx].1.push(SidebarEntry::Chat(row));
-        }
+        sections[sec_idx].1.push(SidebarEntry::Chat(node));
     }
 
     SidebarBuckets { inbox, sections }
@@ -1824,5 +1950,127 @@ mod tests {
             }
         );
         assert!(!tail.show_working);
+    }
+
+    fn session(id: &str, started_at: f64, pinned: bool, spawned_from: Option<&str>) -> SessionRow {
+        SessionRow {
+            id: id.into(),
+            title: id.into(),
+            started_at,
+            pinned,
+            spawned_from: spawned_from.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn flatten_node(node: &SidebarChatNode<'_>) -> String {
+        if node.children.is_empty() {
+            node.row.id.clone()
+        } else {
+            let kids: Vec<String> = node.children.iter().map(flatten_node).collect();
+            format!("{}[{}]", node.row.id, kids.join(","))
+        }
+    }
+
+    fn describe_buckets(buckets: &SidebarBuckets<'_>) -> Vec<(&'static str, Vec<String>)> {
+        buckets
+            .sections
+            .iter()
+            .map(|(label, entries)| {
+                let items = entries
+                    .iter()
+                    .map(|e| match e {
+                        SidebarEntry::Chat(node) => flatten_node(node),
+                        SidebarEntry::Group(g, rows) => {
+                            let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+                            format!("group:{}({})", g.id, ids.join(","))
+                        }
+                    })
+                    .collect();
+                (*label, items)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sidebar_nests_spawned_children_and_promotes_active_tree() {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let yesterday = now - 86_400.0;
+        let sessions = vec![
+            session("c2", now - 10.0, false, Some("p1")),
+            session("c1", now - 20.0, false, Some("p1")),
+            session("gc1", now - 30.0, false, Some("c1")),
+            session("other", now - 60.0, false, None),
+            session("p1", yesterday, false, None),
+        ];
+
+        let buckets = partition_sidebar_buckets(&sessions);
+        assert_eq!(
+            describe_buckets(&buckets),
+            vec![("today", vec!["p1[c2,c1[gc1]]".into(), "other".into()])]
+        );
+    }
+
+    #[test]
+    fn sidebar_pinned_parent_brings_children_and_pinned_child_detaches() {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let sessions = vec![
+            session("pin_parent", now - 300.0, true, None),
+            session("pin_child_only", now - 10.0, true, Some("unpinned_parent")),
+            session("kid_of_pinned", now - 5.0, false, Some("pin_parent")),
+            session("kid_of_detached", now - 4.0, false, Some("pin_child_only")),
+            session("unpinned_parent", now - 100.0, false, None),
+            session("unpinned_sibling", now - 20.0, false, Some("unpinned_parent")),
+        ];
+
+        let buckets = partition_sidebar_buckets(&sessions);
+        assert_eq!(
+            describe_buckets(&buckets),
+            vec![
+                (
+                    "pinned",
+                    vec![
+                        "pin_parent[kid_of_pinned]".into(),
+                        "pin_child_only[kid_of_detached]".into(),
+                    ]
+                ),
+                ("today", vec!["unpinned_parent[unpinned_sibling]".into()]),
+            ]
+        );
+    }
+
+    #[test]
+    fn sidebar_handles_orphans_grouped_parents_and_cycles() {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let grp = ChatGroup {
+            id: "g1".into(),
+            name: "Group".into(),
+            color: "blue".into(),
+            goal: None,
+            lead_session: Some("gp".into()),
+        };
+        let mut gp = session("gp", now - 100.0, false, None);
+        gp.group = Some(grp);
+        let sessions = vec![
+            session("orphan", now - 10.0, false, Some("archived_parent")),
+            gp,
+            session("child_of_grouped", now - 20.0, false, Some("gp")),
+            session("cyc_a", now - 30.0, false, Some("cyc_b")),
+            session("cyc_b", now - 40.0, false, Some("cyc_a")),
+        ];
+
+        let buckets = partition_sidebar_buckets(&sessions);
+        assert_eq!(
+            describe_buckets(&buckets),
+            vec![(
+                "today",
+                vec![
+                    "orphan".into(),
+                    "group:g1(gp)".into(),
+                    "child_of_grouped".into(),
+                    "cyc_b[cyc_a]".into(),
+                ]
+            )]
+        );
     }
 }

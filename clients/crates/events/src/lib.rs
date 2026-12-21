@@ -742,15 +742,12 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 let shared: Arc<[u8]> = Arc::from(bytes);
                 // Stay on Rune's shared image pages so large photos can't evict each
                 // other mid-scroll. Scaled loads need streaming enabled to animate.
-                #[cfg(target_os = "android")]
                 let img = s.image_cache.load_scaled_with_limits(
                     Arc::clone(&shared),
                     512.0,
                     1.0,
                     rune::ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
                 );
-                #[cfg(not(target_os = "android"))]
-                let img = s.image_cache.load(Arc::clone(&shared));
                 s.fetched_image_bytes.insert(url.clone(), shared);
                 s.fetched_images.insert(url, img);
             }

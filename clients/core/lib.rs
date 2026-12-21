@@ -113,10 +113,7 @@ pub fn start() {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             s.mount_html_thumbnails();
             let video_changed = s.poll_video(tx);
-            #[cfg(target_os = "android")]
             let original_changed = s.poll_original();
-            #[cfg(not(target_os = "android"))]
-            let original_changed = false;
             let sidebar_changed = s.poll_sidebar(now, tx);
             s.finish_viewer_frame()
                 || s.finish_desktop_frame()

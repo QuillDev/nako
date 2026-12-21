@@ -31,14 +31,12 @@ impl LightboxHost for AppState {
     }
 }
 
-#[cfg(target_os = "android")]
 pub struct Original {
     pub preview: rune::ImageId,
     pub image: rune::Image,
     pub ready: bool,
 }
 
-#[cfg(target_os = "android")]
 impl AppState {
     // Keep just the selected original alive. The preview stays on screen until
     // the upload wakes us for a layout pass with the original dimensions.
@@ -65,7 +63,11 @@ impl AppState {
         if !image.is_ready() || image.error().is_some() {
             return false;
         }
-        let ready = image.is_resident() || image.is_animated() || rune::gpu_ready_instant().is_none();
+        // Web uploads on draw, so there is no background upload to wait for.
+        let ready = cfg!(target_arch = "wasm32")
+            || rune::gpu_ready_instant().is_none()
+            || image.is_animated()
+            || image.is_resident();
         if !ready {
             image.warm();
         }
@@ -596,7 +598,6 @@ pub struct ChatFiles {
     pub drag_width: Option<f32>,
     pub return_to_grid: bool,
     pub video: Option<Video>,
-    #[cfg(target_os = "android")]
     pub original: Option<Original>,
     pub thumbnails: HashMap<String, Thumbnail>,
     pub pending: VecDeque<LightboxItem>,

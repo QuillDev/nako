@@ -644,4 +644,46 @@ fn account_page(s: &AppState, k: &Kit) -> El {
         .child(section_heading("Passkeys", k))
         .child(row().w_full().justify_end().child(add.build(k)))
         .child(list)
+        .children(s.owner().then(|| nakopass(s, k)))
+}
+
+fn nakopass(s: &AppState, k: &Kit) -> El {
+    let Some(configured) = s.settings.master_configured else { return el() };
+    let mut section = col().w_full().gap(10.).child(section_heading("Nakopass", k));
+    let feedback = s.settings.feedback.get(&Setting::MasterPassword);
+    if !s.settings.master_editing {
+        return section.child(setting_row(
+            "Master password", k,
+            action_button(if configured { "Change" } else { "Set up" }, ButtonVariant::Neutral, feedback, k)
+                .on_press(|s: &mut AppState| s.edit_master_password(true))
+                .build(k),
+        ));
+    };
+    let pending = matches!(feedback, Some(Feedback::Pending));
+    for (i, field) in s.settings.master_fields.iter().enumerate().skip(if configured { 0 } else { 1 }) {
+        let label = match i {
+            0 => "Current master password",
+            1 if configured => "New master password",
+            1 => "Master password",
+            _ => "Confirm master password",
+        };
+        section = section.child(col().gap(6.)
+            .child(text(label).font(k.ty.text_small).color(k.c.text_base))
+            .child(TextInput::new(format!("master-{i}"), field)
+                .label(label)
+                .placeholder(if i == 1 { "At least 15 characters" } else { label })
+                .secure().large().width(None).disabled(pending)
+                .on_edit(move |s: &mut AppState| &mut s.settings.master_fields[i])
+                .on_submit(|s, _| s.save_master_password())
+                .build(k)));
+    }
+    section.children(action_error(feedback, k))
+        .child(text(if configured { "Changing this locks all nakopass clients." } else { "Use this password to unlock nakopass on all your devices." })
+            .font(k.ty.small).color(k.c.text_muted).wrap())
+        .child(row().justify_end().gap(8.)
+            .child(Button::new("Cancel").variant(ButtonVariant::Ghost).disabled(pending)
+                .on_press(|s: &mut AppState| s.edit_master_password(false)).build(k))
+            .child(Button::new(if configured { "Change password" } else { "Set password" })
+                .variant(ButtonVariant::Submit).disabled(pending)
+                .on_press(AppState::save_master_password).build(k)))
 }

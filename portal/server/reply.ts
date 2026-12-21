@@ -165,7 +165,8 @@ function sameHost(request: Request, portal: Origin) {
 export const PASSKEY_EXTENSION_ORIGIN = "chrome-extension://cmiedggglgmacmboadhgdcainnfkiego";
 
 function isExtensionPasskeyPath(path: string) {
-  return path === "/api/agent-passkeys"
+  return /^\/api\/nakopass\/(unlock|lock|save|assert)$/.test(path)
+    || path === "/api/agent-passkeys"
     || path === "/api/agent-passkeys/assert"
     || path === "/api/agent-passkeys/verify/options"
     || path === "/api/agent-passkeys/verify/save"

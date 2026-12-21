@@ -1,10 +1,11 @@
 /** Settings > Secrets: list, reveal, set, and remove routes. */
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
+import { vaultPassword } from "../auth/vault-password.ts";
 import { vaultVerification } from "../auth/vault-verification.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import {
-  AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
+  AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite, VaultPasskeySave, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
 } from "../contracts/settings.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
@@ -34,6 +35,12 @@ type SecretsHub = Pick<
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const verification = vaultVerification(store, origin, cookie);
+  const vault = vaultPassword(store, origin, cookie);
+  function exactSite(site: { origin: string; rp_id?: string | undefined; cross_origin?: boolean | undefined }) {
+    const url = URL.parse(site.origin);
+    if (site.cross_origin || url?.protocol !== "https:" || url.origin !== site.origin || url.hostname !== site.rp_id ||
+        (url.hostname === origin.hostname && url.origin !== origin.origin)) throw httpError(400);
+  }
   const auth = (handler: Handler): Handler => (request, params) => {
     requireLogin(store, request, cookie);
     return handler(request, params);
@@ -70,11 +77,26 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       await available();
       return json({ removed: await hub.removeSecret(name) });
     }),
-    "GET /api/agent-passkeys": auth(async () => {
+    ...vault.routes,
+    "POST /api/nakopass/save": async request => {
+      const { passkey, challenge } = await readBody(request, VaultPasskeySave);
+      vault.verify(request, "save", { origin: passkey.origin, rp_id: passkey.rp_id, challenge });
+      exactSite(passkey);
+      await available();
+      return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
+    },
+    "POST /api/nakopass/assert": async request => {
+      const body = await readBody(request, AgentPasskeyAssert);
+      vault.verify(request, "assert", body);
+      exactSite(body);
+      await available();
+      return json(await hub.assertAgentPasskey(body, true));
+    },
+    "GET /api/agent-passkeys": vault.auth(async () => {
       await available();
       return json(await hub.agentPasskeys());
     }),
-    "POST /api/agent-passkeys": auth(async (request) => {
+    "POST /api/agent-passkeys": vault.auth(async (request) => {
       await available();
       const body = await readBody(request, AgentPasskeyWrite);
       const saved = await privateWrite(() => hub.saveAgentPasskey(body), body.private_key);
@@ -95,42 +117,42 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       verification.finish(request, proof, { action: "assert", origin, rp_id, challenge, target: name });
       return json(await hub.assertAgentPasskey(assertion, true));
     }),
-    "POST /api/agent-passkeys/assert": auth(async (request) => {
+    "POST /api/agent-passkeys/assert": vault.auth(async (request) => {
       await available();
       const body = await readBody(request, AgentPasskeyAssert);
       return json(await hub.assertAgentPasskey(body));
     }),
-    "POST /api/agent-passkeys/{name}/remove": auth(async (_request, { name }) => {
+    "POST /api/agent-passkeys/{name}/remove": vault.auth(async (_request, { name }) => {
       await available();
       return json({ removed: await hub.removeAgentPasskey(name) });
     }),
-    "GET /api/vault-logins": auth(async () => {
+    "GET /api/vault-logins": vault.auth(async () => {
       await available();
       return json(await hub.vaultLogins());
     }),
-    "POST /api/vault-logins": auth(async (request) => {
+    "POST /api/vault-logins": vault.auth(async (request) => {
       await available();
       const body = await readBody(request, VaultLoginWrite);
       const saved = await privateWrite(() => hub.saveVaultLogin(body), body.password, body.totp_secret, body.notes);
       return json(saved);
     }),
-    "POST /api/vault-logins/{id}/secret": auth(async (_request, { id }) => {
+    "POST /api/vault-logins/{id}/secret": vault.auth(async (_request, { id }) => {
       await available();
       const secret = await hub.vaultLoginSecret(id);
       if (secret === null) return json({ error: "Login not found" }, 404);
       return json(secret);
     }),
-    "POST /api/vault-logins/{id}/totp": auth(async (_request, { id }) => {
+    "POST /api/vault-logins/{id}/totp": vault.auth(async (_request, { id }) => {
       await available();
       const totp = await hub.vaultLoginTotp(id);
       if (totp === null) return json({ error: "No OTP configured for this login" }, 404);
       return json(totp);
     }),
-    "POST /api/vault-logins/{id}/remove": auth(async (_request, { id }) => {
+    "POST /api/vault-logins/{id}/remove": vault.auth(async (_request, { id }) => {
       await available();
       return json({ removed: await hub.removeVaultLogin(id) });
     }),
-    "POST /api/vault-logins/import/bitwarden": auth(async (request) => {
+    "POST /api/vault-logins/import/bitwarden": vault.auth(async (request) => {
       await available();
       const body = await readBody(request, BitwardenImportWrite);
       const imported = await privateWrite(() => hub.importBitwarden(body.json), body.json);

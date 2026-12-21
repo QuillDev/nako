@@ -857,6 +857,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
             },
 
             // Settings events
+            BackendEvent::MasterPasswordStatus(configured) => s.settings.master_configured = Some(configured),
             BackendEvent::PasskeysLoaded(keys) => {
                 s.settings.passkeys = keys;
                 s.settings.passkeys_loaded = true;
@@ -1273,6 +1274,10 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     && let Some(tool) = test.tools.iter_mut().find(|t| t.name == *tool)
                 {
                     tool.on = !tool.on;
+                }
+                if setting == Setting::MasterPassword && result.is_ok() {
+                    s.settings.master_configured = Some(true);
+                    s.edit_master_password(false);
                 }
                 if setting == Setting::AddServer && result.is_ok() {
                     s.settings.mcp_custom_name = TextEdit::default();

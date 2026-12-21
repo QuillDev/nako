@@ -289,6 +289,11 @@ pub fn list_modules() -> Call<Vec<ModuleInfo>> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn master_password_status() -> Call<MasterPasswordStatus> {
+    let path = "/api/nakopass/password".to_owned();
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn owner_requests() -> Call<RequestInbox> {
     let path = "/api/owner-requests".to_owned();
     Call::new(Method::GET, path, Body::None)
@@ -772,6 +777,31 @@ pub fn set_module(name: &str, body: ModuleChange) -> Call<Vec<ModuleInfo>> {
 
 pub fn module_account(name: &str, body: ModuleAccountLookup) -> Call<ModuleAccount> {
     let path = format!("/api/modules/{}/account", segment(name));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn vault_assert_passkey(body: AgentPasskeyAssert) -> Call<AgentPasskeyAssertion> {
+    let path = "/api/nakopass/assert".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn lock_vault() -> Call<Acknowledged> {
+    let path = "/api/nakopass/lock".to_owned();
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
+pub fn set_master_password(body: MasterPasswordWrite) -> Call<Acknowledged> {
+    let path = "/api/nakopass/password".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn vault_save_passkey(body: VaultPasskeySave) -> Call<AgentPasskeyInfo> {
+    let path = "/api/nakopass/save".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn unlock_vault(body: VaultUnlock) -> Call<VaultSession> {
+    let path = "/api/nakopass/unlock".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

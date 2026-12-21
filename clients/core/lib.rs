@@ -10,6 +10,8 @@ pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
 pub use nako_client_ui_common::icons;
 pub use nako_client_links as links;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use nako_client_ui_desktops::local_dive;
 pub use nako_client_state::machines;
 pub use nako_client_model as model;
 pub use nako_client_audio::skydive_audio;
@@ -257,6 +259,13 @@ pub fn start() {
     if let Some(tray) = setup_tray(handle.clone()) {
         handle.update(move |s, _| s.machines.tray = Some(tray));
     }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let app = {
+        let mut app = app;
+        app.overlay(local_dive::spec(), local_dive::LocalDive::default());
+        app
+    };
 
     app.run();
 

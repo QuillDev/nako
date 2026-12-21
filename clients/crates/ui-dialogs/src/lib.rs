@@ -417,40 +417,18 @@ pub fn build_dialogs(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<E
 
         // 5b. Desktop delete confirmation dialog
         ActiveModal::ConfirmPurgeDesktop { name } => {
-            let actions = if is_phone(cx) {
-                nako_rune_ui::slide_confirm::slide_to_confirm(
-                    "desktop-delete-slide",
-                    "Slide to delete",
-                    false,
-                    cx.window_size().0 - nako_rune_ui::modal::MODAL_PADDING * 2.0,
-                    &danger_submit_kit(k),
-                    cx,
-                    AppState::confirm_purge_desktop,
-                )
-            } else {
-                row()
-                    .w_full()
-                    .justify_end()
-                    .gap(8.0)
-                    .child(
-                        Button::new("Cancel")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Large)
-                            .on_press(|s: &mut AppState| s.close_modal())
-                            .build(k)
-                            .key("desktop-delete-cancel"),
-                    )
-                    .child(
-                        Button::new("Delete")
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Large)
-                            .on_press(|s: &mut AppState| s.confirm_purge_desktop())
-                            .build(&danger_submit_kit(k))
-                            .key("desktop-delete-confirm"),
-                    )
-            };
+            let actions = delete_actions("desktop-delete", AppState::confirm_purge_desktop, k, cx);
             Modal::new("desktop-delete-dialog", format!("Delete {name}?"))
                 .description("Its Chrome profile goes with it.")
+                .width(380.0)
+                .footer(actions)
+                .build(k, cx, layer);
+        }
+
+        ActiveModal::ConfirmDeleteChat { .. } => {
+            let actions = delete_actions("chat-delete", AppState::confirm_delete_chat, k, cx);
+            Modal::new("chat-delete-dialog", "Delete this chat?")
+                .description("Its messages and files are gone for good.")
                 .width(380.0)
                 .footer(actions)
                 .build(k, cx, layer);
@@ -2134,6 +2112,42 @@ fn search_dialog(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>) 
     layer.extend(menus);
 }
 
+/// Cancel and Delete, or a slide to confirm on phones.
+fn delete_actions(key: &'static str, confirm: fn(&mut AppState), k: &Kit, cx: &Cx<AppState>) -> El {
+    if is_phone(cx) {
+        nako_rune_ui::slide_confirm::slide_to_confirm(
+            &format!("{key}-slide"),
+            "Slide to delete",
+            false,
+            cx.window_size().0 - nako_rune_ui::modal::MODAL_PADDING * 2.0,
+            &danger_submit_kit(k),
+            cx,
+            confirm,
+        )
+    } else {
+        row()
+            .w_full()
+            .justify_end()
+            .gap(8.0)
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Large)
+                    .on_press(|s: &mut AppState| s.close_modal())
+                    .build(k)
+                    .key(format!("{key}-cancel")),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Large)
+                    .on_press(confirm)
+                    .build(&danger_submit_kit(k))
+                    .key(format!("{key}-confirm")),
+            )
+    }
+}
+
 fn snoozed_actions(s: &AppState, r: &SearchRow, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = r.id.clone();
     let open = matches!(&s.popover, ActivePopover::SnoozedActions(chat) if chat == &id);
@@ -2141,6 +2155,7 @@ fn snoozed_actions(s: &AppState, r: &SearchRow, k: &Kit, layer: &mut Vec<El>) ->
     let id_res = r.id.clone();
     let id_ren = r.id.clone();
     let id_arc = r.id.clone();
+    let id_del = r.id.clone();
 
     Menu::new(format!("snoozed-actions-{}", r.id))
         .open(open)
@@ -2184,6 +2199,12 @@ fn snoozed_actions(s: &AppState, r: &SearchRow, k: &Kit, layer: &mut Vec<El>) ->
                         archived: true,
                     });
                 }),
+        )
+        .item(
+            MenuItem::new("Delete")
+                .danger(true)
+                .icon(&icons::TRASH)
+                .on_select(move |s: &mut AppState| s.start_delete_chat(id_del.clone())),
         )
         .on_close(|s: &mut AppState| s.close_popovers())
         .build(k, layer)

@@ -646,6 +646,7 @@ export class PortalLink {
         await store.setArchived(live.id, Boolean(archived));
         if (archived) rt.emitThread({ event: "session_archived", accountId: live.account_id, session: live.id });
       },
+      delete_chat: async (session: string) => rt.deleteChat(await this.#requireOwnerSession(String(session))),
       // The hub checks these flags before notifying either an owner or a member.
       is_archived: async (session: string) => {
         const row = await store.liveSession(String(session));
@@ -863,6 +864,10 @@ export class PortalLink {
           if (value) rt.emitThread({ event: "session_archived", accountId, session: id });
         } else throw new ValueError("Invalid chat update");
         return id;
+      },
+      member_delete_chat: async (accountId: string, session: string) => {
+        await check(accountId);
+        return rt.deleteChat(await thread(accountId, session));
       },
       member_team_workspace: teamMember,
       member_upload: async (accountId: string, session: string | null, text: string, clientId: string | null, model: unknown, files: PortalFile[]) => {

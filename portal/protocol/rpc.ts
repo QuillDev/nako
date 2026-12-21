@@ -30,7 +30,7 @@ export const BACKEND_SYNC = [
 
 export const BACKEND_ASYNC = [
   "machine_poll", "machine_states", "machine_stop", "machine_forget", "machine_chat", "machine_status", "machine_cancel", "machine_release", "machine_dive", "machine_frame",
-  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_upload", "member_inbound", "member_google_inbound", "member_create_with_model", "send_now", "resolve", "set_session_model",
+  "restart_work", "restart_thread", "gateway_handoff", "new_thread", "adopt", "inbound", "member_upload", "member_inbound", "member_google_inbound", "member_create_with_model", "send_now", "delete_chat", "member_delete_chat", "resolve", "set_session_model",
 ] as const;
 
 export const BACKEND_METHODS = [...BACKEND_SYNC, ...BACKEND_ASYNC] as const;

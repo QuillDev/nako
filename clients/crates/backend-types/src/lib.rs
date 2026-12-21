@@ -164,6 +164,7 @@ pub enum BackendCmd {
         session: String,
         archived: bool,
     },
+    DeleteSession(String),
     SnoozeSession {
         session: String,
         until: Option<f64>,

@@ -394,6 +394,7 @@ fn chat_row(
     let id_grp = r.id.clone();
     let id_snz = r.id.clone();
     let id_arc = r.id.clone();
+    let id_del = r.id.clone();
 
     let mut menu = context_menu(format!("sb-ctx-{}", r.id), built, ctx_point)
         .item(
@@ -459,6 +460,12 @@ fn chat_row(
                     archived: true,
                 });
             }),
+    )
+    .item(
+        MenuItem::new("Delete")
+            .danger(true)
+            .icon(&icons::TRASH)
+            .on_select(move |s: &mut AppState| s.start_delete_chat(id_del.clone())),
     )
         .on_close(|s: &mut AppState| s.close_popovers())
         .build(k, layer)

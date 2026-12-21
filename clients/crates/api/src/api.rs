@@ -933,6 +933,11 @@ pub fn run_command(session: &str, body: SessionCommand) -> Call<SessionCommandRe
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn delete_session(session: &str) -> Call<Acknowledged> {
+    let path = format!("/api/sessions/{}/delete", segment(session));
+    Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
+}
+
 pub fn set_session_group(session: &str, body: SetSessionGroup) -> Call<SessionGroup> {
     let path = format!("/api/sessions/{}/group", segment(session));
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))

@@ -28,6 +28,7 @@ export const endpoints = {
   "POST /api/sessions/{session}/send-now": { name: "send_now", body: SendNow, response: Acknowledged },
   "POST /api/sessions/{session}/stop": { name: "stop_session", response: Acknowledged },
   "POST /api/sessions/{session}/archive": { name: "archive_session", body: ArchiveSession, response: Acknowledged },
+  "POST /api/sessions/{session}/delete": { name: "delete_session", response: Acknowledged },
   "POST /api/sessions/{session}/pin": { name: "pin_session", body: PinSession, response: Acknowledged },
   "POST /api/sessions/{session}/snooze": { name: "snooze_session", body: SnoozeSession, response: Acknowledged },
   "POST /api/sessions/{session}/title": { name: "rename_session", body: RenameSession, response: Acknowledged },

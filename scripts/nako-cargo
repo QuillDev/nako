@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local Rust builds for Rune apps. Keep packaging on the project's toolchain.
+# Local Rust builds. Keep packaging on the project's toolchain.
 set -euo pipefail
 
 nightly=nightly-2026-12-20
@@ -7,12 +7,15 @@ case "${1:-}" in
     build|run|test|check) ;;
     *) exec cargo "$@" ;;
 esac
-native=true
-for arg in "$@"; do
-    case "$arg" in
+
+target=${CARGO_BUILD_TARGET:-}
+args=("$@")
+for i in "${!args[@]}"; do
+    case "${args[i]}" in
         --) break ;;
         --release|-r|--profile|--profile=*) exec cargo "$@" ;;
-        --target|--target=*) native=false ;;
+        --target) target=${args[i+1]:-} ;;
+        --target=*) target=${args[i]#*=} ;;
     esac
 done
 
@@ -23,11 +26,20 @@ if [[ -z ${RUSTC_WRAPPER+x} ]] && command -v kache >/dev/null; then
     export RUSTC_WRAPPER=kache
 fi
 
-# LLVM handles third-party SIMD and proc macros. Only switch our own crates.
-if [[ $native == true && -z ${CARGO_BUILD_TARGET:-} && $(uname -sm) == 'Linux x86_64' ]] &&
-    rustup run "$nightly" rustc -Zcodegen-backend=cranelift --print cfg >/dev/null 2>&1; then
-    exec rustup run "$nightly" cargo -Zcodegen-backend \
-        --config 'profile.dev.codegen-backend="cranelift"' \
-        --config 'profile.dev.package."*".codegen-backend="llvm"' "$@"
+if [[ $(uname -sm) != 'Linux x86_64' ]] ||
+    ! sysroot=$(rustup run "$nightly" rustc -Zcodegen-backend=cranelift --print sysroot 2>/dev/null); then
+    exec cargo "$@"
 fi
-exec cargo "$@"
+
+case "$target" in
+    '')
+        # Keep third-party SIMD and proc macros on LLVM for native apps.
+        backend=(--config 'profile.dev.codegen-backend="cranelift"'
+                 --config 'profile.dev.package."*".codegen-backend="llvm"') ;;
+    wasm32-unknown-unknown|aarch64-linux-android|armv7-linux-androideabi|x86_64-linux-android)
+        # Only host build scripts, proc macros and their dependencies use Cranelift.
+        [[ -d $sysroot/lib/rustlib/$target/lib ]] || exec cargo "$@"
+        backend=(--config 'profile.dev.build-override.codegen-backend="cranelift"') ;;
+    *) exec cargo "$@" ;;
+esac
+exec rustup run "$nightly" cargo -Zcodegen-backend "${backend[@]}" "$@"

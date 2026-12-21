@@ -17,10 +17,11 @@ Keep Rust `1.99.1` (matching Rune) for verification and releases. For developmen
 ```sh
 cargo install kache --version '=2.5.1' --locked
 rustup toolchain install nightly-2026-12-20 --profile minimal -c rustc-codegen-cranelift-preview
+rustup target add --toolchain nightly-2026-12-20 wasm32-unknown-unknown aarch64-linux-android armv7-linux-androideabi x86_64-linux-android
 install -Dm755 scripts/nako-cargo "$HOME/.local/bin/nako-cargo"
 ```
 
-Kache reuses builds across worktrees without global Cargo configuration. Cranelift compiles local crates; dependencies use LLVM. Explicit targets (including web and Android) use the project toolchain with caching. Use plain `cargo` for stable checks or `cargo run --release` for an optimized build.
+Kache reuses builds across worktrees without global Cargo configuration. For native builds Cranelift compiles workspace crates and LLVM compiles dependencies. For web and Android development (e.g. `../scripts/nako-cargo check --locked --lib --target wasm32-unknown-unknown`), Cranelift builds host tools such as procedural macros, while LLVM compiles all target code. Without the matching nightly target the script uses the project toolchain. Use plain `cargo` for stable checks or `cargo run --release` for an optimized build.
 
 On Linux, Rune opens native Wayland/X11 windows (`libxkbcommon0` / `libwayland-client0` / Vulkan or CPU fallback). On macOS it renders through Metal (`metal-backend`), and on Windows through D3D12.
 

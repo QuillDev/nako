@@ -28,6 +28,7 @@ function validateAudio(pcm?: string) {
 
 type Mode = "direct" | "nako" | "call" | "guided_call";
 type InputSource = SpeechSource | "typed" | "multiline";
+type Handback = { notice: string; resume?: string };
 
 const cancelCommand = /^(?:stop|cancel|never ?mind)[.!]?$/i;
 const askNako = /^(?:(?:hey[, ]+)?dive[, ]+)?(?:(?:can|could|would) you )?(?:please )?ask nako[, ]+\S/i;
@@ -38,7 +39,7 @@ const driverGraceMs = 15_000;
 function asksForHelp(text: string) {
   const words = text.replace(/^(?:(?:hey[, ]+)?(?:dive|nako)[, ]+)?(?:(?:can|could|would) you )?(?:please )?/i, "");
   if (/^(?:what|which|when|where|who|how)\b.+\?$/i.test(words)) return true;
-  return /^(?:why|how come|explain|investigate|diagnose|troubleshoot|look into|figure out|help me understand)\s+\S/i.test(words);
+  return /^(?:why|how come|explain|help me understand)\s+\S/i.test(words);
 }
 
 function nameOf(lease: DiveLease) {
@@ -84,7 +85,7 @@ class Session {
   stopped = false;
   private muted = false;
   private watching = true;
-  private resumeNotice?: string;
+  private resumeNotice?: Handback;
   private driverUntil = 0;
   private readonly history: string[] = [];
   private last = "";
@@ -176,7 +177,7 @@ class Session {
       this.paused = false;
       this.speech?.reset();
       if (this.stopped) return;
-      this.resumeDive(notice);
+      this.resumeDive({ notice });
     };
   }
 
@@ -197,7 +198,7 @@ class Session {
 
   continuation(sessionId: string | undefined) {
     const task = this.privateTask;
-    if (!task?.ownerDelivery || task.inPlace || task.job !== sessionId || !task.desktopGrant) return;
+    if (!task?.driverRequest || task.inPlace || task.job !== sessionId || !task.desktopGrant) return;
     return { id: task.id, goal: task.text };
   }
 
@@ -261,9 +262,9 @@ class Session {
     this.recordHandoff("Dive → Nako");
   }
 
-  private resumeDive(notice: string) {
+  private resumeDive(handback: Handback) {
     if (!this.watching) {
-      this.resumeNotice = notice;
+      this.resumeNotice = handback;
       return;
     }
     this.resumeNotice = undefined;
@@ -273,7 +274,11 @@ class Session {
         this.nakoHasControl = false;
         this.recordHandoff("Nako → Dive");
       });
-      this.client.send(`[Nako] ${notice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`, true);
+      const { notice, resume } = handback;
+      const message = resume
+        ? `Blocker cleared. Check the current screen and continue only the owner's remaining work: ${resume}`
+        : `${notice} Do not retry sign-in or repeat earlier actions. Wait for the owner.`;
+      this.client.send(`[Nako] ${message}`, true);
     } catch {
       this.end("Couldn’t reconnect to Dive.");
     }
@@ -305,6 +310,7 @@ class Session {
       this.cancelTask();
       return;
     }
+    task.resume = undefined;
     const steer = !task.waitingForInput;
     task.waitingForInput = false;
     task.askedOnTurn = false;
@@ -321,7 +327,7 @@ class Session {
       this.finishTakeover(task, "Nako stopped. Check Portal.");
     } else if (!task.waitingForInput && !task.askedOnTurn) {
       const line = reply.text.trim().split("\n")[0]?.slice(0, 200);
-      this.finishTakeover(task, task.lastReport || "Nako finished.", line);
+      this.finishTakeover(task, task.lastReport || "Nako finished.", line, task.resume);
     } else {
       task.askedOnTurn = false;
     }
@@ -360,20 +366,21 @@ class Session {
     clearDesktopPointer(this.manager.root, this.lease.desk.name, this.manager.viewerInstance(this.lease.desk));
   }
 
-  private finishTakeover(task: DiveRequest, notice: string, ownerReply?: string) {
-    if (task.finished && this.privateTask !== task) return;
+  private finishTakeover(task: DiveRequest, notice: string, ownerReply?: string, resume?: string) {
+    if (this.privateTask !== task) return;
     task.finishPrivate(notice);
     task.releaseGrant();
     this.clearDeskPointer();
-    if (this.privateTask === task) this.privateTask = undefined;
-    if (this.request === task) this.request = undefined;
+    this.privateTask = undefined;
+    this.request = resume ? task.driverRequest : undefined;
+    if (this.request) this.driverUntil = performance.now() + driverGraceMs;
     this.takeoverStartedAt = 0;
     this.paused = false;
     this.chat.seq++;
     const message = safeNotice(ownerReply || notice);
     this.message = message.startsWith("Nako:") ? message : `Nako: ${message}`;
     if (!this.stopped && !this.lease.signal.aborted) {
-      this.resumeDive(safeNotice(notice));
+      this.resumeDive({ notice: safeNotice(notice), resume });
     }
   }
 
@@ -398,7 +405,7 @@ class Session {
     this.message = "Nako took over…";
 
     try {
-      if (!callerSessionId) await this.waitForOwner(request.ownerDelivery);
+      if (!callerSessionId) await this.waitForOwner(request.driverRequest?.ownerDelivery);
       const sessionId = callerSessionId ?? await this.ensureSessionId();
       const valid = await this.ctx.isThread(sessionId);
       if (this.privateTask !== request) return { error: "Handoff cancelled." };
@@ -426,7 +433,7 @@ class Session {
       const turn = this.ctx.chats.accept({
         platform: "portal", chatId: this.chatId, userId: "owner", title: this.title,
         sender: { type: "agent", id: request.id }, displayKind: HANDOFF_HIDDEN,
-        text: `Dive paused. You now control "${desk.name}". Continue only the unfinished desktop steps of the latest owner request. Verify the destination and current state first. Do not repeat completed actions or assume permission to sign in. Your final reply resumes Dive.`,
+        text: `Dive paused. You now control "${desk.name}". Resolve only the blocker in the latest owner request, then return any remaining work to Dive via skydive_report with resume. Verify the destination and current state first. Do not repeat completed actions or assume permission to sign in. Your final reply resumes Dive.`,
       });
       void this.watchTakeoverTurn(request, turn);
       return { status: "Nako took over the desktop. Dive is paused until Nako finishes." };
@@ -458,6 +465,7 @@ class Session {
         this.message = "Check the background task in Portal.";
       });
     }
+    if (this.resumeNotice?.resume) this.resumeNotice = { notice: "Cancelled." };
     this.detach();
   }
 
@@ -501,7 +509,7 @@ class Session {
       if (request.ownerDelivery && !request.direct) {
         // Keep any independent job and its reports attached to the original request.
         const desktop = new DiveRequest(request.number, request.text, false);
-        desktop.ownerDelivery = request.ownerDelivery;
+        desktop.driverRequest = request;
         void this.enterTakeover(desktop);
       }
       return;
@@ -721,7 +729,7 @@ class Session {
     if (outcome === "failed") this.finishTakeover(task, "Nako stopped. Check Portal.");
     else if (outcome === "finished") {
       if (task.askedOnTurn) task.askedOnTurn = false;
-      else if (!task.waitingForInput) this.finishTakeover(task, task.lastReport || "Nako finished.");
+      else if (!task.waitingForInput) this.finishTakeover(task, task.lastReport || "Nako finished.", undefined, task.resume);
     }
   }
 
@@ -765,7 +773,13 @@ class Session {
     return rows;
   }
 
-  reportPrivate(request: DiveRequest, update: string, progress?: boolean, needInput?: boolean) {
+  reportPrivate(request: DiveRequest, update: string, progress?: boolean, needInput?: boolean, resume?: string) {
+    if (resume && (!request.driverRequest || progress || needInput || request.waitingForInput)) {
+      return { error: "Only resume unfinished work in a final report after clearing Dive's blocker." };
+    }
+    if (resume && loginRequest(resume)) return { error: "Describe only the remaining desktop work, without sign-in or account details." };
+    request.resume = resume ? advice(resume, true) : undefined;
+    request.lastReport = needInput ? "" : update;
     this.message = `Nako: ${update}`;
     this.chat.seq++;
     if (needInput) {
@@ -774,7 +788,7 @@ class Session {
       return { sent: true, waiting_for_owner: true };
     }
     // A continuation needs its grant through the final reply, including after a result report.
-    if (!progress && !this.continuation(request.job)) this.finishTakeover(request, update);
+    if (!progress && !request.driverRequest) this.finishTakeover(request, update);
     return { sent: true };
   }
 
@@ -886,18 +900,19 @@ function skydiveTools(agents: Map<string, Session>) {
     description: "Send a short non-sensitive status update, owner question, or verified result back to Dive from a takeover or handed-off task. Never include raw passwords, secrets or codes.",
     parameters: z.strictObject({
       message: z.string().trim().min(1).max(400),
+      resume: z.string().trim().min(1).max(400).optional().describe("Only after clearing a Dive blocker: remaining owner-requested desktop steps for Dive to perform after your final reply. No private information."),
       progress: z.boolean().optional().describe("True for interim updates while continuing work."),
       need_input: z.boolean().optional().describe("True when pausing to ask the owner a question in Dive before finishing."),
     }),
-    execute: async ({ message, progress, need_input }, call) => {
+    execute: async ({ message, progress, need_input, resume }, call) => {
       const chat = call.chatId;
       if (!chat) return { error: "No active Dive task. Report only in Portal." };
       const shared = agents.get(chat);
-      if (shared?.privateTask && shared.privateTask.job === call.sessionId && await active(shared, call, true)) {
-        const update = advice(message);
-        shared.privateTask.lastReport = update;
-        return shared.reportPrivate(shared.privateTask, update, progress, need_input);
+      const task = shared?.privateTask;
+      if (shared && task && task.job === call.sessionId && await active(shared, call, true) && shared.privateTask === task) {
+        return shared.reportPrivate(task, advice(message), progress, need_input, resume);
       }
+      if (resume) return { error: "Only a desktop handoff can resume Dive's work." };
       const session = [...agents.values()].find(s => s.tasks.has(chat));
       const request = session?.tasks.get(chat);
       if (!session || !request?.job || request.job !== call.sessionId || !await active(session, call, false)) {
@@ -1067,7 +1082,7 @@ export function createSkydive(connect = freefall) {
       chat.dive?.(checkAccess, !session.takeover && !session.nako, session.continuation(chat.session));
       if (session.takeover && session.lease.desk) {
         const desk = session.lease.desk;
-        return takeoverSystemPrompt(desk.name, desk.kind, session.privateTask?.taskLabel || undefined);
+        return takeoverSystemPrompt(desk.name, desk.kind, session.nako, session.privateTask?.taskLabel || undefined);
       }
       const login = session.lease.desk
         ? `For owner-requested authentication, pause with skydive_control({request,delegate:true,mode:"private",task}) then call browser_sign_in on "${session.lease.desk.name}".`

@@ -16,6 +16,20 @@ use rune::{TextEdit, Tx};
 use std::collections::HashSet;
 use std::sync::Arc;
 
+fn chat_image(s: &mut AppState, url: String, bytes: Arc<[u8]>) {
+    s.inflight_images.remove(&url);
+    s.failed_images.remove(&url);
+    // Keep even older servers' full-size replies on Rune's shared image pages.
+    // Scaled loads need streaming enabled to animate.
+    let img = s.image_cache.load_scaled_with_limits(
+        bytes,
+        512.0,
+        1.0,
+        rune::ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
+    );
+    s.fetched_images.insert(url, img);
+}
+
 pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
         // Events already queued on the UI thread can arrive after sign-out.
         if s.backend.is_some() && matches!(s.screen, Screen::SignIn | Screen::Connect) {
@@ -736,20 +750,11 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 }
             }
             BackendEvent::DownloadFailed(error) => s.download_failed(error),
+            BackendEvent::ImageThumbnail { url, bytes } => chat_image(s, url, bytes.into()),
             BackendEvent::FileFetched { url, bytes } => {
-                s.inflight_images.remove(&url);
-                s.failed_images.remove(&url);
-                let shared: Arc<[u8]> = Arc::from(bytes);
-                // Stay on Rune's shared image pages so large photos can't evict each
-                // other mid-scroll. Scaled loads need streaming enabled to animate.
-                let img = s.image_cache.load_scaled_with_limits(
-                    Arc::clone(&shared),
-                    512.0,
-                    1.0,
-                    rune::ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
-                );
-                s.fetched_image_bytes.insert(url.clone(), shared);
-                s.fetched_images.insert(url, img);
+                let shared: Arc<[u8]> = bytes.into();
+                s.fetched_image_bytes.insert(url.clone(), shared.clone());
+                chat_image(s, url, shared);
             }
             BackendEvent::FileFailed { url } => {
                 s.inflight_images.remove(&url);

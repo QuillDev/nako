@@ -18,6 +18,7 @@ import type { Store } from "../store/store.ts";
 import { shownFiles } from "../../../agent/src/transcript/media.ts";
 import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { fileResponse, guessType } from "./static.ts";
+import { imageThumbnail } from "./image-thumbnail.ts";
 
 export type SessionsHub = Pick<Hub, "connected" | "inboxes" | "requests" | "status" | "running"> & {
   backend?: Hub["backend"];
@@ -365,6 +366,7 @@ const HTML_THUMBNAIL_CSP = "sandbox allow-scripts; frame-ancestors 'self'; defau
 export function shownFileResponse(request: Request, path: string, raw: string, download: boolean, thumbnail: boolean) {
   const name = windowsName(raw);
   const kind = guessType(name) ?? "application/octet-stream";
+  if (thumbnail && /^image\/(png|jpeg|webp|bmp)$/.test(kind)) return imageThumbnail(request, path, MAX_PREVIEW_SIZE);
   if (thumbnail && kind.startsWith("audio/")) return audioThumbnail(path);
   if (thumbnail && kind !== "text/html") return videoThumbnail(path);
   if (thumbnail && statSync(path).size > 8 * 1024 * 1024) throw httpError(404);

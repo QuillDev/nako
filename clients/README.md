@@ -4,6 +4,8 @@ The Rust workspace uses [Rune](https://github.com/anomalyco/rune) for desktop, w
 
 Clients connect to an existing [Portal server](../portal/README.md) over HTTP and WebSocket. See the [design principles](../docs/design.md) and [client contract workflow](../docs/development.md#client-contracts) before changing the API.
 
+Chat tiles request 512 px previews from Portal. The server caches them in memory and checks file access on every request. Opening an image loads the original, and downloads always use the original file. Animations, unsupported formats and older servers fall back to local scaling.
+
 ## Run locally
 
 Requires Rust `1.99.1` (matching Rune's toolchain).

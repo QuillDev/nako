@@ -31,13 +31,34 @@ impl LightboxHost for AppState {
     }
 }
 
-pub struct Original {
-    pub preview: rune::ImageId,
-    pub image: rune::Image,
-    pub ready: bool,
+struct Original {
+    url: String,
+    request: Arc<()>,
+    loaded: Option<(Image, Arc<[u8]>)>,
+    ready: bool,
 }
 
 impl AppState {
+    pub fn lightbox_image(&self, url: &str) -> Option<&Image> {
+        if let Some(original) = &self.chat_files.original
+            && original.url == url && original.ready
+            && let Some((image, _)) = &original.loaded
+        {
+            return Some(image);
+        }
+        self.fetched_images.get(url)
+    }
+
+    pub(super) fn original_bytes(&self, url: &str) -> Option<&Arc<[u8]>> {
+        if let Some(original) = &self.chat_files.original
+            && original.url == url
+            && let Some((_, bytes)) = &original.loaded
+        {
+            return Some(bytes);
+        }
+        self.fetched_image_bytes.get(url)
+    }
+
     // Keep just the selected original alive. The preview stays on screen until
     // the upload wakes us for a layout pass with the original dimensions.
     pub fn poll_original(&mut self) -> bool {
@@ -45,21 +66,31 @@ impl AppState {
             ActiveModal::Lightbox { items, index } => items.get(*index),
             _ => None,
         };
-        let Some((preview, bytes)) = selected.and_then(|item| {
-            self.fetched_images
-                .get(&item.url)
-                .zip(self.fetched_image_bytes.get(&item.url))
-        }) else {
+        let Some(item) = selected.filter(|item| self.fetched_images.contains_key(&item.url)) else {
             return self.chat_files.original.take().is_some();
         };
-        let slot = &mut self.chat_files.original;
-        slot.take_if(|o| o.preview != preview.id());
-        let original = slot.get_or_insert_with(|| Original {
-            preview: preview.id(),
-            image: self.image_cache.load_keyed(preview.id(), bytes.clone()),
-            ready: false,
-        });
-        let image = &original.image;
+        self.chat_files.original.take_if(|o| o.url != item.url);
+        if self.chat_files.original.is_none() {
+            let request = Arc::new(());
+            let loaded = if let Some(bytes) = self.fetched_image_bytes.get(&item.url) {
+                Some((self.image_cache.load(bytes.clone()), bytes.clone()))
+            } else {
+                self.send_cmd(BackendCmd::FetchPreview {
+                    url: item.url.clone(),
+                    thumbnail: false,
+                    request: request.clone(),
+                });
+                None
+            };
+            self.chat_files.original = Some(Original {
+                url: item.url.clone(),
+                request,
+                loaded,
+                ready: false,
+            });
+        }
+        let Some(original) = &mut self.chat_files.original else { return false };
+        let Some((image, _)) = &original.loaded else { return false };
         if !image.is_ready() || image.error().is_some() {
             return false;
         }
@@ -165,6 +196,17 @@ impl AppState {
     }
 
     pub fn receive_preview(&mut self, request: Arc<()>, bytes: Option<Vec<u8>>) {
+        if let ActiveModal::Lightbox { items, index } = &self.modal
+            && let Some(original) = &mut self.chat_files.original
+            && Arc::ptr_eq(&original.request, &request)
+            && items.get(*index).is_some_and(|item| item.url == original.url)
+        {
+            if let Some(bytes) = bytes {
+                let bytes: Arc<[u8]> = bytes.into();
+                original.loaded = Some((self.image_cache.load(bytes.clone()), bytes));
+            }
+            return;
+        }
         let ActiveModal::Attachment(p) = &mut self.modal else {
             return;
         };
@@ -598,7 +640,7 @@ pub struct ChatFiles {
     pub drag_width: Option<f32>,
     pub return_to_grid: bool,
     pub video: Option<Video>,
-    pub original: Option<Original>,
+    original: Option<Original>,
     pub thumbnails: HashMap<String, Thumbnail>,
     pub pending: VecDeque<LightboxItem>,
     pub request: Option<Arc<()>>,

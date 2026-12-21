@@ -250,6 +250,8 @@ async fn run_worker(
     let mut emit = output.clone();
     let mut active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut owner = false;
+    // Bound background tile requests without queuing the open image behind them.
+    let tiles = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
     let mut machines = local_machines::Machines::default();
     let mut ws_abort: Option<WsStop> = None;
@@ -1112,8 +1114,18 @@ async fn run_worker(
             BackendCmd::FetchFile { url } => {
                 let creds = creds.clone();
                 let emit = emit.clone();
+                let tiles = tiles.clone();
+                let active = active.clone();
                 spawn_task(async move {
-                    if let Some(bytes) = fetch_chat_file(creds.as_deref(), &url, false).await {
+                    let Ok(_permit) = tiles.acquire().await else { return };
+                    if !active.load(std::sync::atomic::Ordering::Acquire) {
+                        return;
+                    }
+                    let thumb = format!("{url}&thumbnail=1");
+                    if let Some(bytes) = fetch_chat_file(creds.as_deref(), &thumb, true).await {
+                        emit(BackendEvent::ImageThumbnail { url, bytes });
+                    } else if let Some(bytes) = fetch_chat_file(creds.as_deref(), &url, false).await {
+                        // Older servers and animated images need client-side scaling.
                         emit(BackendEvent::FileFetched { url, bytes });
                     } else {
                         emit(BackendEvent::FileFailed { url });

@@ -1889,7 +1889,7 @@ impl AppState {
     }
 
     pub fn download_lightbox_image(&mut self, url: String, name: String, tx: &mut Tx) {
-        let Some(bytes) = self.fetched_image_bytes.get(&url).cloned() else {
+        let Some(bytes) = self.original_bytes(&url).cloned() else {
             self.download_chat_file(url, name, tx);
             return;
         };

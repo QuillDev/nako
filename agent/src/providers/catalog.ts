@@ -115,7 +115,7 @@ export async function httpModels(provider: string, auth: AuthLoader, fetchImpl: 
   }
   if (provider === "openrouter") return compatibleModels(provider, await get(`${base ?? OPENROUTER_BASE_URL}/models`));
   const cred = await auth.resolve(provider);
-  if (provider === "anthropic" || provider === "claude-subscription") {
+  if (provider === "anthropic") {
     Object.assign(headers, anthropicHeaders(cred));
     return pages(get, `${base ?? ANTHROPIC_BASE_URL}/v1/models`, "after_id", body => {
       const { data, has_more, last_id } = anthropicCatalog.parse(body);

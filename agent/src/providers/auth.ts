@@ -23,8 +23,6 @@ export type Credential =
     }
   | { kind: "cli"; command: string; source: string };
 
-export const ANTHROPIC_OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
-export const ANTHROPIC_OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token";
 
@@ -40,7 +38,6 @@ export type AuthLoaderOptions = {
   env?: Record<string, string | undefined>;
   fetch?: FetchLike;
   now?: () => number;
-  anthropicTokenUrl?: string;
   codexTokenUrl?: string;
   /** Override for `agy` lookup; null disables Antigravity. */
   agyCommand?: string | null;
@@ -118,7 +115,6 @@ export class AuthLoader {
   readonly #now: () => number;
   readonly #baseEnv: Record<string, string | undefined>;
   #env: Record<string, string | undefined>;
-  readonly #anthropicTokenUrl: string;
   readonly #codexTokenUrl: string;
   readonly #agyOverride: string | null | undefined;
   readonly #inflight = new Map<string, Promise<Credential>>();
@@ -132,7 +128,6 @@ export class AuthLoader {
     this.#now = options.now ?? Date.now;
     this.#baseEnv = options.env ?? process.env;
     this.#env = this.member ? {} : { ...this.#baseEnv, ...loadEnv(options.rootHome) };
-    this.#anthropicTokenUrl = options.anthropicTokenUrl ?? ANTHROPIC_OAUTH_TOKEN_URL;
     this.#codexTokenUrl = options.codexTokenUrl ?? CODEX_OAUTH_TOKEN_URL;
     this.#agyOverride = options.agyCommand;
   }
@@ -247,7 +242,6 @@ export class AuthLoader {
     if (pending) return pending;
     const run = (async () => {
       try {
-        if (provider === "claude-subscription") return await this.#refreshClaude();
         if (provider === "openai-codex") return await this.#refreshCodex();
         const cred = this.peek(provider);
         if (!cred) throw new Error(`No credentials configured for provider "${provider}"`);
@@ -273,31 +267,6 @@ export class AuthLoader {
     const json = JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number };
     if (!nonEmpty(json.access_token)) throw new Error(`${provider} token refresh returned no access_token`);
     return json;
-  }
-
-  async #refreshClaude(): Promise<Credential> {
-    const cred = this.peek("claude-subscription");
-    if (cred?.kind !== "oauth" || !cred.refreshToken) {
-      throw new Error("Claude subscription login has no refresh token; sign in again");
-    }
-    // Anthropic 429s token requests with a claude-code/ user agent; the CLI itself sends axios.
-    const json = await this.#postToken(
-      this.#anthropicTokenUrl,
-      "claude-subscription",
-      { grant_type: "refresh_token", refresh_token: cred.refreshToken, client_id: ANTHROPIC_OAUTH_CLIENT_ID },
-      "axios/1.7.9",
-    );
-    const expiresAt = this.#now() + (json.expires_in ?? 3600) * 1000;
-    const refreshToken = nonEmpty(json.refresh_token) ?? cred.refreshToken;
-    const file = readJson<ClaudeLoginFile>(cred.source) ?? {};
-    if (file.claudeAiOauth?.refreshToken !== cred.refreshToken) {
-      const selected = this.peek("claude-subscription");
-      if (!selected) throw new Error("Claude login changed during refresh");
-      return selected;
-    }
-    file.claudeAiOauth = { ...file.claudeAiOauth, accessToken: json.access_token, refreshToken, expiresAt };
-    writePrivateJson(cred.source, file);
-    return { kind: "oauth", accessToken: json.access_token!, refreshToken, expiresAt, source: cred.source };
   }
 
   async #refreshCodex(): Promise<Credential> {

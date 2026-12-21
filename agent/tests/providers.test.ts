@@ -410,56 +410,17 @@ describe("Anthropic Messages streaming", () => {
     ]);
   });
 
-  test("a Claude subscription login refreshes an expired token, sends Claude Code OAuth headers, and saves the rotated pair", async () => {
+  test("a Claude subscription never sends its login to a base URL", async () => {
     const home = tempDir("nako-auth-");
-    const loginPath = join(home, "claude-logins", "acct1", ".credentials.json");
     mkdirSync(join(home, "claude-logins", "acct1"), { recursive: true });
-    writeFileSync(loginPath, JSON.stringify({ claudeAiOauth: { accessToken: "old-access", refreshToken: "old-refresh", expiresAt: 1_000, subscriptionType: "max" } }));
+    writeFileSync(join(home, "claude-logins", "acct1", ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "private", expiresAt: 4_000_000_000_000 } }));
+    const registry = new ProviderRegistry({
+      auth: new AuthLoader({ rootHome: home, env: {} }),
+      config: { model: { provider: "claude-subscription", default: "claude-opus-5-5", base_url: "https://proxy.example.test" } },
+    });
 
-    const tokenServer = mockServer(() => Response.json({ access_token: "new-access", refresh_token: "new-refresh", expires_in: 3600 }));
-    const api = mockServer(() =>
-      streamResponse(
-        sse([
-          { data: { type: "message_start", message: { usage: { input_tokens: 3, output_tokens: 0 } } } },
-          { data: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t1", name: "mcp__slack_post" } } },
-          { data: { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"text":"hi"}' } } },
-          { data: { type: "content_block_stop", index: 0 } },
-          { data: { type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 7 } } },
-        ]),
-      ),
-    );
-    const now = 1_800_000_000_000;
-    const auth = new AuthLoader({ rootHome: home, env: {}, now: () => now, anthropicTokenUrl: `${tokenServer.url}/v1/oauth/token` });
-    const registry = new ProviderRegistry({ auth, baseUrls: { "claude-subscription": api.url } });
-    const client = registry.client("claude-subscription-directsdk-experimental");
-
-    const events = await collect(
-      client.stream({
-        model: "claude-sonnet-5-5",
-        systemPrompt: "Nako system prompt",
-        messages: [{ role: "user", content: "post hi" }],
-        tools: [{ name: "mcp_slack_post", description: "post", inputSchema: { type: "object" } }],
-      }),
-    );
-
-    expect(events).toContainEqual({ type: "tool-call", call: { id: "t1", name: "mcp_slack_post", arguments: { text: "hi" } } });
-    const tokenForm = new URLSearchParams(tokenServer.requests[0]!.body);
-    expect(tokenForm.get("grant_type")).toBe("refresh_token");
-    expect(tokenForm.get("refresh_token")).toBe("old-refresh");
-
-    const req = api.requests[0]!;
-    expect(req.headers.authorization).toBe("Bearer new-access");
-    expect(req.headers["x-api-key"]).toBeUndefined();
-    expect(req.headers["anthropic-beta"]).toContain("oauth-2025-04-20");
-    expect(req.headers["anthropic-beta"]).toContain("claude-code-20250219");
-    expect(req.headers["user-agent"]).toStartWith("claude-code/");
-    const body = JSON.parse(req.body);
-    expect(body.system[0].text).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
-    expect(body.system.at(-1)).toEqual({ type: "text", text: "Nako system prompt", cache_control: { type: "ephemeral" } });
-    expect(body.tools[0].name).toBe("mcp__slack_post");
-
-    const saved = JSON.parse(readFileSync(loginPath, "utf8"));
-    expect(saved.claudeAiOauth).toEqual({ accessToken: "new-access", refreshToken: "new-refresh", expiresAt: now + 3_600_000, subscriptionType: "max" });
+    expect(() => registry.client("claude-subscription", { baseUrl: "https://proxy.example.test" })).toThrow("only runs through Claude Code");
+    expect(registry.routes()).toEqual([]);
   });
 });
 

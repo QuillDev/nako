@@ -15,6 +15,7 @@ GH_REPO="${GH_REPO:-QuillDev/nako}"
 RELEASE_TAG="${RELEASE_TAG:-desktop-rune-canary}"
 LOCAL_WEB_CACHE_DIR="${NAKO_PORTAL_WEB_CACHE_DIR:-$HOME/.local/share/nako-desktop-release/cache/web}"
 PUBKEY="$(cd "$(dirname "$0")/../.." && pwd)/clients/pubkey.txt"
+COMPRESS="$(cd "$(dirname "$0")" && pwd)/compress-web.ts"
 
 mkdir -p "$NAKO_PORTAL_WEB_DIR"
 cd "$NAKO_PORTAL_WEB_DIR"
@@ -44,6 +45,7 @@ if [ ! -d "web-$version" ]; then
   fi
   unzip -q "$work/web.zip" -d "$work/web"
   [ -f "$work/web/index.html" ] || { echo "web build $version has no index.html" >&2; exit 1; }
+  bun "$COMPRESS" "$work/web"
   mv "$work/web" "web-$version"
 fi
 

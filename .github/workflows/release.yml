@@ -24,6 +24,18 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+      - name: Find the newest Rune web build
+        id: web
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(gh release download desktop-rune-canary -R "$GITHUB_REPOSITORY" -p latest.json -O - | jq -er .platforms.web.version)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+      - name: Reuse that build if it is already compressed
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/portal-web
+          key: portal-web-${{ steps.web.outputs.version }}
       - name: Add the newest Rune web build
         env:
           GH_TOKEN: ${{ github.token }}

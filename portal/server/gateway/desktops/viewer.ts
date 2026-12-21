@@ -178,7 +178,7 @@ class Viewer {
   // Waymote v2 control records: type, state, two little-endian arguments, sequence.
   send(event: z.infer<typeof DesktopInput>) {
     if (!this.socket) throw new Error("Desktop paused");
-    const sequence = ++this.sequence;
+    const sequence = event.kind === "release" ? 0 : ++this.sequence;
     if (event.kind === "text") {
       this.socket.send(JSON.stringify({ type: "text", action: "commit", text: event.value, sequence }));
       return;

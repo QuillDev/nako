@@ -1,11 +1,9 @@
 import { randomBytes } from "node:crypto";
-import type { z } from "zod";
-import { MasterPasswordWrite, VaultUnlock, type VaultScope } from "../contracts/settings.ts";
+import { MasterPasswordWrite, VaultUnlock } from "../contracts/settings.ts";
 import { httpError, json, PASSKEY_EXTENSION_ORIGIN, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
-type Scope = z.infer<typeof VaultScope>;
-type Session = { client: string; expires: number; grant?: { scope: Scope; expires: number } };
+type Session = { client: string; expires: number };
 const key = "nakopass-master-hash";
 
 // One owner vault across clients. Only the salted hash survives a restart.
@@ -55,13 +53,9 @@ export function vaultPassword(store: Store, portal: Origin, cookie: string) {
     }
   }
 
-  // A vault session alone never counts as fresh user verification.
-  function verify(request: Request, action: string, site: { origin: string; rp_id?: string | undefined; challenge: string }) {
-    const current = session(request);
-    const grant = current.grant;
-    delete current.grant;
-    if (!grant || grant.expires <= store.clock() || grant.scope.action !== action || grant.scope.origin !== site.origin ||
-        grant.scope.rp_id !== site.rp_id || grant.scope.challenge !== site.challenge) throw httpError(403);
+  // Chrome's unlocked vault session authorizes passkey UV until it locks or expires.
+  function verify(request: Request) {
+    if (session(request).client !== "chrome") throw httpError(403);
   }
 
   const routes: Record<string, Handler> = {
@@ -87,8 +81,7 @@ export function vaultPassword(store: Store, portal: Origin, cookie: string) {
     },
     "POST /api/nakopass/unlock": async request => {
       const kind = client(request);
-      const { password, scope } = await readBody(request, VaultUnlock);
-      if (scope && (kind !== "chrome" || scope.challenge.length > 2048 || scope.origin.length > 512 || scope.rp_id.length > 255)) throw httpError(400);
+      const { password } = await readBody(request, VaultUnlock);
       const expected = hash();
       if (!expected) throw httpError(409, "Set your master password in Portal → Settings → Account first.");
       await check(password, expected);
@@ -96,9 +89,7 @@ export function vaultPassword(store: Store, portal: Origin, cookie: string) {
       for (const [token, entry] of sessions) if (entry.expires <= now) sessions.delete(token);
       if (sessions.size >= 128) throw httpError(429, "Too many active sessions. Lock another client first.");
       const token = randomBytes(32).toString("base64url");
-      const entry: Session = { client: kind, expires: now + 900 };
-      if (scope) entry.grant = { scope, expires: now + 120 };
-      sessions.set(token, entry);
+      sessions.set(token, { client: kind, expires: now + (kind === "chrome" ? 86_400 : 900) });
       return json({ token });
     },
     "POST /api/nakopass/lock": request => {

@@ -79,15 +79,15 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     }),
     ...vault.routes,
     "POST /api/nakopass/save": async request => {
-      const { passkey, challenge } = await readBody(request, VaultPasskeySave);
-      vault.verify(request, "save", { origin: passkey.origin, rp_id: passkey.rp_id, challenge });
+      vault.verify(request);
+      const { passkey } = await readBody(request, VaultPasskeySave);
       exactSite(passkey);
       await available();
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },
     "POST /api/nakopass/assert": async request => {
+      vault.verify(request);
       const body = await readBody(request, AgentPasskeyAssert);
-      vault.verify(request, "assert", body);
       exactSite(body);
       await available();
       return json(await hub.assertAgentPasskey(body, true));

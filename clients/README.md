@@ -12,26 +12,29 @@ In Settings → Context, type to search messages and cached docs together. Pick 
 
 ## Run locally
 
-Requires Rust `1.99.1` (matching Rune's toolchain).
+Keep Rust `1.99.1` (matching Rune) for verification and releases. For development, run `../scripts/nako-cargo run --locked` from `clients/`. The script works with plain Cargo. To enable both accelerators on x86-64 Linux, run once from the repository root:
 
 ```sh
-cd clients
-cargo run --release
+cargo install kache --version '=2.5.1' --locked
+rustup toolchain install nightly-2026-12-20 --profile minimal -c rustc-codegen-cranelift-preview
+install -Dm755 scripts/nako-cargo "$HOME/.local/bin/nako-cargo"
 ```
+
+Kache reuses builds across worktrees without global Cargo configuration. Cranelift compiles local crates; dependencies use LLVM. Explicit targets (including web and Android) use the project toolchain with caching. Use plain `cargo` for stable checks or `cargo run --release` for an optimized build.
 
 On Linux, Rune opens native Wayland/X11 windows (`libxkbcommon0` / `libwayland-client0` / Vulkan or CPU fallback). On macOS it renders through Metal (`metal-backend`), and on Windows through D3D12.
 
 ## Headless verification
 
-From `clients/`, render sample scenes to PNG without a display server:
+From `clients/`, render sample scenes to PNG without a display server. Set `NODEVICE_SELECT=1` if Mesa crashes during GPU selection:
 
 ```sh
-cargo run -- --scene chat --snap /tmp/nako-chat.png --size 1280x820
-cargo run -- --scene chat-light --snap /tmp/nako-chat-light.png --size 1280x820
-cargo run -- --scene streaming --snap /tmp/nako-streaming.png --size 1280x820
-cargo run -- --scene connect --snap /tmp/nako-connect.png --size 1280x820
-cargo run -- --scene search --snap /tmp/nako-search.png --size 1280x820
-cargo run -- --scene settings-context --snap /tmp/nako-context.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene chat --snap /tmp/nako-chat.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene chat-light --snap /tmp/nako-chat-light.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene streaming --snap /tmp/nako-streaming.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene connect --snap /tmp/nako-connect.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene search --snap /tmp/nako-search.png --size 1280x820
+../scripts/nako-cargo run --locked -- --scene settings-context --snap /tmp/nako-context.png --size 1280x820
 ```
 
 ## Check changes

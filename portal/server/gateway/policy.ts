@@ -81,11 +81,22 @@ async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: Module
   const dive = chat.source === "portal" && chat.chatId?.startsWith("skydive-");
   let checkAccess: (() => Promise<void>) | undefined;
   let allowSilent = false;
-  if (dive) chat.dive = (check, silent) => { checkAccess = check; allowSilent = silent; };
+  let continuation = false;
+  if (dive) chat.dive = (check, silent, takeover) => {
+    checkAccess = check;
+    allowSilent = silent;
+    if (takeover && request.sender?.type === "agent" && request.sender.id === takeover.id) {
+      const latest = request.history.findLast(row => row.role === "user" && row.sender_type === "user" && row.sender_id === "owner");
+      continuation = latest?.content === takeover.goal;
+      if (continuation) checkAccess = () => check(takeover.id);
+    }
+  };
   const hints = await modules?.prompt(config, chat);
   if (dive) {
-    // Neither a saved chat nor a private driver report is a live owner instruction.
-    if (!checkAccess || request.requesterId !== "owner" || request.sender?.type !== "user" || request.sender.id !== "owner") {
+    // Only the live session can continue an existing owner request. Driver
+    // reports have a separate sender and never carry the private task id.
+    const owner = request.sender?.type === "user" && request.sender.id === "owner";
+    if (!checkAccess || request.requesterId !== "owner" || (!owner && !continuation)) {
       return {
         guest: false as const, onlyTools: new Set(["skydive_control", "skill_view", "skills_list", "search_context"]), allowSilent,
         turnContext: { stable: checkAccess ? hints : "Dive is disconnected. Ask the owner to start again from the desktop viewer." },

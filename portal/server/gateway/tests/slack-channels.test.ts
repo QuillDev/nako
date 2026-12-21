@@ -578,6 +578,23 @@ test("the teammate model covers the owner in channels and teammates everywhere, 
   } finally { await world.stop(); }
 });
 
+test("a Slack model picked mid-thread answers the next message there", async () => {
+  const world = await slackWorld({}, { team_preset: "shared" });
+  const say = async () => {
+    const before = world.posts.length;
+    world.send({ user: "UALEX", channel: "CWORK", thread_ts: "55.1", text: "<@UBOT> hello" });
+    await until(() => world.posts.length > before && !world.runtime.busy);
+    return world.calls.at(-1)!;
+  };
+  try {
+    expect((await say()).model).toBe("gpt-5.5");
+    await world.runtime.config.update(config => { config.slack!.chat_preset = "quick"; });
+    const next = await say();
+    expect(next.model).toBe("gpt-5.4-mini");
+    expect(next.history).toContain("heard 1");
+  } finally { await world.stop(); }
+});
+
 test.each(["Team", "router"])("a name or router instead of a fixed shared preset sends no reply request: %s", async id => {
   const world = await slackWorld({}, { team_preset: id });
   try {

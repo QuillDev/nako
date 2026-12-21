@@ -93,6 +93,8 @@ const SlackSchema = z.object({
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   team_preset: z.string().trim().min(1).optional(),
+  /** Overrides team_preset in Slack chats only. */
+  chat_preset: z.string().trim().min(1).optional(),
   channel_prompts: z.record(z.string(), z.string()).optional(),
   channel_models: z.record(z.string(), z.object({
     provider: z.string(),

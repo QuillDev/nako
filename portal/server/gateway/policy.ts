@@ -1,5 +1,6 @@
 import { acceptedHelpPolicy } from "./delegation/requests.ts";
 import { ownerTools } from "./delegation/owner-tool.ts";
+import { teamPreset } from "./delegation/people.ts";
 import type { WorkServers } from "./delegation/slack-profiles.ts";
 import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
@@ -185,7 +186,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
     guest: false,
     turnTools,
     disabledTools: sharedOwner ? new Set(["secret_share"]) : undefined,
-    sharedPresetId: sharedOwner ? config.slack?.team_preset : undefined,
+    sharedPresetId: sharedOwner ? teamPreset(config, source) : undefined,
     allowSilent,
     checkAccess: sharedOwner ? async () => {
       const row = await runtime.store.getSession(session);

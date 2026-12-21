@@ -23,6 +23,8 @@ export function createDesktopTools(deps: {
   rootHome: string;
   config: () => AppConfig | undefined | Promise<AppConfig | undefined>;
   chats?: Pick<ChatLiveness, "live">;
+  /** Runs once Chrome answers, before the desktop is handed back. */
+  opened?: (manager: DesktopManager, desk: DesktopStatus) => Promise<void>;
 }): RegisteredTool[] {
   const manager = async () => new DesktopManager(desktopsConfig(await deps.config()), deps.rootHome);
   return [
@@ -45,6 +47,7 @@ export function createDesktopTools(deps: {
         if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats, m);
         if (action === "open") {
           const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing, use: ctx });
+          if (opened.state === "running") await deps.opened?.(m, opened);
           return { ...shown(opened, !!privateAccess(m, opened, ctx.sessionId)), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
         }
         if (!existing) return { error: `no desktop ${name}` };

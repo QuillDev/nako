@@ -19,7 +19,7 @@ export { clearDesktopPointer, getDesktopPointer, reportDesktopPointer } from "..
 export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydivePoint, SkydiveStatus } from "../desktops/request.ts";
 export { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
-export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager } from "../desktops/manager.ts";
+export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { checkDesktopVaultToken, desktopVaultToken, portalLoopback, provisionNakopass } from "../desktops/nakopass.ts";
 export { run, which } from "../../../../agent/src/tools/shared.ts";

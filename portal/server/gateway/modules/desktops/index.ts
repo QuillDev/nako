@@ -1,7 +1,19 @@
 import { z } from "zod";
-import { checkDesktopVaultToken, createDesktopTools, defineModule, desktopManager, desktopVaultToken, portalLoopback, provisionNakopass, reapDesktops, viewDesktop } from "../api.ts";
+import { type DesktopManager, type DesktopStatus, type ModuleActions, checkDesktopVaultToken, createDesktopTools, defineModule, desktopManager, desktopVaultToken, portalLoopback, provisionNakopass, reapDesktops, viewDesktop } from "../api.ts";
 
 const Name = z.string();
+
+// Task desktops get Nakopass, signed in, as soon as their Chrome answers. Main and pinned desktops never do.
+async function nakopass(ctx: ModuleActions, manager: DesktopManager, status: DesktopStatus) {
+  const portalUrl = ctx.portalDir && portalLoopback(ctx.portalDir);
+  if (!portalUrl || status.pinned || status.state !== "running") return;
+  try {
+    const version = await (await fetch(`${status.cdp}/json/version`, { signal: AbortSignal.timeout(3000) })).json() as { webSocketDebuggerUrl?: string };
+    if (version.webSocketDebuggerUrl) await provisionNakopass(version.webSocketDebuggerUrl, { portalUrl, vaultToken: desktopVaultToken(manager, status) });
+  } catch (error) {
+    console.warn(`desktops: Nakopass on ${status.name} failed:`, error instanceof Error ? error.message : error);
+  }
+}
 
 export const desktops = defineModule({
   name: "desktops",
@@ -10,6 +22,7 @@ export const desktops = defineModule({
   tools: (ctx) => createDesktopTools({
     rootHome: ctx.rootHome,
     chats: ctx.chatLiveness,
+    opened: (manager, desk) => nakopass(ctx, manager, desk),
     config: async () => {
       // A turn can still hold the tool after the module is switched off.
       const config = await ctx.config();
@@ -30,7 +43,11 @@ export const desktops = defineModule({
       chat: (platform, chat, session, capture) => manager.forChat(
         Name.parse(platform), Name.parse(chat), Name.parse(session), capture === true, ctx.chatLiveness,
       ),
-      open: (value, createOnly) => manager.open(Name.parse(value), null, { createOnly: createOnly === true }),
+      open: async (value, createOnly) => {
+        const opened = await manager.open(Name.parse(value), null, { createOnly: createOnly === true });
+        await nakopass(ctx, manager, opened);
+        return opened;
+      },
       stop: (value) => action("stop", value),
       purge: (value) => action("purge", value),
       view: (name, request) => viewDesktop(manager, Name.parse(name), request),
@@ -39,21 +56,12 @@ export const desktops = defineModule({
     };
   },
   start: async (ctx) => {
-    // Chrome forgets unpacked extensions on restart, so each running task desktop is checked often.
-    ctx.every(15_000, async () => {
+    // Chrome forgets unpacked extensions when it restarts inside a running desktop.
+    ctx.every(5_000, async () => {
       const config = await ctx.config();
-      const portalUrl = ctx.portalDir && portalLoopback(ctx.portalDir);
-      if (!config.modules?.desktops?.enabled || !portalUrl) return;
+      if (!config.modules?.desktops?.enabled) return;
       const manager = desktopManager(config, ctx.rootHome);
-      for (const status of await manager.statuses()) {
-        if (status.pinned || status.state !== "running") continue;
-        try {
-          const version = await (await fetch(`${status.cdp}/json/version`, { signal: AbortSignal.timeout(3000) })).json() as { webSocketDebuggerUrl?: string };
-          if (version.webSocketDebuggerUrl) await provisionNakopass(version.webSocketDebuggerUrl, { portalUrl, vaultToken: desktopVaultToken(manager, status) });
-        } catch (error) {
-          console.warn(`desktops: Nakopass on ${status.name} failed:`, error instanceof Error ? error.message : error);
-        }
-      }
+      for (const status of await manager.statuses()) await nakopass(ctx, manager, status);
     });
     ctx.every(5 * 60_000, async () => {
       const config = await ctx.config();

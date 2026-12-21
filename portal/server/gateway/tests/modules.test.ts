@@ -2166,6 +2166,7 @@ test("local Dive lets go of a drag when a later batch fails", async () => {
   try {
     event({ type: "computer.commands", updates: [ready("grab", { type: "computer.drag", button: "left" })] });
     event({ type: "computer.commands", updates: [ready("bad", { type: "computer.click", button: "middle" }), ready("drop", { type: "computer.release" })] });
+    await Bun.sleep(0);
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(inputs.flat()).toEqual([
@@ -2206,18 +2207,22 @@ test.each(["goal", "frame"] as const)("local Dive blocks input without a %s", as
   } finally { dive.stop(); }
 });
 
-test("local Dive stops on a rejected receipt without typing or reporting success", async () => {
+test("local Dive reports blocked input as failed without typing the rest, then keeps working", async () => {
   const receipt = Promise.withResolvers<void>();
   const { dive, event, inputs, packets, ended } = await localDive({ receipt: receipt.promise });
   try {
     event({ type: "computer.commands", updates: [clickMenu, ready("text", { type: "computer.text", text: "private" })] });
+    event({ type: "computer.commands", updates: [ready("queued", { type: "computer.click" })] });
     await Bun.sleep(0);
     receipt.reject(new Error("blocked"));
     await Bun.sleep(0);
-    expect(ended).toHaveLength(1);
+    expect(ended).toEqual([]);
     expect(inputs).toHaveLength(1);
     expect(inputs.flat().some(e => e.kind === "text")).toBe(false);
-    expect(JSON.stringify(packets())).not.toContain("computer.command.results");
+    expect(packets().flatMap(p => p.event?.results ?? [])).toMatchObject(["menu", "text", "queued"].map(command_id => ({ command_id, status: "failed" })));
+    event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 0, y: 0 })] });
+    await Bun.sleep(0);
+    expect(inputs).toHaveLength(2);
   } finally { dive.stop(); }
 });
 

@@ -204,6 +204,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 id: "ses-3".into(),
                 title: "Fix WMS kit swap reconciliation".into(),
                 started_at: now - 90_000.0,
+                temporary: Some(true),
                 ..Default::default()
             },
             SessionRow {

@@ -49,7 +49,7 @@ export type OfflineReadMethod = (typeof OFFLINE_READS)[number];
 /** Gateway events for the Hub. GatewayLink handles release_queued directly. */
 export const HUB_EVENT_CALLS = [
   "turn_started", "turn_finished", "outgoing", "ask", "tool", "message_steered", "sync_turns",
-  "sessions_changed", "snooze_woke", "secrets_changed", "providers_changed", "mcp_changed",
+  "sessions_changed", "snooze_woke", "chat_deleted", "secrets_changed", "providers_changed", "mcp_changed",
 ] as const;
 export type HubEventCall = (typeof HUB_EVENT_CALLS)[number];
 
@@ -67,6 +67,7 @@ export type HubCallArgs = {
   sync_turns: [turns: unknown[]];
   sessions_changed: [];
   snooze_woke: [session: string, title: string];
+  chat_deleted: [sessions: string[]];
   secrets_changed: [];
   providers_changed: [];
   mcp_changed: [];

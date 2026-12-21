@@ -12,6 +12,8 @@ export type ContextJob = {
   /** The SQLite file chats and integration traffic are kept in; none means docs only. */
   path?: string;
   accountId: string;
+  /** The searching chat, the only one that can find itself while temporary. */
+  chatId?: string;
   /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
   sources: ContextSource[];
   skipErp?: boolean;
@@ -64,15 +66,19 @@ function forbiddenSql(query: string, rawSchema: string | null, skipErp = false):
 // Private desktop chat replies can quote the screen. Keep them out of shared search,
 // including the owner's raw SQL views and searches from the team workspace.
 const SEARCHABLE = `(s.source <> 'portal' OR coalesce(s.chat_id, '') NOT GLOB '${MACHINE_CHAT_PREFIX}*')`;
-const OWNER_CHAT = `s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND ${SEARCHABLE}`;
+
+function ownerChat(chatId = ""): string {
+  return `s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND ${SEARCHABLE}
+    AND (s.temporary = 0 OR s.chat_id = ${sqlString(chatId)})`;
+}
 
 /** Copy only the chats this participant opened or wrote in, so SQL can't reach anyone else's. */
-function scopedCopy(source: Database, userId: string, sources: ContextSource[]): Database {
+function scopedCopy(source: Database, userId: string, sources: ContextSource[], chatId?: string): Database {
   const copy = new Database(":memory:");
   const tables = source.query("SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name IN ('sessions', 'messages', 'platform_events', 'kv')").all() as { name: string; sql: string }[];
   for (const table of tables) copy.run(table.sql);
   // Imported chats belong to the owner, but sender IDs from another workspace can collide.
-  const local = `${OWNER_CHAT} AND coalesce(s.profile_name, 'default') = 'default'`;
+  const local = `${ownerChat(chatId)} AND coalesce(s.profile_name, 'default') = 'default'`;
   const ids = (source.query(
     `SELECT s.id FROM sessions s WHERE ${local} AND s.user_id = ?1
      UNION
@@ -121,8 +127,8 @@ function scopedCopy(source: Database, userId: string, sources: ContextSource[]):
  * Portal can include spoken messages from member accounts in context_chat. Exclude private
  * desktop and Google chats, inboxes, tool calls and injected context from those results.
  */
-function visibleChat(schema: string, portal: ContextJob["portal"]): string {
-  if (!portal) return OWNER_CHAT;
+function visibleChat(schema: string, portal: ContextJob["portal"], chatId?: string): string {
+  if (!portal) return ownerChat(chatId);
   const member = `s.account_id NOT IN ('', 'default') AND s.user_id = 'member'
     AND EXISTS (SELECT 1 FROM ${schema}.kv WHERE key = 'portal:role:' || s.account_id)`;
   const spoken = `${SEARCHABLE} AND s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
@@ -133,11 +139,11 @@ function visibleChat(schema: string, portal: ContextJob["portal"]): string {
     AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
     AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%'
     AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'`;
-  return `((${OWNER_CHAT}) OR (${spoken} AND ${member}))`;
+  return `((${ownerChat(chatId)}) OR (${spoken} AND ${member}))`;
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipErp = false): void {
+function defineViews(db: Database, history: boolean, docs: boolean, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipErp = false, chatId?: string): void {
   const parts: string[] = [];
   if (history) {
     const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
@@ -152,7 +158,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
         COALESCE(NULLIF(s.title, ''), NULLIF(s.display_name, ''), s.chat_id, s.id) AS place, s.id AS place_id, NULL AS thread,
         m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
       FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id
-      WHERE ${visibleChat(schema, portal)}
+      WHERE ${visibleChat(schema, portal, chatId)}
         AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') NOT IN ('handoff_hidden', 'turn_context')
         AND (coalesce(s.profile_name, 'default') <> 'default'
           OR m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18))`);
@@ -183,14 +189,14 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
  * Raw SQL views expose only searchable owner sessions, their messages and configured event sources.
  * Member messages admitted by visibleChat stay in the context views, not the raw history tables.
  */
-function scopeRawTables(db: Database, schema: string, sources: ContextSource[]): void {
+function scopeRawTables(db: Database, schema: string, sources: ContextSource[], chatId?: string): void {
   const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
   const names = new Set(rows.map((r) => r.name));
   if (names.has("sessions")) {
-    db.run(`CREATE TEMP VIEW sessions AS SELECT * FROM ${schema}.sessions s WHERE ${OWNER_CHAT}`);
+    db.run(`CREATE TEMP VIEW sessions AS SELECT * FROM ${schema}.sessions s WHERE ${ownerChat(chatId)}`);
   }
   if (names.has("messages") && names.has("sessions")) {
-    db.run(`CREATE TEMP VIEW messages AS SELECT m.* FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id WHERE ${OWNER_CHAT}`);
+    db.run(`CREATE TEMP VIEW messages AS SELECT m.* FROM ${schema}.messages m JOIN ${schema}.sessions s ON s.id = m.session_id WHERE ${ownerChat(chatId)}`);
   }
   if (names.has("platform_events")) {
     const allowed = sources.map(s => sqlString(s.name)).join(", ") || "NULL";
@@ -252,7 +258,7 @@ export function runContextJob(job: ContextJob): ContextReply {
     const source = new Database(job.path, { readonly: true });
     source.run("PRAGMA busy_timeout = 5000");
     try {
-      db = scopedCopy(source, job.onlyUser, job.sources);
+      db = scopedCopy(source, job.onlyUser, job.sources, job.chatId);
     } finally {
       source.close();
     }
@@ -267,11 +273,11 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, job.sources, job.portal, job.skipErp);
+    defineViews(db, history, Boolean(job.docsPath), schema, job.sources, job.portal, job.skipErp, job.chatId);
     const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema, job.skipErp)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
-    if (schema !== "main") scopeRawTables(db, schema, job.sources);
+    if (schema !== "main") scopeRawTables(db, schema, job.sources, job.chatId);
 
     db.run(`CREATE TEMP TABLE hits (rank, ${LIST.replace("text", "snippet")})`);
     const insert = db.prepare(`INSERT INTO hits VALUES (${Array(COLUMNS.length + 1).fill("?").join(", ")})`);

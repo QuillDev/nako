@@ -193,6 +193,7 @@ export class Hub {
         source: "portal",
         notifications: chat === INBOX,
         pinned: Boolean(field(row, "pinned")),
+        ...(field(row, "temporary") ? { temporary: true } : {}),
         status: this.status.get(session) ?? null,
         finished: this.unread.has(session),
       });
@@ -380,9 +381,10 @@ export class Hub {
     await this.broadcast({ kind: "session.moved", from, to });
   }
 
-  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null, actor?: "owner") {
+  async create(text: unknown, files: Upload[] = [], title: unknown = null, cwd: unknown = null, yolo: unknown = false, archived: unknown = false, sender: unknown = null, model: unknown = null, actor?: "owner", temporary = false) {
     const chat = this.#uuid().slice(0, 16);
-    const session = (cwd ? await this.backend("new_thread", chat, title, cwd) : await this.backend("new_thread", chat, title)) as string;
+    const options = temporary ? [cwd, true] : cwd ? [cwd] : [];
+    const session = await this.backend("new_thread", chat, title, ...options) as string;
     if (model) {
       const selected = await this.setSessionModel(session, model);
       if (selected.confirmation) return { session, ...selected };

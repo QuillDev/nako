@@ -144,6 +144,9 @@ function unsupported(what: string): () => never {
   };
 }
 
+const TEMPORARY_IDLE_S = 24 * 60 * 60;
+const TEMPORARY_CHECK_MS = 10 * 60 * 1000;
+
 /** Dials the portal server, answers its backend calls, and tells its hub what portal threads do. */
 export class PortalLink {
   readonly runtime: NakoRuntime;
@@ -155,6 +158,7 @@ export class PortalLink {
   #attempt = 0;
   #retryTimer: ReturnType<typeof setTimeout> | null = null;
   #snoozeTimer: ReturnType<typeof setTimeout> | null = null;
+  #temporaryTimer: ReturnType<typeof setInterval> | null = null;
   #connectedWaiters: Array<() => void> = [];
   readonly #chatQueues = new Map<string, Promise<unknown>>();
   #unsubscribe: (() => void) | null = null;
@@ -197,6 +201,7 @@ export class PortalLink {
     this.runtime.portalSink = chat => this.sinkFor(chat);
     this.runtime.memberReply = (account, chat, text) => this.tell("outgoing", streamKey(chat, account), randomUUID(), text);
     this.#unsubscribe = this.runtime.on((event: RuntimeEvent) => this.tell(event));
+    this.#temporaryTimer = setInterval(() => void this.#deleteIdleTemporaryChats(), TEMPORARY_CHECK_MS);
     this.#dial();
   }
 
@@ -208,6 +213,8 @@ export class PortalLink {
     this.#unsubscribe = null;
     if (this.#retryTimer) clearTimeout(this.#retryTimer);
     this.#retryTimer = null;
+    if (this.#temporaryTimer) clearInterval(this.#temporaryTimer);
+    this.#temporaryTimer = null;
     if (this.#snoozeTimer) clearTimeout(this.#snoozeTimer);
     this.#snoozeTimer = null;
     const ws = this.#ws;
@@ -275,6 +282,7 @@ export class PortalLink {
       for (const waiter of this.#connectedWaiters.splice(0)) waiter();
       void this.#openHomeChannels();
       void this.#checkSnoozes();
+      void this.#deleteIdleTemporaryChats();
     });
     ws.addEventListener("message", (event) => {
       if (this.#ws === ws && typeof event.data === "string") this.#peer?.receive(event.data);
@@ -322,6 +330,19 @@ export class PortalLink {
       }
     } catch (error) {
       console.warn("portal: checking snoozed threads failed:", error);
+    }
+  }
+
+  async #deleteIdleTemporaryChats(): Promise<void> {
+    if (!this.connected || this.#relay) return;
+    try {
+      const idle = await this.runtime.store.idleTemporaryChats(Date.now() / 1000 - TEMPORARY_IDLE_S);
+      for (const chat of idle) {
+        if (this.runtime.turns().some((turn) => turn.session === chat.id)) continue;
+        this.tell("chat_deleted", await this.runtime.deleteChat(chat));
+      }
+    } catch (error) {
+      console.warn("portal: deleting idle temporary chats failed:", error);
     }
   }
 
@@ -475,6 +496,7 @@ export class PortalLink {
       last_active: r.last_activity_at ?? r.started_at,
       message_count: r.message_count,
       pinned: r.pinned !== 0,
+      temporary: r.temporary !== 0,
       archived: r.archived !== 0,
       snoozed_until: r.snoozed_until ?? null,
     }));
@@ -614,7 +636,7 @@ export class PortalLink {
       },
       thread_status: async (session: string, last: number, tools: number) => {
         const row = await this.#livePortalSession(String(session));
-        return row && row.source !== "tool" ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
+        return row && row.source !== "tool" && !row.temporary ? readThreadStatus(store, row, Math.min(50, Math.max(1, last)), Math.min(50, Math.max(0, tools))) : null;
       },
       chat_of: async (session: string) => {
         const row = await this.#portalSession(String(session));
@@ -683,7 +705,7 @@ export class PortalLink {
         return this.#options.handoff();
       },
       restart_thread: () => "Needs review",
-      new_thread: async (chat: string, title?: string | null, cwd?: string | null, ...extra: unknown[]) => {
+      new_thread: async (chat: string, title?: string | null, cwd?: string | null, temporary?: boolean, ...extra: unknown[]) => {
         if (extra.length) throw new ValueError("Unexpected thread options");
         let directory: string | null = null;
         if (cwd) {
@@ -692,7 +714,7 @@ export class PortalLink {
             throw new ValueError("Working directory does not exist");
           }
         }
-        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory });
+        const session = await rt.ensureChat("portal", String(chat), { title: title ?? null, cwd: directory, temporary: temporary === true });
         return session.id;
       },
       adopt: async (chat: string, session: string) => {

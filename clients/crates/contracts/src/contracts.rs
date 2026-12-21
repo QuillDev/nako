@@ -552,6 +552,15 @@ pub struct CpuLoad {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct CreateChat {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub model: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub temporary: Option<bool>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct CreateDesktop {
     pub name: String,
 }
@@ -3571,6 +3580,8 @@ pub struct SessionRow {
     pub group: Option<ChatGroup>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub group_status: Option<GroupStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub temporary: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

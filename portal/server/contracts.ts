@@ -27,6 +27,7 @@ export const SnoozedSession = ArchivedSession.extend({ snoozed_until: time });
 export const SessionRow = ArchivedSession.extend({
   preview: text, message_count: integer, source: text, notifications: flag, pinned: flag, unread: flag,
   status: ChatStatus.nullable(), finished: flag, group: ChatGroup.nullable(), group_status: GroupStatus.optional(),
+  temporary: flag.optional(),
 });
 
 export const Sender = z.object({ session: id, title: text });

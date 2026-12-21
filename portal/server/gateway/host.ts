@@ -2,6 +2,7 @@
 import { processResult } from "./delegation/continuations.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
+import { stopDriveCycles } from "./docs/drive-cycle.ts";
 import type { GatewayState } from "./handover.ts";
 import type { RequestAudience } from "./modules/api.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
@@ -239,7 +240,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
     },
     stopBackground,
     async close() {
-      await portal?.stop();
+      await Promise.all([portal?.stop(), stopDriveCycles()]);
     },
   };
 }

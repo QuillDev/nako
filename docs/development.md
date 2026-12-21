@@ -34,6 +34,8 @@ ORDER BY at DESC LIMIT 10;
 
 `at` is UTC in Unix seconds. With `query` and `sql` together, `hits` contains the ranked matches. Use the service itself for Gmail, Calendar, GitHub code and CI, events predating logging or anything that needs live data.
 
+Google Drive sync runs each cycle in a [child process](../portal/server/gateway/docs/drive-cycle.ts) because indexing a large sheet blocks its thread. Keep heavy synchronous document work out of the gateway process. The ERP provider still runs in the gateway because it needs the vault.
+
 ## Embed the standalone agent
 
 Import the core directly from the repository root. Run the example in a clean environment with `NAKO_BUN_HOME` pointing to an isolated directory configured with a test model. The standalone default trusts its caller. Don't expose it directly to external messages.

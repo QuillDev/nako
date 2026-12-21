@@ -300,8 +300,9 @@ export class DocStore {
 
   #withIndex<T>(fn: (db: Database) => T): T {
     const db = new Database(this.indexDbPath);
-    db.run("PRAGMA journal_mode=WAL");
+    // Set the timeout first: switching to WAL also needs the lock, which a closing reader can hold.
     db.run("PRAGMA busy_timeout=30000");
+    db.run("PRAGMA journal_mode=WAL");
     try {
       return fn(db);
     } finally {
@@ -687,6 +688,7 @@ export class DocStore {
 
   #upsertDocIndex(
     input: SaveDocumentInput,
+    existing: DocRecord | null,
     docType: string,
     newRelDir: string,
     commitSha: string,
@@ -772,7 +774,7 @@ export class DocStore {
           input.modifiedTime || "",
         );
 
-        this.#replaceDocChunks(db, input.docId, input.name, input.folderPath, input.chunks);
+        this.#replaceDocChunks(db, existing, input);
       })();
     });
   }
@@ -804,7 +806,7 @@ export class DocStore {
 
     const meta = this.#buildDocMeta(input, existing, docType, syncRemote);
     const commitSha = this.#writeAndCommitDocDir(input, oldRelDir, newRelDir, meta, syncRemote, commitReason);
-    this.#upsertDocIndex(input, docType, newRelDir, commitSha, now, meta, syncRemote);
+    this.#upsertDocIndex(input, existing, docType, newRelDir, commitSha, now, meta, syncRemote);
 
     return {
       doc_id: input.docId,
@@ -822,20 +824,44 @@ export class DocStore {
     };
   }
 
-  #replaceDocChunks(db: Database, docId: string, title: string, folderPath: string, chunks: DocChunkInput[]): void {
-    const oldRows = db.query<{ id: number }, [string]>("SELECT id FROM chunks WHERE doc_id = ?").all(docId);
+  /** Rewrites only the chunks that changed. Search rows also hold the title and folder, so a rename or move rewrites them all. */
+  #replaceDocChunks(db: Database, existing: DocRecord | null, input: SaveDocumentInput): void {
+    const { docId, name, folderPath, chunks } = input;
+    const oldRows = db
+      .query<DocChunkInput & { id: number; chunk_index: number }, [string]>(
+        "SELECT id, chunk_index, location, deep_link, content, line_start, line_end FROM chunks WHERE doc_id = ? ORDER BY chunk_index, id",
+      )
+      .all(docId);
+    const sameHeading = existing?.name === name && existing.folder_path === folderPath;
     const delFts = db.query("DELETE FROM chunks_fts WHERE rowid = ?");
-    for (const r of oldRows) delFts.run(r.id);
-    db.query("DELETE FROM chunks WHERE doc_id = ?").run(docId);
-
+    const insFts = db.query("INSERT INTO chunks_fts(rowid, title, folder_path, location, content) VALUES (?, ?, ?, ?, ?)");
+    const delChunk = db.query("DELETE FROM chunks WHERE id = ?");
+    const updChunk = db.query(
+      "UPDATE chunks SET chunk_index = ?, location = ?, deep_link = ?, content = ?, line_start = ?, line_end = ? WHERE id = ?",
+    );
     const insChunk = db.query(
       "INSERT INTO chunks(doc_id, chunk_index, location, deep_link, content, line_start, line_end) VALUES (?, ?, ?, ?, ?, ?, ?)",
     );
-    const insFts = db.query("INSERT INTO chunks_fts(rowid, title, folder_path, location, content) VALUES (?, ?, ?, ?, ?)");
     for (let idx = 0; idx < chunks.length; idx++) {
       const ch = chunks[idx]!;
-      const res = insChunk.run(docId, idx, ch.location, ch.deep_link, ch.content, ch.line_start, ch.line_end);
-      insFts.run(Number(res.lastInsertRowid), title, folderPath, ch.location, ch.content);
+      const old = oldRows[idx];
+      if (!old) {
+        const res = insChunk.run(docId, idx, ch.location, ch.deep_link, ch.content, ch.line_start, ch.line_end);
+        insFts.run(Number(res.lastInsertRowid), name, folderPath, ch.location, ch.content);
+        continue;
+      }
+      const sameText = old.location === ch.location && old.content === ch.content;
+      if (!sameText || old.chunk_index !== idx || old.deep_link !== ch.deep_link || old.line_start !== ch.line_start || old.line_end !== ch.line_end) {
+        updChunk.run(idx, ch.location, ch.deep_link, ch.content, ch.line_start, ch.line_end, old.id);
+      }
+      if (!sameText || !sameHeading) {
+        delFts.run(old.id);
+        insFts.run(old.id, name, folderPath, ch.location, ch.content);
+      }
+    }
+    for (const old of oldRows.slice(chunks.length)) {
+      delFts.run(old.id);
+      delChunk.run(old.id);
     }
   }
 

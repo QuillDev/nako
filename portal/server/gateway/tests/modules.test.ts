@@ -997,6 +997,36 @@ test("Dive takeover stays in the single persistent desktop chat, accepts verbal 
   }
 });
 
+test("a fast Dive reply cannot take the place of the spoken owner request", async () => {
+  const speech = Promise.withResolvers<string>();
+  const { host, runtime, open, manager, reply, close } = await skydiveWorld({
+    lines: [() => speech.promise], judge: async () => ({ respond: true, reason: "DRIVE" }),
+  });
+  const goal = "Open the project and sign me in";
+  const note = "Please finish signing in";
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    await input({ kind: "call" });
+    for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    reply(note);
+    speech.resolve(goal);
+    await waitFor(async () => !!(await input()).skydive?.session);
+    const session = (await input()).skydive!.session!;
+    const messages = () => runtime.store.getMessages(session);
+    await waitFor(async () => (await messages()).some(m => m.content?.includes(note)) && !runtime.busy);
+    const transcript = await messages();
+    expect(transcript[0]).toMatchObject({ sender_type: "user", content: goal });
+    expect(transcript.find(m => m.content?.includes(note))).toMatchObject({ sender_type: "agent", display_kind: "handoff_hidden" });
+    expect((await input()).skydive?.takeover).toBeUndefined();
+  } finally {
+    speech.resolve(goal);
+    await close();
+  }
+});
+
 test("Dive voice calls keep interrupted commands, surface speech feedback, flush parked handoffs, and keep spoken requests attached across mute", async () => {
   const loginStarted = Promise.withResolvers<void>();
   const loginRelease = Promise.withResolvers<string>();
@@ -1438,6 +1468,7 @@ test("Dive resumes only unfinished work after private sign-in and can still ask 
   const goal = "  go to docs.test\nand login  ";
   const correction = "open example.test then sign me in as alex@example.test and find the login activity report";
   const remaining = "Find the login activity report";
+  const privateAnswer = "Signed in as alex@example.test.";
   const turns: string[] = [];
   runtime.facade.runTurn = async ({ session, text }) => {
     turns.push(text);
@@ -1447,7 +1478,7 @@ test("Dive resumes only unfinished work after private sign-in and can still ask 
       sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome,
     });
     await finish.promise;
-    return { outcome: "success", text: "Signed in." };
+    return { outcome: "success", text: privateAnswer };
   };
   try {
     await host.set("desktops", { enabled: true });
@@ -1471,8 +1502,9 @@ test("Dive resumes only unfinished work after private sign-in and can still ask 
     await waitFor(async () => !(await input())?.takeover);
     const session = (await input())!.session!;
     const page = await readThreadPage(runtime.store, (await runtime.store.getSession(session))!, null, null);
-    expect(page.messages.map(m => m.text)).toEqual([goal, correction, "Dive → Nako", "Signed in."]);
+    expect(page.messages.map(m => m.text)).toEqual([goal, correction, "Dive → Nako", privateAnswer]);
     expect(hasDesktopGrant(manager, manager.read("studio")!, session)).toBe(false);
+    expect(sent.at(-1)).toContain("Signed in.");
     expect(sent.at(-1)).toContain(remaining);
     expect(sent.at(-1)).not.toContain("example.test");
     expect(sent.at(-1)).not.toContain("Wait for the owner");

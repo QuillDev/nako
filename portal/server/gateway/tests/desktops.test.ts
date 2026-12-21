@@ -145,6 +145,9 @@ describe.if(ready)("desktops", () => {
     await expect(viewDesktop(manager, "work", video)).rejects.toThrow("expired");
     const next = async () => Buffer.from((await viewDesktop(manager, "shared", video)).video!, "base64");
     expect(await next()).toEqual(Buffer.from([0, 0, 0, 1, 101]));
+    await viewDesktop(manager, "shared", { action: "input", ticket, events: [{ kind: "release" }], hidden: true });
+    await viewDesktop(manager, "shared", { action: "input", ticket, events: [] });
+    expect(await next()).toEqual(Buffer.from([0, 0, 0, 1, 101]));
     expect(await next()).toEqual(Buffer.from([0, 0, 0, 1, 65]));
     await manager.purge("shared");
     const second = await manager.open("shared", null);

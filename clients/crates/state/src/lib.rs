@@ -3034,6 +3034,10 @@ impl AppState {
     }
 
     pub fn desktops_visible(&self, tx: &Tx) -> bool {
+        tx.window_visible() && self.desktops_available()
+    }
+
+    fn desktops_available(&self) -> bool {
         self.screen == Screen::Main
             && self.owner()
             && match &self.route {
@@ -3041,7 +3045,6 @@ impl AppState {
                 ActiveRoute::Chat(id) => self.desktops.session.as_ref() == Some(id),
                 _ => false,
             }
-            && tx.window_visible()
             && self.connected
             && self.running_server_update.is_none()
             && !matches!(self.app_update, AppUpdateState::Installing { .. })
@@ -3097,7 +3100,6 @@ impl AppState {
                 self.disconnect_viewer();
             } else if self.screen == Screen::Main
                 && self.route == ActiveRoute::Desktops
-                && tx.window_visible()
                 && self.can_view_machine(id)
                 && self.running_server_update.is_none()
                 && !matches!(self.app_update, AppUpdateState::Installing { .. })
@@ -3106,10 +3108,12 @@ impl AppState {
             } else {
                 self.close_modal();
             }
-        } else if !self.desktops_visible(tx) {
+        } else if !self.desktops_available() {
             self.hide_desktops();
         } else if matches!(self.modal, ActiveModal::DesktopViewer) {
             self.poll_viewer(tx);
+        } else if !tx.window_visible() {
+            self.hide_desktops();
         } else if !self.desktops.loading && self.desktops.busy.is_empty()
             && tx.clock() >= self.desktops.refresh_at
         {

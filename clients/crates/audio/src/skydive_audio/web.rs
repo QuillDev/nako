@@ -64,7 +64,7 @@ export function open() {
         close(device);
     };
     device.hide = () => {
-        if (document.hidden) fail('Call ended when the tab was hidden.');
+        if (document.hidden) setMuted(device, true);
     };
     document.addEventListener('visibilitychange', device.hide);
     async function start() {
@@ -100,8 +100,7 @@ export function open() {
     return device;
 }
 
-export function exchange(device, playback, muted) {
-    if (device.error) throw device.error;
+function setMuted(device, muted) {
     if (device.muted !== muted) {
         device.muted = muted;
         if (device.track) device.track.enabled = !muted;
@@ -109,6 +108,12 @@ export function exchange(device, playback, muted) {
         device.generation++;
         device.mic = empty;
     }
+}
+
+export function exchange(device, playback, muted) {
+    if (device.error) throw device.error;
+    muted = muted || document.hidden;
+    setMuted(device, muted);
     if (!device.node) return empty;
     if (device.context.state !== 'running' || device.track.readyState !== 'live')
         throw 'Call audio disconnected.';

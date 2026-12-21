@@ -58,6 +58,7 @@ class Viewer {
   sentRevision = false;
   capturing = false;
   video?: DesktopVideo;
+  hidden = false;
   timeout = setTimeout(() => this.close(), 3000);
 
   constructor(manager: DesktopManager, desk: Desktop) {
@@ -113,9 +114,13 @@ class Viewer {
     this.detach();
   }
 
-  detach() {
+  stopVideo() {
     this.video?.close();
     this.video = undefined;
+  }
+
+  detach() {
+    this.stopVideo();
     if (this.socket?.readyState === WebSocket.OPEN) {
       this.send({ kind: "release" });
       this.socket.send("release");
@@ -171,6 +176,7 @@ class Viewer {
     while (!this.lifetime.signal.aborted) {
       if (this.paused) { await this.paused.promise; continue; }
       const desk = this.check(current(manager, this.name, this.instance));
+      if (this.hidden) return "";
       const video = this.video ??= new DesktopVideo(desk.viewerPort);
       try {
         const packet = await video.next();
@@ -327,6 +333,8 @@ function staleCommand(cmd?: z.infer<typeof SkydiveCommand>) {
 async function input(manager: DesktopManager, viewer: Viewer, desk: Desktop,
   request: Extract<z.infer<typeof DesktopRequest>, { action: "input" }>) {
   const { ticket, skydive: cmd } = request;
+  viewer.hidden = request.hidden === true;
+  if (viewer.hidden) viewer.stopVideo();
   // Old clicks, speech and private answers must not cross the handoff in either direction.
   if ((request.revision ?? 0) !== viewer.revision) {
     if (request.revision === undefined && viewer.sentRevision) throw new Error("Reopen the desktop in an updated viewer.");

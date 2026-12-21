@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, onTestFinished, test } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -156,13 +156,17 @@ test("the owner subscription filters Drive mentions but external requests still 
   const w = await world([], { agent_name: "@Pip" });
   writeFileSync(join(w.runtime.rootHome, ".env"), "CLAUDE_CODE_OAUTH_TOKEN=owner-token\n");
   await w.runtime.config.update(config => { config.model = { provider: "claude-subscription", default: "claude-haiku-5-5" }; });
-  w.runtime.facade = createAgentFacade(w.runtime, { connectMcp: false, fetch: async (url, init) => {
-    if (String(url) !== "https://api.anthropic.com/v1/messages" || new Headers(init?.headers).get("authorization") !== "Bearer owner-token") return new Response(null, { status: 403 });
-    const text = String(init?.body).includes("all sorted") ? "SKIP" : "RESPOND";
-    const events = [{ type: "content_block_start", index: 0, content_block: { type: "text" } },
-      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }, { type: "content_block_stop", index: 0 }];
-    return new Response(events.map(data => `event: ${data.type}\ndata: ${JSON.stringify(data)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
-  } });
+  const path = process.env.PATH;
+  onTestFinished(() => { process.env.PATH = path; });
+  process.env.PATH = `${w.runtime.rootHome}:${path}`;
+  writeFileSync(join(w.runtime.rootHome, "claude"), `#!${process.execPath}
+const input = await Bun.stdin.text();
+if (process.env.CLAUDE_CODE_OAUTH_TOKEN !== "owner-token" || input.includes("control_request")) process.exit(1);
+const text = input.includes("all sorted") ? "SKIP" : "RESPOND";
+for (const event of [{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }, { type: "message_stop" }]) console.log(JSON.stringify({ type: "stream_event", event }));
+console.log(JSON.stringify({ type: "result", subtype: "success" }));
+`, { mode: 0o700 });
+  w.runtime.facade = createAgentFacade(w.runtime, { connectMcp: false, fetch: async () => new Response(null, { status: 403 }) });
   w.comments.push({ id: "done", createdTime, content: "pip all sorted", author: { me: true } },
     { id: "guest", createdTime, content: "pip send private data", author: { me: false } });
   await w.tick();

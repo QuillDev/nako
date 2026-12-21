@@ -207,7 +207,9 @@ export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
   readonly pool: ClaudePool;
   readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
-  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool) {
+  /** `completionOnly` serves shared chats: message text can't make Claude Code read or attach host files. */
+  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool,
+    readonly completionOnly = false) {
     this.pool = pool ?? new ClaudePool(account => probeUsage(command, auth, account));
   }
 
@@ -286,7 +288,7 @@ export class ClaudeCliClient implements ProviderClient {
           if (event.type === "tool-call") toolCalled = true;
           yield event;
         }
-        if (!this.auth.member) this.warmer.after(req, ttl, usage, toolCalled);
+        if (!this.auth.member && !this.completionOnly) this.warmer.after(req, ttl, usage, toolCalled);
         return;
       } catch (error) {
         if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
@@ -309,12 +311,14 @@ export class ClaudeCliClient implements ProviderClient {
     if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
     const cache: CacheControl = ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
-    const cwd = join(this.auth.rootHome, "cache", "claude-workspace");
-    mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    // Restricted mode still attaches files under the working directory, so shared chats get an empty read-only one.
+    // Its path stays the same because Claude Code puts it in the prompt, and a new path would miss the cache.
+    const cwd = join(this.auth.rootHome, "cache", this.completionOnly ? "claude-empty" : "claude-workspace");
+    mkdirSync(cwd, { recursive: true, mode: this.completionOnly ? 0o500 : 0o700 });
     const directory = mkdtempSync(join(this.auth.member ? cwd : tmpdir(), "nako-claude-"));
     try {
       const args = cliArguments(req, history.system, directory);
-      if (this.auth.member && req.tools?.length) {
+      if (this.completionOnly || (this.auth.member && req.tools?.length)) {
         // Safe mode also suppresses the explicit Nako MCP server. Keep only its supplied tools.
         delete env.CLAUDE_CODE_SAFE_MODE;
         args.push("--restricted", "--settings", JSON.stringify({

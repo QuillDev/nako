@@ -693,14 +693,22 @@ fn tile(
         .get(&file.url)
         .filter(|img| img.error().is_none())
     {
-        el().size(w, h).pixels_fit(
-            img.pixels(),
-            if matches!(layout, Tile::Single) {
-                SurfaceFit::Fit
-            } else {
-                SurfaceFit::Fill
-            },
-        )
+        let single = matches!(layout, Tile::Single);
+        let covered = matches!(s.modal, ActiveModal::Lightbox { .. } | ActiveModal::Attachment(_));
+        let pixels = s
+            .paused_images
+            .get(&file.url)
+            .filter(|_| covered && img.is_animated())
+            .unwrap_or(img.pixels());
+        el().size(w, h)
+            .pixels_fit(pixels, if single { SurfaceFit::Fit } else { SurfaceFit::Fill })
+            .children(crate::gif_overlay(
+                s,
+                &file.url,
+                img,
+                usize::from(grid),
+                if single { "contain" } else { "cover" },
+            ).map(|gif| gif.radius(8.0)))
     } else if let Some(thumb) = s.chat_files.thumbnails.get(&file.url) {
         if audio && matches!(thumb, Thumbnail::Unavailable) {
             el().size(w, h).fill(k.c.layer_01)

@@ -1745,6 +1745,7 @@ dependencies = [
  "nako-client-contracts",
  "nako-client-links",
  "nako-client-model",
+ "nako-client-preview",
  "nako-client-state",
  "rune",
  "rune-notify",
@@ -2052,7 +2053,7 @@ dependencies = [
 [[package]]
 name = "nako-rune-ui"
 version = "0.1.0"
-source = "git+https://github.com/QuillDev/nako-rune-ui?rev=82ba245146e1f1431adae2562c3b2b06043cb1d5#82ba245146e1f1431adae2562c3b2b06043cb1d5"
+source = "git+https://github.com/QuillDev/nako-rune-ui?rev=27cdb644da4ac42245b7f243af78bc48af7b4547#27cdb644da4ac42245b7f243af78bc48af7b4547"
 dependencies = [
  "js-sys",
  "rune",

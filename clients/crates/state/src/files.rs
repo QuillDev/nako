@@ -12,7 +12,7 @@ use nako_client_preview::android_html;
 use nako_client_preview::html;
 use nako_client_preview::{MAX_BYTES, Page, TOO_LARGE, Table, UNAVAILABLE, parse};
 use nako_rune_ui::lightbox::{LightboxHost, LightboxState};
-use rune::{FileHandle, Image, Player, PlayerState, TextEdit, Tx};
+use rune::{FileHandle, Image, ImageCache, ImageLimits, Player, PlayerState, TextEdit, Tx};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +29,16 @@ impl LightboxHost for AppState {
             AppState::step_lightbox(self, delta);
         }
     }
+}
+
+// Rune shows only the first frame once an animation outgrows its memory budget.
+// Streaming keeps long ones playing, but web can't stream and treats the
+// threshold as a lower budget, so it keeps the default.
+fn load_original(cache: &ImageCache, bytes: impl Into<Arc<[u8]>>) -> Image {
+    if cfg!(target_arch = "wasm32") {
+        return cache.load(bytes);
+    }
+    cache.load_with_limits(bytes, ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024))
 }
 
 struct Original {
@@ -73,7 +83,7 @@ impl AppState {
         if self.chat_files.original.is_none() {
             let request = Arc::new(());
             let loaded = if let Some(bytes) = self.fetched_image_bytes.get(&item.url) {
-                Some((self.image_cache.load(bytes.clone()), bytes.clone()))
+                Some((load_original(&self.image_cache, bytes.clone()), bytes.clone()))
             } else {
                 self.send_cmd(BackendCmd::FetchPreview {
                     url: item.url.clone(),
@@ -203,7 +213,7 @@ impl AppState {
         {
             if let Some(bytes) = bytes {
                 let bytes: Arc<[u8]> = bytes.into();
-                original.loaded = Some((self.image_cache.load(bytes.clone()), bytes));
+                original.loaded = Some((load_original(&self.image_cache, bytes.clone()), bytes));
             }
             return;
         }
@@ -338,7 +348,7 @@ impl Preview {
                             p.decoding = Some(if name.ends_with(".svg") {
                                 s.image_cache.svg(bytes, 2048.0, 1.0)
                             } else {
-                                s.image_cache.load(bytes)
+                                load_original(&s.image_cache, bytes)
                             });
                         }
                         Ok(Page::Pdf { rgba, width, height, count }) => {

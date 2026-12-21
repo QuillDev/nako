@@ -54,15 +54,10 @@ impl View {
         let body = body
             .native_view(&self.slot)
             .on_unmount_any(move |_| view.clear());
-        let view = self.clone();
         #[cfg(target_arch = "wasm32")]
-        return body.on_visible_any(move |visible, _| {
-            if !visible {
-                view.clear();
-            } else if view.page.borrow().is_none() {
-                view.page.replace(view.frame(thumbnail));
-            }
-        });
+        return self.show_page(body, move |view| view.frame(thumbnail));
+        #[cfg(not(target_arch = "wasm32"))]
+        let view = self.clone();
         #[cfg(not(target_arch = "wasm32"))]
         body.on_layout_any(move |[_, _, w, h], tx| {
             let bounds = wry::Rect {
@@ -92,6 +87,38 @@ impl View {
 
     pub fn thumbnail(&self, w: f32, h: f32) -> El {
         self.host(el().size(w, h).inert(), true)
+    }
+
+    /// Shows the source as an `<img>`, so the browser plays animations too long to decode up front.
+    #[cfg(target_arch = "wasm32")]
+    pub fn image(&self, fit: &'static str) -> El {
+        let view = self.clone();
+        let body = el()
+            .absolute(0., 0.)
+            .w_full()
+            .h_full()
+            .inert()
+            .native_view(&self.slot)
+            .on_unmount_any(move |_| view.clear());
+        self.show_page(body, move |view| {
+            let img = web_sys::window()?.document()?.create_element("img").ok()?;
+            img.set_attribute("alt", "").ok()?;
+            img.set_attribute("style", &format!("display:block;width:100%;height:100%;object-fit:{fit}")).ok()?;
+            img.set_attribute("src", &view.source).ok()?;
+            view.slot.attach_element(&img).then_some(img)
+        })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn show_page(&self, body: El, create: impl Fn(&Self) -> Option<Page> + 'static) -> El {
+        let view = self.clone();
+        body.on_visible_any(move |visible, _| {
+            if !visible {
+                view.clear();
+            } else if view.page.borrow().is_none() {
+                view.page.replace(create(&view));
+            }
+        })
     }
 
     #[cfg(target_arch = "wasm32")]

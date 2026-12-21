@@ -22,6 +22,7 @@ import {
   type ValueRange,
 } from "../docs/google.ts";
 import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../../../../agent/src/docs/store.ts";
+import { runDriveCycle } from "../docs/drive-cycle.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { driveProvider, pullDriveFile, syncGoogleAccount } from "../docs/sync-drive.ts";
 import { syncErpContext } from "../docs/sync-erp.ts";
@@ -612,6 +613,60 @@ describe("native doc sync: Google Drive", () => {
   });
 });
 
+describe("native doc sync: re-indexing an edited sheet", () => {
+  test("leaves the same chunks and search results as indexing the final sheet from scratch, and keeps untouched chunks", async () => {
+    const rows = (n: number) => Array.from({ length: n }, (_, i) => i === 0 ? ["Part", "Note"] : [`part${i + 1}`, `note${i + 1}`]);
+    const open = () => {
+      const home = makeTempHome();
+      const store = DocStore.forRoot(home, {});
+      store.ensureInitialized();
+      const backend = new FakeGoogleBackend();
+      backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
+      let version = 0;
+      const pull = async (name: string, values: unknown[][]) => {
+        backend.addSheet("sh", name, [{ sheetId: 1, title: "Parts", values }], { parents: [DEFAULT_WORK_FOLDER_ID], version: String(++version) });
+        await pullDriveFile(store, backend, "work", "sh", { track: true });
+      };
+      const chunks = () => {
+        const db = new Database(store.indexDbPath, { readonly: true });
+        try {
+          return db.query<{ id: number; chunk_index: number; location: string; deep_link: string; content: string; line_start: number; line_end: number }, []>(
+            "SELECT id, chunk_index, location, deep_link, content, line_start, line_end FROM chunks ORDER BY chunk_index",
+          ).all();
+        } finally { db.close(); }
+      };
+      const find = (query: string) => searchCachedDocs(home, query, 50, {}).results;
+      return { pull, chunks, find };
+    };
+
+    const edited = open();
+    await edited.pull("Parts list", rows(101));
+    const before = edited.chunks();
+    expect(before.length).toBe(4);
+
+    const oneCell = rows(101);
+    oneCell[39] = ["part40", "replacedword"];
+    const grown = [...oneCell, ...rows(130).slice(101)];
+    const inserted = [...grown.slice(0, 1), ["insertedpart", "insertednote"], ...grown.slice(1)];
+    const steps: Array<[string, unknown[][]]> = [
+      ["Parts list", oneCell], ["Parts list", grown], ["Parts list", inserted], ["Renamed ledger", inserted], ["Renamed ledger", rows(30)],
+    ];
+    for (const [name, values] of steps) {
+      await edited.pull(name, values);
+      const scratch = open();
+      await scratch.pull(name, values);
+      const plain = (list: ReturnType<typeof edited.chunks>) => list.map(({ id: _, ...row }) => row);
+      expect(plain(edited.chunks())).toEqual(plain(scratch.chunks()));
+      for (const query of ["note40", "replacedword", "note120", "insertednote", "part3", "Renamed", "Parts", "Part"]) {
+        expect(edited.find(query)).toEqual(scratch.find(query));
+      }
+      if (values === oneCell) expect(edited.chunks().map((c) => c.id)).toEqual(before.map((c) => c.id));
+    }
+    expect(edited.find("replacedword")).toEqual([]);
+    expect(edited.find("note20")).toHaveLength(1);
+  }, 30_000);
+});
+
 describe("native doc sync: Google OAuth and backoff", () => {
 
   test("refreshes expired Google OAuth tokens, backs off on rate limits, and fails fast on forbidden 403", async () => {
@@ -905,6 +960,53 @@ describe("native doc sync: health and service", () => {
     expect(delivered).toEqual(["slack:D123 ERP doc sync recovered and is healthy again."]);
     expect(listCachedDocs(home, {}).healthy).toBe(true);
   });
+
+  test("a sync write waits while another process has the index locked", async () => {
+    const store = DocStore.forRoot(makeTempHome(), {});
+    store.ensureInitialized();
+    const holder = Bun.spawn([process.execPath, "-e", `
+      const db = new (require("bun:sqlite").Database)(process.argv[1]);
+      db.run("PRAGMA locking_mode=EXCLUSIVE");
+      db.run("INSERT INTO sync_state VALUES ('holder', '1')");
+      console.log("locked");
+      await Bun.sleep(500);
+      db.close();
+    `, store.indexDbPath], { stdout: "pipe" });
+    await holder.stdout.getReader().read();
+    store.setSyncState("writer", "2");
+    expect([store.getSyncState("holder"), store.getSyncState("writer")]).toEqual(["1", "2"]);
+    expect(await holder.exited).toBe(0);
+  }, 30_000);
+
+  test("syncs Drive outside the gateway process, and a sync process that dies counts as a failed sync", async () => {
+    const home = makeTempHome();
+    const store = DocStore.forRoot(home, {});
+    store.ensureInitialized();
+    store.saveConfig({ accounts: { work: { folders: [], tracked_file_ids: [] } } });
+    // A token file that can't be read fails the cycle without touching Google.
+    mkdirSync(join(home, "google_tokens"), { recursive: true });
+    writeFileSync(join(home, "google_tokens", "work.json"), "not json");
+
+    expect((await runDriveCycle(home, store)).alert).toBeNull();
+    expect(loadSyncHealth(store.root).providers.gdrive?.last_error).toContain("work:");
+    expect((await runDriveCycle(home, store)).alert).toBeNull();
+    const third = await runDriveCycle(home, store);
+    expect(third.alert?.message).toContain("Google Drive doc sync failed 3 times in a row");
+
+    const broken = makeTempHome();
+    const brokenStore = DocStore.forRoot(broken, {});
+    brokenStore.ensureInitialized();
+    const bunOptions = process.env.BUN_OPTIONS;
+    process.env.BUN_OPTIONS = `--preload=${join(broken, "missing.ts")}`;
+    try {
+      for (let i = 0; i < 2; i++) expect((await runDriveCycle(broken, brokenStore)).alert).toBeNull();
+      expect((await runDriveCycle(broken, brokenStore)).alert?.message).toContain("sync process exited");
+    } finally {
+      if (bunOptions === undefined) delete process.env.BUN_OPTIONS;
+      else process.env.BUN_OPTIONS = bunOptions;
+    }
+    expect(listCachedDocs(broken, {}).healthy).toBe(false);
+  }, 60_000);
 
   test("caches slide PDF + PNG previews outside git, skips PDF re-export on unchanged revision, and cleans up on shrink/trash", async () => {
     const gs = Bun.which("gs");

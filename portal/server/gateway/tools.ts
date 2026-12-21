@@ -11,6 +11,7 @@ import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinT
 import { type CronJob, createCronTools } from "./tools/cron.ts";
 import { portalContextPolicy } from "./context.ts";
 import { createGroupTools, type PortalApiCall } from "./tools/groups.ts";
+import { AuthLoader } from "../../../agent/src/providers/auth.ts";
 import { createImageGenTools } from "./tools/image_gen.ts";
 import { createLocationTools } from "./tools/location.ts";
 import { createMessageLogTools, type SlackHistory } from "./tools/message-log.ts";
@@ -106,7 +107,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
       chats,
     }),
     ...createComputerUseTools({ rootHome: core.rootHome }),
-    ...createImageGenTools({ rootHome: core.rootHome, env, providerKey: core.providerKey, config: core.config?.image_gen }),
+    ...createImageGenTools({ rootHome: core.rootHome, env, auth: core.auth ?? new AuthLoader({ rootHome: core.rootHome, env }), config: core.config?.image_gen }),
   ];
 }
 

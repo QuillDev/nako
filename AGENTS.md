@@ -1,5 +1,6 @@
 # Agent guide
 
+- Design and review changes against the [design principles](docs/design.md). Update affected guides in the same change and remove obsolete instructions.
 - Before submitting or approving a change, check the [personal data and identity rules](README.md#contributing). Block violations.
 - There is no PR CI in this repo: all checks and tests are for local verification only (do not add check or test workflows to GitHub Actions; Actions is only for releases and the `main` branch source guard). Before merging, run the checks and tests locally for what you changed: `bun run check` in `agent/` or `portal/server/`, `cargo test` (and `cargo check --locked --lib --target wasm32-unknown-unknown`) in `clients/`. `bun run check` at the root runs the agent and portal server checks and tests.
 - Write no frontend tests. Check UI changes by using them.

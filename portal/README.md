@@ -1,28 +1,9 @@
 # Nako Portal
 
-A private, passkey-protected portal for Nako. Create and continue portal-native chats, inspect external sessions in read-only mode, and manage the gateway from the web or native Rune apps (desktop and Android).
+Portal connects the [agent](../agent/README.md) to people and services. The gateway can run integrations, scheduled work and delivery without an open client. See the [design principles](../docs/design.md) and [team access](../docs/team.md).
 
-## Architecture
+- [Gateway](server/gateway/): hosts the agent, verifies identity and permissions, and connects tools and transports.
+- [Server](server/serve.ts): serves the HTTP and WebSocket APIs, handles passkey sign-in and manages the gateway connection. The [internal protocol](protocol/) is separate from the [public client contracts](../docs/development.md#client-contracts).
+- [Rune clients](../clients/README.md): connect to the server's origin. `web-dist/` is built output, not editable source.
 
-- `server/gateway/` hosts the standalone agent, integrations and scheduling. `protocol/` defines its link to the HTTP server.
-- `server/serve.ts` starts the standalone portal server on Bun (systemd/launchd run it from the installed release through `scripts/portal.sh`). It holds the HTTP/WebSocket routes, authentication, storage and the loopback link to the gateway.
-- `../clients/` is the native Rune client (desktop, web WASM, and Android APK; each release ships the newest web build in `web-dist/`) with browser passkey sign-in, native notifications, and signed self-updates.
-
-## Local development
-
-Run `scripts/setup.sh` from the repo root, then see `docs/development.md` for running the portal server and the Bun agent together. Set up a passkey in the portal before signing in from another device. The native app connects to the server's origin, not to a bundled development server.
-
-For native Rune development, install Rust `1.99.1` (see `../clients/README.md`):
-
-```sh
-cd ../clients
-cargo run --release
-```
-
-## Tests
-
-`bun run check` in `server/` typechecks the server and runs its tests. Run `cargo test` in `../clients/` for the Rune client. Native window and notification behavior should also be exercised on the target OS/device before release.
-
-## Releases
-
-Rune client releases (Windows, macOS, web WASM, and Android APK) are built and published locally from `develop` via `scripts/release/release-desktop-local.sh` (reusing `scripts/release/publish-desktop-rune.sh`).
+Follow [local setup](../docs/development.md#local-setup) and [run the gateway and server](../docs/development.md#run-the-gateway-locally) in isolation. Run `bun run check` in `server/` to verify generated bindings, types, lint and tests. See [releases](../docs/development.md#releases) for publishing and updates.

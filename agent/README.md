@@ -1,16 +1,12 @@
-# nako-bun
+# Nako agent
 
-The standalone TypeScript/Bun runtime uses Kysely (SQLite or Postgres) and Zod. See [development](../docs/development.md) for running it without Portal.
+The standalone Bun runtime owns the agent loop, model calls, conversations, memory, skills, context search and tool execution. It uses TypeScript, Kysely (SQLite or Postgres) and Zod. See the [design principles](../docs/design.md) for the boundary with Portal.
 
-## Commands
+To run without Portal, [embed the core](../docs/development.md#embed-the-standalone-agent). The CLI entry point in `bin/` starts the [Portal gateway](../docs/development.md#run-the-gateway-locally), even with `--no-portal`.
 
-```bash
-bun install
+From `agent/`, install dependencies and run the local checks:
+
+```sh
+bun install --frozen-lockfile
 bun run check
-```
-
-The installed CLI can start the Portal gateway. Run `bun run setup` at the repository root first, then from `agent/`:
-
-```bash
-bun bin/nako-bun.ts serve
 ```

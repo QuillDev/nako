@@ -733,6 +733,12 @@ pub struct AppState {
     /// Uploaded icons of custom providers, by provider slug.
     pub provider_icons: HashMap<String, Image>,
     pub fetched_images: HashMap<String, Image>,
+    /// Paused views of `fetched_images`, drawn behind an open lightbox. Animations share one
+    /// decoder thread, so playing tiles would slow the opened one.
+    pub paused_images: HashMap<String, rune::Pixels>,
+    /// Browser-played gifs, with a view each for the chat tile, files grid and lightbox.
+    #[cfg(target_arch = "wasm32")]
+    pub gif_views: HashMap<String, [nako_client_preview::html::View; 3]>,
     pub fetched_image_bytes: HashMap<String, Arc<[u8]>>,
     pub inflight_images: HashSet<String>,
     pub failed_images: HashSet<String>,
@@ -890,6 +896,9 @@ impl AppState {
             antigravity_image,
             provider_icons: HashMap::new(),
             fetched_images: HashMap::new(),
+            paused_images: HashMap::new(),
+            #[cfg(target_arch = "wasm32")]
+            gif_views: HashMap::new(),
             fetched_image_bytes: HashMap::new(),
             inflight_images: HashSet::new(),
             failed_images: HashSet::new(),

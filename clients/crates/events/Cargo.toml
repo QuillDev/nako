@@ -20,3 +20,6 @@ rune.workspace = true
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
 rune-notify.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nako-client-preview = { path = "../preview" }

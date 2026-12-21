@@ -59,8 +59,12 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
         );
     }
 
+    let overlay = item
+        .zip(image)
+        .and_then(|(item, image)| crate::gif_overlay(s, &item.url, image, 2, "contain"));
     Lightbox {
         image,
+        overlay,
         key,
         index,
         count,

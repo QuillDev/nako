@@ -19,6 +19,12 @@ use std::sync::Arc;
 fn chat_image(s: &mut AppState, url: String, bytes: Arc<[u8]>) {
     s.inflight_images.remove(&url);
     s.failed_images.remove(&url);
+    #[cfg(target_arch = "wasm32")]
+    if bytes.starts_with(b"GIF8") {
+        s.gif_views.entry(url.clone()).or_insert_with(|| {
+            std::array::from_fn(|_| nako_client_preview::html::View::new(url.as_str().into()))
+        });
+    }
     // Keep even older servers' full-size replies on Rune's shared image pages.
     // Scaled loads need streaming enabled to animate.
     let img = s.image_cache.load_scaled_with_limits(
@@ -27,6 +33,9 @@ fn chat_image(s: &mut AppState, url: String, bytes: Arc<[u8]>) {
         1.0,
         rune::ImageLimits::new().with_stream_animations_over(4 * 1024 * 1024),
     );
+    let paused = rune::AnimationControl::new();
+    paused.pause();
+    s.paused_images.insert(url.clone(), img.controlled(&paused));
     s.fetched_images.insert(url, img);
 }
 

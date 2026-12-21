@@ -1,4 +1,4 @@
-/** Unified owner-only desktop browser sign-in and passkey tools across all credential providers. */
+/** Owner-only Nakopass sign-in and registration on hosted desktops. */
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
@@ -13,7 +13,7 @@ import { accountsMatch, runSignInFlow, type SignInResult } from "./flows.ts";
 import { registerPasskeyFlow, signInPasskeyFlow, type PasskeyRegisterResult, type PasskeySignInResult } from "./passkeys.ts";
 import { LoginStore } from "./logins-store.ts";
 import { isAllowedPasskeyUrl, NAKO_PROVIDER_ID, PASSKEY_PREFIX, PasskeyStore } from "./passkeys-store.ts";
-import { filterLogins, type CredentialProvider, type LoginSummary } from "./providers.ts";
+import { filterLogins, type LoginSummary } from "./providers.ts";
 
 const desktopName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 const providerId = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
@@ -47,7 +47,6 @@ export type BrowserAuthDeps = {
   rootHome: string;
   vault?: SecretsVault;
   getConfig: () => Promise<AppConfig | undefined>;
-  credentialProviders?: (config: AppConfig) => CredentialProvider[];
   chats?: Pick<ChatLiveness, "live">;
 };
 
@@ -145,7 +144,7 @@ async function resolveDesktop(
   deps: BrowserAuthDeps,
   desktop: string,
   call: ToolContext,
-): Promise<{ config: AppConfig; manager: DesktopManager; desk: Desktop } | { error: string }> {
+): Promise<{ manager: DesktopManager; desk: Desktop } | { error: string }> {
   const config = await deps.getConfig();
   if (!config?.modules?.desktops?.enabled) return { error: "Desktops is off" };
   const manager = desktopManager(config, deps.rootHome);
@@ -154,29 +153,23 @@ async function resolveDesktop(
   await assertDesktopAccess(desk, call.sessionId, deps.chats, manager);
   assertDivePaused(manager, desk, call);
   manager.touch(desktop, call);
-  return { config, manager, desk };
+  return { manager, desk };
 }
 
-function activeProviders(
-  deps: BrowserAuthDeps,
-  config: AppConfig | undefined,
-  passkeyStore: PasskeyStore | null,
-  loginStore: LoginStore,
-): CredentialProvider[] {
-  const out: CredentialProvider[] = [];
-  if (passkeyStore) out.push(passkeyStore);
-  if (loginStore.exists()) out.push(loginStore);
-  if (config && deps.credentialProviders) {
-    for (const p of deps.credentialProviders(config)) {
-      if (!out.some((existing) => existing.id === p.id)) out.push(p);
-    }
-  }
-  return out;
+type CredentialProvider = PasskeyStore | LoginStore;
+
+const providerUnavailable = "Desktop sign-in uses Nakopass only. Call browser_list_logins without a provider filter to see available logins and passkeys.";
+
+function activeProviders(passkeyStore: PasskeyStore | null, loginStore: LoginStore): CredentialProvider[] {
+  const providers: CredentialProvider[] = [];
+  if (passkeyStore) providers.push(passkeyStore);
+  if (loginStore.exists()) providers.push(loginStore);
+  return providers;
 }
 
 async function listAcrossProviders(
   providers: readonly CredentialProvider[],
-  options: { query?: string; refresh?: boolean },
+  options: { query?: string },
 ): Promise<{
   logins: LoginSummary[];
   total: number;
@@ -234,14 +227,14 @@ type ResolvedTarget =
       };
     };
 
-async function resolveByLoginId(
+function resolveByLoginId(
   providers: readonly CredentialProvider[],
   passkeyStore: PasskeyStore | null,
   loginStore: LoginStore,
   requestedProvider: string | undefined,
   loginId: string,
   url: string,
-): Promise<ResolvedTarget> {
+): ResolvedTarget {
   if (requestedProvider) {
     const chosen = providers.find((p) => p.id === requestedProvider);
     if (!chosen) {
@@ -251,7 +244,7 @@ async function resolveByLoginId(
           status: "failed",
           reason: "provider_unavailable",
           url,
-          message: `Credential provider "${requestedProvider}" is not enabled.`,
+          message: providerUnavailable,
         },
       };
     }
@@ -266,37 +259,13 @@ async function resolveByLoginId(
     return { ok: true, provider: loginStore, loginId };
   }
 
-  const external = providers.filter((p) => p.id !== NAKO_PROVIDER_ID);
-  if (external.length === 1 && external[0]) {
-    return { ok: true, provider: external[0], loginId };
-  }
-
-  const matchedProviders: CredentialProvider[] = [];
-  for (const p of providers) {
-    const listed = await p.listLogins().catch(() => null);
-    if (listed?.logins.some((item) => item.id === loginId)) matchedProviders.push(p);
-  }
-  if (matchedProviders.length === 1 && matchedProviders[0]) {
-    return { ok: true, provider: matchedProviders[0], loginId };
-  }
-  if (matchedProviders.length > 1) {
-    return {
-      ok: false,
-      result: {
-        status: "ambiguous",
-        reason: "multiple_providers",
-        url,
-        message: `Login ID "${loginId}" exists in multiple providers (${matchedProviders.map((p) => p.id).join(", ")}); specify provider.`,
-      },
-    };
-  }
   return {
     ok: false,
     result: {
       status: "not_found",
       reason: "login_not_found",
       url,
-      message: `No login "${loginId}" found across enabled credential providers.`,
+      message: `No Nakopass login or passkey found for "${loginId}".`,
     },
   };
 }
@@ -316,7 +285,7 @@ async function resolveByHost(
         status: "failed",
         reason: "provider_unavailable",
         url,
-        message: `Credential provider "${requestedProvider}" is not enabled.`,
+        message: providerUnavailable,
       },
     };
   }
@@ -343,16 +312,16 @@ async function resolveByHost(
     if (chosen) return { ok: true, provider: chosen, loginId: pick.id };
   }
 
-  // Prefer the matching external login so password and TOTP remain available alongside eligible Nako passkeys.
-  const externalCandidates = candidates.filter((c) => c.provider !== NAKO_PROVIDER_ID);
-  const nakoCandidates = candidates.filter((c) => c.provider === NAKO_PROVIDER_ID);
+  // A single login can use a matching saved passkey, password or authenticator code.
+  const loginsForSite = candidates.filter((c) => c.provider !== NAKO_PROVIDER_ID);
+  const passkeys = candidates.filter((c) => c.provider === NAKO_PROVIDER_ID);
   if (
-    externalCandidates.length === 1 &&
-    externalCandidates[0] &&
-    nakoCandidates.length > 0 &&
-    nakoCandidates.every((c) => accountsMatch(c.username, externalCandidates[0]?.username))
+    loginsForSite.length === 1 &&
+    loginsForSite[0] &&
+    passkeys.length > 0 &&
+    passkeys.every((c) => accountsMatch(c.username, loginsForSite[0]?.username))
   ) {
-    const pick = externalCandidates[0];
+    const pick = loginsForSite[0];
     const chosen = pool.find((p) => p.id === pick.provider);
     if (chosen) return { ok: true, provider: chosen, loginId: pick.id };
   }
@@ -396,24 +365,22 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
   const listLogins = defineTool({
     name: "browser_list_logins",
     description:
-      "List available logins and passkeys across all enabled credential providers (Nako Passkeys, Nako Passwords, Bitwarden, and any other configured password managers) without returning secrets or private keys.",
+      "List saved Nakopass logins and passkeys without returning secrets or private keys.",
     parameters: z.strictObject({
       query: z.string().trim().max(200).optional().describe("Site URL, domain, account email, or item name (e.g. google.com, youtube.com, acme.okta.com)."),
-      provider: providerId.optional().describe("Optional credential provider ID to filter by (e.g. 'nako', 'nakopass', 'bitwarden')."),
-      refresh: z.boolean().default(false).describe("Sync external password vaults before listing logins."),
+      provider: providerId.optional().describe("Omit to search both Nakopass passwords and saved passkeys."),
     }),
-    execute: async ({ query, provider, refresh }, call) => {
+    execute: async ({ query, provider }, call) => {
       assertOwnerCall(call);
-      const config = await deps.getConfig();
-      const providers = activeProviders(deps, config, passkeyStore, loginStore);
+      const providers = activeProviders(passkeyStore, loginStore);
       const selected = provider ? providers.filter((p) => p.id === provider) : providers;
       if (provider && selected.length === 0) {
         return {
-          error: `Credential provider "${provider}" is not enabled.`,
+          error: providerUnavailable,
           providers: providers.map((p) => ({ id: p.id, title: p.title })),
         };
       }
-      const { logins, total, cached, synced_at, errors } = await listAcrossProviders(selected, { query, refresh });
+      const { logins, total, cached, synced_at, errors } = await listAcrossProviders(selected, { query });
       return {
         providers: providers.map((p) => ({ id: p.id, title: p.title })),
         logins,
@@ -428,10 +395,10 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
   const signIn = defineTool({
     name: "browser_sign_in",
     description:
-      "Sign in to a website on a named desktop using any enabled credential provider (Nako Passkeys, Bitwarden, or other configured password managers). Verifies exact origin and account before filling passwords, TOTP, or passkeys, and automatically uses a matching Nako passkey on task desktops when available. Check reason on needs_user_action; do not retry a pending passkey or assume the owner must approve it.",
+      "Sign in on a named desktop using a Nakopass login or passkey from browser_list_logins. Verifies exact origin and account before filling passwords, TOTP, or passkeys, and automatically uses a matching Nako passkey on task desktops when available. Check reason on needs_user_action; do not retry a pending passkey or assume the owner must approve it.",
     parameters: z.strictObject({
       desktop: desktopName.describe("Named desktop to sign in on (opened with the desktop tool)."),
-      provider: providerId.optional().describe("Credential provider ID from browser_list_logins (e.g. 'bitwarden', 'nako')."),
+      provider: providerId.optional().describe("Credential provider ID from browser_list_logins (e.g. 'nakopass' for passwords and TOTP, 'nako' for passkeys)."),
       login_id: loginIdSchema.optional().describe("Login ID or PASSKEY_* name from browser_list_logins. Omit to auto-match a unique login for url or the current tab."),
       url: signInUrl.optional().describe("Target HTTPS URL to open before signing in (e.g. https://www.youtube.com/). Omit to sign in on the current tab."),
       account: z.string().trim().min(1).max(200).optional().describe("Expected account email/username to disambiguate or verify before autofill and after sign-in."),
@@ -443,23 +410,22 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
       assertOwnerCall(call);
       const resolvedDesk = await resolveDesktop(deps, desktop, call);
       if ("error" in resolvedDesk) return resolvedDesk;
-      const { config, manager, desk } = resolvedDesk;
-      const providers = activeProviders(deps, config, passkeyStore, loginStore);
+      const { manager, desk } = resolvedDesk;
+      const providers = activeProviders(passkeyStore, loginStore);
       const viewer = manager.viewerUrl(desk);
       const timeoutMs = timeout_s * 1000;
 
       // Resolve target login up front when login_id or url is provided.
       let target: ResolvedTarget | null = null;
       if (login_id) {
-        target = await resolveByLoginId(providers, passkeyStore, loginStore, provider, login_id, url ?? "");
+        target = resolveByLoginId(providers, passkeyStore, loginStore, provider, login_id, url ?? "");
       } else if (url) {
         const host = URL.parse(url)?.hostname.toLowerCase();
         if (host) target = await resolveByHost(providers, provider, host, account, url);
       }
       if (target && !target.ok) return target.result;
 
-      const isNakoOnly = target?.ok && target.provider.id === NAKO_PROVIDER_ID;
-      const requireTaskDesktop = Boolean(isNakoOnly || provider === NAKO_PROVIDER_ID);
+      const requireTaskDesktop = target?.provider.id === NAKO_PROVIDER_ID || provider === NAKO_PROVIDER_ID;
 
       return runOnDesktop({
         manager,

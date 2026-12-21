@@ -298,7 +298,7 @@ test("Bitwarden import stores encrypted passwords, TOTP, and P-256 + Ed25519 pas
   });
   const listTool = tools.find((t) => t.name === "browser_list_logins")!;
   const ctx: ToolContext = { sessionId: "owner-1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
-  const toolOut = (await listTool.execute({ query: "acme.example.test", refresh: false }, ctx)) as {
+  const toolOut = (await listTool.execute({ query: "acme.example.test" }, ctx)) as {
     providers: Array<{ id: string }>;
     logins: Array<{ provider: string; id: string; methods: string[] }>;
   };

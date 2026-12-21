@@ -725,7 +725,6 @@ test.if(Boolean(CHROME))("Chrome extension click-to-arm saves passkey to Portal 
     rootHome,
     vault: runtime.vault(),
     getConfig: () => runtime.config.get(),
-    credentialProviders: (cfg) => host.credentialProviders(cfg),
   });
   const signInTool = tools.find((t) => t.name === "browser_sign_in")!;
   const ownerCtx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };

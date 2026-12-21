@@ -46,7 +46,7 @@ On a hosted Linux desktop, ask Nako to sign in or handle a complex task. Dive pa
 
 On a supported protected task desktop, Nako can also pause managed screen sharing during sign-in. To enable this on a supported older Waydesk, stop it, run `nako desktop enable-private-sign-in studio --profile default` on the host (replace `studio` with the desktop name), then start it again. Use only trusted desktops and sites. When sharing resumes, the signed-in desktop is visible again.
 
-For built-in Nako Passkeys, use a task desktop that isn't `main` or pinned. For Bitwarden passkeys, install the [official extension](https://chromewebstore.google.com/detail/nngceckbapebfimnlniiiahkandclblb) in that desktop's Chrome profile. Unlock the intended vault and enable “Ask to save and use passkeys”. The Bitwarden CLI session doesn't unlock the extension.
+Hosted desktop chats, including Dive, use built-in Nakopass for passwords, authenticator codes and passkeys. No password manager setup or browser extension is needed on the desktop. For passkeys, use a task desktop that isn't `main` or pinned.
 
 If Nako needs an account choice or manual approval, respond in the viewer or Portal thread. A pending passkey request isn't a verified sign-in. Check the resulting account. Say or type “cancel” to abort the handoff.
 

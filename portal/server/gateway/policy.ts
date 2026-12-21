@@ -11,8 +11,6 @@ import type { SendMessageFn } from "./tools/messaging.ts";
 import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, privateSlackReply, readTaskOrigin } from "./task-origin.ts";
 import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
-import type { CredentialProvider } from "./auth/providers.ts";
-import { NAKO_PROVIDER_TITLE } from "./auth/passkeys-store.ts";
 import type { ModuleChat } from "./modules/api.ts";
 import { platformChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
 
@@ -44,7 +42,6 @@ export type ModulePolicy = {
   resolveSlackRecipient?(name: string): Promise<string | undefined>;
   sendTeamDM?(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay?: boolean, jpeg?: Buffer<ArrayBuffer>): Promise<void | { channel: string; id: string }>;
   delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
-  credentialProviders?: (config: AppConfig) => CredentialProvider[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
 };
@@ -72,10 +69,9 @@ function permissionCaller({ session }: TurnRequest, config: AppConfig, portal?: 
       config.slack?.default_profile) return portal;
 }
 
-function desktopAuthHint(config: AppConfig, modules?: ModulePolicy) {
+function desktopAuthHint(config: AppConfig) {
   if (!config.modules?.desktops?.enabled) return undefined;
-  const providerNames = [NAKO_PROVIDER_TITLE, ...(modules?.credentialProviders?.(config) ?? []).map((p) => p.title)];
-  return `Desktop browser sign-in is enabled (providers: ${providerNames.join(", ")}). Call browser_list_logins (you can open the desktop in parallel) to find matching accounts or passkeys, then call browser_sign_in for passwords, TOTP, and passkeys. Use browser_register_passkey to save a new Nako passkey on a site's Add Passkey page. Keep credentials in the tools. Verify the destination account. A pending passkey is not a request for owner approval.`;
+  return "Desktop sign-in uses built-in Nakopass only. Call browser_list_logins for the site without a provider filter. Match the exact site and account, then call browser_sign_in with the returned provider and login_id on the intended desktop. Keep credentials in the tools and verify the destination account. Don't retry a pending passkey or assume the owner must approve it. Use browser_register_passkey only when asked to save a new passkey.";
 }
 
 async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: ModuleChat, modules?: ModulePolicy) {
@@ -98,7 +94,7 @@ async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: Module
     await checkAccess();
   }
   // System instructions are cached. Takeover state and the request number change every turn.
-  const instructions = [extra, desktopAuthHint(config, modules), !dive && hints].filter(Boolean).join("\n\n");
+  const instructions = [extra, !dive && desktopAuthHint(config), !dive && hints].filter(Boolean).join("\n\n");
   return { instructions, guidance: dive ? hints : undefined, checkAccess, allowSilent };
 }
 

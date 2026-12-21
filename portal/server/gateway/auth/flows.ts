@@ -1,10 +1,10 @@
-/** Provider-agnostic automated browser sign-in flow (Google, Okta, generic password/TOTP/passkeys). */
+/** Nakopass browser sign-in flow (Google, Okta, generic password/TOTP/passkeys). */
 import { z } from "zod";
 import type { SignInCdp } from "./cdp.ts";
 import { assertStoredPasskey } from "./passkeys.ts";
 import type { PasskeyEntry, PasskeyStore } from "./passkeys-store.ts";
-import { baseDomain, isGooglePropertyHost, type CredentialProvider, type LoginSecret } from "./providers.ts";
-import { generateTotp } from "./totp.ts";
+import { baseDomain, isGooglePropertyHost, type LoginSecret } from "./providers.ts";
+import type { LoginStore } from "./logins-store.ts";
 
 export type SignInProvider = "google" | "okta" | "generic";
 
@@ -491,7 +491,7 @@ async function waitForStateChange(
 
 export type RunSignInOptions = {
   cdp: SignInCdp;
-  credentialProvider: CredentialProvider;
+  credentialProvider: LoginStore;
   passkeys?: PasskeyStore;
   itemId: string;
   url?: string;
@@ -513,7 +513,6 @@ type FlowContext = {
   steps: string[];
   sensitiveValues: (string | null | undefined)[];
   identifierOrigins: Set<string>;
-  startedPasskey: boolean;
   triedAgentPasskey: boolean;
   triedPassword: boolean;
   triedTotp: boolean;
@@ -527,7 +526,7 @@ async function submitForm(cdp: SignInCdp): Promise<void> {
   if (!(await clickMatching(cdp, "submit"))) await cdp.pressEnter();
 }
 
-async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
+async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue"> {
   let actual = state.signedInAccount;
   if (!actual && state.hasYoutubeAvatar) actual = await verifyYoutubeAccount(flow.opts.cdp);
   if (actual && flow.expectedAccount && !accountsMatch(actual, flow.expectedAccount)) {
@@ -547,7 +546,6 @@ async function handleTargetReached(flow: FlowContext, state: DomState): Promise<
       message: `Signed-in account (${actual}) does not match expected account (${flow.expectedAccount}).`,
     };
   }
-  if (flow.startedPasskey && !actual) return "idle";
   const verified = actual ? "account" : state.signedInHint ? "session" : "unverified";
   return {
     status: flow.performedAuthAction ? "signed_in" : "already_signed_in",
@@ -619,43 +617,7 @@ async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<Flow
   return runAgentPasskeyAssertion(flow, state, firstMatch);
 }
 
-function hasDirectlyUsableFactor(secret: LoginSecret, state: DomState): boolean {
-  return Boolean(
-    (secret.password && (state.passwordSelector || state.hasPasswordOption)) ||
-    (secret.totpSecret && (state.totpSelector || state.hasTotpOption)),
-  );
-}
-
-async function handlePasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
-  if (!state.hasPasskeyOption || state.hasDevicePrompt) return null;
-  const { secret, expectedAccount, opts } = flow;
-  if (!secret.passkeyRpIds.some((rp) => state.hostname === rp || state.hostname.endsWith(`.${rp}`))) return null;
-  if (!accountsMatch(secret.username, expectedAccount)) {
-    return { status: "account_mismatch", account: null, verified: "unverified", url: state.url, reason: "account_mismatch", message: "Passkey sign-in requires the selected login's username." };
-  }
-  // Prefer a directly usable saved factor over opening a potentially locked browser extension.
-  if (hasDirectlyUsableFactor(secret, state)) return null;
-  const verified = await verifySecretTarget(flow, state, "passkey");
-  if (!verified.ok) return verified.outcome;
-  const hasProviderExtension = Boolean(secret.passkeyExtensionOrigin && await opts.cdp.hasExtension(secret.passkeyExtensionOrigin));
-  if (!hasProviderExtension) {
-    if (state.identifierSelector && secret.password) return null;
-    if (state.hasTryAnotherWay && !flow.triedAnotherWay && hasSavedAlternative(flow)) return null;
-    return {
-      status: "needs_user_action", account: expectedAccount, verified: "unverified", url: state.url, reason: "passkey_provider_unavailable",
-      message: `${opts.credentialProvider.title} extension not detected on this page. Check the extension in this desktop's Chrome profile or save a Nako passkey for this site.`,
-    };
-  }
-  opts.assertHold();
-  const clicked = await opts.cdp.evalBool(`(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`);
-  if (!clicked) return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "passkey_target_changed", message: "Could not confirm a single passkey sign-in option for this account." };
-  flow.startedPasskey = true;
-  flow.performedAuthAction = true;
-  flow.steps.push("select_passkey");
-  return "continue";
-}
-
-async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle" | null> {
+async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   if (state.hasError) {
     return { status: "failed", account: flow.expectedAccount, verified: "unverified", url: state.url, reason: "auth_error", message: state.errorSummary ?? "Site rejected the sign-in step." };
   }
@@ -668,13 +630,10 @@ async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Pro
     await waitForStateChange(flow.opts.cdp, state, flow.expectedAccount, flow.deadline);
     return "continue";
   }
-  if (flow.startedPasskey && !state.hasDevicePrompt) return "idle";
   const agentPasskey = await tryAgentPasskey(flow, state);
   if (agentPasskey) return agentPasskey;
-  const passkey = await handlePasskey(flow, state);
-  if (passkey) return passkey;
   if (state.hasPasskeyPrompt || state.hasDevicePrompt) {
-    const hasAutomated = !flow.startedPasskey && hasSavedAlternative(flow);
+    const hasAutomated = hasSavedAlternative(flow);
     if (hasAutomated && state.hasTryAnotherWay && !flow.triedAnotherWay && (await clickMatching(flow.opts.cdp, "try_another_way"))) {
       flow.triedAnotherWay = true;
       flow.steps.push("try_another_way");
@@ -809,17 +768,6 @@ async function handlePasswordStep(flow: FlowContext, state: DomState): Promise<F
   return "continue";
 }
 
-async function resolveTotpCode(provider: CredentialProvider, itemId: string, totpSecret: string): Promise<string | null> {
-  if (provider.getTotpCode) return provider.getTotpCode(itemId, totpSecret);
-  const local = generateTotp(totpSecret);
-  if (!local) return null;
-  if (local.remainingMs < 2000 && local.remainingMs > 0) {
-    await Bun.sleep(local.remainingMs + 100);
-    return generateTotp(totpSecret)?.code ?? null;
-  }
-  return local.code;
-}
-
 async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   if (!state.totpSelector) return null;
   if (flow.triedTotp) {
@@ -830,7 +778,7 @@ async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowO
   }
   const verified = await verifySecretTarget(flow, state, "TOTP");
   if (!verified.ok) return verified.outcome;
-  const code = await resolveTotpCode(flow.opts.credentialProvider, flow.opts.itemId, flow.secret.totpSecret);
+  const code = await flow.opts.credentialProvider.getTotpCode(flow.opts.itemId, flow.secret.totpSecret);
   if (!code) {
     return { status: "needs_user_action", account: flow.expectedAccount, verified: "unverified", url: verified.liveUrl, reason: "missing_totp", message: `Could not generate TOTP code from ${flow.opts.credentialProvider.title}.` };
   }
@@ -845,9 +793,6 @@ async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowO
 }
 
 async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
-  if (flow.startedPasskey && !originAllowedForItem(state.url, flow.secret) && state.origin !== URL.parse(flow.opts.url ?? flow.initialUrl)?.origin) {
-    return { status: "origin_mismatch", account: null, verified: "unverified", url: state.url, reason: "origin_mismatch", message: "Unexpected destination after passkey sign-in." };
-  }
   if (targetReached(state, flow.opts.url, flow.initialUrl)) return handleTargetReached(flow, state);
   const blocked = await handleBlockersAndPrompts(flow, state);
   if (blocked) return blocked;
@@ -900,7 +845,6 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     steps,
     sensitiveValues: [secret.password, secret.totpSecret],
     identifierOrigins: new Set<string>(),
-    startedPasskey: false,
     triedAgentPasskey: false,
     triedPassword: false,
     triedTotp: false,
@@ -925,7 +869,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
   });
 
   let lastUrl = initialUrl;
-  for (let iteration = 0; (flow.startedPasskey || iteration < 20) && Date.now() < deadline; iteration++) {
+  for (let iteration = 0; iteration < 20 && Date.now() < deadline; iteration++) {
     opts.assertHold();
     let state: DomState;
     try {
@@ -947,7 +891,6 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     return finish(result);
   }
 
-  if (flow.startedPasskey) return finish(passkeyPending(lastUrl, opts.credentialProvider.title));
   return finish({
     status: "needs_user_action",
     account: flow.expectedAccount,

@@ -2,7 +2,7 @@
 import { createHash, createPrivateKey, sign } from "node:crypto";
 import { z } from "zod";
 import { checkSecretName, type SecretsVault } from "../../../../agent/src/vault/vault.ts";
-import { filterLogins, type CredentialProvider, type LoginSecret, type LoginSummary, type ProviderListResult } from "./providers.ts";
+import { filterLogins, type LoginSummary, type ProviderListResult } from "./providers.ts";
 
 export const PASSKEY_PREFIX = "PASSKEY_";
 export const NAKO_PROVIDER_ID = "nako";
@@ -221,7 +221,7 @@ function buildAssertionAuthData(rpId: string, record: StoredPasskey, nextSignCou
   return authData;
 }
 
-export class PasskeyStore implements CredentialProvider {
+export class PasskeyStore {
   readonly id = NAKO_PROVIDER_ID;
   readonly title = NAKO_PROVIDER_TITLE;
   readonly #vault: SecretsVault;
@@ -251,25 +251,10 @@ export class PasskeyStore implements CredentialProvider {
       });
   }
 
-  async listLogins(options: { query?: string; refresh?: boolean } = {}): Promise<ProviderListResult> {
+  async listLogins(options: { query?: string } = {}): Promise<ProviderListResult> {
     const items = this.#allEntries().map(toLoginSummary);
     const { logins, total } = filterLogins(items, options.query);
     return { logins, total, cached: true, synced_at: Date.now() };
-  }
-
-  async getLoginSecret(itemId: string): Promise<LoginSecret> {
-    const entry = this.get(itemId);
-    if (!entry) throw new Error(`No Nako passkey stored as ${itemId}`);
-    return {
-      provider: this.id,
-      id: entry.name,
-      name: `${entry.record.rpId} (${entry.record.label})`,
-      username: entry.record.account ?? entry.record.userName ?? null,
-      password: null,
-      totpSecret: null,
-      uris: [entry.record.origin],
-      passkeyRpIds: [entry.record.rpId],
-    };
   }
 
   get(name: string): PasskeyEntry | null {

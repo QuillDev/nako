@@ -114,10 +114,10 @@ bool nako_capture(uint32_t displayID, uint32_t w, uint32_t h, uint8_t *pixels) {
 }
 
 // Window Server lists windows that ignore the mouse too.
-static _Atomic uint32_t passing[2];
+static _Atomic uint32_t passing[3];
 
 void nako_see_through(const uint32_t *windows, size_t len) {
-    for (size_t i = 0; i < 2; i++) passing[i] = i < len ? windows[i] : 0;
+    for (size_t i = 0; i < 3; i++) passing[i] = i < len ? windows[i] : 0;
 }
 
 static bool externalPoint(CGPoint point) {
@@ -130,7 +130,7 @@ static bool externalPoint(CGPoint point) {
             if (CGRectContainsPoint(bounds, point)) {
                 int pid = [window[(id)kCGWindowOwnerPID] intValue];
                 uint32_t number = [window[(id)kCGWindowNumber] unsignedIntValue];
-                if (pid == getpid() && (number == passing[0] || number == passing[1])) continue;
+                if (pid == getpid() && (number == passing[0] || number == passing[1] || number == passing[2])) continue;
                 return pid > 0 && pid != getpid();
             }
         }

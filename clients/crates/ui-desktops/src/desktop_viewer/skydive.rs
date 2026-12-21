@@ -16,7 +16,7 @@ use nako_client_ui_common::layout as sidebar;
 use nako_rune_ui::TextInput;
 use nako_rune_ui::theme::user_bubble;
 use rune::{
-    BackdropBlur, Color, El, Pixels, ScrollSpec, Shape, SurfaceFit, Tx, canvas, col, el, icon, row,
+    BackdropBlur, Color, El, LineCap, Pixels, ScrollSpec, Shape, SurfaceFit, Tx, canvas, col, el, icon, row,
     text,
 };
 use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, scroll_bar};
@@ -842,7 +842,7 @@ fn backdrop_is_dark(
     }
 }
 
-pub(super) fn annotations_overlay(
+pub(crate) fn annotations_overlay(
     ann: &SkydiveAnnotations,
     frame: &Pixels,
     k: &Kit,
@@ -873,7 +873,11 @@ pub(super) fn annotations_overlay(
                     pts.push([x + 0.01, y]);
                 }
                 let stroke = (*stroke_w as f32 * scale * 0.82).clamp(1.5, 64.);
-                shape = shape.stroke(pts, stroke, parse_hex_color(color).alpha(0.92));
+                let color = parse_hex_color(color).alpha(0.92);
+                // A single stroke that crosses itself renders with stray filled areas.
+                for pair in pts.windows(2) {
+                    shape = shape.segment(pair[0], pair[1], stroke, LineCap::Round, color);
+                }
             }
             SkydiveAnnotation::Label {
                 color,

@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Local Rust builds for Rune apps. Keep packaging on the project's toolchain.
+set -euo pipefail
+
+nightly=nightly-2026-12-20
+case "${1:-}" in
+    build|run|test|check) ;;
+    *) exec cargo "$@" ;;
+esac
+native=true
+for arg in "$@"; do
+    case "$arg" in
+        --) break ;;
+        --release|-r|--profile|--profile=*) exec cargo "$@" ;;
+        --target|--target=*) native=false ;;
+    esac
+done
+
+if [[ -n ${CI:-} ]]; then
+    exec cargo "$@"
+fi
+if [[ -z ${RUSTC_WRAPPER+x} ]] && command -v kache >/dev/null; then
+    export RUSTC_WRAPPER=kache
+fi
+
+# LLVM handles third-party SIMD and proc macros. Only switch our own crates.
+if [[ $native == true && -z ${CARGO_BUILD_TARGET:-} && $(uname -sm) == 'Linux x86_64' ]] &&
+    rustup run "$nightly" rustc -Zcodegen-backend=cranelift --print cfg >/dev/null 2>&1; then
+    exec rustup run "$nightly" cargo -Zcodegen-backend \
+        --config 'profile.dev.codegen-backend="cranelift"' \
+        --config 'profile.dev.package."*".codegen-backend="llvm"' "$@"
+fi
+exec cargo "$@"

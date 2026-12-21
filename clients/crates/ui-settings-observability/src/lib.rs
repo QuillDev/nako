@@ -315,7 +315,7 @@ fn usage_pace(win: &UsageWindow) -> Option<f32> {
     Some(1.0 - left.num_seconds() as f32 / period.num_seconds() as f32)
 }
 
-/// One limit: its name, a bar with a pacing line, and how much is used.
+/// One limit: name, usage bar, optional pacing line and amount used.
 fn usage_row(win: &UsageWindow, label: &str, ink: Color, fill: Option<Color>, label_w: f32, bare: bool, k: &Kit) -> El {
     let pct = win.used_percent.clamp(0.0, 100.0);
     let mut bar = Progress::new(Some((pct / 100.0) as f32));

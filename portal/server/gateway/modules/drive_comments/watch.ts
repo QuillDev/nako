@@ -30,7 +30,7 @@ export type CommentBackend = Pick<RealGoogleBackend, "getFileMeta" | "listFolder
 /** Reads Google Drive, or null when it isn't signed in. */
 export type CommentSource = (rootHome: string) => CommentBackend | null;
 
-/** A Drive file id from a bare id or any docs.google.com / drive.google.com link. */
+/** Extract a Drive id of at least 20 characters from a bare id, `/d/<id>` or an `id` query parameter. */
 export function driveFileId(input: string): string | null {
   const raw = input.trim();
   if (/^[\w-]{20,}$/.test(raw)) return raw;

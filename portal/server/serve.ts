@@ -2,12 +2,10 @@ import { dirname, join } from "node:path";
 import { z } from "zod";
 import { Front } from "./handover.ts";
 
-// Runs the portal on Bun: a stable front takes port and port+1 for as long as the service runs and
-// passes everything to a portal server (front-main.ts) behind it. A POST of a release directory to
-// port+1's /front/handover (with the local token) swaps that
-// server for a newer release's without closing a client's connection (handover.ts). Any exit of the
-// serving portal server exits this non-zero, so the service starts it again. `--check` only proves
-// it can start here (its code builds, its settings parse), with one line saying what's wrong when it can't.
+// The stable front listens on port and port+1. A token-authenticated POST to /front/handover
+// on port+1 switches backends and tries to move existing connections (see handover.ts).
+// If the active backend exits unexpectedly, exit non-zero so the service can restart us.
+// --check parses the front's settings and builds front-main.ts without starting either server.
 // Usage: bun portal/server/serve.ts [--check] <server.json>
 const args = process.argv.slice(2);
 const check = args[0] === "--check";

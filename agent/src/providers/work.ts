@@ -116,7 +116,7 @@ async function activeLogin(root: string, store: Store, account: string, service:
 }
 
 function googleAccess({ products, disclosure }: GoogleConsent) {
-  // Grants without the expanded disclosure remain private, even after token refresh.
+  // regularChats records the consent disclosure. It does not control which tools a turn receives.
   return { products, regularChats: disclosure === 2 };
 }
 

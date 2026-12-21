@@ -171,7 +171,7 @@ export function lockSeat(manager: DesktopManager, d: Desktop) {
   }
 }
 
-// Call only while holding the allocation lock. Recheck the specific private
+// Hold the desktop's seat lock. Recheck the specific private
 // generation so a delayed operation cannot share a replacement desktop.
 export async function resume(d: Desktop, expected: string) {
   const state = privacy(d);

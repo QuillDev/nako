@@ -487,7 +487,7 @@ main() {
     exit 0
   fi
 
-  # Re-check right before publishing so we never overwrite a newer build.
+  # Check for a newer release published while the builds ran.
   check_live_release "pre-publish"
 
   # Cache the freshly built web archive locally so install-portal-web.sh can verify and

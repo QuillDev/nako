@@ -1,4 +1,4 @@
-/** What Portal adds to core context search: its integration sources (Slack, Discord, GitHub) and who on them may read what. */
+/** Portal supplies logged event sources and a reader policy to the agent's local search. */
 import { isOwnerChat } from "./delegation/policy.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
@@ -23,6 +23,8 @@ const denied = { all: false, userId: null } as const;
 async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: AccessStore): Promise<ContextReader> {
   const session = await sessions.getSession(ctx.sessionId);
   if (session && session.account_id !== ctx.accountId) return denied;
+  // Team workspace turns use the Portal owner's reader, not a per-person history filter.
+  // Connected service filters still apply, as do the requester's limits on use and disclosure.
   if (ctx.coworkerAccess && session?.source === ctx.platform) return { all: true, portal: "owner" };
   const role = await sessions.getKv(`portal:role:${ctx.accountId}`);
   if (ctx.accountId !== "default" || role !== null || ctx.restricted || (session?.source === "portal" && session.user_id === "member")) {
@@ -51,13 +53,12 @@ export function portalContextPolicy(sessions?: SessionStore, access?: AccessStor
 export type ContextDeps = {
   rootHome: string;
   env?: Record<string, string | undefined>;
-  /** The SQLite file chats are kept in; without it only docs are searched. */
+  /** Chat and event history. Without it, only cached docs are searchable. */
   path?: string;
   sessions?: SessionStore;
   access?: AccessStore;
 };
 
-/** search_context as Portal runs it: core search over chats and docs plus Slack, Discord and GitHub, scoped to who asked. */
 export function createContextTools(deps: ContextDeps): RegisteredTool[] {
   return createCoreContextTools({ rootHome: deps.rootHome, env: deps.env, path: deps.path, policy: portalContextPolicy(deps.sessions, deps.access) });
 }

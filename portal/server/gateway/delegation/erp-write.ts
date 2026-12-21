@@ -25,7 +25,7 @@ export function isErpWrite(tool: string, args: Record<string, unknown>) {
 // Match the listener's wire request, not the tool alias, caller or chat. Object order
 // and fresh transport IDs don't change the intent. Array order and amounts do.
 function deliveryKey(origin: string, { method, path, query, body }: Record<string, unknown>) {
-  // Share the simple expense tool's existing cross-chat reservation.
+  // Reserve invoice creation by normalized reference across chats, even if other fields change.
   if (method === "POST" && path === "/payable-invoices") {
     const invoice = z.object({ reference: z.string().trim().min(1) }).safeParse(body);
     if (invoice.success) return `erp:invoice:${invoice.data.reference.toUpperCase()}`;

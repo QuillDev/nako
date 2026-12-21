@@ -16,7 +16,7 @@ export class PhoneAlerts {
 
   send(session: string, title: string, body: string): void {
     const now = Math.round(this.clock() * 1000);
-    // Times, so they keep growing across a restart.
+    // Start from wall time and keep ids increasing within this process even if the clock moves back.
     this.#lastId = Math.max(now, this.#lastId + 1);
     const alert: PhoneAlert = { kind: "alert", id: this.#lastId, session, title, body };
     this.#recent = [...this.#current(), alert];

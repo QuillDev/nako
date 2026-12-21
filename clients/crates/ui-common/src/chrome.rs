@@ -115,7 +115,7 @@ pub fn page_header_with_back(
     bar.build(k)
 }
 
-/// Thin 10px Windows/Linux caption buttons for frameless windows (hidden on macOS native chrome).
+/// Caption buttons with 10pt glyphs for frameless Windows and Linux windows.
 pub fn window_controls(k: &Kit, show_controls: bool) -> Option<El> {
     if !show_controls {
         return None;

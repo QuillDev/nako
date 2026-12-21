@@ -1,4 +1,4 @@
-/** Brings Google Drive comments to Nako: each file has a home thread, and Nako's replies show in the inbox. */
+/** Route Drive comments to an assigned thread or start a chat per file. Nako's replies appear in the inbox. */
 import { z } from "zod";
 import { defineModule, googleBackendFor } from "../api.ts";
 import { watchShares } from "./changes.ts";

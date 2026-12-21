@@ -125,7 +125,7 @@ pub fn note_title(note: &str) -> &str {
     note
 }
 
-/// Native desktop auto-updater state (stays `Idle` on wasm32).
+/// Native app updater state (stays `Idle` on wasm32).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AppUpdateState {
@@ -396,8 +396,8 @@ pub fn pending_sending<'a>(
         .collect()
 }
 
-/// Merges an incremental `?since=` page onto the loaded transcript tail (matching `mergePage` in
-/// Portal web), preserving all earlier loaded pages and replacing any trailing optimistic copy.
+/// Merges a `?since=` page into the transcript tail, preserving earlier loaded pages and
+/// replacing any trailing optimistic copy.
 pub fn merge_session_page(
     existing: &[HistoryMessage],
     incoming: Vec<HistoryMessage>,
@@ -911,7 +911,7 @@ pub fn is_text_path(path: &str) -> bool {
     .any(|ext| lower.ends_with(ext))
 }
 
-/// Extracts `MEDIA:` file paths and `SECRET:` names from an assistant reply while respecting fences.
+/// Extract `MEDIA:` paths and `SECRET:` names outside triple-backtick fences.
 pub fn split_reply_media_and_secrets(text: &str) -> (String, Vec<String>, Vec<String>) {
     let mut out_lines = Vec::new();
     let mut files = Vec::new();
@@ -1058,7 +1058,7 @@ fn one_line(s: Option<&str>) -> String {
     raw.lines().next().unwrap_or("").trim().to_owned()
 }
 
-/// Groups raw session history messages into renderable transcript blocks (matching Portal web).
+/// Groups raw session history messages into renderable transcript blocks.
 pub fn build_transcript_blocks(
     messages: &[HistoryMessage],
     notes: &[CommandNote],
@@ -1312,8 +1312,7 @@ impl LiveTail {
 }
 
 /// Filters already-persisted tool calls and assistant replies out of a running turn's live tail
-/// and interleaves live messages with tool steps (matching Portal web `LiveTail`, plus handling
-/// mid-turn steered user messages).
+/// and interleaves live messages, including mid-turn user steering, with tool steps.
 pub fn build_live_tail(messages: &[HistoryMessage], live: &Live, running: bool) -> LiveTail {
     let saved_tools: HashSet<&str> = messages
         .iter()
@@ -1425,8 +1424,8 @@ pub struct SidebarBuckets<'a> {
     pub sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)>,
 }
 
-/// Organizes sidebar rows like Portal web (`sidebar-utils.ts`): pinned first, then age buckets
-/// with each chat group placed at its newest member's bucket.
+/// Pinned chats appear individually at the top. Each group takes the age bucket
+/// of its first unpinned chat in the supplied order.
 pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBuckets<'a> {
     let inbox = sessions.iter().find(|s| s.is_notifications());
     let mut sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)> = Vec::new();

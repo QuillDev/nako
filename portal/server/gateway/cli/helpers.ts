@@ -11,7 +11,6 @@ export function fail(message: string): never {
   throw new UsageError(message);
 }
 
-/** The runtime database: NAKO_DATABASE_URL, else `<home>/state.db`. */
 export function databaseTarget(root: string): string {
   return resolveDatabaseTarget(root);
 }

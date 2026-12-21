@@ -1,7 +1,6 @@
 /**
- * Single read-only access layer for the local doc-store SQLite index (`index.sqlite`).
- * Shared by `docs/store.ts`, `docs/sync.ts`, `docs-view.ts`, `tools/docs.ts`, and `tools/context-core.ts`
- * so store root resolution, FTS5 query escaping, and read-only SQLite access live in one place.
+ * Resolve the same local index path for Portal sync and agent search. The read-only
+ * SQLite helpers and FTS5 escaping here work without a live connection to the source.
  */
 import { Database } from "bun:sqlite";
 import { existsSync } from "node:fs";

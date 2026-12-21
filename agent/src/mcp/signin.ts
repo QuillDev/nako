@@ -10,7 +10,7 @@ const SIGNIN_TTL_MS = 15 * 60 * 1000;
 
 export type McpSignInStatus = "authorization_required" | "approved" | "error" | "cancelled";
 
-/** What the Portal shows for a sign-in (the same shape the Python backend returned). */
+/** Sign-in status and browser instructions shown in Portal. */
 export type McpSignInSnapshot = {
   flow_id: string;
   server_name: string;

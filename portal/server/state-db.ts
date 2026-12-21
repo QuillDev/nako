@@ -1,6 +1,6 @@
 /**
  * Agent state for the portal server, reopened when the active home moves to another database.
- * Goes through the agent's public state API; the legacy portal.db migration runs once per open.
+ * The agent's state API handles the one-time import from a legacy portal.db.
  */
 import { openState, stateForDatabase, stateTarget, type AgentState, type AppDatabase, type OpenStateOptions, type PortalState, type PortalStateOptions, type SessionReads } from "../../agent/src/state.ts";
 

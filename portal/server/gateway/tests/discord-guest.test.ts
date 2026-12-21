@@ -43,7 +43,6 @@ test("Discord gives the owner full tools without sharing private replies and sha
   const modelFetch = (async (_url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body)) as { system: Array<{ text: string }>; tools?: Array<{ name: string }>; messages: Array<{ content: unknown }> };
     modelCalls.push({ auth: new Headers(init.headers).get("authorization"), system: body.system.map((b) => b.text).join("\n"), tools: (body.tools ?? []).map((t) => t.name), last: JSON.stringify(body.messages) });
-    // The guest's first round tries to read a local file anyway.
     const askedToRead = JSON.stringify(body.messages.at(-1)).includes("read it:");
     return reply(`here\nMEDIA:${secretFile}`, askedToRead ? secretFile : undefined);
   }) as never;

@@ -5,8 +5,7 @@ import { createPortal } from "./app.ts";
 import { front } from "./front.ts";
 import { Store } from "./store/store.ts";
 
-// The portal server behind serve.ts's stable front: it listens on two free loopback ports and tells
-// the front which, over IPC. Usage: bun portal/server/front-main.ts <server.json>
+// serve.ts launches this backend with an IPC channel for reporting its two loopback ports.
 const [configPath] = process.argv.slice(2);
 if (!configPath || !process.send) throw new Error("Usage: serve.ts starts portal/server/front-main.ts <server.json>");
 const config = z.object({

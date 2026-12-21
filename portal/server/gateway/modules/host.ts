@@ -639,7 +639,7 @@ export class ModuleHost {
     return this.#connector(platform)?.sink(chatId, replyThread, workspace);
   }
 
-  /** Whether any module limits this chat to guest tools. Asked even with the module off, so turning it off never widens a guest chat. */
+  /** Check disabled modules too, so disabling an integration cannot grant owner access to its chats. */
   async restricted(config: AppConfig, chat: ModuleChat): Promise<boolean> {
     for (const module of this.#deps.modules) {
       if (!module.restricted) continue;

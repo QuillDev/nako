@@ -1,4 +1,4 @@
-/** Wake-up alarms: rings the owner's phone, over a stream it holds open, until the owner stops it. */
+/** Send alarms over the phone wake stream and track reports of ringing, missed or stopped alarms. */
 import { randomUUID } from "node:crypto";
 import type { PhoneAlerts } from "./alerts.ts";
 import { BadRequestError } from "./errors.ts";
@@ -136,7 +136,7 @@ export function wakeRoutes(store: Store, origin: Origin, alarm: WakeAlarm, alert
       const { id } = alarm.ring("Test alarm", "This is how Nako wakes you up.");
       const { wake } = await alarm.answered(id);
       if (wake?.id === id && wake.state === "sent") {
-        // Left pending, the test would go off whenever a phone next connects.
+        // Prevent a late connection from replaying the unanswered test during the pending window.
         alarm.report(id, "missed");
         throw httpError(503, "No phone answered the test alarm");
       }

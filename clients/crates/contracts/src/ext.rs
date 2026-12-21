@@ -148,7 +148,7 @@ impl OpenSession {
         )
     }
 
-    /// Cursor for fetching the next older page, matching Portal web (`cursor ?? start`).
+    /// Use `cursor` or, if absent, `start` for the next older page. Return only positive positions.
     pub fn older_cursor(&self) -> Option<i64> {
         let pos = self.cursor.unwrap_or(self.start);
         (pos > 0).then_some(pos)

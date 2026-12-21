@@ -12,7 +12,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
 
-/** Asks for what an alarm needs to get through, one thing each time the app opens, each once. */
+/** On resume, prompt for at most one missing permission. Ask for each only once. */
 object WakeSetup {
     private const val REQUEST_CODE = 0x5262
 

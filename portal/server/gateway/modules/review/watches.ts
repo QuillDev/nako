@@ -16,7 +16,7 @@ export const WatchSchema = z.object({
   seen: z.array(z.string()).default([]),
   /** Check names CI finished with on an earlier head. */
   checks: z.array(z.string()).default([]),
-  /** Checks in a row that couldn't read the PR. */
+  /** Consecutive watch checks with an error, including Slack lookup failures. */
   read_fails: z.number().default(0),
 });
 export type Watch = z.infer<typeof WatchSchema>;
@@ -69,7 +69,7 @@ export function dismissedKeys(reviews: Item[], settings: ReviewSettings) {
   return reviews.filter((r) => settings.me.includes(r.user?.login ?? "") && r.state === "DISMISSED").map((r) => `dismissed:${r.id}`);
 }
 
-/** One item once CI on the head has really finished, and a new one for each later result. */
+/** Key CI news by head and outcome, distinguishing later failures by timestamp. */
 export function ciNews(pull: Pull, all: Check[], earlier: string[], settings: ReviewSettings): News[] {
   const { sha } = pull.head;
   const short = sha.slice(0, 7);
@@ -168,7 +168,7 @@ async function requestReview(ctx: ReviewContext, watch: Watch, pull: Pull, revie
 
 const DAY_MS = 24 * 60 * 60_000;
 
-/** Reads one PR and hands what's new to its thread. Returns why it couldn't be read, or null. */
+/** Deliver new PR activity. Return a Slack lookup error or null. GitHub errors propagate. */
 export async function checkWatch(ctx: ReviewContext, github: GitHub, watch: Watch, now: number): Promise<string | null> {
   const watches = new Watches(ctx);
   const { pull, news, reviewed, problem } = await newsFor(ctx, github, watch);

@@ -1,6 +1,6 @@
 /**
- * Who may talk to Nako on Slack and Discord, kept in the kv table so a change applies
- * to the next message without a restart. Each list starts from the .env or config value.
+ * Slack and Discord access lists live in kv so changes apply without a restart.
+ * Legacy lists can be seeded from environment or config. The Slack blocklist starts empty.
  */
 import type { SessionStore } from "./sessions.ts";
 

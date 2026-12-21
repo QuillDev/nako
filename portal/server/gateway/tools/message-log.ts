@@ -13,10 +13,10 @@ function readable(row: LogRow): Record<string, unknown> {
   return out;
 }
 
-/** Reads the log of Slack and Discord messages, decisions, posts, edits and reactions, falling back to Slack for history from before it. */
 /** Reads a Slack channel's or thread's recent messages straight from Slack; null when Slack isn't connected. */
 export type SlackHistory = (channel: string, thread: string | undefined, limit: number) => Promise<unknown[]> | null;
 
+/** Read logged Slack and Discord activity, with a Slack history fallback for unlogged conversations. */
 export function createMessageLogTools(store: SessionStore, slackHistory?: SlackHistory): RegisteredTool[] {
   const log = new PlatformLog(store);
   return [
@@ -47,12 +47,12 @@ export function createMessageLogTools(store: SessionStore, slackHistory?: SlackH
           if (!args.platform || !args.channel) return { error: "message_id needs platform and channel" };
           return { source: "log", rows: (await log.message(args.platform, args.channel, args.message_id)).map(readable) };
         }
-        // Slack guests can call this, so it never reaches another platform's rows.
+        // Keep non-chat events such as GitHub PRs out of the default query.
         const rows = await log.query({ ...args, platform: args.platform ?? ["slack", "discord"] });
         const result: Record<string, unknown> = { source: "log", rows: rows.map(readable) };
         if (rows.length === args.limit) result.before = rows.at(-1)!.id;
         if (rows.length > 0 || args.platform !== "slack" || !args.channel) return result;
-        // Nothing logged here at all means history from before the log; anything logged means the filters just matched nothing.
+        // Fall back to Slack only if the log has no rows for this channel or thread, not just no matches.
         const anything = await log.query({ platform: "slack", channel: args.channel, thread: args.thread, limit: 1 });
         if (anything.length > 0) return result;
         const messages = slackHistory?.(args.channel, args.thread, args.limit);

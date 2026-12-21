@@ -352,7 +352,7 @@ class WakeService : Service() {
         /** Called on the main thread when the alarm stops, so its screen can close. */
         var onStopped: (() -> Unit)? = null
 
-        /** Listens while signed in with alarms switched on, and not otherwise. */
+        /** Listen for alarms and chat alerts when signed in with notifications enabled. Stop otherwise. */
         fun sync(context: Context) {
             val intent = Intent(context, WakeService::class.java)
             try {

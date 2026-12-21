@@ -38,7 +38,7 @@ export async function memberChat(runtime: NakoRuntime, accountId: string, source
   return true;
 }
 
-/** What enabled modules say about one chat: their prompt hints, and whether one limits it to guest tools. */
+/** Module hooks for resolving a turn, checking its audience and delivering replies. */
 export type ModulePolicy = {
   flushReplies?(id?: string): Promise<void>;
   resolveSlackRecipient?(name: string): Promise<string | undefined>;

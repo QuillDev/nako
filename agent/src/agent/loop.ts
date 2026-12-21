@@ -138,7 +138,7 @@ function parseResult(content: string): unknown {
   }
 }
 
-/** What the next thread starts from: Nako's note, then the user's messages she hadn't answered yet. */
+/** The handoff note and inputs the next thread needs, including any approved request. */
 export type Handoff = { note: string; promptUpgrade?: boolean; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
 
 type HandoffSettings = { now?: string; noteRoutes?: ModelRoute[]; promptUpgrade?: boolean };
@@ -380,7 +380,7 @@ class TurnRunner {
   #handoff: Handoff | undefined;
   readonly #completedTools: CompletedTool[] = [];
   #deliveryChecked = false;
-  /** The reply the turn gave before the delivery check; the check's own exchange stays private. */
+  /** Return the pre-check reply as the turn result even if the delivery check elicits another reply. */
   #replyBeforeCheck: string | undefined;
 
   constructor(opts: RunTurnOptions) {

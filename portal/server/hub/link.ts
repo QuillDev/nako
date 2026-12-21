@@ -1,5 +1,5 @@
 /**
- * The portal server's end of the WebSocket RPC link that the agent dials on loopback `/gateway`.
+ * The hub accepts a WebSocket RPC connection from the gateway worker or its router at `/gateway`.
  * While no agent is connected, calls fail with LinkConnectionError except reads served from `offline`.
  */
 import type { Server, ServerWebSocket } from "bun";

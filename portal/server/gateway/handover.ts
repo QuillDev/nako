@@ -1,9 +1,8 @@
 /**
- * Rolling releases. Each release runs as one process that holds everything: network ingress, the
- * cron clock, the API, and the model loop. A handover starts the new release beside the running one;
- * the new process takes over ingress and the old one finishes its turns and background jobs, then
- * exits. Messages for those turns (steering, stops, answers) reach the new process and are relayed
- * to the old one, and the old one's replies to Portal go out through the new one's link.
+ * The incoming worker takes over the modules, cron and new turns. It forwards steering,
+ * stops and answers to retiring workers while they finish active turns and background jobs.
+ * In routed mode the router keeps the public API and Portal link across releases. A direct
+ * worker binds the API port itself and dials Portal if configured.
  */
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
@@ -35,11 +34,11 @@ export type HandoverOptions = {
   modules: () => ModuleHost;
   prepare?: () => Promise<void>;
   commit?: () => Promise<void>;
-  /** Takes the lock, the API port, the cron clock, Slack, the modules and the Portal link; `modules` is what the last Nako's modules handed over. */
+  /** Take the supervisor lock, start scheduling and restore module state. */
   takeIngress: (modules: HandedOver) => Promise<void>;
   /**
-   * Gives them up. From then on what this Nako tells Portal goes out through `hub`, and Portal
-   * calls still reaching this one are answered by the newest Nako through `backend`.
+   * Release the lock, stop scheduling and suspend modules. Direct workers relay Portal calls
+   * through the successor; routed workers keep their private peer until they exit.
    */
   dropIngress: (relay: { hub: Relay; backend: Relay }) => Promise<HandedOver>;
   cronRunning: () => string[];
@@ -61,9 +60,8 @@ const CANDIDATE_MS = 120_000;
 export const RESTART_EXIT = 75;
 
 /**
- * Whether a new release can take over beside this process. Under systemd that needs the unit's
- * notify socket to name the new process as the service's main one; launchd and Windows tasks track
- * one process and restart Nako instead.
+ * Routed workers can overlap because systemd tracks the router. A direct systemd service
+ * needs the notify socket to change its main PID. Under launchd or Windows tasks the service restarts instead.
  */
 function canHandOverInPlace(): boolean {
   if (process.platform === "win32") return false;
@@ -182,8 +180,8 @@ export class Handover {
   }
 
   /**
-   * Starts `directory`'s release beside this one and hands it ingress; resolves once it serves.
-   * `again` hands over to the release already running too, for a fresh process.
+   * Hand new work to `directory`'s release, or request a service restart if workers can't overlap.
+   * `again` forces a fresh process even for the running release.
    */
   handoff(directory: string, again = false): Promise<GatewayState> {
     if (!again && realpathSync(directory) === realpathSync(this.#options.directory)) return Promise.resolve(this.state());
@@ -280,7 +278,7 @@ export class Handover {
     return callEndpoint(this.#newest(), method, ...args);
   }
 
-  /** Where this Nako's Portal calls go once it retired: the newest Nako. */
+  /** Forward hub calls from a retiring direct worker through the current worker. */
   #hub(method: string, args: unknown[]): Promise<unknown> {
     return callEndpoint(this.#newest(), "hub", method, args);
   }
@@ -315,7 +313,7 @@ export class Handover {
     return newest.token === this.#options.endpoint().token && this.#successor ? this.#successor : newest;
   }
 
-  /** Drops a retiring Nako that stopped reporting (it crashed). */
+  /** Stop routing to a retiring worker if its status reports time out. */
   #forget(): void {
     const now = Date.now();
     for (const [instance, slot] of this.#retiring) {

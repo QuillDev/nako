@@ -166,8 +166,8 @@ impl RefLookup {
     ) -> Self {
         let origin = normalize_origin(origin_raw);
 
-        // Order-independent digest over origin, chat titles, and groups so Markdown's
-        // text_links cache invalidates only when a known label or color actually changes.
+        // Order-independent cache key for the origin, chat ids and titles, and group ids, names
+        // and colors. `with_files` also includes attachment URLs.
         let mut rev = hash_tag(&("origin", &origin));
         for (id, title) in &chat_titles {
             rev ^= hash_tag(&("chat", id, title));
@@ -265,7 +265,7 @@ pub fn short_id(id: &str) -> String {
     }
 }
 
-/// Extracts a valid id from `@session:<id>` or a legacy qualified reference.
+/// Validate the value after `@session:`, stripping a legacy qualifier if present.
 pub fn session_id_of(raw: &str) -> Option<&str> {
     let id = match raw.find('/') {
         Some(idx) => &raw[idx + 1..],
@@ -384,7 +384,7 @@ fn same_origin_hash(href: &str, origin: &str) -> Option<String> {
 }
 
 /// Parses any relative portal hash (`#/c/<id>`, `#/g/<id>`, `#/docs`, `#/settings/...`) or
-/// same-origin full portal URL (`https://portal.nako.bot/#/c/<id>`, `/beta/#/c/<id>`, etc.).
+/// same-origin full Portal URL such as `https://portal.nako.bot/beta/#/c/<id>`.
 pub fn parse_portal_target(href: &str, origin: &str) -> Option<PortalTarget> {
     let hash = same_origin_hash(href, origin)?;
     if let Some(id) = hash.strip_prefix(CHAT_HREF) {

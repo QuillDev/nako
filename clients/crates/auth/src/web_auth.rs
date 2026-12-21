@@ -51,7 +51,7 @@ fn service_launch(hash: &str) -> Option<ServiceReturn> {
     )))
 }
 
-/// The page's `#...` part as it was when the app started.
+/// Current URL fragment, including `#` when present.
 pub fn page_hash() -> String {
     web_sys::window()
         .and_then(|w| w.location().hash().ok())

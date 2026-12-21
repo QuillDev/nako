@@ -73,7 +73,7 @@ function fakeModel(root: string) {
   } });
 }
 
-/** A stand-in for the portal server's /gateway endpoint: it keeps the newest link and closes the older one, like link.py. */
+/** Stand in for /gateway: keep the newest link and close the previous one. */
 class FakePortal {
   readonly hub: Array<{ call: string; args: unknown[] }> = [];
   readonly server: ReturnType<typeof Bun.serve<undefined>>;
@@ -150,7 +150,7 @@ async function setup<P extends FakePortal | TestHub>(makePortal: () => P, routed
     writeFileSync(join(root, "releases", version, "VERSION"), version);
     return agent;
   };
-  // Outside a service manager, so a handover runs in place the way it does under the systemd unit.
+  // Without systemd here, start the router explicitly for routed cases. Plain serve runs directly.
   const env: Record<string, string | undefined> = { HOME: root, PATH: process.env.PATH, NAKO_BUN_HOME: home, NAKO_DRAIN_TIMEOUT_S: "30" };
   const listener = Promise.withResolvers<string>();
   const serve = (agent: string): ChildProcess => {
@@ -415,7 +415,7 @@ test("retiring and serving turns both stay working after the portal restarts", a
   expect(frames.some(f => f.type === "tool" && f.payload?.state === "done")).toBe(true);
 }, 30_000);
 
-// The sandbox mounts an unmodified v0.3.12 checkout at /legacy; no download or host unit.
+// Point NAKO_LEGACY_FIXTURE at an unmodified v0.3.12 checkout. No download or host unit.
 test.skipIf(!process.env.NAKO_LEGACY_FIXTURE)("the 0.3.12 updater starts the router, rolls back a refusal and preserves a running chat", async () => {
   const fixture = process.env.NAKO_LEGACY_FIXTURE!;
   const { root, home, portal, release, newest, modelOrigin } = await setup(() => new TestHub());

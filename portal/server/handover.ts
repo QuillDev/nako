@@ -1,10 +1,8 @@
 /**
- * The portal's stable front. It holds the public port and the agent's loopback port (port+1) for as
- * long as the service runs and passes everything to a portal server (front-main.ts) on private ports.
- * A handover starts a newer release's server beside the running one and moves every open socket onto
- * it: the agent's link first, then the browsers', so they never see the portal go away. Requests the
- * older server is answering finish there before it stops, and an event stream it was serving carries
- * on from the newer one. When the newer server can't start, the running one keeps serving.
+ * Portal's stable front forwards the public port and the gateway's loopback port (port + 1)
+ * to a backend on private ports. This handover is independent of gateway worker updates.
+ * Move gateway links first, then client sockets and event streams. Give in-flight requests
+ * up to DRAIN_MS to finish on the old backend. A failed launch leaves the old backend serving.
  */
 import type { Server, ServerWebSocket, Subprocess } from "bun";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -38,7 +36,7 @@ const READY_MS = 60_000;
 const LINKED_MS = 10_000;
 const DRAIN_MS = 120_000;
 const STOP_MS = 5_000;
-// Above every limit the routes set themselves, as in front.ts.
+// Keep the proxy limits above the route limits so the backend can reject oversized requests itself.
 const MAX_BODY = 256 * 1024 * 1024;
 const MAX_FRAME = 128 * 1024 * 1024;
 const LINK_IDLE_S = 30;
@@ -90,9 +88,9 @@ function isAnswer(frame: string | Buffer) {
 type Upstream = { ws: WebSocket; backend: Backend };
 
 /**
- * One client socket and the server socket(s) behind it. A browser's socket has one server at a time;
- * on a move its last watch and presence are told to the newer one. The agent's link keeps both
- * servers while the older finishes: calls go to the newest and answers reach both.
+ * A client socket switches backends by replaying its latest state on the new socket.
+ * A gateway link keeps both backends while the old one drains: calls go to the newest
+ * and answers reach both.
  */
 class Bridge {
   readonly link: boolean;
@@ -147,7 +145,7 @@ class Bridge {
     });
   }
 
-  /** Moves this socket onto `backend`; a client the newer server refuses is closed, and reconnects. */
+  /** On refusal, close the client socket for reconnect but leave a gateway link on its old backend. */
   async move(backend: Backend): Promise<boolean> {
     if (this.#ended || this.on(backend)) return true;
     const refused = await this.connect(backend);
@@ -217,7 +215,7 @@ export class Front {
     return front;
   }
 
-  /** Starts `release`'s portal server and moves everything onto it; throws, still serving, when it can't. */
+  /** Abort on a failed launch or gateway link refusal. Client moves after cutover are best effort. */
   async handover(release: string): Promise<void> {
     if (this.#handing) throw new Error("A handover is already running");
     this.#handing = true;
@@ -349,7 +347,7 @@ export class Front {
       void reader.cancel().catch(() => {});
     };
     if (stream) {
-      // A stream never ends on its own, so it doesn't hold its server open.
+      // Long-lived streams move separately and don't count toward the drain wait.
       this.#done(from);
       from.streams.add(move);
     }
@@ -399,7 +397,7 @@ export class Front {
   }
 }
 
-/** Waits until the newer server has the agent's link, so a browser moved onto it doesn't see Nako offline. */
+/** Give the gateway time to appear online before moving clients. A timeout doesn't block cutover. */
 async function linked(backend: Backend) {
   const deadline = Date.now() + LINKED_MS;
   while (Date.now() < deadline) {

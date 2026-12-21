@@ -1,17 +1,18 @@
 #!/usr/bin/env bash
-# Signs one or more platform zip artifacts with the Nako updater minisign key,
-# uploads them to a GitHub release, atomically merges them into `latest.json`,
-# and prunes older versioned zips (keeping the newest 2 per platform so active
-# downloads never 404).
+# Sign Rune ZIPs and APKs with minisign and upload them before replacing latest.json.
+# Merge the supplied platforms into the release manifest when a valid one is available.
 #
 # Required env:
-#   GH_TOKEN, GH_REPO, RELEASE_TAG, VERSION, PUBLISHED_AT, NOTES, IS_PRERELEASE,
+#   GH_TOKEN, GH_REPO, RELEASE_TAG, VERSION, PUBLISHED_AT,
 #   NAKO_UPDATER_KEY, NAKO_UPDATER_KEY_PASSWORD
 # Optional env:
+#   NOTES               release notes (default: empty)
+#   IS_PRERELEASE       set to false for a stable release (default: true)
+#   GITHUB_SHA          target commit when creating a release
 #   STABLE_LATEST_TAG   also update this rolling release's latest.json pointing at RELEASE_TAG assets
 #
 # Args:
-#   <platform>=<zip_path> ...   e.g. linux-x64=dist/nako-desktop-rune-0.1.0-linux-x64.zip
+#   <platform>=<artifact_path> ...   e.g. android-arm64=dist/nako-desktop-rune-0.1.0-android-arm64.apk
 set -euo pipefail
 
 if [ "$#" -lt 1 ]; then
@@ -142,7 +143,7 @@ for i in "${!specs[@]}"; do
   mv "$tmp_manifest" "$manifest"
 done
 
-# Upload all versioned archives in parallel BEFORE publishing latest.json so clients never see a broken URL.
+# Wait for all asset uploads to succeed before advertising their URLs.
 upload_pids=()
 for zip_path in "${upload_files[@]}"; do
   gh release upload "$RELEASE_TAG" -R "$GH_REPO" "$zip_path" --clobber &
@@ -159,11 +160,11 @@ if [ "$upload_failed" -ne 0 ]; then
   exit 1
 fi
 
-# Atomic manifest cutover + refresh release notes.
+# Replace the manifest, then refresh the release notes.
 gh release upload "$RELEASE_TAG" -R "$GH_REPO" "$manifest" --clobber
 gh release edit "$RELEASE_TAG" -R "$GH_REPO" --notes "$NOTES" >/dev/null
 
-# For stable tags, mirror the manifest into the rolling stable pointer release too.
+# If configured, merge these platforms into the rolling stable manifest too.
 if [ -n "${STABLE_LATEST_TAG:-}" ] && [ "$STABLE_LATEST_TAG" != "$RELEASE_TAG" ]; then
   ensure_release "$STABLE_LATEST_TAG" "Desktop Rune Latest" "false"
   stable_manifest="$work/stable-latest.json"
@@ -178,7 +179,7 @@ if [ -n "${STABLE_LATEST_TAG:-}" ] && [ "$STABLE_LATEST_TAG" != "$RELEASE_TAG" ]
   gh release upload "$STABLE_LATEST_TAG" -R "$GH_REPO" "$work/stable/latest.json" --clobber
 fi
 
-# For rolling canary releases, keep the newest 2 versioned artifacts per updated platform.
+# On prereleases, try to prune all but the two most recently updated assets per supplied platform.
 if [ "$IS_PRERELEASE" = "true" ]; then
   assets_json=$(gh release view "$RELEASE_TAG" -R "$GH_REPO" --json assets)
   delete_pids=()

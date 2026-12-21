@@ -200,7 +200,7 @@ test("stale session ids keep resolving to the live thread across handoffs", asyn
   expect(await rpc.chats_of!([first.id, live.id])).toEqual({ [first.id]: "chat-1", [live.id]: "chat-1" });
   expect(await rpc.sessions_of!(["chat-1", first.id])).toEqual({ "chat-1": live.id, [first.id]: live.id });
 
-  // Reads, edits, search, posts and model updates given the old session id all follow the handoff to the live session.
+  // Old ids resolve to the live session. Searching earlier message text finds it too.
   const status = await rpc.thread_status!(first.id, 4, 0) as { messages: Array<{ text?: string }> };
   expect(status.messages.some((m) => m.text === "reply on live thread")).toBe(true);
   await rpc.set_title!(first.id, "renamed via stale id");

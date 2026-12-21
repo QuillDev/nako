@@ -1,4 +1,7 @@
-/** Builds the system prompt: the assistant instructions, skills index and platform instructions for a new conversation. */
+/**
+ * The session prompt keeps instructions and a snapshot of the skill index. Names and
+ * descriptions help the model pick a skill; the agent loads the current body on demand.
+ */
 import type { WorkAccounts } from "../db/work.ts";
 import type { GoogleProduct } from "../providers/work-oauth.ts";
 import { loadSoulPrompt } from "../config/index.ts";

@@ -265,7 +265,7 @@ describe("search_context", () => {
     expect(await docsOnly.execute({ ...bare, sql: "DELETE FROM docs.chunks" } as never, as(portal.id, "portal"))).toMatchObject({ error: expect.any(String) });
     expect(((await docsOnly.execute({ ...bare, query: "vintage" } as never, as(portal.id, "portal"))) as { results: unknown[] }).results).toHaveLength(2);
 
-    // A doc reads in full by id, and a judgment is recorded against the store's commit.
+    // Read one chunk by id and record a judgment against the index commit.
     const single = await call({ doc_id: "gdrive:work:doc1", limit: 1 });
     expect(single).toMatchObject({ doc: { name: "Op Model Logic" }, total_chunks: 2, has_more: true });
     expect(await call({ log_outcome: "miss", query: "bad debt", doc_id: "gdrive:work:doc1", how_found: "rg" })).toMatchObject({ recorded: true, index_commit: "abc123def4567890abc123def4567890abc123de" });
@@ -273,7 +273,7 @@ describe("search_context", () => {
     expect(logDb.query("SELECT outcome, doc_id, how_found FROM search_judgments").all()).toEqual([{ outcome: "miss", doc_id: "gdrive:work:doc1", how_found: "rg" }]);
     logDb.close();
 
-    // A Slack coworker sees only their own chats and traffic, and no docs.
+    // Without shared workspace access, this Slack reader gets scoped results and no docs.
     const theirs = await store.createSession({ source: "slack", userId: "U2", chatId: "C2:2.0" });
     await store.appendMessage({ sessionId: theirs.id, role: "user", content: "vintage from two", sender: { type: "user", id: "U2" } });
     await access.add("slack-admins", ["U1"]);

@@ -1,6 +1,4 @@
-/**
- * Bidirectional JSON RPC peer used over the loopback WebSocket link between agent and portal server.
- */
+/** Bidirectional JSON RPC over the WebSocket between the gateway and the Portal server. */
 
 export const CALL_TIMEOUT_MS = 180_000;
 type Method = (...args: never[]) => unknown;

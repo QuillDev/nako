@@ -726,7 +726,7 @@ test("Portal and chats use a refreshable six-hour catalog, keep it during outage
   expect(sent.at(-1)).not.toContain("send_message to the old channel");
   expect(JSON.parse(sent.at(-1)!).tools ?? []).toEqual([]);
   await runtime.config.set({ model: { provider, default: model } });
-  // Neither a signed-in ChatGPT account nor a host CLI can process a member request.
+  // This member has no personal provider or team preset and cannot inherit the owner's ChatGPT or Antigravity login.
   await runtime.store.setKv("portal:role:guest", "user");
   const ask = (text: string) => runtime.handleInbound({ platform: "portal", chatId: "catalog", accountId: "guest", userId: "member", text });
   expect((await ask("use ChatGPT")).outcome).toBe("failure");

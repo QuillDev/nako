@@ -1,5 +1,5 @@
 /**
- * Browser socket hub, session/model/settings orchestration, and delegation to ClientRegistry and TurnTracker.
+ * Client socket hub, session/model/settings orchestration, and delegation to ClientRegistry and TurnTracker.
  */
 import { FROM_THREAD_PREVIEW, SESSION_ID, fromThreadLine, processLabel, progressView, requestView } from "../../../agent/src/transcript/transcript.ts";
 import { BadRequestError, isRecord } from "../errors.ts";
@@ -101,7 +101,7 @@ export class Hub {
     this.spawn(() => this.broadcast({ kind: "alert", title, body: text, session }));
   }
 
-  // Clients (browser tabs)
+  // Clients
 
   join(client: HubClient) { this.#clients.join(client); }
   leave(client: HubClient) { this.#clients.leave(client); }
@@ -428,7 +428,7 @@ export class Hub {
     } else if (session === null && model != null) {
       ack = await this.backend("member_create_with_model", accountId, text, clientId, model);
     } else {
-      // An older gateway must never treat a private message as a work request.
+      // A distinct RPC makes older gateways reject private Google messages instead of using member_inbound.
       ack = await this.backend(privateGoogle ? "member_google_inbound" : "member_inbound", accountId, session, text, clientId);
     }
     if (!isRecord(ack) || typeof ack.session !== "string") throw new BadRequestError("Message not accepted");

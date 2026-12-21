@@ -408,7 +408,7 @@ describe("portal schema parity", () => {
       const session = await runtime.ensureChat("portal", "chat-1", { title: "PR chat" });
       await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: "working on https://github.com/ExampleOrg/nako-bun/pull/5" });
 
-      // Run Portal's exact read-only group_overview.py & prs.py SQL queries directly against Bun's state.db.
+      // Check read-only session, transcript and PR text searches against state.db.
       const { Database: BunSqlite } = await import("bun:sqlite");
       const ro = new BunSqlite(dbPath, { readonly: true });
       try {

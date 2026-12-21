@@ -1,8 +1,6 @@
 /**
- * One-time upgrades of the data older releases left behind, run in order before anything else
- * reads it, so any supported release can update straight to this one. Each step records that it
- * ran, keeps what it finds in place where an older release still reads it (for a rollback), and
- * never overwrites a setting the user already has. The oldest release this upgrades from is 0.3.12.
+ * Run one-time data upgrades in order, recording completed steps. The oldest supported
+ * starting release is 0.3.12. Rollback compatibility depends on the individual migration.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -200,7 +198,7 @@ const STEPS: Step[] = [
       await runtime.config.update((config) => {
         const slack = config.slack;
         if (!slack) return;
-        // Without a default there is no workspace to compare, so every earlier prompt moves.
+        // Without a default team, skip workspace filtering.
         const team = slack.default_profile?.team;
         const old = OldPeopleSchema.parse(slack);
         const people = [...slack.people ?? []];

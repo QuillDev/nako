@@ -5,7 +5,7 @@ import { z } from "zod";
 import { defineTool, type ContentResult, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { run, scratchDir, which } from "../../../../agent/src/tools/shared.ts";
 
-/** Friendly action names mapped to cua-driver tools. Anything else is passed through as a driver tool name. */
+/** Friendly action names mapped to cua-driver tools. */
 const ALIASES: Record<string, string> = {
   screenshot: "get_desktop_state",
   type: "type_text",

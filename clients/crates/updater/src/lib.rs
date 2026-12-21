@@ -3,11 +3,9 @@
 
 //! Native self-updater for `nako-desktop-rune`.
 //!
-//! Fetches the channel manifest (`latest.json`), downloads the platform archive,
-//! verifies its minisign signature against the baked-in updater public key,
-//! hands verified APKs to Android on confirmation, or on desktop
-//! stages the extracted binary (or macOS `.app` bundle) beside the running
-//! installation, and swaps + relaunches atomically when the user confirms.
+//! Check the channel manifest (`latest.json`) and verify downloads with the configured
+//! minisign public key (built-in by default). On confirmation, hand the APK to Android or
+//! replace the desktop binary or macOS bundle and schedule a relaunch on exit.
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -199,7 +197,7 @@ fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Vec<PreIdent<'_>>)> {
     Some((major, minor, patch, pre_idents))
 }
 
-/// SemVer 2.0 strict precedence check: `true` iff `candidate` is strictly newer than `current`.
+/// Compare supported release versions by SemVer precedence, ignoring build metadata.
 pub fn is_newer(candidate: &str, current: &str) -> bool {
     let (Some((cmaj, cmin, cpat, cpre)), Some((maj, min, pat, pre))) =
         (parse_semver(candidate), parse_semver(current))
@@ -244,8 +242,8 @@ fn decode_maybe_b64_text(input: &str) -> Result<String, String> {
 }
 
 /// Verify a minisign signature (base64-wrapped or raw `.minisig` text) over `data`
-/// against a minisign public key (base64-wrapped or raw `.pub` text). If the signed
-/// trusted comment carries a `version:<v>` field, it must match `expected_version`.
+/// against a minisign public key (base64-wrapped or raw `.pub` text). When both the signed
+/// `version:<v>` field and `expected_version` are present, they must match.
 pub fn verify_minisign_signature(
     data: &[u8],
     signature_raw: &str,
@@ -457,7 +455,7 @@ fn validate_bundle_rel_path(rel: &str) -> Result<PathBuf, String> {
 }
 
 /// Extract a macOS `<Name>.app/` bundle from a verified ZIP archive into `dest_dir`,
-/// validating paths, CRC-32 checksums, permissions, and the presence of
+/// applying Unix file modes and checking paths, CRC-32 checksums and the presence of
 /// `Contents/MacOS/<expected_bin_name>`.
 pub fn extract_zip_app_bundle(
     zip: &[u8],
@@ -641,8 +639,8 @@ pub fn cleanup_old_binary() {
     }
 }
 
-/// Check the release manifest, and if a newer signed build exists for this platform,
-/// download, verify, and stage the extracted binary next to `target_exe`.
+/// For a newer release, reuse a matching staged build or download, verify and stage
+/// the binary, macOS bundle or Android APK.
 #[allow(clippy::too_many_arguments)]
 pub async fn check_and_stage_for(
     client: &reqwest::Client,
@@ -887,8 +885,8 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     }))
 }
 
-/// Swap `staged_path` into `target_exe` atomically (using the rename-out-of-the-way
-/// dance on Windows so a running `.exe` can replace itself with zero installer).
+/// Replace the executable. Windows moves the running file aside first and attempts to
+/// restore it if the replacement fails.
 pub fn swap_binary(staged_path: &Path, target_exe: &Path) -> Result<(), String> {
     if !staged_path.exists() {
         return Err("Staged update file is missing; check for updates again".into());
@@ -921,8 +919,7 @@ pub fn swap_binary(staged_path: &Path, target_exe: &Path) -> Result<(), String> 
     Ok(())
 }
 
-/// Swap a staged macOS `.app` bundle directory into `target_bundle` atomically,
-/// rolling back if the replacement rename fails.
+/// Replace the macOS bundle in two renames. If the second fails, try to restore the old bundle.
 pub fn swap_app_bundle(staged_bundle: &Path, target_bundle: &Path) -> Result<(), String> {
     if !staged_bundle.is_dir() {
         return Err("Staged app bundle is missing; check for updates again".into());

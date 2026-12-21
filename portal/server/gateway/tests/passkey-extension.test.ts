@@ -387,7 +387,7 @@ test("agent-passkeys Portal route enforces owner auth, extension origin header, 
   expect((await post("/api/agent-passkeys", { Origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "X-Nako-Extension": "1", Cookie: ownerCookie })).status).toBe(403);
   // 2. Missing X-Nako-Extension header rejected
   expect((await post("/api/agent-passkeys", { Origin: extOrigin, Cookie: ownerCookie })).status).toBe(403);
-  // 3. Extension origin cannot access other unsafe routes
+  // 3. The extension cannot POST to /api/secrets/FOO
   expect((await post("/api/secrets/FOO", { Origin: extOrigin, "X-Nako-Extension": "1", Cookie: ownerCookie }, { value: "x" })).status).toBe(403);
   // 4. Signed-out rejected
   expect((await post("/api/agent-passkeys", { Origin: extOrigin, "X-Nako-Extension": "1" })).status).toBe(401);

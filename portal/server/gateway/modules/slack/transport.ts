@@ -128,11 +128,11 @@ export type SlackOptions = {
   myAccount?: string;
   botToken: string;
   appToken: string;
-  /** In channels, hear only messages that tag or name the bot, or are inside a thread the bot is already in. */
+  /** When enabled, require a tag, name or existing conversation outside free-response channels. */
   requireMention?: boolean;
   homeChannel?: string | null;
   homeThread?: string | null;
-  /** Channels where every message reaches the agent and top-level chatter shares one chat per sender. */
+  /** Allow unaddressed messages for judging. Top-level chatter normally shares one chat per sender. */
   freeResponseChannels?: string[];
   fetch?: typeof fetch;
   apiUrl?: string;
@@ -228,14 +228,14 @@ function tableBlock({ align, rows }: MarkdownTable): Record<string, unknown> {
   };
 }
 
-/** The ts of the message a file (from `files.info`) was shared as in `channel`, once Slack has shared it. */
-// Only bytes supplied by this turn. Never test a teammate's MEDIA: lines against the host.
+// For explicit exports, use only the supplied bytes. Ignore MEDIA: paths in the reply.
 function teamMedia(raw: string, exports: ReadonlyMap<string, Buffer<ArrayBuffer>>) {
   const lines = raw.split("\n");
   const media = Array.from(exports, ([path, bytes]) => ({ filename: basename(path), bytes }));
   return { text: lines.filter(line => !line.trimStart().startsWith("MEDIA:")).join("\n").trim(), media };
 }
 
+/** Slack reports the message timestamp in files.info only after sharing the file in this channel. */
 function sharedTs(info: Record<string, unknown>, channel: string): string[] {
   const shares = z.looseObject({ shares: z.record(z.string(), z.record(z.string(), z.array(z.looseObject({ ts: z.string() })))).optional() }).catch({}).parse(info.file).shares;
   const ts = shares?.public?.[channel]?.[0]?.ts ?? shares?.private?.[channel]?.[0]?.ts;
@@ -1020,7 +1020,7 @@ export class SlackTransport {
     const workspace = verified ?? (match[0].includes(":p") ? await this.#workspace(identity, sender, base.split(":")[0]!, internal) : undefined);
     // Older requests included a per-turn key when the message linked to another thread.
     if (workspace && linkedTurn) workspace.linkedTurn = linkedTurn;
-    // A teammate only talks in a verified workspace chat.
+    // Only the owner and draft-only senders can pass this check without a verified workspace.
     if (!workspace && identity !== "self" && identity !== "draft") return false;
     if (!await this.#allowed(sender, identity)) return false;
     return match[0] === await this.#suffix(identity, dm, sender, !dm, internal, workspace) && { workspace };
@@ -1073,7 +1073,7 @@ export class SlackTransport {
     if (this.#botUserId && event.parent_user_id === this.#botUserId) return chat;
   }
 
-  /** Accept only addressed conversations, and continue the original chat under a bot reply; otherwise why not. */
+  /** Apply channel addressing rules and continue the original chat under a bot reply when possible. */
   async #chatFor(event: SlackMessage, suffix: string): Promise<{ chatId: string } | { skip: string }> {
     const chat = slackChatId(event);
     if (event.channel_type === "im") return { chatId: chat };

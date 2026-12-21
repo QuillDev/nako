@@ -1,6 +1,5 @@
 /**
- * Thumbs up and down on Nako's replies, from any platform. Each sent Slack or Discord message is
- * remembered with the reply it carried, so a reaction on it links back to the saved transcript row.
+ * Reaction votes link to saved replies by recorded platform message id, with a text fallback.
  */
 import type { SessionStore } from "./sessions.ts";
 

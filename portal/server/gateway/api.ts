@@ -1,6 +1,6 @@
 /**
- * The local HTTP control API. Every route but /api/health needs `Authorization: Bearer <token>`
- * when a token is set. Clients use Eden: `treaty<App>(origin, { parseDate: false })`.
+ * When configured, a bearer token protects `/api` routes except `/api/health`.
+ * Modules authenticate their own webhooks.
  */
 import { timingSafeEqual } from "node:crypto";
 import { Elysia } from "elysia";
@@ -19,7 +19,7 @@ export type ApiStatusSources = {
 export type ApiOptions = {
   token?: string | null;
   status?: ApiStatusSources;
-  /** Answers a module's webhook, which checks its own signature instead of the token. */
+  /** Dispatch the webhook to the module responsible for authenticating it. */
   webhook?: (module: string, path: string, request: Request) => Promise<Response>;
 };
 

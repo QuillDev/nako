@@ -20,7 +20,7 @@ async function until(check: () => boolean | Promise<boolean>) {
 type ModelCall = { url: string; effort?: string; instructions: string; said: string; history: string; model: string; tools: string[] };
 type SlackEvent = { ts?: string; user?: string; bot_id?: string; subtype?: string; channel: string; channel_type?: string; text: string; thread_ts?: string; parent_user_id?: string };
 
-/** The real transport and agent wired as nako-bun does, against a fake Slack and a fake model that says NO_REPLY to lunch talk. */
+/** Run the transport and agent against a fake Slack and a model whose judge skips lunch talk. */
 async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Partial<NonNullable<AppConfig["slack"]>> = {}, holdHistory = false, directory?: Record<string, unknown>) {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-channels-"));
   writeFileSync(join(root, ".env"), "OPENAI_API_KEY=sk-test\nOPENROUTER_API_KEY=test\n");
@@ -187,7 +187,7 @@ test("in a free-response channel the judge picks which untagged messages get a t
     expect(world.calls[0]!.history).not.toContain("FREE-OWNER-RULES");
     expect(world.calls[0]!.instructions).not.toContain("GLOBAL-SLACK-RULES");
     expect(world.calls[0]!.instructions).not.toContain("WORK-CHANNEL-RULES");
-    // Only the judge reads private rules. Both see the public conversation.
+    // Both see the conversation and shared channel rules, not the owner-only section.
     expect(world.judgePrompts[0]).toContain("FREE-CHANNEL-RULES");
     expect(world.judgePrompts[0]).toContain("EARLIER-CHATTER");
     expect(world.calls[0]!.said).toContain("EARLIER-CHATTER");

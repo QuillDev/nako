@@ -100,9 +100,9 @@ if [[ ! -f $portal_config ]]; then
 fi
 # Older releases also hold a .venv and __pycache__ in portal/; they say nothing about whether the portal changed.
 portal_changed() { [[ ! -d $old/portal ]] || ! diff -rq -x .venv -x __pycache__ "$old/portal" "$dest/portal" >/dev/null; }
-# A running portal with a stable front moves its open connections onto the new release's server.
-# It says 200 when it did, 500 when the new server didn't start and the running one kept serving.
-# An older portal, or none, answers otherwise, and the caller restarts it instead.
+# Ask the stable front to switch backends and move open connections where possible.
+# On 200 it switched; on 500 it kept the old backend. Skip the restart in both cases.
+# If handover is unavailable, fall back to a service restart.
 portal_handover() {
   local status
   systemctl --user -q is-active nako-portal.service && [[ -s $portal_data/local-url && -s $portal_data/local-token ]] || return 1
@@ -116,8 +116,8 @@ refused() {
   die "$version refused the handoff; still on ${old##*/}"
 }
 
-# Services: on Linux each update hands Nako over to the new release beside the running one, so
-# running turns finish where they are. launchd tracks one process, so macOS restarts Nako instead.
+# On Linux the launcher requests a worker handoff so active turns can finish on the old release.
+# On macOS the installer restarts the launchd job instead.
 case $(uname -s) in
   Linux)
     systemctl --user show-environment >/dev/null 2>&1 || { say "installed. run 'nako serve' to start it; rerun this script to update."; exit 0; }
@@ -139,7 +139,7 @@ case $(uname -s) in
       fi
       if [[ -n $portal_new ]]; then
         systemctl --user start nako-portal.service
-        # A running agent only finds a portal when it starts; a handover above already started a new one.
+        # The gateway selects its Portal connection mode at startup. A release change already requested a handoff.
         [[ $old == "$dest" ]] && systemctl --user restart nako-bun-supervisor.service
       fi
     fi

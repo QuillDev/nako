@@ -76,6 +76,19 @@ function annotate(step: Step, driver: DriverEvents) {
   if (step.reply) driver.reply(step.reply);
 }
 
+/** Returns false if the computer refused the input. */
+async function perform(step: Step, lease: MachineLease, driver: DriverEvents, check: () => void, signal: AbortSignal) {
+  if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
+  else if (step.events.length) {
+    try { await lease.input(step.events, check); } catch {
+      check();
+      return false;
+    }
+    reportMotion(step.events, lease.display, driver);
+  } else annotate(step, driver);
+  return true;
+}
+
 /** The caller owns the live viewer lease and cancels input and releases keys on stop. */
 export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioHome?: string,
   peer?: () => Peer, signalSession = signalOffer) {
@@ -93,6 +106,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   const seen = new Set<string>();
   let held: Held = { keys: new Map(), x: lease.display.width / 2, y: lease.display.height / 2 };
   let backlog = 0;
+  let failedAt = -Infinity;
   let driving = Promise.resolve();
   const rtc = openRtc(receive, () => close(mediaFailed), peer, audioHome);
   let timer = setTimeout(() => close("Dive connection timed out."), 20_000);
@@ -223,27 +237,25 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     const modifiers = Array.from(held.keys.values());
     driving = driving.then(async () => {
       const results: object[] = [];
-      const report = (id: string, outcome: object) => {
-        results.push({ command_id: id, timestamp: Math.round((performance.now() - start) * 1000), ...outcome });
-        backlog--;
-      };
+      // Anything sent before Dive heard of a failure may rely on the move that never happened.
+      let failed = unsupported || at <= failedAt;
       if (letGo) await lease.input([{ kind: "release" }], () => checkFresh(at, true));
       for (const step of steps) {
-        if (unsupported) {
-          report(step.id, { status: "failed", code: "execution_failed" });
-          continue;
+        if (!failed) {
+          checkFresh(at, !!step.events.length);
+          failed = !await perform(step, lease, driver, () => checkFresh(at, true), signal);
+          checkFresh(at, !!step.events.length);
         }
-        checkFresh(at, !!step.events.length);
-        if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
-        else if (step.events.length) {
-          await lease.input(step.events, () => checkFresh(at, true));
-          reportMotion(step.events, lease.display, driver);
-        } else annotate(step, driver);
-        checkFresh(at, !!step.events.length);
-        report(step.id, { status: "succeeded" });
+        const outcome = failed ? { status: "failed", code: "execution_failed" } : { status: "succeeded" };
+        results.push({ command_id: step.id, timestamp: Math.round((performance.now() - start) * 1000), ...outcome });
+        backlog--;
+      }
+      if (failed) {
+        failedAt = performance.now();
+        held = { keys: new Map(), x: held.x, y: held.y };
       }
       driver.actions.complete(results.length);
-      return sendEvent({ type: "computer.command.results", results, held_modifiers: modifiers });
+      return sendEvent({ type: "computer.command.results", results, held_modifiers: failed ? [] : modifiers });
     }).catch(() => close(stale));
   }
 

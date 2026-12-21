@@ -55,8 +55,9 @@ export class MachineDive {
       this.#pending = undefined;
       if (receipt) pending.resolve();
       else {
+        // The computer applied nothing more and let go of everything, so the call can go on.
+        console.warn("local Dive: input blocked on the shared computer:", pending.events.map(e => e.kind).join(" "));
         pending.reject();
-        this.stop();
       }
     } else if (receipt !== undefined && !this.#controller.signal.aborted) throw new ValueError("Unexpected Dive receipt");
     if (!this.#controller.signal.aborted) {
@@ -68,6 +69,7 @@ export class MachineDive {
     if (!status.active || !this.#pending) return { status };
     // Safety or the frame age may have changed while this batch waited for the publisher.
     try { this.#pending.check(); } catch {
+      console.warn("local Dive: pending input was no longer valid");
       this.stop();
       return { status: { active: false, message: "Dive stopped because the pending input was no longer valid." } };
     }

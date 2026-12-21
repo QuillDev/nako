@@ -569,11 +569,14 @@ export class LoginStore {
     return summary;
   }
 
-  async listLogins(options: { query?: string } = {}): Promise<ProviderListResult> {
-    const items = this.#allEntries()
+  signInCandidates(): LoginSummary[] {
+    return this.#allEntries()
       .filter(({ record }) => Boolean(record.password || record.totpSecret))
       .map(({ id, record }) => toProviderSummary(id, record));
-    const { logins, total } = filterLogins(items, options.query);
+  }
+
+  async listLogins(options: { query?: string } = {}): Promise<ProviderListResult> {
+    const { logins, total } = filterLogins(this.signInCandidates(), options.query);
     return { logins, total, cached: true, synced_at: Date.now() };
   }
 

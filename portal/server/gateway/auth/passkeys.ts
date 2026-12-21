@@ -4,7 +4,6 @@ import type { SignInCdp } from "./cdp.ts";
 import {
   isAllowedPasskeyUrl,
   isValidRpId,
-  NAKO_PROVIDER_ID,
   rpIdMatchesHost,
   type PasskeyEntry,
   type PasskeyStore,
@@ -42,15 +41,6 @@ const PartialCredentialSchema = z.object({
 
 export type PasskeyRegisterResult = {
   status: "registered" | "origin_mismatch" | "timeout" | "failed";
-  passkey?: PasskeySummary;
-  url: string;
-  reason?: string;
-  message: string;
-};
-
-export type PasskeySignInResult = {
-  status: "signed_in" | "origin_mismatch" | "not_found" | "ambiguous" | "timeout" | "failed";
-  credential_provider?: string;
   passkey?: PasskeySummary;
   url: string;
   reason?: string;
@@ -130,7 +120,8 @@ export async function assertStoredPasskey(opts: {
   entry: PasskeyEntry;
   deadline: number;
   assertHold: () => void;
-  trigger: (isAsserted: () => boolean) => Promise<string | null>;
+  // False means the site advanced to another factor without a passkey prompt.
+  trigger: (isAsserted: () => boolean) => Promise<string | null | false>;
 }): Promise<{ asserted: true; passkey?: PasskeySummary } | { asserted: false; triggerError?: string }> {
   const { record } = opts.entry;
   const state = {
@@ -160,6 +151,7 @@ export async function assertStoredPasskey(opts: {
       });
 
       const triggerError = await opts.trigger(() => state.asserted);
+      if (triggerError === false && !state.asserted) return;
       if (triggerError) {
         state.triggerError = triggerError;
         return;
@@ -191,7 +183,7 @@ export async function assertStoredPasskey(opts: {
   return { asserted: true, passkey: updated };
 }
 
-async function triggerElement(
+export async function triggerElement(
   cdp: SignInCdp,
   kind: "register" | "signin",
   selector?: string,
@@ -354,120 +346,5 @@ export async function registerPasskeyFlow(opts: {
     passkey: summary,
     url: finalUrl,
     message: `Saved passkey ${summary.name} for ${summary.rp_id}${summary.account ? ` (${summary.account})` : ""}.`,
-  };
-}
-
-async function triggerSignInAttempt(opts: {
-  cdp: SignInCdp;
-  record: StoredPasskey;
-  liveUrl: string;
-  selector?: string;
-  clickText?: string;
-  isAsserted: () => boolean;
-}): Promise<string | null> {
-  const triggered = await triggerElement(opts.cdp, "signin", opts.selector, opts.clickText);
-  if (triggered.ok) return null;
-  const account = opts.record.account ?? opts.record.userName;
-  if (opts.selector || opts.clickText || !account) return triggered.message;
-  const submitted = await opts.cdp.fillIdentifierAndSubmit(account);
-  if (!submitted) return triggered.message;
-  await waitForPageSettle(opts.cdp, opts.liveUrl, 2500);
-  const afterIdUrl = await opts.cdp.currentUrl().catch(() => opts.liveUrl);
-  const afterAllowed = isAllowedPasskeyUrl(afterIdUrl);
-  if (!afterAllowed.ok || !rpIdMatchesHost(opts.record.rpId, afterAllowed.url.hostname.toLowerCase())) {
-    return "Navigation after identifier left the passkey RP host.";
-  }
-  await Bun.sleep(250);
-  if (!opts.isAsserted()) await opts.cdp.clickAutoPasskeyButton("signin").catch(() => false);
-  return null;
-}
-
-export async function signInPasskeyFlow(opts: {
-  cdp: SignInCdp;
-  store: PasskeyStore;
-  entry: PasskeyEntry;
-  url?: string;
-  selector?: string;
-  clickText?: string;
-  timeoutMs: number;
-  assertHold: () => void;
-}): Promise<PasskeySignInResult> {
-  const { record } = opts.entry;
-  const deadline = Date.now() + opts.timeoutMs;
-  await opts.cdp.connect(opts.url);
-  if (opts.url) {
-    const current = await opts.cdp.currentUrl().catch(() => "");
-    const target = URL.parse(opts.url)?.href ?? opts.url;
-    if (current !== target) await opts.cdp.navigate(opts.url, Math.max(3000, deadline - Date.now()));
-  }
-
-  const liveUrl = await opts.cdp.currentUrl();
-  const allowed = isAllowedPasskeyUrl(liveUrl);
-  if (!allowed.ok) {
-    return { status: "origin_mismatch", credential_provider: NAKO_PROVIDER_ID, url: liveUrl, reason: "disallowed_origin", message: allowed.reason };
-  }
-  const liveHost = allowed.url.hostname.toLowerCase();
-  if (!rpIdMatchesHost(record.rpId, liveHost)) {
-    return {
-      status: "origin_mismatch",
-      credential_provider: NAKO_PROVIDER_ID,
-      url: liveUrl,
-      reason: "rp_id_mismatch",
-      message: `Refused to load passkey for "${record.rpId}" on "${liveHost}".`,
-    };
-  }
-
-  let outcome: Awaited<ReturnType<typeof assertStoredPasskey>>;
-  try {
-    outcome = await assertStoredPasskey({
-      cdp: opts.cdp,
-      store: opts.store,
-      entry: opts.entry,
-      deadline,
-      assertHold: opts.assertHold,
-      trigger: async (isAsserted) => {
-        await Bun.sleep(250);
-        if (isAsserted()) return null;
-        return triggerSignInAttempt({
-          cdp: opts.cdp,
-          record,
-          liveUrl,
-          selector: opts.selector,
-          clickText: opts.clickText,
-          isAsserted,
-        });
-      },
-    });
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return { status: "failed", credential_provider: NAKO_PROVIDER_ID, url: liveUrl, reason: "cdp_error", message: scrubKey(msg, [record.privateKey]) };
-  }
-
-  if (!outcome.asserted) {
-    if (outcome.triggerError) {
-      return {
-        status: "failed",
-        credential_provider: NAKO_PROVIDER_ID,
-        url: await opts.cdp.currentUrl().catch(() => liveUrl),
-        reason: "trigger_not_found",
-        message: outcome.triggerError,
-      };
-    }
-    return {
-      status: "timeout",
-      credential_provider: NAKO_PROVIDER_ID,
-      url: await opts.cdp.currentUrl().catch(() => liveUrl),
-      reason: "assertion_timeout",
-      message: "Timed out waiting for the site to request a passkey assertion.",
-    };
-  }
-
-  const finalUrl = await waitForPageSettle(opts.cdp, liveUrl, 2500);
-  return {
-    status: "signed_in",
-    credential_provider: NAKO_PROVIDER_ID,
-    passkey: outcome.passkey,
-    url: finalUrl,
-    message: `Signed in with passkey ${opts.entry.name} for ${record.rpId}.`,
   };
 }

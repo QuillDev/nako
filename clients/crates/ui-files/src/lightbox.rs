@@ -8,10 +8,7 @@ pub fn build_lightbox(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<
     let (image, key, index, count, item) = match &s.modal {
         ActiveModal::Lightbox { items, index } => {
             let Some(item) = items.get(*index) else { return };
-            let image = s.fetched_images.get(&item.url).map(|preview| match &s.chat_files.original {
-                Some(o) if o.ready && o.preview == preview.id() => &o.image,
-                _ => preview,
-            });
+            let image = s.lightbox_image(&item.url);
             (image, &item.url, *index, items.len(), Some(item))
         }
         ActiveModal::Attachment(p) => (p.image(), &p.name, p.index, p.count, None),

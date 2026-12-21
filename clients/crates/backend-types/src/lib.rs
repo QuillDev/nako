@@ -631,6 +631,10 @@ pub enum BackendEvent {
         request: std::sync::Arc<()>,
         bytes: Option<Vec<u8>>,
     },
+    ImageThumbnail {
+        url: String,
+        bytes: Vec<u8>,
+    },
     FileFetched {
         url: String,
         bytes: Vec<u8>,

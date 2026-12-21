@@ -141,7 +141,7 @@ function parseResult(content: string): unknown {
 /** The handoff note and inputs the next thread needs, including any approved request. */
 export type Handoff = { note: string; promptUpgrade?: boolean; pending: { content: string; promptImages: string | null; sender: MessageSender }[] };
 
-type HandoffSettings = { now?: string; noteRoutes?: ModelRoute[]; promptUpgrade?: boolean };
+type HandoffSettings = { literal?: boolean; now?: string; noteRoutes?: ModelRoute[]; promptUpgrade?: boolean };
 
 const HANDOFF_COMMAND = /^\/handoff(?:\s|$)/;
 
@@ -531,7 +531,7 @@ class TurnRunner {
       if (row.role !== "user" || row.display_kind === TURN_CONTEXT_KIND || !row.content?.trim()) return false;
       if (index === human || requestInput(conversation, index)) return true;
       if (handoff.promptUpgrade && row.sender_type === "agent" && (row.display_kind === HANDOFF_KIND || row.display_kind === HANDOFF_HIDDEN)) return false;
-      return index > lastReply && !HANDOFF_COMMAND.test(row.content.trim());
+      return index > lastReply && (handoff.literal || !HANDOFF_COMMAND.test(row.content.trim()));
     });
     const instruction = handoff.promptUpgrade ? UPGRADE_PROMPT : HANDOFF_PROMPT(reason);
     const note = await this.#writeHandoffNote(instruction, handoff, tokens > modelWindow * NOTE_TRIM_RATIO);

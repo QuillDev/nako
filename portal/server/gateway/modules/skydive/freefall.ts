@@ -37,20 +37,10 @@ function display(desk: DesktopLease["desk"], prefix: string) {
 }
 
 export function ownerMessage(text: string) {
-  const line = text.replace(/[\r\n]+/g, " ").replaceAll("\u0085", " ").trim();
-  if (!line || line.length > 4000 || line.startsWith("/") || line.includes("\0")) {
+  if (!text.trim() || text.length > 4000 || text.includes("\0")) {
     throw new Error("Send a plain message of up to 4,000 characters.");
   }
-  return line;
-}
-
-export function instruction(text: string) {
-  const line = ownerMessage(text);
-  // The interactive CLI interprets these as confirmations or local commands.
-  if (/^(?:yes|no|y|n)$/i.test(line)) {
-    throw new Error("Send a plain instruction of up to 4,000 characters, not a command or confirmation.");
-  }
-  return line;
+  return text;
 }
 
 const context = `You are Dive, the primary desktop driver. Handle computer tasks from start to finish. Do every step you can safely do on screen, including multi-step work, investigations and follow-ups. Act immediately, check the result and recover from ordinary errors. A request phrased as a question is still yours if it calls for desktop work. If the owner only wants an answer, leave it to Nako.
@@ -180,7 +170,7 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
       audio: voice ? (pcm?: string) => ready && !closed ? pipes?.exchange(pcm) : undefined : undefined,
       send(text: string, advice = false) {
         if (closed) throw new Error("Dive disconnected.");
-        driver.send(instruction(text), advice);
+        driver.send(ownerMessage(text), advice);
         if (ready && !advice) message = "Sent to Dive";
       },
     };
@@ -211,7 +201,8 @@ function hostedScreen(seat: Record<string, string>, hyprctl: string) {
 
 function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home: string, voice: boolean) {
   const local = join(homedir(), ".local/share/nako/skydive");
-  const binary = Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
+  const literal = Bun.which("freefall-text", { PATH: local }) ?? Bun.which("freefall-text");
+  const binary = literal ?? Bun.which("freefall", { PATH: local }) ?? Bun.which("freefall");
   if (!binary) throw new Error("Install Freefall on the desktop host first.");
   const seat = display(lease.desk, prefix);
   // No shared Freefall config, actions, alternate accounts, launcher or
@@ -228,7 +219,7 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   const tracePath = join(home, "trace.jsonl");
   const audio = voice ? ["--mic"] : ["--no-mic"];
   const { cmd, env } = captureCommand(lease.desk,
-    [binary, "--mode", "linux", "--interactive", "--trace", tracePath, "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
+    [binary, "--mode", "linux", "--interactive", ...(literal ? ["--interactive-json"] : []), "--trace", tracePath, "--context", context, ...audio, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"],
     { ...seat, ...loginEnv(home) });
   const child = spawn(cmd[0]!, cmd.slice(1), {
     cwd: home, env,
@@ -292,7 +283,7 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
   child.stdin.on("error", fail);
   // Keep Freefall's native Wayland overlay hidden so unfiltered NAKO_* control
   // labels never flash on the desktop; Nako renders filtered marks from --trace.
-  child.stdin.write("/overlay off\n");
+  if (!literal) child.stdin.write("/overlay off\n");
   child.once("close", () => {
     rmSync(home, { recursive: true, force: true });
     fail();
@@ -318,7 +309,11 @@ function hosted(lease: DesktopLease, prefix: string, events: DriverEvents, home:
     poll,
     send(text: string) {
       if (closed || !child.stdin.writable) throw new Error("Dive disconnected.");
-      child.stdin.write(`${text}\n`);
+      // Stock Freefall trims each line and can turn terminal input into an approval.
+      if (!literal && /[\r\n]|^\p{White_Space}|\p{White_Space}$|^\/|^(?:y|n|yes|no)$/iu.test(text)) {
+        throw new Error("Install freefall-text on the desktop host to send this message unchanged.");
+      }
+      child.stdin.write(`${literal ? JSON.stringify(text) : text}\n`);
     },
   };
 }

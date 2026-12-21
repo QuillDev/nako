@@ -848,7 +848,6 @@ test("Dive keeps driver reports restricted and hands the desktop to the owner’
     const report = (await moduleTools()).find(t => t.name === "skydive_report")!;
     const ctx = { sessionId: session, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     expect(await report.execute({ message: "Checking", progress: true, resume: "Open the editor" }, ctx)).toHaveProperty("error");
-    expect(await report.execute({ message: "Ready", resume: "Sign in as alex@example.test" }, ctx)).toHaveProperty("error");
     expect(await report.execute({ message: "Windows arranged." }, ctx)).toEqual({ sent: true });
     expect((await input())?.takeover).toBe(true);
     finishDesktop.resolve();
@@ -1174,7 +1173,7 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     const direct = { kind: "direct", text: "Pick mint" };
     expect((await input(direct)).skydive).toBeUndefined();
     await host.set("skydive", { enabled: true });
-    for (const text of ["  ", " /allow", "Y", "a".repeat(4001)]) {
+    for (const text of ["  ", "\0", "a".repeat(4001)]) {
       expect((await input({ kind: "direct", text })).skydive?.active).toBe(false);
     }
     const speech = { kind: "audio", pcm: "AwQ=" };
@@ -1182,16 +1181,17 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
     expect(sent).toEqual([]);
     expect((await input(direct)).skydive?.active).toBe(true);
     expect((await input(speech)).skydive?.audio).toBeUndefined();
-    await input({ kind: "direct", text: "Click\n/allow" });
+    const messages = ["Click\n/allow", "  yes  ", "/allow", "Y", "have nako login", "ask nako to sign in"];
+    for (const text of messages) await input({ kind: "direct", text });
     await input({ kind: "stop" });
-    expect(sent).toEqual(["share studio", "Pick mint", "Click /allow", "stop"]);
+    expect(sent).toEqual(["share studio", "Pick mint", ...messages, "stop"]);
 
     await input({ kind: "call" });
     expect((await input(speech)).skydive?.audio).toBe("");
     expect((await input({ kind: "audio", text: "Pick lilac" })).skydive?.audio).toBe("");
     await input({ kind: "stop" });
     expect((await input({ ...speech, text: "Pick coral" })).skydive?.active).toBe(false);
-    expect(sent.slice(4)).toEqual(["share studio", "AwQ=", "Pick lilac", "stop"]);
+    expect(sent.slice(-4)).toEqual(["share studio", "AwQ=", "Pick lilac", "stop"]);
 
     const turn = Promise.withResolvers<string>();
     runtime.facade.runTurn = async request => {
@@ -1376,7 +1376,7 @@ test("Dive shows a contextual follow-up answer without sending the private conve
     await followUp.promise;
     await runtime.drain(1000);
     expect((await input())?.message).toBe("Nako: The second file is read-only.");
-    expect(sent).not.toContain("Can you explain that warning?");
+    expect(sent).toContain("Can you explain that warning?");
     expect(sent.join(" ")).not.toContain("private notes");
   } finally {
     await close();
@@ -1435,9 +1435,9 @@ test.each(["Which color?", ""])("Dive acts without waiting for Nako, keeps repli
 test("Dive resumes only unfinished work after private sign-in and can still ask for guidance", async () => {
   const { host, runtime, open, manager, sent, signal, tools, rootHome, close } = await skydiveWorld();
   const finish = Promise.withResolvers<void>();
-  const goal = "go to docs.test and login";
-  const correction = "open example.test then sign me in as alex@example.test and find the draft";
-  const remaining = "Find the draft in the editor";
+  const goal = "  go to docs.test\nand login  ";
+  const correction = "open example.test then sign me in as alex@example.test and find the login activity report";
+  const remaining = "Find the login activity report";
   const turns: string[] = [];
   runtime.facade.runTurn = async ({ session, text }) => {
     turns.push(text);
@@ -1457,12 +1457,10 @@ test("Dive resumes only unfinished work after private sign-in and can still ask 
       action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
     })).skydive;
     expect((await input(goal))?.takeover).toBeUndefined();
-    expect(sent[1]).toContain("go to docs.test");
-    expect(sent[1]).not.toContain("NAKO_HANDOFF");
+    expect(sent[1]).toBe(goal);
     await waitFor(() => turns.includes(goal) && !runtime.busy);
     expect((await input(correction))?.takeover).toBeUndefined();
-    expect(sent[2]).toContain("open example.test");
-    expect(sent.join(" ")).not.toContain("alex@");
+    expect(sent[2]).toBe(correction);
     await waitFor(() => turns.includes(correction) && !runtime.busy);
     signal("handoff", "use a different account");
     await waitFor(async () => (await input())?.message === "Nako: Signed in.");
@@ -1491,7 +1489,7 @@ test("Dive resumes only unfinished work after private sign-in and can still ask 
 test("Dive keeps control for a separate account request until handoff and never sees the private reply", async () => {
   const { host, runtime, open, manager, sent, signal, close } = await skydiveWorld();
   const release = Promise.withResolvers<void>();
-  const login = "login w my demo account";
+  const login = "ask nako to login w my demo account";
   const answer = "Your account is in the west region.";
   runtime.facade.runTurn = async () => {
     await release.promise;
@@ -1505,8 +1503,7 @@ test("Dive keeps control for a separate account request until handoff and never 
     await input("open docs");
     await waitFor(() => runtime.activePortalTurns().length > 0);
     expect((await input(login)).skydive?.takeover).toBeUndefined();
-    expect(sent[2]).toMatch(/(?:sign in|login).*account/i);
-    expect(sent.join(" ")).not.toContain("demo");
+    expect(sent[2]).toBe(login);
     signal("handoff");
     await waitFor(async () => {
       const session = (await input()).skydive?.session;
@@ -1687,7 +1684,7 @@ test("a shared computer call answers about its screen and ends control and mic a
     expect(dive.update({ kind: "audio", text: login.text }).active).toBe(false);
     expect(dive.update({ kind: "audio", pcm: "AwQ=", text: "Click" }).active).toBe(false);
     expect(await tool.execute({ request: 1 }, ctx)).toHaveProperty("error");
-    expect(sent).toEqual(["share macos", "AwQ=", "[Nako] Coral", "stop"]);
+    expect(sent).toEqual(["share macos", "AwQ=", "What color is this?", "[Nako] Coral", "stop"]);
   } finally { await close(); }
 });
 

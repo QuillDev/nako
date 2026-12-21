@@ -344,7 +344,7 @@ export class CoreAgent implements CoreFacade {
     if (!this.#handoffSettings(ctx, request.session.source)) return false;
     if (policy.teamWorkspace) return {};
     const text = request.text.trim();
-    if (/^\/handoff(?:\s|$)/.test(text)) {
+    if (!request.literal && /^\/handoff(?:\s|$)/.test(text)) {
       const goal = text.slice("/handoff".length).trim();
       return { now: goal ? `the user asked to continue in a fresh thread; next: ${goal}` : "the user asked to continue in a fresh thread; carry on with the latest task" };
     }
@@ -583,11 +583,11 @@ export class CoreAgent implements CoreFacade {
   async #hostTurn(request: TurnRequest, config: AppConfig, policy: TeamPolicy | OwnerPolicy, callbacks: TurnCallbacks) {
     // One live agent and registry. A coworker never selects the endpoint or runs an owner slash command.
     const ctx = await this.getContext();
-    if (!policy.teamWorkspace) {
+    if (!policy.teamWorkspace && !request.literal) {
       const slash = await this.#handleSlashCommand(request, ctx, policy);
       if (slash) return { reply: slash };
     }
-    await this.#loadNamedSkills(request, ctx);
+    if (!request.literal) await this.#loadNamedSkills(request, ctx);
     const { routes, preset, reasoningEffort, speed } = policy.teamWorkspace
       ? { ...await this.#completionModel(request, config, policy), preset: undefined, speed: this.#models.defaultSpeed(ctx) }
       : await this.#ownerModel(request, ctx, policy);
@@ -683,7 +683,7 @@ export class CoreAgent implements CoreFacade {
         reasoningEffort,
         signal: request.signal,
         maxTurns: ctx.config.agent?.max_turns ?? 60,
-        handoff,
+        handoff: handoff && { ...handoff, literal: request.literal },
         allowSilent: prepared.allowSilent,
         checkDelivery: prepared.checkDelivery,
         callbacks: {

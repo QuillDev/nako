@@ -710,7 +710,7 @@ pub fn skydive_send(s: &mut AppState, tx: &mut Tx) {
         v.cancel_focus_check();
         v.keyboard = None;
         let c = &mut v.skydive;
-        let text = c.input.text.trim().to_owned();
+        let text = c.input.text.clone();
         c.prompt = Some(mode);
         c.error = None;
         c.pending = Some(if mode == Prompt::PrivateChat {

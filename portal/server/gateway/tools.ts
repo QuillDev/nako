@@ -3,6 +3,7 @@ import type { ToolContext } from "../../../agent/src/providers/types.ts";
 import { lockSeat, privateAccess, sharedGeneration } from "./desktops/privacy.ts";
 import { reportDesktopPointer } from "./desktops/pointer.ts";
 import { assertDesktopAccess } from "./desktops/manager.ts";
+import { assertVaultDesktopAccess } from "./desktops/nakopass.ts";
 import { chatLiveness, desktopManager } from "./desktops/reaper.ts";
 import { BrowserSessions, createBrowserTools } from "./tools/browser.ts";
 import { createBrowserAuthTools } from "./auth/tools.ts";
@@ -65,6 +66,7 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
     const desk = manager.read(name);
     if (!desk) return null;
     await assertDesktopAccess(desk, ctx.sessionId, chats, manager);
+    assertVaultDesktopAccess(manager, desk, ctx);
     manager.touch(name, ctx);
     const reportPointer = (x: number, y: number, width: number, height: number) => {
       reportDesktopPointer(manager.root, desk.name, manager.viewerInstance(desk), x, y, width, height);

@@ -89,7 +89,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },
     "POST /api/nakopass/assert": async request => {
-      await vault.verify(request);
+      await vault.verify(request, true);
       const body = await readBody(request, AgentPasskeyAssert);
       exactSite(body);
       await available();
@@ -108,7 +108,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
         logins: logins.map(({ id, label, username, has_password, has_totp }) => ({ id, label, username, has_password, has_totp })),
         passkeys,
       });
-    }),
+    }, true),
     "POST /api/nakopass/fill": vault.auth(async request => {
       const { url, id, field } = await readBody(request, NakopassFill);
       await available();
@@ -119,7 +119,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
         : item.has_totp && VaultTotpCode.parse(await hub.vaultLoginTotp(id)).code;
       if (!value) throw httpError(404, `This login has no ${field}`);
       return json({ value });
-    }),
+    }, true),
     "GET /api/agent-passkeys": vault.auth(async () => {
       await available();
       return json(await hub.agentPasskeys());
@@ -149,7 +149,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       await available();
       const body = await readBody(request, AgentPasskeyAssert);
       return json(await hub.assertAgentPasskey(body));
-    }),
+    }, true),
     "POST /api/agent-passkeys/{name}/remove": vault.auth(async (_request, { name }) => {
       await available();
       return json({ removed: await hub.removeAgentPasskey(name) });

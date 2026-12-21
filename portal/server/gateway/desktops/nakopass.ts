@@ -4,17 +4,38 @@
  * and gateway restarts and goes away when the desktop stops or is deleted.
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { z } from "zod";
+import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import type { Desktop, DesktopManager } from "./manager.ts";
 
 export const EXTENSION_ID = "cmiedggglgmacmboadhgdcainnfkiego";
 export const DESKTOP_TOKEN_PREFIX = "desk_";
 const EXTENSION_DIR = resolve(import.meta.dir, "../../../../extensions/nako-passkeys");
 const FILE = "nakopass-token";
+const OWNER = "nakopass-owner";
 
 const tokenPath = (manager: DesktopManager, d: Pick<Desktop, "name">) => join(manager.root, d.name, FILE);
+
+/** An owner's own turn, not a coworker, guest, work or background job turn. */
+export function ownerCall(call: ToolContext) {
+  return call.accountId === "default" && !call.restricted && !call.coworker && !call.coworkerAccess && !call.work && !call.checkJob;
+}
+
+/** Only desktops an owner opened get Nakopass. Older desktops get the mark on their next owner open. */
+export function markVaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">) {
+  if (!d.pinned) writeFileSync(join(manager.root, d.name, OWNER), "", { mode: 0o600 });
+}
+
+export function vaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">) {
+  return !d.pinned && existsSync(join(manager.root, d.name, OWNER));
+}
+
+/** A desktop holding the owner's vault is the owner's alone. */
+export function assertVaultDesktopAccess(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">, call: ToolContext) {
+  if (vaultDesktop(manager, d) && !ownerCall(call)) throw new Error(`${d.name} holds the owner's Nakopass and is only for owner chats`);
+}
 
 function saved(manager: DesktopManager, d: Pick<Desktop, "name">) {
   try { return readFileSync(tokenPath(manager, d), "utf8").trim(); } catch { return null; }
@@ -38,7 +59,7 @@ export async function checkDesktopVaultToken(manager: DesktopManager, token: str
   const given = Buffer.from(token);
   for (const d of manager.list()) {
     const expected = Buffer.from(saved(manager, d) ?? "");
-    if (d.pinned || expected.length !== given.length || !timingSafeEqual(expected, given)) continue;
+    if (!vaultDesktop(manager, d) || expected.length !== given.length || !timingSafeEqual(expected, given)) continue;
     return (await manager.status(d)).state !== "stopped";
   }
   return false;

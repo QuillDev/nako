@@ -25,15 +25,19 @@ export function vaultPassword(store: Store, portal: Origin, cookie: string, desk
     if (request.headers.get("X-Nako-Client") === "android" && origin === portal.origin && !request.headers.has("Sec-Fetch-Mode")) return "android";
     throw httpError(403);
   }
-  async function session(request: Request) {
+  // A desktop token only reaches what the in-page suggestions need, never lists, raw secrets or writes.
+  async function session(request: Request, desktopOk = false) {
     const token = request.headers.get("X-Nako-Vault") ?? "";
-    if (token.startsWith("desk_") && client(request) === "chrome" && await desktop?.(token) === true) return { client: "chrome" };
+    if (token.startsWith("desk_")) {
+      if (desktopOk && client(request) === "chrome" && await desktop?.(token) === true) return { client: "chrome" };
+      throw httpError(401, "Unlock nakopass");
+    }
     const current = sessions.get(token);
     if (!current || current.expires <= store.clock() || current.client !== client(request)) throw httpError(401, "Unlock nakopass");
     return current;
   }
-  const auth = (handler: Handler): Handler => async (request, params) => {
-    if (request.headers.has("X-Nako-Vault")) await session(request);
+  const auth = (handler: Handler, desktopOk = false): Handler => async (request, params) => {
+    if (request.headers.has("X-Nako-Vault")) await session(request, desktopOk);
     else owner(request);
     return handler(request, params);
   };
@@ -56,8 +60,8 @@ export function vaultPassword(store: Store, portal: Origin, cookie: string, desk
   }
 
   // Chrome's unlocked vault session authorizes passkey UV until it locks or expires.
-  async function verify(request: Request) {
-    if ((await session(request)).client !== "chrome") throw httpError(403);
+  async function verify(request: Request, desktopOk = false) {
+    if ((await session(request, desktopOk)).client !== "chrome") throw httpError(403);
   }
 
   const routes: Record<string, Handler> = {

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -138,6 +138,11 @@ test("a chat can keep using its desktop after handoff, but other chats and turns
     const ctx = { sessionId: next.id, accountId: "default", rootHome, cwd: rootHome };
     const run = (sessionId: string, code = "console.log(state.report ?? 'empty')") =>
       tools.registry.call("browser_exec", { desktop: "reports", language: "bun", code }, { ...ctx, sessionId });
+    // Once it holds the owner's Nakopass, a coworker turn in the owning chat still can't drive it.
+    writeFileSync(join(dir, "nakopass-owner"), "");
+    expect(await tools.registry.call("browser_exec", { desktop: "reports", language: "bun", code: "1" }, { ...ctx, sessionId: owner.id, coworkerAccess: true }))
+      .toMatchObject({ error: expect.stringContaining("owner") });
+    rmSync(join(dir, "nakopass-owner"));
     await run(owner.id, "state.report = 'weekly'");
     expect(await run(next.id)).toMatchObject({ stdout: "weekly\n" });
     writeFileSync(join(dir, "env"), idle);

@@ -3,6 +3,7 @@ import { readFileSync, rmSync } from "node:fs";
 import { z } from "zod";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { assertDesktopAccess, type ChatLiveness, desktopLabels, DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
+import { assertVaultDesktopAccess, markVaultDesktop, ownerCall, vaultDesktop } from "../desktops/nakopass.ts";
 import { privateAccess, sharedGeneration } from "../desktops/privacy.ts";
 import { desktopsConfig } from "../desktops/reaper.ts";
 import { defineTool, type ContentResult, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
@@ -23,7 +24,7 @@ export function createDesktopTools(deps: {
   rootHome: string;
   config: () => AppConfig | undefined | Promise<AppConfig | undefined>;
   chats?: Pick<ChatLiveness, "live">;
-  /** Runs once Chrome answers, before the desktop is handed back. */
+  /** Runs once Chrome answers after an owner's open, before the desktop is handed back. */
   opened?: (manager: DesktopManager, desk: DesktopStatus) => Promise<void>;
 }): RegisteredTool[] {
   const manager = async () => new DesktopManager(desktopsConfig(await deps.config()), deps.rootHome);
@@ -41,13 +42,20 @@ export function createDesktopTools(deps: {
       execute: async ({ action, name, task, stack }, ctx): Promise<unknown> => {
         if (action !== "open" && (task || stack)) return { error: "task and stack are only for open" };
         const m = await manager();
-        if (action === "list") return { desktops: (await m.statuses()).map(s => shown(s, !!privateAccess(m, s, ctx.sessionId))) };
+        if (action === "list") {
+          const visible = (await m.statuses()).filter(s => ownerCall(ctx) || !vaultDesktop(m, s));
+          return { desktops: visible.map(s => shown(s, !!privateAccess(m, s, ctx.sessionId))) };
+        }
         if (!name) return { error: `${action} needs a desktop name` };
         const existing = m.read(name);
+        if (existing) assertVaultDesktopAccess(m, existing, ctx);
         if (existing && action !== "info") await assertDesktopAccess(existing, ctx.sessionId, deps.chats, m);
         if (action === "open") {
           const opened = await m.open(name, existing ? existing.owner : ctx.sessionId, { task, stack, createOnly: !existing, use: ctx });
-          if (opened.state === "running") await deps.opened?.(m, opened);
+          if (ownerCall(ctx)) {
+            markVaultDesktop(m, opened);
+            if (opened.state === "running") await deps.opened?.(m, opened);
+          }
           return { ...shown(opened, !!privateAccess(m, opened, ctx.sessionId)), note: opened.state === "running" ? undefined : "Chrome hasn't opened its CDP port yet; retry info in a few seconds" };
         }
         if (!existing) return { error: `no desktop ${name}` };

@@ -21,7 +21,7 @@ export { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
 export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
-export { checkDesktopVaultToken, desktopVaultToken, portalLoopback, provisionNakopass } from "../desktops/nakopass.ts";
+export { checkDesktopVaultToken, desktopVaultToken, markVaultDesktop, portalLoopback, provisionNakopass, vaultDesktop } from "../desktops/nakopass.ts";
 export { run, which } from "../../../../agent/src/tools/shared.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";

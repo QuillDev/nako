@@ -1,12 +1,12 @@
 import { z } from "zod";
-import { type DesktopManager, type DesktopStatus, type ModuleActions, checkDesktopVaultToken, createDesktopTools, defineModule, desktopManager, desktopVaultToken, portalLoopback, provisionNakopass, reapDesktops, viewDesktop } from "../api.ts";
+import { type DesktopManager, type DesktopStatus, type ModuleActions, checkDesktopVaultToken, createDesktopTools, markVaultDesktop, vaultDesktop, defineModule, desktopManager, desktopVaultToken, portalLoopback, provisionNakopass, reapDesktops, viewDesktop } from "../api.ts";
 
 const Name = z.string();
 
 // Task desktops get Nakopass, signed in, as soon as their Chrome answers. Main and pinned desktops never do.
 async function nakopass(ctx: ModuleActions, manager: DesktopManager, status: DesktopStatus) {
   const portalUrl = ctx.portalDir && portalLoopback(ctx.portalDir);
-  if (!portalUrl || status.pinned || status.state !== "running") return;
+  if (!portalUrl || !vaultDesktop(manager, status) || status.state !== "running") return;
   try {
     const version = await (await fetch(`${status.cdp}/json/version`, { signal: AbortSignal.timeout(3000) })).json() as { webSocketDebuggerUrl?: string };
     if (version.webSocketDebuggerUrl) await provisionNakopass(version.webSocketDebuggerUrl, { portalUrl, vaultToken: desktopVaultToken(manager, status) });
@@ -44,7 +44,9 @@ export const desktops = defineModule({
         Name.parse(platform), Name.parse(chat), Name.parse(session), capture === true, ctx.chatLiveness,
       ),
       open: async (value, createOnly) => {
+        // Portal's desktop routes are owner-only, so this open is the owner's.
         const opened = await manager.open(Name.parse(value), null, { createOnly: createOnly === true });
+        markVaultDesktop(manager, opened);
         await nakopass(ctx, manager, opened);
         return opened;
       },

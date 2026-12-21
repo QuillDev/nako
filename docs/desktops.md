@@ -1,0 +1,53 @@
+# Desktops
+
+## Share a local computer
+
+Sign in to the desktop app on macOS 14+ or Windows 10+ with the same Portal account you use on the web or phone. Open Desktops. The app registers this computer and checks in while running. No extra service or inbound port. An online computer isn't shared. Offline computers stay listed until you remove them. Pairing and control require HTTPS (or loopback for development).
+
+On the computer itself, turn on **Share this computer**. On a Mac, follow the floating guide to enable Accessibility and Screen Recording for Nako. If macOS asks you to restart Nako, return to Desktops and turn on **Share this computer** again. Granting permissions alone never starts sharing. Move private windows away and put a disposable document in front. From another device on your account, open the computer to see and control its primary screen. Only one viewer can connect at a time. Click, type or scroll to take over from automation. Closing the viewer ends control, not sharing.
+
+Choose **Ask Nako** in the viewer to start a private chat. Try asking Nako to read the window title and type a short line. Use a connected API model with image support, not a command-line model. When enabled on the server, the owner can use the same Dive controls as on hosted desktops. Typing a Dive request shares live video with OpenAI. Call also shares your mic. Private chat and optional terminal access are separate from Dive. Stop Dive before signing in manually.
+
+Only the active private chat can send Nako actions. Stopping it, taking over or closing the viewer disconnects that chat. Other Portal accounts, including admins and the owner, can't see or control your computer through this feature. Screen images and tool output go through your server to the model provider. Chat text, including anything the model quotes, stays in history. Trust the server operator and provider: this is account isolation, not protection from someone with access to the server or database.
+
+Sharing gives control as the signed-in OS user. The optional terminal tool runs short commands in PowerShell or `/bin/sh`. Leaving it off isn't a sandbox: mouse and keyboard control can run commands too. Don't leave sensitive windows open. Stopping won't undo actions already taken.
+
+Stop from the app, tray or another signed-in device. Closing the window alone isn't quitting. Lock, sign-out, loss of connection or quitting ends sharing. Remote stop takes effect when the app checks in. Verify that the computer is no longer available and that reopening the app doesn't restart sharing. Removing a computer also unpairs it. Pair again on that computer, not remotely.
+
+## Dive (experimental)
+
+### Set up the gateway
+
+Off by default. On a Linux Waydesk host, install [Freefall](https://github.com/colonelpanic8/freefall) (tested with 0.13.1) with its sibling Wayland and RTC binaries, `hyprctl`, `wtype` and `grim` with JPEG support. Use the gateway user’s PATH or `~/.local/share/nako/skydive/`. Freefall is an unofficial client. It uses the host’s existing Codex CLI login (`CODEX_HOME` or `~/.codex`), which needs Skydive access. No key goes in module settings.
+
+For local Dive, build `freefall-signal` alongside `freefall-rtc` on the gateway. In a clean Freefall v0.13.1 source checkout with its Linux build dependencies installed, run `./scripts/prepare-deps.sh` to prepare the patched WebRTC dependency. Copy Nako’s `portal/server/gateway/modules/skydive/freefall-signal.rs` to `src/bin/freefall-signal.rs`, then run `cargo build --release --locked --bin freefall-signal`. Put the binary from `target/release` next to `freefall-rtc` in the gateway’s Skydive directory or PATH. It uses Freefall’s own login and sends the offer to its fixed Skydive endpoint. Without both helpers the local viewer offers manual control and Ask Nako only. No Freefall install is needed on the shared computer.
+
+### Start and stop sharing
+
+In Settings → Modules, enable Desktops, then Dive. Open any desktop, including main or a pinned desktop, and choose Dive. Opening the controls does not start sharing. Sending the first instruction shares the entire selected desktop with OpenAI for viewing and control, without microphone input. Keep private windows and secrets off that desktop.
+
+Type a request or choose Call. Dive drives the desktop immediately. Nako listens in parallel and is the only one who answers. Every typed request and completed local transcript uses the chat model, even for simple navigation where Nako can stay silent. Dive’s replies are private observations for Nako. While connected, Nako can use the same tools as in your private owner chat, with the same approvals. Dive gets no access to those tools or credentials. Screenshots stay in chat history. Only short advice and task reports go back to Dive, not the full chat. To type a request to Nako without sending the text to Dive, start it with “ask Nako”.
+
+Switching tabs can leave Dive running. On a hosted desktop, an active task can continue even if the viewer disconnects. Reopen the desktop to rejoin it. To end sharing, stop Dive explicitly and verify that it stopped. On a local computer, turn off **Share this computer** separately.
+
+The Dive panel shows the first outstanding action, queued actions and recent batches observed by Freefall, not future plans or a guarantee that each step succeeded. Open a Nako thread from the panel to follow the work without stopping Dive.
+
+Nako can start independent work in a separate Portal chat with normal tools and approvals. It can pass along recent conversation for context. Check that chat for details and approval requests. Say or type “cancel” to stop linked turns. Stopping Dive disconnects updates but doesn't cancel already queued background work.
+
+### Voice calls
+
+Call shares your mic with OpenAI. Wait for Mic live, then speak, interrupt or type. With local dictation enabled in Settings → Models, the host also transcribes speech. Ask questions and follow up naturally, without naming Nako. Dive handles desktop actions and Nako answers in the viewer. The comment judge (or chat model) checks for finished thoughts and distinguishes questions from actions. Starting with “ask Nako” still skips that check. Without dictation, type requests for Nako. Mute discards pending speech but keeps replies audible.
+
+The Linux client needs `pacat`; the host uses private audio pipes, not its own microphone or speakers. It needs `/usr/bin/mkfifo`, `/usr/bin/cat`, an executable temporary directory and FFmpeg with the `flite` filter. The host reads short Nako replies aloud locally in English. Dive can point and draw, but its text and audio are not shown or played. Use headphones to avoid echo.
+
+### Sign in or hand a task to Nako
+
+On a hosted Linux desktop, ask Nako to sign in or handle a complex task. Dive pauses the remote stream to OpenAI while Nako takes over the desktop in the same session. You can still follow the work in the viewer. Pausing Dive alone doesn't hide the screen from the viewer or prevent the agent from using screenshots.
+
+On a supported protected task desktop, Nako can also pause managed screen sharing during sign-in. To enable this on a supported older Waydesk, stop it, run `nako desktop enable-private-sign-in studio --profile default` on the host (replace `studio` with the desktop name), then start it again. Use only trusted desktops and sites. When sharing resumes, the signed-in desktop is visible again.
+
+For built-in Nako Passkeys, use a task desktop that isn't `main` or pinned. For Bitwarden passkeys, install the [official extension](https://chromewebstore.google.com/detail/nngceckbapebfimnlniiiahkandclblb) in that desktop's Chrome profile. Unlock the intended vault and enable “Ask to save and use passkeys”. The Bitwarden CLI session doesn't unlock the extension.
+
+If Nako needs an account choice or manual approval, respond in the viewer or Portal thread. A pending passkey request isn't a verified sign-in. Check the resulting account. Say or type “cancel” to abort the handoff.
+
+On local macOS or Windows computers, stop Dive and sign in manually with Dive off.

@@ -42,7 +42,7 @@ Nako can start independent work in a separate Portal chat with normal tools and 
 
 In the desktop app on macOS or Windows, press the Dive button at the bottom of the sidebar. If this computer isn't shared yet, the app asks first. The main window minimizes and a dot appears at the top center of the screen. The call shares your screen and mic with OpenAI. There is no wake word: while the dot is live, Dive can act on anything it hears.
 
-Click the dot to mute or unmute. The card under it shows your request, the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer.
+Click the dot to mute or unmute. The card under it shows your request, the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
 
 ### Voice calls
 

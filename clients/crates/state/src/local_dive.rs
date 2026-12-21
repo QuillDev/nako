@@ -6,7 +6,8 @@ use crate::{ActiveModal, AppState, Screen};
 use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
-    DesktopReply, DesktopRequest as Request, HistoryMessage, MachineState, SkydiveState,
+    DesktopReply, DesktopRequest as Request, HistoryMessage, MachineState, SkydiveAnnotations,
+    SkydiveState,
 };
 use rune::{Pixels, Tx};
 use std::sync::Arc;
@@ -22,6 +23,8 @@ pub struct Shown {
     pub step: Option<String>,
     /// Nako has the pointer.
     pub driving: bool,
+    /// What Dive has drawn on the screen.
+    pub drawings: Option<SkydiveAnnotations>,
     pub answer: Option<String>,
     pub ended: Option<String>,
 }
@@ -388,6 +391,7 @@ impl AppState {
             speaking: status.is_some_and(|s| s.message == "Listening…"),
             request: run.request.clone(),
             driving: step.is_some() && v.skydive.cursor().is_some(),
+            drawings: v.skydive.annotations().cloned(),
             step,
             answer: status
                 .and_then(|s| s.message.strip_prefix("Nako: "))

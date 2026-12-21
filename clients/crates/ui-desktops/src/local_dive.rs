@@ -1,15 +1,19 @@
 //! The local dive overlay: a dot at the top of the screen that listens, works and asks.
 
+use crate::desktop_viewer::skydive::annotations_overlay;
 use nako_client_backend_types::overlay::{self, OVERLAY};
+use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydivePoint};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
 use nako_client_ui_common::icons;
-use nako_rune_ui::theme::rgb;
+use nako_rune_ui::theme::{nako_kit, rgb};
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
-    LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, PointerEdgePolicy,
-    ScreenEdge, Shape, Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row, text,
+    LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Pixels,
+    PointerEdgePolicy, ScreenEdge, Shape, Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row,
+    text,
 };
+use rune_kit::Kit;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -252,6 +256,60 @@ fn pointer(s: &Pointer, _: &mut Cx<Pointer>) -> El {
     )
 }
 
+/// Dive's marks, over the display it controls.
+pub struct Drawings {
+    shown: Option<SkydiveAnnotations>,
+    kit: Kit,
+}
+
+impl Default for Drawings {
+    fn default() -> Self {
+        // Nothing here knows what is behind a label, so it always gets the dark style.
+        Self { shown: None, kit: nako_kit(true) }
+    }
+}
+
+pub fn drawings_spec() -> OverlaySpec<Drawings> {
+    OverlaySpec::new("local-dive-drawings", (1280.0, 720.0), drawings)
+        .options(OverlayOptions {
+            display: DisplayTarget::Primary,
+            placement: Some(OverlayPlacement::FullScreen),
+            input: OverlayInput::None,
+            exclude_from_capture: true,
+            keys: KeyPolicy::None,
+            ..Default::default()
+        })
+        .srgb_blend(true)
+        .scenes(&[("drawn", |s| {
+            let points = [(150.0, 220.0), (233.0, 480.0), (15.0, 320.0), (285.0, 320.0), (67.0, 480.0), (150.0, 220.0)];
+            s.shown = Some(SkydiveAnnotations {
+                width: 1280,
+                height: 720,
+                items: vec![
+                    SkydiveAnnotation::Stroke {
+                        color: "#ffd926eb".into(),
+                        width: 8.0,
+                        points: points.map(|(x, y)| SkydivePoint { x, y }).into(),
+                    },
+                    SkydiveAnnotation::Label {
+                        color: "#40bffff2".into(),
+                        size: 24.0,
+                        x: 420.0,
+                        y: 300.0,
+                        text: "Click Export here".into(),
+                    },
+                ],
+            });
+        })])
+}
+
+fn drawings(s: &Drawings, cx: &mut Cx<Drawings>) -> El {
+    let root = el().w_full().h_full();
+    let Some(shown) = &s.shown else { return root };
+    let (width, height) = cx.window_size();
+    root.child(annotations_overlay(shown, &Pixels::default(), &s.kit, width, height))
+}
+
 const SCENES: &[(&str, fn(&mut LocalDive))] = &[
     ("listening", |_| {}),
     ("speech", |s| {
@@ -333,6 +391,7 @@ fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
 struct Floating {
     dive: OverlayHandle<LocalDive>,
     pointer: OverlayHandle<Pointer>,
+    drawings: OverlayHandle<Drawings>,
     visible: Arc<AtomicBool>,
 }
 
@@ -350,24 +409,38 @@ impl overlay::Overlay for Floating {
     }
 
     fn windows(&self) -> Vec<u32> {
-        self.dive.window_number().into_iter().chain(self.pointer.window_number()).collect()
+        [self.dive.window_number(), self.pointer.window_number(), self.drawings.window_number()]
+            .into_iter()
+            .flatten()
+            .collect()
     }
 }
 
 /// Shows, follows and hides the overlay as the call goes.
-pub fn overlay(dive: OverlayHandle<LocalDive>, pointer: OverlayHandle<Pointer>) -> Overlay {
+pub fn overlay(
+    dive: OverlayHandle<LocalDive>,
+    pointer: OverlayHandle<Pointer>,
+    drawings: OverlayHandle<Drawings>,
+) -> Overlay {
     let visible = Arc::new(AtomicBool::new(false));
     let _ = OVERLAY.set(Box::new(Floating {
         dive: dive.clone(),
         pointer: pointer.clone(),
+        drawings: drawings.clone(),
         visible: visible.clone(),
     }));
     let fade = Duration::from_millis(200);
-    Box::new(move |shown| {
+    Box::new(move |mut shown| {
         let driving = shown.as_ref().is_some_and(|shown| shown.driving);
         pointer.update_if(move |s, tx| {
             tx.animated();
             std::mem::replace(&mut s.driving, driving) != driving
+        });
+        let drawn = shown.as_mut().and_then(|shown| shown.drawings.take());
+        drawings.update_if(move |s, _| {
+            let changed = s.shown != drawn;
+            s.shown = drawn;
+            changed
         });
         match shown {
             Some(shown) => {
@@ -376,12 +449,14 @@ pub fn overlay(dive: OverlayHandle<LocalDive>, pointer: OverlayHandle<Pointer>) 
                     dive.fade_in(fade);
                     // Up front, so its window never appears in the middle of an input batch.
                     pointer.fade_in(fade);
+                    drawings.fade_in(fade);
                 }
             }
             None => {
                 if visible.swap(false, Ordering::Relaxed) {
                     dive.fade_out(fade);
                     pointer.fade_out(fade);
+                    drawings.fade_out(fade);
                 }
             }
         }

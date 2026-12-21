@@ -1,5 +1,5 @@
 mod sign_in;
-mod skydive;
+pub(crate) mod skydive;
 
 use nako_client_contracts::DesktopInput as Input;
 use nako_client_state::{AppState, Viewer};

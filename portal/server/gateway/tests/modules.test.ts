@@ -2110,9 +2110,6 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
 test.each([
   ["approval", { ...ready("prompt", { type: "computer.confirm" }), op: "begin" }],
   ["streamed approval", { op: "begin", command_id: "check", command_type: "computer.confirm" }],
-  ["unsupported action", ready("bad", { type: "computer.shell", command: "blocked" })],
-  ["offscreen click", ready("bad", { type: "computer.click", x: 800, y: 0 })],
-  ["unknown key", ready("bad", { type: "computer.press", key: "unknown" })],
   ["hangup reusing an id", ready("menu", { type: "computer.hangup" })],
   ["over 8 KiB of text", ...[1, 2].map(i => ready(`text${i}`, { type: "computer.text", text: "界".repeat(1400) }))],
 ])("local Dive rejects a batch containing %s before any input", async (_, ...invalid) => {
@@ -2123,6 +2120,59 @@ test.each([
     expect(inputs).toEqual([]);
     expect(ended).toHaveLength(1);
     expect(stdout.destroyed).toBe(true);
+  } finally { dive.stop(); }
+});
+
+test.each([
+  ["unsupported action", { type: "computer.shell", command: "blocked" }],
+  ["offscreen click", { type: "computer.click", x: 800, y: 0 }],
+  ["unknown key", { type: "computer.press", key: "unknown" }],
+])("local Dive reports a batch containing an %s as failed without input, then keeps working", async (_, bad) => {
+  const { dive, event, inputs, ended, packets } = await localDive();
+  try {
+    event({ type: "computer.commands", updates: [clickMenu, ready("bad", bad)] });
+    await Bun.sleep(0);
+    expect(inputs).toEqual([]);
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }, { command_id: "bad", status: "failed" }]);
+    event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 799, y: 0 })] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+    expect(ended).toEqual([]);
+  } finally { dive.stop(); }
+});
+
+test("local Dive follows absolute and relative positions through a drag split across batches", async () => {
+  const { dive, event, inputs, ended } = await localDive();
+  try {
+    event({ type: "computer.commands", updates: [
+      ready("move", { type: "computer.move", x: { absolute: 0 }, y: { absolute: 599 } }),
+      ready("grab", { type: "computer.drag", button: "left" }),
+    ] });
+    event({ type: "computer.commands", updates: [
+      ready("pull", { type: "computer.move", x: { relative: 799 }, y: { relative: 0 } }),
+      ready("drop", { type: "computer.release" }),
+    ] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toEqual([
+      { kind: "motion", x: 0, y: 65535 }, { kind: "button", right: false, down: true },
+      { kind: "motion", x: 65535, y: 65535 }, { kind: "release" },
+    ]);
+    expect(ended).toEqual([]);
+  } finally { dive.stop(); }
+});
+
+test("local Dive lets go of a drag when a later batch fails", async () => {
+  const { dive, event, inputs, ended } = await localDive();
+  try {
+    event({ type: "computer.commands", updates: [ready("grab", { type: "computer.drag", button: "left" })] });
+    event({ type: "computer.commands", updates: [ready("bad", { type: "computer.click", button: "middle" }), ready("drop", { type: "computer.release" })] });
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toEqual([
+      { kind: "button", right: false, down: true }, { kind: "release" },
+      { kind: "motion", x: 65535, y: 0 }, { kind: "button", right: false, down: true }, { kind: "button", right: false, down: false },
+    ]);
+    expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
 

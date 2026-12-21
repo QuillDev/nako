@@ -57,7 +57,7 @@ export const AccountPointer = z.object({ id: z.string(), index: z.uint32(), sele
 export const DesktopRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("open"), instance: z.string() }),
   z.object({ action: z.literal("frame"), ticket: z.string(), previous: z.string() }),
-  z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array(), revision: z.uint32().optional(), pointer: AccountPointer.optional(), checkFocus: z.boolean().optional(), skydive: SkydiveCommand.optional() }),
+  z.object({ action: z.literal("input"), ticket: z.string(), events: DesktopInput.array(), hidden: z.boolean().optional(), revision: z.uint32().optional(), pointer: AccountPointer.optional(), checkFocus: z.boolean().optional(), skydive: SkydiveCommand.optional() }),
   z.object({ action: z.literal("close"), ticket: z.string() }),
 ]);
 export const DesktopReply = z.object({

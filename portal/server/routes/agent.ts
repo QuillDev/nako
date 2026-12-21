@@ -182,10 +182,17 @@ export function agentRoutes(store: Store, origin: Origin, call: AgentCall): Reco
       signedIn(request);
       const { ticket } = await readBody(request, DesktopStream);
       const next = async () => {
-        const result = await call("desktop_view", params.name!, { action: "video", ticket });
-        signedIn(request);
-        if (!isRecord(result) || typeof result.video !== "string") throw new BadRequestError("Desktop video unavailable");
-        const packet = Buffer.from(result.video, "base64");
+        // Keep the HTTP stream open while the viewer has paused capture.
+        let video: string;
+        do {
+          request.signal.throwIfAborted();
+          const result = await call("desktop_view", params.name!, { action: "video", ticket });
+          signedIn(request);
+          if (!isRecord(result) || typeof result.video !== "string") throw new BadRequestError("Desktop video unavailable");
+          video = result.video;
+          if (!video) await Bun.sleep(500);
+        } while (!video);
+        const packet = Buffer.from(video, "base64");
         const record = Buffer.allocUnsafe(4 + packet.length);
         record.writeUInt32LE(packet.length);
         packet.copy(record, 4);

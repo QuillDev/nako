@@ -174,16 +174,19 @@ pub fn start() {
 
     #[cfg(target_os = "android")]
     let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
-    let app = app.on_visibility(|s, visible, _| {
+    let app = app.on_visibility(|s, visible, tx| {
         if visible {
             s.machines.refresh_at = 0.0;
-            // Sharing monitors the connection itself. Forcing a reconnect would revoke it.
-            if !s.machines.sharing && !s.machines.local_busy {
+            // Forcing a reconnect revokes personal machine sharing and viewing.
+            let viewing = s.desktops.viewer.as_ref().is_some_and(|v| v.machine.is_some());
+            if !s.machines.sharing && !s.machines.local_busy && !viewing {
                 s.relink();
             }
             s.load_services();
         } else {
-            s.hide_desktops();
+            if let Some(v) = &mut s.desktops.viewer {
+                v.hide(tx);
+            }
             s.hide_video();
             s.store_drafts();
         }

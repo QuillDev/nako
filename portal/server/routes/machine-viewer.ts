@@ -49,6 +49,7 @@ export class MachineViewer {
   #expires = Date.now() + 8000;
   #poll = Date.now();
   #frame = Date.now();
+  #hidden = false;
   #screen?: { width: number; height: number };
   #stream?: ReadableStreamDefaultController<Uint8Array>;
   #peer?: SocketPeer;
@@ -152,7 +153,7 @@ export class MachineViewer {
     if (mode && (this.#screen?.width !== size.width || this.#screen.height !== size.height)) return this.close();
     this.#screen = size;
     this.#frame = Date.now();
-    if (this.#stream && (this.#stream.desiredSize ?? 0) > 0) {
+    if (!this.#hidden && this.#stream && (this.#stream.desiredSize ?? 0) > 0) {
       const record = Buffer.allocUnsafe(4 + jpeg.length);
       record.writeUInt32LE(jpeg.length);
       jpeg.copy(record, 4);
@@ -222,11 +223,12 @@ export class MachineViewer {
     return { ticket: this.ticket, stream: true, skydive: { ...this.#status, audio }, localDive: this.localDive };
   }
 
-  async input({ events, skydive: cmd, pointer }: Request) {
+  async input({ events, skydive: cmd, pointer, hidden }: Request) {
     if (this.#busy) throw httpError(409);
     if (pointer || cmd?.kind === "guided_call") throw httpError(400);
     if (cmd && cmd.kind !== "nako" && cmd.kind !== "stop" && cmd.kind !== "cancel_task" && !this.localDive) throw httpError(403);
     validate(events);
+    this.#hidden = hidden === true;
     this.#busy = true;
     this.#expires = Date.now() + 8000;
     try {

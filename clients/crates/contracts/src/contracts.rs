@@ -801,6 +801,8 @@ pub enum DesktopRequest {
         ticket: String,
         events: Vec<DesktopInput>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        hidden: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         revision: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         pointer: Option<AccountPointer>,

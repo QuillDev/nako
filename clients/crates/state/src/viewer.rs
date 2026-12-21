@@ -35,6 +35,7 @@ pub struct Viewer {
     pub decoding: Option<Image>,
     pub next: f64,
     pub status_next: f64,
+    hidden: bool,
     pub sending: bool,
     pub pending: Vec<Input>,
     pub error: Option<String>,
@@ -75,6 +76,21 @@ impl Viewer {
         } else {
             self.skydive.prompt.unwrap_or(Prompt::Dive)
         }
+    }
+
+    pub fn hide(&mut self, tx: &mut Tx) {
+        self.pending.clear();
+        self.pending.push(Input::Release);
+        self.set_keyboard(false, tx);
+        self.login.pointer = None;
+        if let Some(call) = &mut self.skydive.call {
+            if !call.started {
+                self.skydive.call = None;
+            } else if !call.muted && let Err(error) = call.toggle_mute() {
+                self.skydive.failed(error);
+            }
+        }
+        tx.request_poll();
     }
 
     pub fn push(&mut self, event: Input) {
@@ -228,32 +244,27 @@ impl AppState {
         let Some(ticket) = v.ticket.clone() else {
             return;
         };
-        // An idle stream still needs to renew the control lease. Video alone
-        // must never keep a disconnected client's keyboard or mouse held.
-        // In JPEG-fallback mode, also poll status while Dive or sign-in is active.
-        let renew = v.stream.is_some() && tx.clock() >= v.next;
-        let poll_status = v.stream.is_none()
-            && (v.skydive.live() || v.login.visible())
-            && tx.clock() >= v.status_next;
+        // Visible JPEG requests renew the lease. A stream or hidden pane needs
+        // an independent heartbeat, even when there is no input.
+        let hidden = !tx.window_visible();
+        let poll_status = hidden || v.stream.is_some() || v.skydive.live() || v.login.visible();
         if !v.sending
-            && (renew
-                || poll_status
+            && (hidden != v.hidden
+                || (poll_status && tx.clock() >= v.status_next)
                 || v.login.pointer.is_some()
                 || !v.pending.is_empty()
                 || v.skydive.pending.is_some())
         {
-            let interval = if v.login.visible() {
+            let interval = if hidden {
+                2.
+            } else if v.login.visible() {
                 0.06
             } else {
                 v.skydive.interval()
             };
-            if v.stream.is_some() {
-                v.next = tx.clock() + interval;
-                tx.wake_at(v.next);
-            } else {
-                v.status_next = tx.clock() + interval;
-                tx.wake_at(v.status_next);
-            }
+            v.hidden = hidden;
+            v.status_next = tx.clock() + interval;
+            tx.wake_at(v.status_next);
             v.sending = true;
             let events = std::mem::take(&mut v.pending);
             // Flush manual input before starting automation on a shared computer.
@@ -265,6 +276,7 @@ impl AppState {
             v.awaiting_focus = std::mem::take(&mut v.check_focus);
             let pointer = v.login.pointer.take();
             let cmd = v.command(Request::Input {
+                hidden: hidden.then_some(true),
                 pointer,
                 revision: v.login.revision,
                 check_focus: v.awaiting_focus.then_some(true),
@@ -275,7 +287,7 @@ impl AppState {
             self.send_cmd(cmd);
         }
         let v = self.desktops.viewer.as_mut().unwrap();
-        if v.stream.is_none() && tx.clock() >= v.next && v.decoding.is_none() {
+        if !hidden && v.stream.is_none() && tx.clock() >= v.next && v.decoding.is_none() {
             v.next = f64::INFINITY;
             let cmd = v.command(Request::Frame {
                 ticket,
@@ -376,8 +388,8 @@ impl AppState {
                     if reply.stream == Some(true) {
                         let (handle, stop) = tokio::sync::oneshot::channel();
                         v.stream = Some(handle);
-                        v.next = tx.clock() + 2.;
-                        tx.wake_at(v.next);
+                        v.status_next = tx.clock() + 2.;
+                        tx.wake_at(v.status_next);
                         self.send_cmd(BackendCmd::StreamDesktop {
                             name,
                             machine,
@@ -427,6 +439,7 @@ impl AppState {
 
     pub fn remote(&mut self, tx: &mut Tx, f: impl FnOnce(&mut Viewer)) {
         if let Some(v) = &mut self.desktops.viewer
+            && tx.window_visible()
             && v.frame.is_some()
             && v.error.is_none()
             && (!v.login.visible() || v.skydive.live() || v.skydive.panel_visible())
@@ -516,7 +529,7 @@ impl Viewer {
             ready: tx.clock() + 0.4,
             ..Login::default()
         };
-        self.next = tx.clock();
+        self.status_next = tx.clock();
     }
 }
 
@@ -636,7 +649,7 @@ pub fn skydive_voice(s: &mut AppState, tx: &mut Tx) {
                 Err(error) => c.error = Some(error),
             }
         }
-        v.next = now;
+        v.status_next = now;
     });
 }
 

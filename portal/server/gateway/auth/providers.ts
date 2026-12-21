@@ -1,4 +1,4 @@
-/** Provider-agnostic credential contract and URI/domain matching shared by browser sign-in providers. */
+/** Login metadata and site matching shared by Nakopass passwords and passkeys. */
 
 export type LoginMethod = "password" | "totp" | "passkey";
 
@@ -22,9 +22,6 @@ export type LoginSecret = {
   password: string | null;
   totpSecret: string | null;
   uris: string[];
-  passkeyRpIds: string[];
-  /** Optional browser extension origin when this provider uses a Chrome extension for passkeys. */
-  passkeyExtensionOrigin?: string;
 };
 
 export type ProviderListResult = {
@@ -32,15 +29,6 @@ export type ProviderListResult = {
   total: number;
   cached: boolean;
   synced_at: number | null;
-};
-
-/** A pluggable password or passkey provider backing unified desktop browser sign-in. */
-export type CredentialProvider = {
-  readonly id: string;
-  readonly title: string;
-  listLogins(options?: { query?: string; refresh?: boolean }): Promise<ProviderListResult>;
-  getLoginSecret(itemId: string): Promise<LoginSecret>;
-  getTotpCode?(itemId: string, totpSecret?: string | null): Promise<string | null>;
 };
 
 const MAX_RETURNED_LOGINS = 50;

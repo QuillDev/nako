@@ -1,5 +1,4 @@
 import type { NakoModule } from "./api.ts";
-import { bitwarden } from "./bitwarden/index.ts";
 import { desktops } from "./desktops/index.ts";
 import { discord } from "./discord/index.ts";
 import { driveComments } from "./drive_comments/index.ts";
@@ -11,7 +10,7 @@ import { skydive } from "./skydive/index.ts";
 import { slack } from "./slack/index.ts";
 
 /** Every module Nako ships. */
-export const MODULES: readonly NakoModule[] = [review, driveComments, driveSync, erp, google, discord, slack, desktops, bitwarden, skydive];
+export const MODULES: readonly NakoModule[] = [review, driveComments, driveSync, erp, google, discord, slack, desktops, skydive];
 
 /** The Slack connection `nako slack` posts, edits and downloads through, outside the gateway. */
 export { SlackTransport, type SlackHost } from "./slack/transport.ts";

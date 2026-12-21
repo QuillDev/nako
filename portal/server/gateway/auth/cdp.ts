@@ -29,22 +29,6 @@ const NavigateResultSchema = z.object({
   errorText: z.string().optional(),
 });
 
-const FrameTreeResultSchema = z.object({
-  frameTree: z.object({
-    frame: z.object({ id: z.string() }),
-  }),
-});
-
-const ExecContextCreatedSchema = z.object({
-  context: z.object({
-    origin: z.string().optional(),
-    auxData: z.object({
-      type: z.string().optional(),
-      frameId: z.string().optional(),
-    }).optional(),
-  }),
-});
-
 const ClickTextResultSchema = z.object({
   clicked: z.boolean(),
   ambiguous: z.boolean().optional(),
@@ -250,30 +234,6 @@ export class SignInCdp {
   async evalString(expression: string): Promise<string | null> {
     const value = await this.evalRaw(expression);
     return typeof value === "string" ? value : null;
-  }
-
-  /**
-   * Detect a provider extension's content script on the current page without reading or driving
-   * the extension itself (a sleeping extension service worker does not appear in /json/list).
-   */
-  async hasExtension(extensionOrigin: string): Promise<boolean> {
-    const { frameTree } = FrameTreeResultSchema.parse(await this.cdp("Page.getFrameTree"));
-    let found = false;
-    const off = this.onEvent("Runtime.executionContextCreated", (params) => {
-      const parsed = ExecContextCreatedSchema.safeParse(params);
-      if (!parsed.success) return;
-      const { origin, auxData } = parsed.data.context;
-      if (origin === extensionOrigin && auxData?.type === "isolated" && auxData.frameId === frameTree.frame.id) {
-        found = true;
-      }
-    });
-    try {
-      await this.cdp("Runtime.enable");
-      return found;
-    } finally {
-      off();
-      await this.cdp("Runtime.disable").catch(() => undefined);
-    }
   }
 
   async currentUrl(): Promise<string> {

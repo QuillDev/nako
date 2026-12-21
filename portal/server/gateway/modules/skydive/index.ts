@@ -15,7 +15,7 @@ import {
   type ToolContext,
 } from "../api.ts";
 import { freefall, instruction, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
-import { advice, DiveRequest, guidance, isLoginRequest, takeoverSystemPrompt } from "./codriver.ts";
+import { advice, DiveRequest, guidance, isLoginRequest, signInHint, takeoverSystemPrompt } from "./codriver.ts";
 import { nakoVoice } from "./audio.ts";
 import { recentMs } from "./activity.ts";
 import { GuidedCall, type SpeechSource } from "./guided.ts";
@@ -417,14 +417,9 @@ class Session {
         // Never enqueue a nested prompt on the same session (would deadlock).
         request.inPlace = true;
         this.chat.seq++;
-        const providers = this.ctx.credentialProviderTitles?.(await this.ctx.config()) ?? [];
-        if (this.privateTask !== request) return { error: "Handoff cancelled." };
         this.tookControl();
-        const authHint = providers.length > 0
-          ? `, browser_list_logins and browser_sign_in(desktop="${desk.name}") (providers: ${providers.join(", ")})`
-          : `, browser_list_logins and browser_sign_in(desktop="${desk.name}")`;
         return {
-          status: `Nako took over "${desk.name}" in this chat (Dive is paused while you work). Continue directly in this turn using browser_exec(desktop="${desk.name}")${authHint}, desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal tools. Post brief plain-text progress updates before meaningful steps (what you found and your next goal, not every click), call skydive_report(message=..., need_input=true) if you need the owner's reply, and call skydive_report(message=...) when done so Dive resumes.`,
+          status: `Nako took over "${desk.name}" in this chat (Dive is paused while you work). Continue directly in this turn using browser_exec(desktop="${desk.name}"), desktop(action="screenshot", name="${desk.name}")${desk.kind === "hypr" ? ", computer_use" : ""}, and your normal tools. ${signInHint(desk.name)} Post brief plain-text progress updates before meaningful steps (what you found and your next goal, not every click), call skydive_report(message=..., need_input=true) if you need the owner's reply, and call skydive_report(message=...) when done so Dive resumes.`,
         };
       }
 
@@ -1042,7 +1037,7 @@ export function createSkydive(connect = freefall) {
       }, resolveSession);
       return { stop() { remove(); for (const signal of sessions.keys()) stop(signal); } };
     },
-    prompt: async (ctx, chat) => {
+    prompt: (_ctx, chat) => {
       if (chat.source !== "portal" || !chat.chatId) return;
       const chatId = chat.chatId;
       const session = agents.get(chatId);
@@ -1053,8 +1048,7 @@ export function createSkydive(connect = freefall) {
       chat.dive?.(checkAccess, !session.takeover && !session.nako);
       if (session.takeover && session.lease.desk) {
         const desk = session.lease.desk;
-        const providers = ctx.credentialProviderTitles?.(await ctx.config()) ?? [];
-        return takeoverSystemPrompt(desk.name, desk.kind, providers, session.privateTask?.taskLabel || undefined);
+        return takeoverSystemPrompt(desk.name, desk.kind, session.privateTask?.taskLabel || undefined);
       }
       const login = session.lease.desk
         ? `For sign-in, account switching, authentication or credential requests, call skydive_control({ request, delegate: true, mode: "private", task }) to pause Dive's remote stream and take over directly on "${session.lease.desk.name}" right here in this chat while you work.`

@@ -6,11 +6,11 @@ import { join } from "node:path";
 import { z } from "zod";
 import { Fernet, generateFernetKey } from "../../../../agent/src/vault/fernet.ts";
 import { isAllowedPasskeyUrl, rpIdMatchesHost, type PasskeyStore } from "./passkeys-store.ts";
-import { filterLogins, sanitizeUri, type CredentialProvider, type LoginMethod, type LoginSecret, type LoginSummary, type ProviderListResult } from "./providers.ts";
+import { filterLogins, sanitizeUri, type LoginMethod, type LoginSecret, type LoginSummary, type ProviderListResult } from "./providers.ts";
 import { generateTotp } from "./totp.ts";
 
 export const NAKOPASS_PROVIDER_ID = "nakopass";
-export const NAKOPASS_PROVIDER_TITLE = "Nako Passwords";
+export const NAKOPASS_PROVIDER_TITLE = "Nakopass";
 
 const LOGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -295,7 +295,7 @@ function toProviderSummary(id: string, record: StoredLogin): LoginSummary {
 
 type DbRow = { id: string; source_id: string | null; value: Uint8Array; created_at: number; updated_at: number };
 
-export class LoginStore implements CredentialProvider {
+export class LoginStore {
   readonly id = NAKOPASS_PROVIDER_ID;
   readonly title = NAKOPASS_PROVIDER_TITLE;
   readonly dir: string;
@@ -569,7 +569,7 @@ export class LoginStore implements CredentialProvider {
     return summary;
   }
 
-  async listLogins(options: { query?: string; refresh?: boolean } = {}): Promise<ProviderListResult> {
+  async listLogins(options: { query?: string } = {}): Promise<ProviderListResult> {
     const items = this.#allEntries()
       .filter(({ record }) => Boolean(record.password || record.totpSecret))
       .map(({ id, record }) => toProviderSummary(id, record));
@@ -588,7 +588,6 @@ export class LoginStore implements CredentialProvider {
       password: entry.record.password,
       totpSecret: entry.record.totpSecret,
       uris: entry.record.uris,
-      passkeyRpIds: [],
     };
   }
 

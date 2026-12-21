@@ -66,7 +66,6 @@ export function createAgentFacade(runtime: NakoRuntime, options: PortalOptions =
     portalApiCall,
     onSendMessage,
     slackHistory,
-    credentialProviders: modules?.credentialProviders ? (config) => modules.credentialProviders!(config) : undefined,
     runCronJob,
   });
   const portal = portalApiCall ?? (portalDir ? makePortalCaller(portalDir) : undefined);

@@ -9,10 +9,7 @@ import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { CborMap, loads as loadsCbor } from "../../cbor.ts";
 import { b64url, parseAuthData, unb64url, verifyAssertion } from "../../webauthn.ts";
 import { PasskeyStore } from "../auth/passkeys-store.ts";
-import type { LoginSecret } from "../auth/providers.ts";
 import { createBrowserAuthTools } from "../auth/tools.ts";
-import { createBitwarden } from "../modules/bitwarden/index.ts";
-import { BITWARDEN_PROVIDER_ID, BITWARDEN_PROVIDER_TITLE, type BitwardenVault } from "../modules/bitwarden/vault.ts";
 import { desktops } from "../modules/desktops/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { NakoRuntime } from "../runtime.ts";
@@ -218,63 +215,20 @@ function startWebAuthnServer() {
   };
 }
 
-function makeFakeBitwardenVault(items: LoginSecret[]): BitwardenVault {
-  return {
-    id: BITWARDEN_PROVIDER_ID,
-    title: BITWARDEN_PROVIDER_TITLE,
-    async warm() {},
-    async refresh() {},
-    async listLogins() {
-      return {
-        logins: items.map((i) => ({
-          provider: BITWARDEN_PROVIDER_ID,
-          id: i.id,
-          name: i.name,
-          username: i.username,
-          uris: i.uris,
-          methods: [],
-        })),
-        total: items.length,
-        cached: true,
-        synced_at: Date.now(),
-      };
-    },
-    async getLoginSecret(id: string) {
-      const found = items.find((i) => i.id === id);
-      if (!found) throw new Error("not found");
-      return found;
-    },
-    async getTotpCode() { return null; },
-    async close() {},
-  };
-}
-
-test.if(Boolean(CHROME))("registers a Nako passkey into SecretsVault, lists and signs in on a fresh Chrome via unified browser_sign_in (both direct and Bitwarden-backed)", async () => {
+test.if(Boolean(CHROME))("registers a passkey and signs in on a fresh desktop both directly and through the matching Nakopass login", async () => {
   const rootHome = tempDir("nako-pk-world-");
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
-  runtime.vault().put("BW_ID", "id");
-  runtime.vault().put("BW_SEC", "sec");
-  runtime.vault().put("BW_PW", "pw");
   const server = startWebAuthnServer();
   const chromeA = await launchIsolatedChrome(tempDir("nako-pk-chrome-a-"));
   const chromeB = await launchIsolatedChrome(tempDir("nako-pk-chrome-b-"));
   writeDesktopEnv(rootHome, { name: "desk-a", cdpPort: chromeA.cdpPort, owner: "s1" });
   writeDesktopEnv(rootHome, { name: "desk-b", cdpPort: chromeB.cdpPort, owner: "s1" });
 
-  const bwVault = makeFakeBitwardenVault([{
-    provider: BITWARDEN_PROVIDER_ID,
-    id: "local-acct",
-    name: "Local RP",
-    username: "alice@example.test",
-    password: null,
-    totpSecret: null,
-    uris: [server.origin],
-    passkeyRpIds: [],
-  }]);
+  const login = runtime.logins().saveFromApi({ username: "alice@example.test", password: "sample-password", uris: [server.origin] });
   const host = new ModuleHost({
     runtime,
-    modules: [desktops, createBitwarden({ createVault: () => bwVault, hasBinary: () => true })],
+    modules: [desktops],
     portal: async () => ({}),
     notify: async () => undefined,
     post: async () => undefined,
@@ -283,13 +237,11 @@ test.if(Boolean(CHROME))("registers a Nako passkey into SecretsVault, lists and 
   host.start();
   cleanups.push(async () => { host.stop(); await runtime.close(); });
   await host.set("desktops", { enabled: true });
-  await host.set("bitwarden", { enabled: true, settings: { client_id: "BW_ID", client_secret: "BW_SEC", password: "BW_PW" } });
 
   const tools = createBrowserAuthTools({
     rootHome,
     vault: runtime.vault(),
     getConfig: () => runtime.config.get(),
-    credentialProviders: (cfg) => host.credentialProviders(cfg),
   });
   const byName = (name: string) => tools.find((t) => t.name === name)!;
   const ownerCtx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };
@@ -316,13 +268,13 @@ test.if(Boolean(CHROME))("registers a Nako passkey into SecretsVault, lists and 
   expect(JSON.stringify(reg)).not.toContain(rawStored.privateKey);
   expect(runtime.vault().redact(`leak=${rawStored.privateKey}`)).toBe(`leak=[REDACTED:${reg.passkey.name}]`);
 
-  // 2. browser_list_logins returns BOTH the Nako passkey and the Bitwarden login without secrets
-  const listed = (await byName("browser_list_logins").execute({ query: "localhost", refresh: false }, ownerCtx)) as {
+  // 2. browser_list_logins returns BOTH the Nako passkey and the Nakopass login without secrets
+  const listed = (await byName("browser_list_logins").execute({ query: "localhost" }, ownerCtx)) as {
     logins: Array<{ provider: string; id: string }>;
   };
   expect(listed.logins.map((l) => `${l.provider}:${l.id}`).toSorted()).toEqual([
-    "bitwarden:local-acct",
     `nako:${reg.passkey.name}`,
+    `nakopass:${login.id}`,
   ]);
   expect(JSON.stringify(listed)).not.toContain(rawStored.privateKey);
 
@@ -346,21 +298,20 @@ test.if(Boolean(CHROME))("registers a Nako passkey into SecretsVault, lists and 
   const persistedAfterFirst = JSON.parse(runtime.vault().get(reg.passkey.name)!) as { signCount: number };
   expect(persistedAfterFirst.signCount).toBe(countAfterFirst);
 
-  // 4. Unified auto-resolution (no provider/login_id) picks the Bitwarden login and automatically asserts the stored Nako passkey
+  // 4. Unified auto-resolution (no provider/login_id) picks the Nakopass login and automatically asserts the stored Nako passkey
   server.resetSignedIn();
   const autoResult = (await byName("browser_sign_in").execute({
     desktop: "desk-b",
     url: `${server.origin}/login`,
     timeout_s: 20,
-  }, ownerCtx)) as { status: string; credential_provider: string; account: string; verified: string; steps: string[] };
+  }, ownerCtx)) as { status: string; credential_provider: string; account: string; verified: string };
 
   expect(autoResult).toMatchObject({
     status: "signed_in",
-    credential_provider: "bitwarden",
+    credential_provider: "nakopass",
     account: "alice@example.test",
     verified: "account",
   });
-  expect(autoResult.steps).toContain("nako_passkey");
   expect(server.verifiedAssertions).toBe(2);
   const persistedAfterSecond = JSON.parse(runtime.vault().get(reg.passkey.name)!) as { signCount: number };
   expect(persistedAfterSecond.signCount).toBeGreaterThan(countAfterFirst);
@@ -404,7 +355,6 @@ test.if(Boolean(CHROME))("enforces owner-only access, refuses main/pinned deskto
     rootHome,
     vault: runtime.vault(),
     getConfig: () => runtime.config.get(),
-    credentialProviders: (cfg) => host.credentialProviders(cfg),
   });
   const byName = (name: string) => tools.find((t) => t.name === name)!;
   const ownerCtx: ToolContext = { sessionId: "s1", accountId: "default", platform: "portal", rootHome, cwd: rootHome };

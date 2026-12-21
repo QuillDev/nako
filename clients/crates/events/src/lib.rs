@@ -1176,7 +1176,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 s.machines.local(id, sharing, terminal, error);
             }
             BackendEvent::MachineChange(result) => s.machines.changed(result),
-            BackendEvent::DesktopVideoReady(id, pixels) => s.viewer_ready(id, pixels),
+            BackendEvent::DesktopVideoReady(id, pixels) => s.viewer_ready(id, pixels, tx),
             BackendEvent::DesktopReply(id, name, machine, result) => {
                 s.receive_viewer(id, name, machine, result, tx)
             }

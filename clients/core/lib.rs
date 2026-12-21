@@ -117,6 +117,7 @@ pub fn start() {
         poll: Some(|s, now, tx| {
             s.poll_machines(tx);
             s.poll_desktops(tx);
+            s.poll_local_dive(tx);
             s.poll_account_signin(now);
             let context_changed = s.poll_context(now, tx);
             s.poll_services(now);
@@ -188,7 +189,7 @@ pub fn start() {
             s.machines.refresh_at = 0.0;
             // Forcing a reconnect revokes personal machine sharing and viewing.
             let viewing = s.desktops.viewer.as_ref().is_some_and(|v| v.machine.is_some());
-            if !s.machines.sharing && !s.machines.local_busy && !viewing {
+            if !s.machines.sharing && !s.machines.local_busy && !viewing && !s.local_dive.active() {
                 s.relink();
             }
             s.load_services();

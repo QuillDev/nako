@@ -67,7 +67,23 @@ impl Viewer {
         }
     }
 
-    fn close_request(&mut self) -> Option<BackendCmd> {
+    pub(crate) fn for_machine(name: String, id: String) -> Self {
+        Self {
+            name,
+            instance: id.clone(),
+            machine: Some(id),
+            zoom: 1.,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn open_request(&self) -> BackendCmd {
+        self.command(Request::Open {
+            instance: self.instance.clone(),
+        })
+    }
+
+    pub(crate) fn close_request(&mut self) -> Option<BackendCmd> {
         let ticket = self.ticket.take()?;
         let stop = self.machine.is_none()
             && (self.stopping || matches!(self.skydive.pending, Some(SkydiveCommand::Stop)));
@@ -389,6 +405,10 @@ impl AppState {
         result: Result<DesktopReply, String>,
         tx: &mut Tx,
     ) {
+        if self.local_dive.owns(&id) {
+            self.receive_local_dive(result, tx);
+            return;
+        }
         let Some(v) = self
             .desktops
             .viewer
@@ -512,7 +532,11 @@ impl AppState {
         }
     }
 
-    pub fn viewer_ready(&mut self, id: Arc<()>, pixels: Pixels) {
+    pub fn viewer_ready(&mut self, id: Arc<()>, pixels: Pixels, tx: &mut Tx) {
+        if self.local_dive.owns(&id) {
+            self.local_dive_ready(pixels, tx);
+            return;
+        }
         if let Some(v) = &mut self.desktops.viewer
             && Arc::ptr_eq(&v.id, &id)
             && v.stream.is_some()

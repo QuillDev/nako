@@ -3,6 +3,7 @@
 pub mod access;
 pub mod context;
 pub mod files;
+pub mod local_dive;
 pub mod machines;
 pub mod runtime;
 pub mod viewer;
@@ -723,6 +724,7 @@ pub struct AppState {
     pub requests: RequestsState,
     pub machines: crate::machines::Machines,
     pub desktops: DesktopsState,
+    pub local_dive: local_dive::LocalDive,
 
     // Images (bundled avatar + antigravity SVG + fetched authenticated chat media)
     pub image_cache: ImageCache,
@@ -882,6 +884,7 @@ impl AppState {
             requests: RequestsState::default(),
             machines: Default::default(),
             desktops: DesktopsState::default(),
+            local_dive: local_dive::LocalDive::default(),
             image_cache,
             avatar_image,
             antigravity_image,
@@ -1143,6 +1146,7 @@ impl AppState {
     }
 
     pub fn clear_login(&mut self) {
+        self.stop_local_dive();
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();
@@ -1163,6 +1167,7 @@ impl AppState {
             self.machines.set_sharing(false);
             fresh.machines.tray = self.machines.tray.take();
         }
+        fresh.local_dive.overlay = self.local_dive.overlay.take();
         fresh.backend = self.backend.take();
         fresh.screen = Screen::SignIn;
         fresh.app_update = self.app_update.clone();

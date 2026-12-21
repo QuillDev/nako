@@ -100,6 +100,10 @@ test("a chat below the line stays put; /handoff, with or without a goal, hands o
   expect(seeded[0]).toContain("NOTE: finish the importer");
   expect(seeded).not.toContain("/handoff");
 
+  const literal = await setup({}, FULL);
+  await literal.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "/handoff", literal: true });
+  expect(literal.wires[1]).toContain('"/handoff"');
+
   const off = await setup({ compression: { handoff: false } }, FULL);
   await off.runtime.handleInbound({ platform: "portal", chatId: "chat-1", text: "now do the CSV parser" });
   expect((await off.runtime.findChat("portal", "chat-1"))?.id).toBe(off.first.id);

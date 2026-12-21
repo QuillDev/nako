@@ -653,6 +653,13 @@ describe("Skills named in a message", () => {
 
     await runtime.handleInbound({ platform, chatId: "chat-plain", title: "plain", text: "make me a cup of tea" });
     expect(wire).not.toContain("Steep oolong at 90C.");
+
+    for (const text of ["/status", "/stop", "/handoff", "  yes\n/allow  ", "/skill:tea-brewing"]) {
+      const literal = await runtime.handleInbound({ platform, chatId: "chat-plain", text, literal: true });
+      expect(literal.text).toBe("ok");
+      expect(wire).toContain(JSON.stringify(text));
+      expect(wire).not.toContain("Steep oolong at 90C.");
+    }
   });
 });
 

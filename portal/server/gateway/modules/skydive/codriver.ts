@@ -11,25 +11,8 @@ const negatedLogin = /\b(?:don['’]?t|do not|never|stop|cancel|not)\b/i;
 const loginPhrase = /\b(?:log(?:ging)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|sign(?:ing)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|login|signin|authenticate|switch (?:my )?accounts?)\b/i;
 
 export function loginRequest(text: string) {
-  if (text.length <= 400 && !/[\r\n\u0085\u2028\u2029]/.test(text) && !negatedLogin.test(text)) return loginPhrase.exec(text);
-}
-
-// Keep typed account details out of the driver stream. The driver decides
-// what it can do on screen and when to hand off, just like any other request.
-export function driverMessage(text: string) {
-  const login = loginRequest(text);
-  if (!login) return /^(?:yes|no|y|n)$/i.test(text) ? `Owner replied: ${text}` : text;
-  const before = text.slice(0, login.index).trimEnd();
-  const navigation = before.replace(/[,.;]?\s+(?:and(?: then)?|then|&)$|[,.;]$/i, "").trimEnd();
-  const after = text.slice(login.index + login[0].length);
-  const hidden = /\b(?:account|with|using|as|w)\b|@/i.test(after) ? "[account choice withheld]" : "[private details]";
-  const goal = /^(?: please)?[.!?]*$/i.test(after) ? login[0] : `${login[0]} ${hidden}`;
-  if (!before) return goal;
-  const redacted = `[private details] ${goal}`;
-  if (before === navigation) return redacted;
-  if (!/^(?:(?:can|could|would) you )?(?:please )?(?:go to|open(?: up)?|visit|navigate to|head to|pull up) (?:https?:\/\/)?[\p{L}\d][\p{L}\d .'-]*\/?$/iu.test(navigation)) return redacted;
-  if (/\b(?:passwords?|passcodes?|secrets?|tokens?|accounts?|codes?|credentials?|with|using|as|type|enter)\b/i.test(navigation)) return redacted;
-  return `${navigation}. ${goal}.`;
+  const line = text.replace(/[\r\n\u0085]+/g, " ").trim();
+  return line.length <= 400 && !negatedLogin.test(line) && loginPhrase.test(line);
 }
 
 export function signInHint(deskName: string) {
@@ -64,7 +47,7 @@ function workBrief(text: string, task?: string, context?: string) {
 export function advice(text: string, step = false) {
   const line = ownerMessage(text);
   if (line.length > 400 || /SECRET\s*:/i.test(line) || isControlLabel(line) ||
-      (step && /\b(?:passwords?|passcodes?|credentials?|approve|confirm)\b/i.test(line))) {
+      (step && /\b(?:approve|confirm)\b/i.test(line))) {
     throw new Error("Give only a short, non-sensitive update.");
   }
   return line;

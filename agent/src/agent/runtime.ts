@@ -83,6 +83,7 @@ export type TurnRequest = {
   rootHome: string;
   systemPrompt?: string;
   text: string;
+  literal?: boolean;
   attachments: string[];
   inputs?: readonly InboundFile[];
   initialImage?: { message: number; text: string; content: string; base64: string };
@@ -208,6 +209,8 @@ export type InboundMessage = {
   platform: string;
   chatId: string;
   text: string;
+  /** Deliver as model input, not a chat command. */
+  literal?: boolean;
   id?: string;
   files?: InboundFile[];
   accountId?: string;
@@ -292,7 +295,7 @@ function senderOf(message: InboundMessage): MessageSender {
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
-type TurnInput = Pick<TurnRequest, "text" | "attachments" | "inputs" | "initialImage" | "continuation">;
+type TurnInput = Pick<TurnRequest, "text" | "literal" | "attachments" | "inputs" | "initialImage" | "continuation">;
 
 /** Turn settings outside the transcript. A pause saves a subset for restart. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
@@ -643,7 +646,7 @@ export class CoreRuntime {
   #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     const active = this.#turns.get(sessionId);
     if (active && !sameRequester(active.platform, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
-    if (message.text.trim() === "/stop") {
+    if (!message.literal && message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
       this.#followups.get(message.chatId)?.controller.abort();
       this.#followups.delete(message.chatId);
@@ -756,7 +759,7 @@ export class CoreRuntime {
     });
     const base64 = uploads?.initialImage;
     const initialImage = base64 && row.content ? { message: row.id, text: message.text, content: row.content, base64 } : undefined;
-    return { row, input: { text: message.text, attachments, inputs: uploads?.inputs, initialImage } };
+    return { row, input: { text: message.text, literal: message.literal, attachments, inputs: uploads?.inputs, initialImage } };
   }
 
   async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
@@ -822,6 +825,7 @@ export class CoreRuntime {
           continuation: input.continuation,
           rootHome: this.rootHome,
           text: input.text,
+          literal: input.literal,
           attachments: input.attachments,
           inputs: input.inputs,
           initialImage: input.initialImage,

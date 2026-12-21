@@ -194,7 +194,7 @@ export class GuidedCall {
   private async decide(clip: Buffer, generation: number) {
     const line = await this.ctx.transcribe(clip);
     if (generation !== this.generation) return;
-    this.draft = `${this.draft} ${line}`.trim();
+    if (line.trim()) this.draft = this.draft ? `${this.draft} ${line}` : line;
     if (this.draft.length > 4000) throw new Error("Instruction too long");
     if (this.voiced >= 4) return;
     if (!this.draft) {

@@ -70,10 +70,12 @@ function oversized(steps: Step[]) {
   return bytes > 8192 || events.length > 256;
 }
 
+/** Returns false if a pen or eraser had no usable points, so nothing was drawn. */
 function annotate(step: Step, driver: DriverEvents) {
   if (step.clear) driver.annotations.clear();
-  if (step.draw) driver.annotations.apply(step.draw);
+  const invalid = !!step.draw && driver.annotations.apply(step.draw).invalid;
   if (step.reply) driver.reply(step.reply);
+  return !invalid;
 }
 
 /** Returns false if the computer refused the input. */
@@ -85,7 +87,7 @@ async function perform(step: Step, lease: MachineLease, driver: DriverEvents, ch
       return false;
     }
     reportMotion(step.events, lease.display, driver);
-  } else annotate(step, driver);
+  }
   return true;
 }
 
@@ -246,7 +248,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
           failed = !await perform(step, lease, driver, () => checkFresh(at, true), signal);
           checkFresh(at, !!step.events.length);
         }
-        const outcome = failed ? { status: "failed", code: "execution_failed" } : { status: "succeeded" };
+        const outcome = failed || !annotate(step, driver) ? { status: "failed", code: "execution_failed" } : { status: "succeeded" };
         results.push({ command_id: step.id, timestamp: Math.round((performance.now() - start) * 1000), ...outcome });
         backlog--;
       }

@@ -206,7 +206,7 @@ export function commandText(raw: unknown): string | undefined {
   return undefined;
 }
 
-export type ApplyResult = { changed: boolean; cleared?: boolean; suppressed?: boolean };
+export type ApplyResult = { changed: boolean; cleared?: boolean; suppressed?: boolean; invalid?: boolean };
 
 export class DiveAnnotations {
   private readonly items: SkydiveAnnotation[] = [];
@@ -300,7 +300,7 @@ export class DiveAnnotations {
 
   private applyStroke(cmd: Record<string, unknown>, tool: string): ApplyResult {
     const path = parsePoints(cmd.points, this.positions.get(tool));
-    if (!path?.length) return { changed: false };
+    if (!path?.length) return { changed: false, invalid: true };
     this.positions.set(tool, path.at(-1)!);
     const rawSize = typeof cmd.size === "number" && Number.isFinite(cmd.size) && cmd.size > 0 ? cmd.size : 5;
     const width = Math.max(1, Math.min(Math.max(this.width, this.height), rawSize));
@@ -311,7 +311,7 @@ export class DiveAnnotations {
 
   private applyEraser(cmd: Record<string, unknown>): ApplyResult {
     const path = parsePoints(cmd.points, this.positions.get("eraser"));
-    if (!path?.length) return { changed: false };
+    if (!path?.length) return { changed: false, invalid: true };
     this.positions.set("eraser", path.at(-1)!);
     const rawSize = typeof cmd.size === "number" && Number.isFinite(cmd.size) && cmd.size > 0 ? cmd.size : 5;
     const radius = Math.max(1, Math.min(2 * Math.max(this.width, this.height), rawSize)) / 2;

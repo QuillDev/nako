@@ -1933,7 +1933,7 @@ test("local Dive keeps a safety check and a text reply out of desktop input, the
 });
 
 test("local Dive renders pen drawings and positioned text annotations, erases and clears them, and suppresses internal control labels", async () => {
-  const { dive, inputs, event, replies, actions, annotations } = await localDive();
+  const { dive, inputs, event, replies, actions, annotations, packets } = await localDive();
   try {
     event({
       type: "computer.commands",
@@ -1977,6 +1977,18 @@ test("local Dive renders pen drawings and positioned text annotations, erases an
     expect(JSON.stringify(drawn)).not.toMatch(/NAKO_(?:HANDOFF|TASK|HELP)/);
     // Only visible annotations appear in activity (internal control labels don't leave phantom Annotate rows).
     expect(actions.rows().map(r => r.label)).toEqual(["Annotate", "Annotate"]);
+
+    event({ type: "computer.commands", updates: [
+      ready("no-points", { type: "computer.ink", tool: "pen" }),
+      ready("bad-points", { type: "computer.ink", tool: "pen", points: [["left", "top"]] }),
+      ready("after", { type: "computer.confirm.cancel" }),
+    ] });
+    await Bun.sleep(0);
+    expect(annotations.snapshot()).toEqual(drawn);
+    expect(packets().flatMap(p => p.event?.results ?? []).map(r => [r.command_id, r.status])).toEqual([
+      ["box", "succeeded"], ["callout", "succeeded"], ["secret-handoff", "succeeded"], ["secret-task", "succeeded"],
+      ["secret-help", "succeeded"], ["no-points", "failed"], ["bad-points", "failed"], ["after", "succeeded"],
+    ]);
 
     // Eraser crossing the box removes hit segments; erasing the label removes it.
     event({

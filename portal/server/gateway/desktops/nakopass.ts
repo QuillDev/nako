@@ -1,5 +1,5 @@
 /**
- * Nakopass in task desktop Chrome: the extension is loaded over CDP each time Chrome starts and
+ * Nakopass in hosted desktop Chrome: the extension is loaded over CDP each time Chrome starts and
  * gets this desktop's vault token. The token lives in the desktop's folder, so it outlasts Portal
  * and gateway restarts and goes away when the desktop stops or is deleted.
  */
@@ -24,16 +24,16 @@ export function ownerCall(call: ToolContext) {
 }
 
 /** Only desktops an owner opened get Nakopass. Older desktops get the mark on their next owner open. */
-export function markVaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">) {
-  if (!d.pinned) writeFileSync(join(manager.root, d.name, OWNER), "", { mode: 0o600 });
+export function markVaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name">) {
+  writeFileSync(join(manager.root, d.name, OWNER), "", { mode: 0o600 });
 }
 
-export function vaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">) {
-  return !d.pinned && existsSync(join(manager.root, d.name, OWNER));
+export function vaultDesktop(manager: DesktopManager, d: Pick<Desktop, "name">) {
+  return existsSync(join(manager.root, d.name, OWNER));
 }
 
 /** A desktop holding the owner's vault is the owner's alone. */
-export function assertVaultDesktopAccess(manager: DesktopManager, d: Pick<Desktop, "name" | "pinned">, call: ToolContext) {
+export function assertVaultDesktopAccess(manager: DesktopManager, d: Pick<Desktop, "name">, call: ToolContext) {
   if (vaultDesktop(manager, d) && !ownerCall(call)) throw new Error(`${d.name} holds the owner's Nakopass and is only for owner chats`);
 }
 
@@ -54,7 +54,7 @@ export function dropDesktopVaultToken(manager: DesktopManager, d: Pick<Desktop, 
   rmSync(tokenPath(manager, d), { force: true });
 }
 
-/** Whether the token belongs to a running, unpinned desktop. */
+/** Whether the token belongs to a running desktop an owner opened. */
 export async function checkDesktopVaultToken(manager: DesktopManager, token: string) {
   const given = Buffer.from(token);
   for (const d of manager.list()) {

@@ -3,7 +3,7 @@ import { type DesktopManager, type DesktopStatus, type ModuleActions, checkDeskt
 
 const Name = z.string();
 
-// Task desktops get Nakopass, signed in, as soon as their Chrome answers. Main and pinned desktops never do.
+// Desktops an owner opened get Nakopass, signed in, as soon as their Chrome answers.
 async function nakopass(ctx: ModuleActions, manager: DesktopManager, status: DesktopStatus) {
   const portalUrl = ctx.portalDir && portalLoopback(ctx.portalDir);
   if (!portalUrl || !vaultDesktop(manager, status) || status.state !== "running") return;

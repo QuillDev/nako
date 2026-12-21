@@ -187,6 +187,24 @@ describe.if(ready)("desktops", () => {
     await manager.purge("vault-desk");
   }, 90_000);
 
+  test("a pinned desktop an owner opens holds a vault token too, and coworkers can't use it", async () => {
+    expect(await desktop("owner", "pinned-desk", "open", { task: "Pinned" })).toMatchObject({ state: "running" });
+    const env = join(root, "pinned-desk", "env");
+    const unpinned = readFileSync(env, "utf8");
+    rmSync(join(root, "pinned-desk", "nakopass-owner"));
+    writeFileSync(env, `${unpinned.trimEnd()}\nPINNED=1\n`);
+    try {
+      const token = desktopVaultToken(manager, manager.read("pinned-desk")!);
+      expect(await checkDesktopVaultToken(manager, token)).toBe(false);
+      expect(await desktop("owner", "pinned-desk", "open")).toMatchObject({ state: "running" });
+      expect(await checkDesktopVaultToken(manager, token)).toBe(true);
+      expect(await coworker("cw", "pinned-desk", "screenshot")).toMatchObject({ error: expect.stringContaining("owner") });
+    } finally {
+      writeFileSync(env, unpinned);
+      await manager.purge("pinned-desk");
+    }
+  }, 90_000);
+
   test("desktops nobody owns are never reaped, and can still be purged explicitly", async () => {
     const db = await openDatabase(":memory:");
     const store = new SessionStore(db);

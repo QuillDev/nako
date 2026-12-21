@@ -42,7 +42,7 @@ export function responsesHeaders(cred: Credential, codex: boolean, sessionId?: s
   return headers;
 }
 
-async function openWithRefresh(
+export async function openWithRefresh(
   fetchImpl: FetchLike,
   id: string,
   url: string,

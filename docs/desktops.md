@@ -32,7 +32,7 @@ Switching tabs can leave Dive running. On a hosted desktop, an active task can c
 
 The Dive panel shows the first outstanding action, queued actions and recent batches observed by Freefall, not future plans or a guarantee that each step succeeded. Open a Nako thread from the panel to follow the work without stopping Dive.
 
-Dive can ask for advice (`NAKO_HELP`) or independent work (`NAKO_TASK`) without giving up control. When it needs Nako to drive a hosted desktop, `NAKO_HANDOFF` pauses Dive immediately. Nako continues the owner’s request in the same chat and returns control when finished. A handoff is not permission to do anything else.
+Dive handles desktop tasks from start to finish, including investigations and follow-ups. It can ask for advice (`NAKO_HELP`) or independent work outside the desktop (`NAKO_TASK`) without giving up control. Only when Dive cannot complete a step itself does it pause a hosted desktop with `NAKO_HANDOFF`. Nako handles the blocker in the same chat. Once it’s resolved, Nako can return a short, non-sensitive description of the remaining work so Dive can continue without repeating earlier steps. Otherwise Dive waits for you. A handoff grants no additional permission.
 
 Nako can start independent work in a separate Portal chat with normal tools and approvals. It can pass along recent conversation for context. Check that chat for details and approval requests. Say or type “cancel” to stop linked turns. Stopping Dive disconnects updates but doesn't cancel already queued background work.
 

@@ -38,6 +38,12 @@ Dive handles desktop tasks from start to finish. Its private `text1` console acc
 
 Nako can start independent work in a separate Portal chat with normal tools and approvals. It can pass along recent conversation for context. Check that chat for details and approval requests. Say or type “cancel” to stop linked turns. Stopping Dive disconnects updates but doesn't cancel already queued background work.
 
+### Dive on your own computer
+
+In the desktop app on macOS or Windows, press the Dive button at the bottom of the sidebar. If this computer isn't shared yet, the app asks first. The main window minimizes and a dot appears at the top center of the screen. The call shares your screen and mic with OpenAI. There is no wake word: while the dot is live, Dive can act on anything it hears.
+
+Click the dot to mute or unmute. The card under it shows your request, the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer.
+
 ### Voice calls
 
 Call shares your mic with OpenAI. Wait for Mic live, then speak, interrupt or type. With local dictation enabled in Settings → Models, the host also transcribes speech. Ask questions and follow up naturally, without naming Nako. Dive handles desktop actions and Nako answers in the viewer. The comment judge (or chat model) checks for finished thoughts and distinguishes questions from actions. Starting with “ask Nako” still skips that check. Without dictation, type requests for Nako. Mute discards pending speech but keeps replies audible.

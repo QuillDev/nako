@@ -1,15 +1,18 @@
 //! The local dive overlay: a dot at the top of the screen that listens, works and asks.
 
+use nako_client_backend_types::overlay::{self, OVERLAY};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
+use nako_client_ui_common::icons;
 use nako_rune_ui::theme::rgb;
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
-    LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shape,
-    Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, row, text,
+    LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, PointerEdgePolicy,
+    ScreenEdge, Shape, Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row, text,
 };
-use std::cell::Cell;
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const SIZE: (f32, f32) = (560.0, 200.0);
@@ -194,12 +197,59 @@ pub fn spec() -> OverlaySpec<LocalDive> {
             }),
             input: OverlayInput::Regions,
             exclude_from_capture: true,
-            keys: KeyPolicy::OnDemand,
+            keys: KeyPolicy::None,
             ..Default::default()
         })
         .srgb_blend(true)
         .poll(|s, now, tx| s.poll(now, tx))
         .scenes(SCENES)
+}
+
+/// The tag that rides on the pointer while Nako has it.
+#[derive(Default)]
+pub struct Pointer {
+    driving: bool,
+}
+
+pub fn pointer_spec() -> OverlaySpec<Pointer> {
+    OverlaySpec::new("local-dive-pointer", (72.0, 40.0), pointer)
+        .options(OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: true,
+            placement: Some(OverlayPlacement::FollowPointer { offset: (-4.0, -4.0) }),
+            input: OverlayInput::None,
+            exclude_from_capture: true,
+            keys: KeyPolicy::None,
+            ..Default::default()
+        })
+        .pointer_edge(PointerEdgePolicy::AllowOverflow)
+        .srgb_blend(true)
+        .scenes(&[("driving", |s| s.driving = true)])
+}
+
+fn pointer(s: &Pointer, _: &mut Cx<Pointer>) -> El {
+    let root = el().w_full().h_full();
+    if !s.driving {
+        return root;
+    }
+    let tag = row()
+        .absolute(17.0, 17.0)
+        .px(5.0)
+        .py(1.0)
+        .radius(5.0)
+        .fill(rgb(0xdb2777))
+        .child(text("Nako").font(TextStyle::new(10.0, 500.0)).color(Color::WHITE).nowrap());
+    root.child(
+        el().key("pointer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .origin(0.1, 0.1)
+            .child(el().absolute(1.5, 1.5).child(icon(&icons::CURSOR_NAKO, 16.0)))
+            .child(tag)
+            .transition(Transition::scale(0.7).combined(Transition::opacity()))
+            .transition_motion(Curve::from(Spring::from_omega_zeta(22.0, 0.8)), fade(0.2)),
+    )
 }
 
 const SCENES: &[(&str, fn(&mut LocalDive))] = &[
@@ -280,19 +330,59 @@ fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
     }
 }
 
-/// Shows, follows and hides the overlay as the call goes.
-pub fn overlay(handle: OverlayHandle<LocalDive>) -> Overlay {
-    let visible = Cell::new(false);
-    Box::new(move |shown| match shown {
-        Some(shown) => {
-            handle.update_if(move |s, tx| s.follow(shown, tx));
-            if !visible.replace(true) {
-                handle.fade_in(Duration::from_millis(200));
-            }
+struct Floating {
+    dive: OverlayHandle<LocalDive>,
+    pointer: OverlayHandle<Pointer>,
+    visible: Arc<AtomicBool>,
+}
+
+impl overlay::Overlay for Floating {
+    fn let_go(&self, done: Box<dyn FnOnce() + Send>) {
+        if !self.visible.load(Ordering::Relaxed) {
+            return done();
         }
-        None => {
-            if visible.replace(false) {
-                handle.fade_out(Duration::from_millis(200));
+        self.dive.set_input(OverlayInput::None);
+        self.dive.after_committed(move |_, _, _| done());
+    }
+
+    fn take_back(&self) {
+        self.dive.set_input(OverlayInput::Regions);
+    }
+
+    fn windows(&self) -> Vec<u32> {
+        self.dive.window_number().into_iter().chain(self.pointer.window_number()).collect()
+    }
+}
+
+/// Shows, follows and hides the overlay as the call goes.
+pub fn overlay(dive: OverlayHandle<LocalDive>, pointer: OverlayHandle<Pointer>) -> Overlay {
+    let visible = Arc::new(AtomicBool::new(false));
+    let _ = OVERLAY.set(Box::new(Floating {
+        dive: dive.clone(),
+        pointer: pointer.clone(),
+        visible: visible.clone(),
+    }));
+    let fade = Duration::from_millis(200);
+    Box::new(move |shown| {
+        let driving = shown.as_ref().is_some_and(|shown| shown.driving);
+        pointer.update_if(move |s, tx| {
+            tx.animated();
+            std::mem::replace(&mut s.driving, driving) != driving
+        });
+        match shown {
+            Some(shown) => {
+                dive.update_if(move |s, tx| s.follow(shown, tx));
+                if !visible.swap(true, Ordering::Relaxed) {
+                    dive.fade_in(fade);
+                    // Up front, so its window never appears in the middle of an input batch.
+                    pointer.fade_in(fade);
+                }
+            }
+            None => {
+                if visible.swap(false, Ordering::Relaxed) {
+                    dive.fade_out(fade);
+                    pointer.fade_out(fade);
+                }
             }
         }
     })

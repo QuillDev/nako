@@ -113,6 +113,13 @@ bool nako_capture(uint32_t displayID, uint32_t w, uint32_t h, uint8_t *pixels) {
     return false;
 }
 
+// Window Server lists windows that ignore the mouse too.
+static _Atomic uint32_t passing[2];
+
+void nako_see_through(const uint32_t *windows, size_t len) {
+    for (size_t i = 0; i < 2; i++) passing[i] = i < len ? windows[i] : 0;
+}
+
 static bool externalPoint(CGPoint point) {
     @autoreleasepool {
         if (!nako_unlocked() || !CGRectContainsPoint(CGDisplayBounds(CGMainDisplayID()), point)) return false;
@@ -122,10 +129,34 @@ static bool externalPoint(CGPoint point) {
             if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(id)kCGWindowBounds], &bounds)) return false;
             if (CGRectContainsPoint(bounds, point)) {
                 int pid = [window[(id)kCGWindowOwnerPID] intValue];
+                uint32_t number = [window[(id)kCGWindowNumber] unsignedIntValue];
+                if (pid == getpid() && (number == passing[0] || number == passing[1])) continue;
                 return pid > 0 && pid != getpid();
             }
         }
         return false;
+    }
+}
+
+// Minimizing leaves this app frontmost, where keys are refused.
+void nako_step_aside(void) {
+    @autoreleasepool {
+        if (!NSThread.isMainThread || !NSApp.isActive) return;
+        NSRunningApplication *next;
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+        for (NSDictionary *window in windows) {
+            int pid = [window[(id)kCGWindowOwnerPID] intValue];
+            if (pid == getpid() || [window[(id)kCGWindowLayer] intValue] != 0) continue;
+            NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+            next = app;
+            break;
+        }
+        if (!next) next = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.finder"].firstObject;
+        if (!next) return;
+        if (@available(macOS 14, *)) [NSApp yieldActivationToApplication:next];
+        [next activateWithOptions:0];
     }
 }
 

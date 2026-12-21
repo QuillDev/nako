@@ -20,6 +20,8 @@ pub struct Shown {
     pub speaking: bool,
     pub request: Option<String>,
     pub step: Option<String>,
+    /// Nako has the pointer.
+    pub driving: bool,
     pub answer: Option<String>,
     pub ended: Option<String>,
 }
@@ -209,6 +211,10 @@ impl AppState {
         self.send_cmd(viewer.open_request());
         self.local_dive.run.as_mut().unwrap().viewer = Some(viewer);
         self.show_local_dive();
+        // The driver refuses input over our own window.
+        #[cfg(target_os = "macos")]
+        nako_local_driver::step_aside();
+        tx.minimize();
     }
 
     fn poll_local_call(&mut self, tx: &mut Tx) {
@@ -381,6 +387,7 @@ impl AppState {
             level: call.level,
             speaking: status.is_some_and(|s| s.message == "Listening…"),
             request: run.request.clone(),
+            driving: step.is_some() && v.skydive.cursor().is_some(),
             step,
             answer: status
                 .and_then(|s| s.message.strip_prefix("Nako: "))

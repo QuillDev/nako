@@ -1,11 +1,12 @@
 use crate::local_driver;
 use nako_client_api as api;
-use nako_client_backend_types::SessionCreds;
-use nako_client_contracts::{MachineControl, MachinePublish, MachineReceipt};
+use nako_client_backend_types::{SessionCreds, overlay::OVERLAY};
+use nako_client_contracts::{DesktopInput, MachineControl, MachinePublish, MachineReceipt};
 use futures_util::{SinkExt, StreamExt, TryStreamExt, stream};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 use tokio::time::{Instant, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::{
     Message, client::IntoClientRequest, protocol::WebSocketConfig,
@@ -15,6 +16,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async_with_conf
 
 const TIMEOUT: Duration = Duration::from_secs(4);
 const FRAME: Duration = Duration::from_millis(50);
+const LET_GO: Duration = Duration::from_millis(500);
+const QUIET: Duration = Duration::from_millis(150);
 const MAX_CONTROL: usize = 128 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -61,9 +64,39 @@ async fn connect(c: &SessionCreds, id: &str, auth: MachinePublish) -> Result<Soc
     Ok(socket)
 }
 
+/// Clicks pass through our own overlay while this is held.
+struct Passage {
+    until: Instant,
+}
+
+impl Passage {
+    async fn open() -> Option<Self> {
+        let overlay = OVERLAY.get()?;
+        let passage = Self { until: Instant::now() };
+        let (done, ready) = oneshot::channel();
+        overlay.let_go(Box::new(move || {
+            let _ = done.send(());
+        }));
+        // Without an answer the driver keeps refusing input over the overlay.
+        timeout(LET_GO, ready).await.ok()?.ok()?;
+        Some(passage)
+    }
+}
+
+impl Drop for Passage {
+    fn drop(&mut self) {
+        local_driver::see_through(&[]);
+        if let Some(overlay) = OVERLAY.get() {
+            overlay.take_back();
+        }
+    }
+}
+
 struct Live {
     socket: Socket,
+    // Before the passage, so a held button is released through it.
     input: local_driver::Input,
+    passage: Option<Passage>,
     sequence: Option<u32>,
     cancel: Option<u32>,
     next_frame: Instant,
@@ -74,6 +107,7 @@ impl Live {
         Self {
             socket,
             input: Default::default(),
+            passage: None,
             sequence: None,
             cancel: None,
             next_frame: Instant::now(),
@@ -92,6 +126,27 @@ impl Live {
         self.send(Message::text(receipt)).await
     }
 
+    async fn apply(&mut self, events: Vec<DesktopInput>) -> bool {
+        use DesktopInput::*;
+        // The overlay never takes keys, so its buttons stay usable while typing.
+        if events.iter().any(|e| matches!(e, Motion { .. } | Button { .. } | Scroll { .. })) {
+            if self.passage.is_none() {
+                self.passage = Passage::open().await;
+            }
+            if self.passage.is_some()
+                && let Some(overlay) = OVERLAY.get()
+            {
+                local_driver::see_through(&overlay.windows());
+            }
+        }
+        let ok = self.input.apply(events).is_ok();
+        // The OS delivers posted events a little later.
+        if let Some(passage) = &mut self.passage {
+            passage.until = Instant::now() + QUIET;
+        }
+        ok
+    }
+
     async fn next(&mut self) -> Result<Event, ()> {
         // Yield Cancel before acknowledging it. The owner must have dropped
         // the old job before the server allows manual takeover.
@@ -108,10 +163,15 @@ impl Live {
             };
             tokio::pin!(capture);
             loop {
+                let quiet = self.passage.as_ref().map(|p| p.until);
                 let msg = tokio::select! {
                     biased;
                     incoming = self.socket.next() => incoming.ok_or(())?.map_err(|_| ())?,
                     _ = sleep_until(deadline + TIMEOUT) => return Err(()),
+                    _ = sleep_until(quiet.unwrap_or(deadline)), if quiet.is_some() => {
+                        self.passage = None;
+                        continue;
+                    }
                     result = &mut capture, if self.sequence.is_some() => {
                         let (next, bytes) = result?;
                         if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 || !local_driver::unlocked() {
@@ -147,7 +207,7 @@ impl Live {
                     self.cancel = Some(sequence);
                     return Ok(Event::Cancel);
                 }
-                let ok = self.input.apply(events).is_ok();
+                let ok = self.apply(events).await;
                 self.receipt(sequence, ok).await?;
                 tokio::task::yield_now().await;
             }

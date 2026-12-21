@@ -265,7 +265,8 @@ pub fn start() {
     let app = {
         let mut app = app;
         let overlay = app.overlay(local_dive::spec(), local_dive::LocalDive::default());
-        handle.update(move |s, _| s.local_dive.overlay = Some(local_dive::overlay(overlay)));
+        let pointer = app.overlay(local_dive::pointer_spec(), local_dive::Pointer::default());
+        handle.update(move |s, _| s.local_dive.overlay = Some(local_dive::overlay(overlay, pointer)));
         app
     };
 

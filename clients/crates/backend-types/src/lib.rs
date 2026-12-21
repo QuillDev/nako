@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod access;
+pub mod overlay;
 
 use nako_client_api as api;
 use nako_client_contracts as contracts;

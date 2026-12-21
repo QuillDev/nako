@@ -766,6 +766,7 @@ async fn run_worker(
                 text,
                 files,
                 model,
+                temporary,
                 client_id,
             } => {
                 if let Some(c) = creds.clone() {
@@ -813,7 +814,7 @@ async fn run_worker(
                                 }),
                             }
                         } else {
-                            let body = contracts::CreateMessage { text, model };
+                            let body = contracts::CreateChat { text, model, temporary: temporary.then_some(true) };
                             match c.call_status(api::create_session(body, parts)).await {
                                 Ok(created) => emit(BackendEvent::SessionCreated {
                                     session: created.into_session(),

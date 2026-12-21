@@ -566,7 +566,8 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, rende
         .center_y()
         .gap(4.0)
         .children(s.can_attach().then_some(attach_btn))
-        .child(model_btn);
+        .child(model_btn)
+        .children((s.owner() && !private && matches!(s.route, ActiveRoute::NewChat)).then(|| temporary_toggle(s, k, sending)));
 
     let mut right_btns = row().center_y().gap(6.0);
     if running {
@@ -714,6 +715,25 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, rende
         .pt(12.0)
         .pb(pad_b)
         .child(pill)
+}
+
+fn temporary_toggle(s: &AppState, k: &Kit, disabled: bool) -> El {
+    let on = s.new_chat_temporary;
+    el().key("temporary-toggle")
+        .role("button")
+        .label(if on { "Temporary chat, on" } else { "Temporary chat, off" })
+        .focusable(!disabled)
+        .size(30.0, 30.0)
+        .radius(15.0)
+        .center()
+        .fill(if on { k.c.bg_accent } else { Color::TRANSPARENT })
+        .hover_fill(if on { k.c.bg_accent } else { k.c.hover })
+        .on_press(move |s: &mut AppState| {
+            if !disabled {
+                s.new_chat_temporary = !s.new_chat_temporary;
+            }
+        })
+        .child(icon(&icons::TEMPORARY, 15.0).color(if on { k.c.submit_icon } else { k.c.icon_muted }))
 }
 
 fn recording_controls(s: &AppState, k: &Kit) -> El {

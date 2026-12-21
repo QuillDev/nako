@@ -374,6 +374,9 @@ fn chat_row(
         .height(32.0)
         .on_select(move |s: &mut AppState, tx| s.open_session(id.clone(), tx));
 
+    if r.temporary == Some(true) {
+        item = item.icon(&icons::TEMPORARY);
+    }
     if let Some(status_dot) = status_dot(r, selected, k) {
         item = item.trailing(status_dot.key(format!("sb-dot-{}", r.id)));
     }

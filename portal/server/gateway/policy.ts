@@ -116,6 +116,13 @@ function permissionHint(turnTools: RegisteredTool[]) {
       : undefined;
 }
 
+const TEMPORARY_HINT = "This is a temporary chat. Keep nothing from it for later: no skills, memory, notes or doc updates about it, unless the user asks for that in this chat.";
+
+function disabledOwnerTools(temporary: boolean, sharedOwner: boolean) {
+  const names = [temporary && "skill_manage", sharedOwner && "secret_share"].filter((name) => name !== false);
+  return names.length ? new Set(names) : undefined;
+}
+
 function isMachine({ session }: TurnRequest) {
   return session.source === "portal" && machineChat(session.chat_id);
 }
@@ -185,7 +192,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
   return {
     guest: false,
     turnTools,
-    disabledTools: sharedOwner ? new Set(["secret_share"]) : undefined,
+    disabledTools: disabledOwnerTools(!!request.session.temporary, sharedOwner),
     sharedPresetId: sharedOwner ? teamPreset(config, source) : undefined,
     allowSilent,
     checkAccess: sharedOwner ? async () => {
@@ -195,7 +202,7 @@ export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, con
         throw new Error("Chat unavailable");
       }
     } : checkAccess,
-    instructions: [instructions, LOOKUP_HINT, permissionHint(turnTools)].filter(Boolean).join("\n\n"),
+    instructions: [instructions, LOOKUP_HINT, permissionHint(turnTools), request.session.temporary && TEMPORARY_HINT].filter(Boolean).join("\n\n"),
     turnContext: stable ? { stable } : undefined,
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {

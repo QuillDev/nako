@@ -139,6 +139,7 @@ pub enum BackendCmd {
         text: String,
         files: Vec<UploadFile>,
         model: Option<ModelSelection>,
+        temporary: bool,
         client_id: String,
     },
     RunCommand {

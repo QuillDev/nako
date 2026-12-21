@@ -914,11 +914,12 @@ pub fn remove_secret(name: &str) -> Call<SecretRemoval> {
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
 }
 
-pub fn create_session(body: CreateMessage, files: Vec<reqwest::multipart::Part>) -> Call<CreatedSession> {
+pub fn create_session(body: CreateChat, files: Vec<reqwest::multipart::Part>) -> Call<CreatedSession> {
     let path = "/api/sessions".to_owned();
     let form = reqwest::multipart::Form::new();
     let form = form.text("text", body.text);
     let form = match body.model { Some(value) => form.text("model", serde_json::to_string(&value).expect("form field serializes as JSON")), None => form };
+    let form = match body.temporary { Some(value) => form.text("temporary", serde_json::to_string(&value).expect("form field serializes as JSON")), None => form };
     let form = files.into_iter().fold(form, |form, part| form.part("file", part));
     Call::new(Method::POST, path, Body::Multipart(form))
 }

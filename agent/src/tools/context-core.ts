@@ -127,6 +127,7 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
         const reply = await run({
           path: deps.path,
           accountId,
+          chatId: ctx.chatId,
           portal: reader.portal,
           sources: policy.sources.filter(s => !ctx.work?.accounts.github || s.name !== "github"),
           skipErp,

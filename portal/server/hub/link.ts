@@ -21,7 +21,7 @@ export const IDLE_TIMEOUT_S = 30;
 type Fn = (...args: unknown[]) => unknown;
 export type Build = NonNullable<Hub["hermesBuild"]>;
 
-export type LinkHub = Pick<Hub, "broadcast" | "turnStarted" | "turnFinished" | "outgoing" | "ask" | "tool" | "messageSteered" | "syncTurns" | "snoozeWoke" | "secretsChanged" | "providersChanged" | "mcpChanged"> & {
+export type LinkHub = Pick<Hub, "broadcast" | "turnStarted" | "turnFinished" | "outgoing" | "ask" | "tool" | "messageSteered" | "syncTurns" | "snoozeWoke" | "forget" | "secretsChanged" | "providersChanged" | "mcpChanged"> & {
   hermesBuild: Build | null;
   inboxes: Set<string> | null;
   connected: boolean;
@@ -36,6 +36,7 @@ const HUB_METHODS = {
   message_steered: "messageSteered",
   sync_turns: "syncTurns",
   snooze_woke: "snoozeWoke",
+  chat_deleted: "forget",
   secrets_changed: "secretsChanged",
   providers_changed: "providersChanged",
   mcp_changed: "mcpChanged",

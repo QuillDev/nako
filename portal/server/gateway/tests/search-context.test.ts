@@ -189,6 +189,8 @@ function seedDocStore(rootHome: string) {
   return storeRoot;
 }
 
+const texts = (rows: unknown[][]) => rows.map(([text]) => text).toSorted();
+
 describe("search_context", () => {
   test("connected services don't mix shared GitHub and ERP caches into Drive results", async () => {
     const home = mkdtempSync(join(tmpdir(), "nako-context-"));
@@ -406,4 +408,41 @@ test("Portal admin status alone grants no host search; owner search includes spo
   expect(results).toHaveLength(2);
   expect(results).toContainEqual(expect.objectContaining({ place_id: member.id, who: "Editor" }));
   expect(results).toContainEqual(expect.objectContaining({ place_id: next.id, who: "nako" }));
+});
+
+describe("temporary chats", () => {
+  test("a temporary chat is found only from inside itself, including after a handoff", async () => {
+    const home = mkdtempSync(join(tmpdir(), "nako-search-temporary-"));
+    cleanups.push(() => rmSync(home, { recursive: true, force: true }));
+    const path = join(home, "state.db");
+    const db = await openDatabase(path);
+    cleanups.push(() => db.close());
+    const store = new SessionStore(db);
+    const normal = await store.createSession({ source: "portal", chatId: "normal" });
+    await store.appendMessage({ sessionId: normal.id, role: "user", content: "normal lantern" });
+    const first = await store.createSession({ source: "portal", chatId: "quick", temporary: true });
+    await store.appendMessage({ sessionId: first.id, role: "user", content: "quick lantern" });
+    const live = (await store.handOff(first.id))!;
+    await store.appendMessage({ sessionId: live.id, role: "user", content: "later lantern" });
+    const built = createBuiltinTools({ rootHome: home, sessions: store, historyPath: path });
+    cleanups.push(() => built.shutdown());
+
+    const found = async (sessionId: string, chatId: string) => {
+      const ctx: ToolContext = { sessionId, chatId, platform: "portal", accountId: "default", rootHome: home, cwd: home };
+      const call = async (name: string, args: unknown) => await built.registry.call(name, args, ctx) as Record<string, any>;
+      return {
+        ranked: texts((await call("search_context", { query: "lantern", sql: "SELECT m.content FROM hits h JOIN messages m ON 'chat:' || m.id = h.id" })).rows),
+        view: texts((await call("search_context", { sql: "SELECT text FROM context" })).rows),
+        raw: texts((await call("search_context", { sql: "SELECT content FROM messages" })).rows),
+        sessions: (await call("search_context", { sql: "SELECT id FROM sessions" })).rows.length,
+        find: (await store.searchPortalSessions("lantern")).map((hit) => hit.id),
+        opened: (await call("session_search", { session_id: first.id })).total ?? null,
+        old: (await call("session_search", { query: "lantern" })).results.map((hit: any) => hit.snippet).toSorted(),
+      };
+    };
+    const only = ["normal lantern"];
+    expect(await found(normal.id, "normal")).toEqual({ ranked: only, view: only, raw: only, sessions: 1, find: [normal.id], opened: null, old: only });
+    const all = ["later lantern", "normal lantern", "quick lantern"];
+    expect(await found(live.id, "quick")).toEqual({ ranked: all, view: all, raw: all, sessions: 3, find: [normal.id], opened: 1, old: all });
+  });
 });

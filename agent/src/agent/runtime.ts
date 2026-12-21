@@ -369,7 +369,7 @@ type PendingAsk = {
   reject: (error: Error) => void;
 };
 
-type ChatOptions = { title?: string | null; accountId?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string };
+type ChatOptions = { title?: string | null; accountId?: string; cwd?: string | null; userId?: string | null; displayName?: string | null; chatType?: string; temporary?: boolean };
 
 export type CoreRuntimeOptions = {
   rootHome: string;
@@ -458,6 +458,7 @@ export class CoreRuntime {
       userId: options?.userId ?? null,
       displayName: options?.displayName ?? null,
       accountId,
+      temporary: options?.temporary,
     });
     this.emit("sessions_changed");
     return created;

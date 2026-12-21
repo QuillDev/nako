@@ -219,6 +219,7 @@ const SQLITE_SCHEMA_STATEMENTS = [
     auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0,
+    temporary INTEGER NOT NULL DEFAULT 0,
     snoozed_until REAL,
     woke_at REAL
   )`,
@@ -394,6 +395,7 @@ const POSTGRES_SCHEMA_STATEMENTS = [
     auto_archived INTEGER NOT NULL DEFAULT 0,
     pinned INTEGER NOT NULL DEFAULT 0,
     hidden INTEGER NOT NULL DEFAULT 0,
+    temporary INTEGER NOT NULL DEFAULT 0,
     snoozed_until DOUBLE PRECISION,
     woke_at DOUBLE PRECISION
   )`,
@@ -532,6 +534,7 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "owner_requests", column: "handback", ddl: "ALTER TABLE owner_requests ADD COLUMN handback TEXT" },
   { table: "sessions", column: "account_id", ddl: "ALTER TABLE sessions ADD COLUMN account_id TEXT NOT NULL DEFAULT ''" },
   { table: "sessions", column: "auto_archived", ddl: "ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0" },
+  { table: "sessions", column: "temporary", ddl: "ALTER TABLE sessions ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0" },
   { table: "sessions", column: "snoozed_until", ddl: "ALTER TABLE sessions ADD COLUMN snoozed_until REAL" },
   { table: "sessions", column: "woke_at", ddl: "ALTER TABLE sessions ADD COLUMN woke_at REAL" },
   { table: "sessions", column: "last_activity_description", ddl: "ALTER TABLE sessions ADD COLUMN last_activity_description TEXT" },
@@ -550,6 +553,7 @@ const POSTGRES_MIGRATIONS = [
   "ALTER TABLE owner_requests ADD COLUMN IF NOT EXISTS handback TEXT",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS auto_archived INTEGER NOT NULL DEFAULT 0",
+  "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS temporary INTEGER NOT NULL DEFAULT 0",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS snoozed_until DOUBLE PRECISION",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS woke_at DOUBLE PRECISION",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_activity_description TEXT",

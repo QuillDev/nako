@@ -76,6 +76,8 @@ export type CreateSessionInput = {
   accountId?: string;
   archived?: boolean;
   hidden?: boolean;
+  /** Only its own chat can search or read it, and it is deleted once idle. */
+  temporary?: boolean;
   parentSessionId?: string | null;
 };
 
@@ -232,6 +234,7 @@ export class SessionStore {
       auto_archived: 0,
       pinned: 0,
       hidden: input.hidden ? 1 : 0,
+      temporary: input.temporary ? 1 : 0,
       snoozed_until: null,
       woke_at: null,
     };
@@ -255,7 +258,7 @@ export class SessionStore {
       const created = await store.createSession({
         source: from.source, chatId: from.chat_id, chatType: from.chat_type, userId: from.user_id, displayName: from.display_name,
         title: from.title, model: from.model, provider: from.provider, cwd: from.cwd, accountId: from.account_id,
-        parentSessionId: fromId, archived: from.archived !== 0, hidden: !!from.hidden,
+        parentSessionId: fromId, archived: from.archived !== 0, hidden: !!from.hidden, temporary: !!from.temporary,
       });
       await trx.updateTable("sessions").set({ pinned: from.pinned, snoozed_until: from.snoozed_until, woke_at: from.woke_at }).where("id", "=", created.id).execute();
       const settings = ["session_effort", "session_speed", "session_preset"];
@@ -564,6 +567,14 @@ export class SessionStore {
       .where("source", "=", session.source).where("chat_id", "=", session.chat_id)
       .where(sessionAccount(session.account_id)).execute();
     return rows.map((row) => row.id);
+  }
+
+  /** Temporary chats idle since `cutoff`. Pinned and snoozed ones are kept. */
+  async idleTemporaryChats(cutoff: number): Promise<SessionRow[]> {
+    const rows = await this.#appDb.db.selectFrom("sessions").selectAll()
+      .where("temporary", "=", 1).where("ended_at", "is", null).where("pinned", "=", 0).where("snoozed_until", "is", null)
+      .where("last_activity_at", "<", cutoff).execute();
+    return rows.map((row) => SessionRowSchema.parse(row));
   }
 
   /** Permanently deletes a chat, all of its threads and everything saved for them. `files` are attachments nothing names anymore. */
@@ -956,7 +967,8 @@ export class SessionStore {
     return rows.map((r) => SessionUsageRowSchema.parse(r));
   }
 
-  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; accountId?: string; source?: string; spokenOnly?: boolean; excludeMachines?: boolean }): Promise<SearchHit[]> {
+  /** Leaves out temporary chats, except `chatId` searching itself. */
+  async searchMessages(query: string, options?: { limit?: number; includeArchived?: boolean; accountId?: string; source?: string; spokenOnly?: boolean; excludeMachines?: boolean; chatId?: string }): Promise<SearchHit[]> {
     const trimmed = query.trim();
     if (!trimmed) return [];
     const limit = Math.min(Math.max(options?.limit ?? 20, 1), 100);
@@ -964,6 +976,7 @@ export class SessionStore {
     const accountFilter = sessionAccount(options?.accountId, "s");
     const sourceFilter = options?.source ? sql`AND s.source = ${options.source}` : sql``;
     const privacyFilter = options?.excludeMachines ? sql`AND (s.source <> 'portal' OR coalesce(s.chat_id, '') NOT LIKE ${MACHINE_CHAT_PREFIX + "%"})` : sql``;
+    const temporaryFilter = sql`AND (s.temporary = 0 OR s.chat_id = ${options?.chatId ?? ""})`;
     const googleFilter = sql`(s.source <> 'portal' OR (COALESCE(s.chat_id, '') NOT LIKE ${`${GOOGLE_CHAT}%`}
       AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ${GOOGLE_HISTORY} || s.account_id || ':' || s.chat_id)))`;
     // Filter by role only. User rows can include injected turn context.
@@ -991,6 +1004,7 @@ export class SessionStore {
             AND ${accountFilter}
             ${sourceFilter}
             ${privacyFilter}
+            ${temporaryFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}
@@ -1011,6 +1025,7 @@ export class SessionStore {
             AND ${accountFilter}
             ${sourceFilter}
             ${privacyFilter}
+            ${temporaryFilter}
             ${roleFilter}
           ORDER BY m.timestamp DESC
           LIMIT ${limit}

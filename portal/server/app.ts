@@ -154,7 +154,7 @@ export function createPortal(config: PortalConfig, store: Store, options: Portal
   link.offline = {
     thread_page: (session, before, since) => offlineRead(String(session), (db, row) =>
       db.threadPage(row, before === null ? null : Number(before), since === null ? null : Number(since))),
-    thread_status: (session, last, tools) => offlineRead(String(session), (db, row) => db.threadStatus(row, Number(last), Number(tools))),
+    thread_status: (session, last, tools) => offlineRead(String(session), async (db, row) => row.temporary ? null : db.threadStatus(row, Number(last), Number(tools))),
     chat_of: (session) => offline.chatOf(session),
     chats_of: (sessions) => offline.chatsOf(sessions),
     title_of: (session) => offline.titleOf(session),

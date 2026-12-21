@@ -86,6 +86,23 @@ pub fn start() {
                 s.search_input = TextEdit::new("Rune");
                 s.trigger_search();
             }),
+            ("new-temporary", |s| {
+                demo::load_demo_chat(s, false, false);
+                s.route = ActiveRoute::NewChat;
+                s.current = None;
+                s.new_chat_temporary = true;
+            }),
+            ("new-chat", |s| {
+                demo::load_demo_chat(s, false, false);
+                s.route = ActiveRoute::NewChat;
+                s.current = None;
+            }),
+            ("new-temporary-light", |s| {
+                demo::load_demo_chat(s, false, true);
+                s.route = ActiveRoute::NewChat;
+                s.current = None;
+                s.new_chat_temporary = true;
+            }),
             ("chat-delete", |s| {
                 demo::load_demo_chat(s, false, false);
                 s.start_delete_chat("ses-rune-1".into());

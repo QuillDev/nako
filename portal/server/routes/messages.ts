@@ -1,7 +1,7 @@
 /** Sending messages and creating threads (`POST /api/sessions`, `POST /api/sessions/{session}/messages`). */
 import { basename } from "node:path";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
-import { CreateMessage, SendMessage, endpoints } from "../contracts/chat.ts";
+import { CreateChat, CreateMessage, SendMessage, endpoints } from "../contracts/chat.ts";
 import { BadRequestError } from "../errors.ts";
 import type { Hub, Upload } from "../hub/api.ts";
 import { HttpError, MAX_BODY, json, requireLogin, type Handler, type Origin } from "../reply.ts";
@@ -10,15 +10,15 @@ import { SESSION_ID } from "../../../agent/src/transcript/transcript.ts";
 import { guessType } from "./static.ts";
 
 export const MAX_FILE = 25 * 1024 * 1024;
-const fields = { ...CreateMessage.keyof().enum, ...SendMessage.keyof().enum };
+const fields = { ...CreateChat.keyof().enum, ...SendMessage.keyof().enum };
 const TEXT_TYPE = "text/plain; charset=utf-8";
 
 const tooLarge = (text: string) => new HttpError(new Response(text, { status: 413, headers: { "Content-Type": TEXT_TYPE } }));
 
-export async function readMessageForm(request: Request): Promise<{ text: string; files: Upload[]; clientId: string | null; modelRaw: string | null }> {
+export async function readMessageForm(request: Request): Promise<{ text: string; files: Upload[]; clientId: string | null; modelRaw: string | null; temporary: boolean }> {
   const ct = (request.headers.get("Content-Type") ?? "").split(";")[0]!.trim().toLowerCase();
   if (ct !== "multipart/form-data" && ct !== "application/x-www-form-urlencoded") {
-    return { text: "", files: [], clientId: null, modelRaw: null };
+    return { text: "", files: [], clientId: null, modelRaw: null, temporary: false };
   }
   const len = Number(request.headers.get("Content-Length") ?? 0);
   if (len > MAX_BODY) throw tooLarge(`Maximum request body size ${MAX_BODY} exceeded.`);
@@ -48,7 +48,7 @@ export async function readMessageForm(request: Request): Promise<{ text: string;
       data,
     });
   }
-  return { text, files, clientId, modelRaw };
+  return { text, files, clientId, modelRaw, temporary: form.get(fields.temporary) === "true" };
 }
 
 export function readInitialModel(text: string, modelRaw: string | null) {
@@ -78,10 +78,10 @@ export function messageRoutes(store: Store, origin: Origin, hub: MessagesHub): R
     "POST /api/sessions": async (request) => {
       signedIn(request);
       online();
-      const { text, files, modelRaw } = await readMessageForm(request);
+      const { text, files, modelRaw, temporary } = await readMessageForm(request);
       if (!text.trim() && !files.length) throw new BadRequestError("Write something first");
       const model = readInitialModel(text, modelRaw);
-      const created = await hub.create(text, files, null, null, false, false, null, model, "owner");
+      const created = await hub.create(text, files, null, null, false, false, null, model, "owner", temporary);
       return json(created);
     },
     "POST /api/sessions/{session}/messages": async (request, params) => {

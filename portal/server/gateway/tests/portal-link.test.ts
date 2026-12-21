@@ -532,4 +532,30 @@ describe("PortalLink chat deletion", () => {
     expect(hits.map((hit) => hit.id)).toEqual([kept]);
     expect(attached()).toEqual(["kept.txt", "shared.txt"]);
   });
+
+  test("a temporary chat is deleted after a day idle, unless it is pinned, and a normal chat never is", async () => {
+    const { portal, runtime, link } = await setup();
+    const { store } = runtime;
+    const open = async (chat: string, temporary: boolean, hoursIdle: number) => {
+      const id = await portal.result("new_thread", chat, chat, null, temporary) as string;
+      await store.appendMessage({ sessionId: id, role: "user", content: "hello", timestamp: Date.now() / 1000 - hoursIdle * 3600 });
+      return id;
+    };
+    const first = await open("idle", true, 30);
+    const idle = (await store.handOff(first))!.id;
+    await store.appendMessage({ sessionId: idle, role: "user", content: "hello", timestamp: Date.now() / 1000 - 25 * 3600 });
+    const pinned = await open("pinned", true, 25);
+    await store.setPinned(pinned, true);
+    const recent = await open("recent", true, 23);
+    const normal = await open("normal", false, 25);
+
+    portal.dropConnection();
+    await portal.waitFor((c) => c.call === "chat_deleted");
+    await link.waitConnected();
+
+    const deleted = portal.hubCalls.filter((c) => c.call === "chat_deleted").flatMap((c) => c.args[0] as string[]);
+    expect(deleted.toSorted()).toEqual([first, idle].toSorted());
+    const left = await portal.result("sessions") as Array<{ id: string; chat_id: string }>;
+    expect(left.filter((row) => row.chat_id !== "inbox").map((row) => row.id).toSorted()).toEqual([pinned, recent, normal].toSorted());
+  });
 });

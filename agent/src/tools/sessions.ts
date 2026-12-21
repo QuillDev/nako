@@ -36,7 +36,8 @@ export function createSessionTools(store: SessionStore): RegisteredTool[] {
         const accountId = ctx.coworkerAccess ? "default" : ctx.accountId;
         if (session_id) {
           const session = await store.getSession(session_id);
-          if (!session || session.account_id !== accountId || session.user_id === "member" || (session.source === "portal" && machineChat(session.chat_id))) return { error: `No session ${session_id}` };
+          if (!session || session.account_id !== accountId || session.user_id === "member" || (session.source === "portal" && machineChat(session.chat_id)) ||
+              (session.temporary && session.chat_id !== ctx.chatId)) return { error: `No session ${session_id}` };
           const messages = await store.getMessages(session_id, { activeOnly: false });
           const page = messages.slice(offset, offset + limit);
           return {
@@ -53,7 +54,7 @@ export function createSessionTools(store: SessionStore): RegisteredTool[] {
           };
         }
         if (!query?.trim()) return { error: "Pass a query to search, or a session_id to read" };
-        const hits = await store.searchMessages(query, { limit, includeArchived: include_archived, accountId, excludeMachines: true });
+        const hits = await store.searchMessages(query, { limit, includeArchived: include_archived, accountId, excludeMachines: true, chatId: ctx.chatId });
         return {
           results: hits.map((h) => ({
             session_id: h.sessionId,

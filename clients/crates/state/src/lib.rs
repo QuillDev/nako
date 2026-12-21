@@ -687,6 +687,7 @@ pub struct AppState {
     pub session_models: HashMap<String, ModelChoice>,
     pub model_picks: ModelPicks,
     pub new_chat_model: Option<ModelSelection>,
+    pub new_chat_temporary: bool,
     pub model_filter: TextEdit,
     pub secret_dock_input: TextEdit,
     pub secret_dock_revealed: bool,
@@ -859,6 +860,7 @@ impl AppState {
             session_models: HashMap::new(),
             model_picks: ModelPicks::default(),
             new_chat_model: None,
+            new_chat_temporary: false,
             model_filter: TextEdit::default(),
             secret_dock_input: TextEdit::default(),
             secret_dock_revealed: false,
@@ -3461,6 +3463,7 @@ impl AppState {
         let prompt = prompt.clone();
         self.modal = ActiveModal::None;
         self.open_new_chat(tx);
+        self.new_chat_temporary = false;
         // Only the displayed prompt belongs in this chat, never a pending draft or attachment.
         self.send_chat_message(prompt, Vec::new(), tx);
     }
@@ -3476,6 +3479,7 @@ impl AppState {
         match self.route.clone() {
             ActiveRoute::NewChat => {
                 let model = self.new_chat_model.take();
+                let temporary = std::mem::take(&mut self.new_chat_temporary);
                 if self.demo_mode {
                     let id = format!("demo-{}", self.sessions.len() + 1);
                     let title: String = text.chars().take(42).collect();
@@ -3486,6 +3490,7 @@ impl AppState {
                             title: title.clone(),
                             started_at: chrono::Utc::now().timestamp() as f64,
                             status: Some(ChatStatus::Working),
+                            temporary: temporary.then_some(true),
                             ..Default::default()
                         },
                     );
@@ -3512,6 +3517,7 @@ impl AppState {
                         text,
                         files,
                         model,
+                        temporary,
                         client_id,
                     });
                 }
@@ -3568,6 +3574,7 @@ impl AppState {
                         text,
                         files,
                         model: None,
+                        temporary: false,
                         client_id,
                     });
                 }

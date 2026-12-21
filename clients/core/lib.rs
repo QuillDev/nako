@@ -84,6 +84,14 @@ pub fn start() {
                 s.search_input = TextEdit::new("Rune");
                 s.trigger_search();
             }),
+            ("chat-delete", |s| {
+                demo::load_demo_chat(s, false, false);
+                s.start_delete_chat("ses-rune-1".into());
+            }),
+            ("chat-delete-light", |s| {
+                demo::load_demo_chat(s, false, true);
+                s.start_delete_chat("ses-rune-1".into());
+            }),
             ("settings-general", |s| demo::load_demo_settings(s, SettingsPage::General)),
             ("settings-models", |s| demo::load_demo_settings(s, SettingsPage::Models)),
             ("settings-providers", |s| demo::load_demo_settings(s, SettingsPage::Providers)),

@@ -1,5 +1,6 @@
 import type { AppConfig } from "../config/index.ts";
 import type { SessionStore } from "../db/sessions.ts";
+import type { AuthLoader } from "../providers/auth.ts";
 import type { ToolContext } from "../providers/types.ts";
 import type { SkillsStore } from "../skills/store.ts";
 import type { SecretsVault } from "../vault/vault.ts";
@@ -29,7 +30,7 @@ export type CoreToolDeps = {
   config?: AppConfig;
   liveConfig?: () => Promise<AppConfig> | AppConfig;
   env?: Record<string, string | undefined>;
-  providerKey?: (name: string) => string | undefined;
+  auth?: AuthLoader;
   skills?: SkillsStore;
   sessions?: SessionStore;
   /** SQLite history for searching chats and any events registered by the host. */

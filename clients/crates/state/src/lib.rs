@@ -168,6 +168,9 @@ pub enum ActiveModal {
     ModelConfirm(ModelConfirmState),
     Machine(crate::machines::MachineDialog),
     CreateDesktop,
+    ConfirmDeleteChat {
+        session_id: String,
+    },
     ConfirmPurgeDesktop {
         name: String,
     },
@@ -3982,6 +3985,48 @@ impl AppState {
         self.rename_input = TextEdit::new(title);
         self.close_popovers();
         self.modal = ActiveModal::RenameChat { session_id };
+    }
+
+    pub fn start_delete_chat(&mut self, session_id: String) {
+        self.close_popovers();
+        self.modal = ActiveModal::ConfirmDeleteChat { session_id };
+    }
+
+    pub fn confirm_delete_chat(&mut self) {
+        let ActiveModal::ConfirmDeleteChat { session_id: id } = std::mem::take(&mut self.modal) else {
+            return;
+        };
+        self.sessions.retain(|x| x.id != id);
+        self.snoozed_sessions.retain(|x| x.id != id);
+        self.archived_sessions.retain(|x| x.id != id);
+        self.search_hits.retain(|x| x.id != id);
+        self.invalidate_cached_session(&id);
+        if self.group_dock.mini_id.as_ref() == Some(&id) {
+            self.group_dock = GroupDockState::default();
+            // The composer goes back to the chat behind the dock.
+            let behind = self.current_draft_key().unwrap_or_default();
+            self.restore_draft(&behind);
+        }
+        if matches!(&self.route, ActiveRoute::Chat(open) if open == &id) {
+            self.reset_chat_files();
+            self.route = ActiveRoute::NewChat;
+            self.current = None;
+            self.live = Live::default();
+            self.processes.clear();
+            self.restore_draft("new");
+            self.show_route_in_address();
+        }
+        if self.last_chat_route.as_ref() == Some(&id) {
+            self.last_chat_route = None;
+        }
+        self.drafts.remove(&id);
+        if !self.demo_mode {
+            if self.config.last_session.as_ref() == Some(&id) {
+                self.config.last_session = None;
+            }
+            self.store_drafts();
+            self.send_cmd(BackendCmd::DeleteSession(id));
+        }
     }
 
     pub fn start_snooze(&mut self, session_id: String) {

@@ -308,6 +308,24 @@ export class Hub {
     return { ok: true as const };
   }
 
+  async deleteChat(session: string) {
+    await this.portalOnly(session);
+    if (await this.backend("chat_of", session) === INBOX) throw new BadRequestError("The Notifications chat can't be deleted");
+    await this.forget(await this.backend("delete_chat", session));
+    return { ok: true as const };
+  }
+
+  /** Drops everything held for a deleted chat's threads. */
+  async forget(sessions: unknown) {
+    for (const session of Array.isArray(sessions) ? sessions.map(String) : []) {
+      this.#turns.forget(session);
+      this.titles.delete(session);
+      this.unread.delete(session);
+      if (this.status.delete(session)) await this.broadcast({ kind: "status", session, status: null, unread: false });
+    }
+    await this.broadcast({ kind: "sessions.changed" });
+  }
+
   async snooze(session: string, until: number | null) {
     await this.portalOnly(session);
     if (until !== null) {

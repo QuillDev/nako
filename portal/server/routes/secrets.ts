@@ -9,6 +9,7 @@ import {
   VaultLoginSecret, VaultLoginWrite, VaultPasskeySave, VaultTotpCode, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
 } from "../contracts/settings.ts";
 import { matchesSignInSite, originAllowedForItem } from "../gateway/auth/flows.ts";
+import { rpIdMatchesHost } from "../gateway/auth/passkeys-store.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
@@ -39,10 +40,10 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const verification = vaultVerification(store, origin, cookie);
   const vault = vaultPassword(store, origin, cookie, token => hub.connected ? hub.desktopVaultCheck(token) : Promise.resolve(false));
-  function exactSite(site: { origin: string; rp_id?: string | undefined; cross_origin?: boolean | undefined }) {
+  function requireSite(site: { origin: string; rp_id?: string | undefined; cross_origin?: boolean | undefined }, matches: (rpId: string, host: string) => boolean) {
     const url = URL.parse(site.origin);
-    if (site.cross_origin || url?.protocol !== "https:" || url.origin !== site.origin || url.hostname !== site.rp_id ||
-        (url.hostname === origin.hostname && url.origin !== origin.origin)) throw httpError(400);
+    if (site.cross_origin || url?.protocol !== "https:" || url.origin !== site.origin || !site.rp_id || !matches(site.rp_id, url.hostname) ||
+        (site.rp_id === origin.hostname && url.origin !== origin.origin)) throw httpError(400);
   }
   const auth = (handler: Handler): Handler => (request, params) => {
     requireLogin(store, request, cookie);
@@ -84,14 +85,14 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     "POST /api/nakopass/save": async request => {
       await vault.verify(request);
       const { passkey } = await readBody(request, VaultPasskeySave);
-      exactSite(passkey);
+      requireSite(passkey, (rpId, host) => rpId === host);
       await available();
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },
     "POST /api/nakopass/assert": async request => {
       await vault.verify(request, true);
       const body = await readBody(request, AgentPasskeyAssert);
-      exactSite(body);
+      requireSite(body, rpIdMatchesHost);
       await available();
       return json(await hub.assertAgentPasskey(body, true));
     },

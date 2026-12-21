@@ -324,7 +324,7 @@ test("Bitwarden import stores encrypted passwords, TOTP, and P-256 + Ed25519 pas
 
 test("one owner master password unlocks Chrome and Android independently and changing it locks both", async () => {
   let now = 100_000;
-  const { handler, origin, ownerToken, memberToken } = await makePortalHarness(() => now);
+  const { handler, origin, ownerToken, memberToken, pkStore } = await makePortalHarness(() => now);
   const chrome = { Origin: PASSKEY_EXTENSION_ORIGIN, "X-Nako-Extension": "1" };
   const android = { Origin: origin.origin, "X-Nako-Client": "android" };
   const owner = { Origin: origin.origin, Cookie: `__Host-portal=${ownerToken}` };
@@ -376,6 +376,23 @@ test("one owner master password unlocks Chrome and Android independently and cha
   const second = await api("nakopass/assert", browser, { ...assertion, challenge: "BwgJ" });
   expect(second.status).toBe(200);
   expect(Buffer.from((await second.json()).authenticator_data, "base64url")[32]! & 4).toBe(4);
+  // A passkey signs in on its own site and subdomains, never on a lookalike, parent or sibling.
+  const parent = { ...passkey, origin: "https://acme.test", rp_id: "acme.test", credential_id: Buffer.from(randomUUID()).toString("base64") };
+  const shared = { name: pkStore.saveFromApi(parent).name, rp_id: "acme.test", challenge: "CgsM" };
+  const subdomain = await api("nakopass/assert", browser, { ...shared, origin: "https://accounts.acme.test" });
+  expect(subdomain.status).toBe(200);
+  expect(Buffer.from((await subdomain.json()).authenticator_data, "base64url").subarray(0, 32))
+    .toEqual(createHash("sha256").update("acme.test").digest());
+  const child = { ...parent, origin: "https://accounts.acme.test", rp_id: "accounts.acme.test", credential_id: Buffer.from(randomUUID()).toString("base64") };
+  const narrow = { name: pkStore.saveFromApi(child).name, rp_id: "accounts.acme.test", challenge: "CgsM" };
+  for (const refused of [
+    { ...shared, origin: "https://evilacme.test" }, { ...shared, origin: "https://acme.test.evil.test" },
+    { ...narrow, origin: "https://acme.test" }, { ...narrow, origin: "https://mail.acme.test" },
+    { ...assertion, origin: `https://evil.${origin.hostname}` },
+  ]) expect((await api("nakopass/assert", browser, refused)).status).toBe(400);
+  const broad = { ...parent, origin: "https://accounts.acme.test", credential_id: Buffer.from(randomUUID()).toString("base64") };
+  expect((await api("nakopass/save", browser, { ...save, passkey: broad })).status).toBe(400);
+  expect(pkStore.list()).toHaveLength(3);
   const locked = await open(chrome, { password });
   expect((await api("nakopass/lock", locked, {})).status).toBe(200);
   expect((await api("vault-logins", locked)).status).toBe(401);

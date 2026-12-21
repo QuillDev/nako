@@ -178,7 +178,7 @@ export class CoreAgent implements CoreFacade {
       config,
       liveConfig: () => this.#runtime.config.get(),
       env,
-      providerKey: (name) => auth.env(name),
+      auth,
       skills,
       sessions: this.#runtime.store,
       historyPath: this.#historyPath(),
@@ -801,6 +801,11 @@ export class CoreAgent implements CoreFacade {
 
   hasRunningProcesses(): boolean {
     return this.#context?.tools.terminal.list().some(proc => proc.exitCode === null) ?? false;
+  }
+
+  async stopProcesses(sessionId: string): Promise<void> {
+    const { terminal } = (await this.getContext()).tools;
+    for (const entry of terminal.list()) if (entry.sessionId === sessionId) terminal.kill(entry);
   }
 
   async processes(sessionId: string): Promise<unknown[]> {

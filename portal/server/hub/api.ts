@@ -81,6 +81,8 @@ export interface Hub {
   interrupt(session: string, actor?: "owner"): Promise<{ ok: true }>;
   answer(requestId: unknown, result: JsonObject): Promise<{ ok: true }>;
   archive(session: string, archived?: boolean): Promise<{ ok: true }>;
+  deleteChat(session: string): Promise<{ ok: true }>;
+  forget(sessions: unknown): Promise<void>;
   snooze(session: string, until: number | null): Promise<{ ok: true }>;
   snoozeWoke(session: string, title: unknown): Promise<void>;
   rename(session: string, title: unknown): Promise<{ ok: true }>;

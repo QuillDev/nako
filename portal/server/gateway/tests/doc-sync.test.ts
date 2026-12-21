@@ -613,49 +613,49 @@ describe("native doc sync: Google Drive", () => {
   });
 });
 
+const partRows = (n: number) => Array.from({ length: n }, (_, i) => i === 0 ? ["Part", "Note"] : [`part${i + 1}`, `note${i + 1}`]);
+const openSheetStore = () => {
+  const home = makeTempHome();
+  const store = DocStore.forRoot(home, {});
+  store.ensureInitialized();
+  const backend = new FakeGoogleBackend();
+  backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
+  let version = 0;
+  const pull = async (name: string, values: unknown[][]) => {
+    backend.addSheet("sh", name, [{ sheetId: 1, title: "Parts", values }], { parents: [DEFAULT_WORK_FOLDER_ID], version: String(++version) });
+    await pullDriveFile(store, backend, "work", "sh", { track: true });
+  };
+  const chunks = () => {
+    const db = new Database(store.indexDbPath, { readonly: true });
+    try {
+      return db.query<{ id: number; chunk_index: number; location: string; deep_link: string; content: string; line_start: number; line_end: number }, []>(
+        "SELECT id, chunk_index, location, deep_link, content, line_start, line_end FROM chunks ORDER BY chunk_index",
+      ).all();
+    } finally { db.close(); }
+  };
+  const find = (query: string) => searchCachedDocs(home, query, 50, {}).results;
+  return { pull, chunks, find };
+};
+
 describe("native doc sync: re-indexing an edited sheet", () => {
   test("leaves the same chunks and search results as indexing the final sheet from scratch, and keeps untouched chunks", async () => {
-    const rows = (n: number) => Array.from({ length: n }, (_, i) => i === 0 ? ["Part", "Note"] : [`part${i + 1}`, `note${i + 1}`]);
-    const open = () => {
-      const home = makeTempHome();
-      const store = DocStore.forRoot(home, {});
-      store.ensureInitialized();
-      const backend = new FakeGoogleBackend();
-      backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
-      let version = 0;
-      const pull = async (name: string, values: unknown[][]) => {
-        backend.addSheet("sh", name, [{ sheetId: 1, title: "Parts", values }], { parents: [DEFAULT_WORK_FOLDER_ID], version: String(++version) });
-        await pullDriveFile(store, backend, "work", "sh", { track: true });
-      };
-      const chunks = () => {
-        const db = new Database(store.indexDbPath, { readonly: true });
-        try {
-          return db.query<{ id: number; chunk_index: number; location: string; deep_link: string; content: string; line_start: number; line_end: number }, []>(
-            "SELECT id, chunk_index, location, deep_link, content, line_start, line_end FROM chunks ORDER BY chunk_index",
-          ).all();
-        } finally { db.close(); }
-      };
-      const find = (query: string) => searchCachedDocs(home, query, 50, {}).results;
-      return { pull, chunks, find };
-    };
-
-    const edited = open();
-    await edited.pull("Parts list", rows(101));
+    const edited = openSheetStore();
+    await edited.pull("Parts list", partRows(101));
     const before = edited.chunks();
     expect(before.length).toBe(4);
 
-    const oneCell = rows(101);
+    const oneCell = partRows(101);
     oneCell[39] = ["part40", "replacedword"];
-    const grown = [...oneCell, ...rows(130).slice(101)];
+    const grown = [...oneCell, ...partRows(130).slice(101)];
     const inserted = [...grown.slice(0, 1), ["insertedpart", "insertednote"], ...grown.slice(1)];
     const steps: Array<[string, unknown[][]]> = [
-      ["Parts list", oneCell], ["Parts list", grown], ["Parts list", inserted], ["Renamed ledger", inserted], ["Renamed ledger", rows(30)],
+      ["Parts list", oneCell], ["Parts list", grown], ["Parts list", inserted], ["Renamed ledger", inserted], ["Renamed ledger", partRows(30)],
     ];
     for (const [name, values] of steps) {
       await edited.pull(name, values);
-      const scratch = open();
+      const scratch = openSheetStore();
       await scratch.pull(name, values);
-      const plain = (list: ReturnType<typeof edited.chunks>) => list.map(({ id: _, ...row }) => row);
+      const plain = (list: ReturnType<typeof edited.chunks>) => list.map((row) => ({ ...row, id: 0 }));
       expect(plain(edited.chunks())).toEqual(plain(scratch.chunks()));
       for (const query of ["note40", "replacedword", "note120", "insertednote", "part3", "Renamed", "Parts", "Part"]) {
         expect(edited.find(query)).toEqual(scratch.find(query));

@@ -5,8 +5,10 @@ import { vaultVerification } from "../auth/vault-verification.ts";
 import { privateWrite } from "../errors.ts";
 import type { Hub } from "../hub/api.ts";
 import {
-  AgentPasskeyAssert, AgentPasskeyWrite, BitwardenImportWrite, SecretWrite, VaultLoginWrite, VaultPasskeySave, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
+  AgentPasskeyAssert, AgentPasskeyInfo, AgentPasskeyWrite, BitwardenImportWrite, NakopassFill, NakopassSite, SecretWrite, VaultLoginInfo,
+  VaultLoginSecret, VaultLoginWrite, VaultPasskeySave, VaultTotpCode, VerifiedPasskeyAssert, VerifiedPasskeyWrite,
 } from "../contracts/settings.ts";
+import { matchesSignInSite, originAllowedForItem } from "../gateway/auth/flows.ts";
 import { httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import type { Store } from "../store/store.ts";
 
@@ -92,6 +94,31 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       await available();
       return json(await hub.assertAgentPasskey(body, true));
     },
+    // Chrome suggestions only ever see logins saved for the page they are drawn on.
+    "POST /api/nakopass/suggestions": vault.auth(async request => {
+      const { url } = await readBody(request, NakopassSite);
+      const page = URL.parse(url);
+      if (!page) throw httpError(400);
+      await available();
+      const logins = VaultLoginInfo.array().parse(await hub.vaultLogins()).filter(item => originAllowedForItem(url, item));
+      const passkeys = AgentPasskeyInfo.array().parse(await hub.agentPasskeys())
+        .filter(passkey => matchesSignInSite(page, { uris: [passkey.origin], passkey_rp_ids: [passkey.rp_id] }));
+      return json({
+        logins: logins.map(({ id, label, username, has_password, has_totp }) => ({ id, label, username, has_password, has_totp })),
+        passkeys,
+      });
+    }),
+    "POST /api/nakopass/fill": vault.auth(async request => {
+      const { url, id, field } = await readBody(request, NakopassFill);
+      await available();
+      const item = VaultLoginInfo.array().parse(await hub.vaultLogins()).find(login => login.id === id);
+      if (!item || !originAllowedForItem(url, item)) throw httpError(403, "This login is not saved for this site");
+      const value = field === "username" ? item.username
+        : field === "password" ? item.has_password && VaultLoginSecret.parse(await hub.vaultLoginSecret(id)).password
+        : item.has_totp && VaultTotpCode.parse(await hub.vaultLoginTotp(id)).code;
+      if (!value) throw httpError(404, `This login has no ${field}`);
+      return json({ value });
+    }),
     "GET /api/agent-passkeys": vault.auth(async () => {
       await available();
       return json(await hub.agentPasskeys());

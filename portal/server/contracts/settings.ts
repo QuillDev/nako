@@ -87,6 +87,12 @@ export const VaultLoginInfo = z.object({
   created_at: time,
   updated_at: time,
 });
+export const NakopassSite = z.object({ url: id });
+export const NakopassLogin = z.object({ id, label: id, username: text.nullable(), has_password: flag, has_totp: flag });
+export const NakopassSuggestions = z.object({ logins: NakopassLogin.array(), passkeys: AgentPasskeyInfo.array() });
+export const NakopassField = z.enum(["username", "password", "totp"]);
+export const NakopassFill = z.object({ url: id, id, field: NakopassField });
+export const NakopassFillValue = z.object({ value: id });
 export const VaultLoginWrite = z.object({
   id: id.optional(),
   label: text.optional(),
@@ -174,6 +180,8 @@ export const endpoints = {
   "POST /api/nakopass/lock": { name: "lock_vault", response: Acknowledged },
   "POST /api/nakopass/save": { name: "vault_save_passkey", body: VaultPasskeySave, response: AgentPasskeyInfo },
   "POST /api/nakopass/assert": { name: "vault_assert_passkey", body: AgentPasskeyAssert, response: AgentPasskeyAssertion },
+  "POST /api/nakopass/suggestions": { name: "vault_site_suggestions", body: NakopassSite, response: NakopassSuggestions },
+  "POST /api/nakopass/fill": { name: "vault_fill_login", body: NakopassFill, response: NakopassFillValue },
   "GET /api/agent-passkeys": { name: "list_agent_passkeys", response: AgentPasskeyInfo.array() },
   "POST /api/agent-passkeys": { name: "save_agent_passkey", body: AgentPasskeyWrite, response: AgentPasskeyInfo },
   "POST /api/agent-passkeys/verify/options": { name: "agent_passkey_verification", body: PasskeyVerificationScope, response: LoginOptions },

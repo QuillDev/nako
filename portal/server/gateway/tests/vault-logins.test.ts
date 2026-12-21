@@ -401,3 +401,38 @@ test("one owner master password unlocks Chrome and Android independently and cha
   now += 61;
   await open(chrome, { password: next });
 });
+
+test("Chrome suggestions only offer and fill a login on the site it was saved for", async () => {
+  const { handler, origin, ownerToken, loginStore, pkStore } = await makePortalHarness();
+  const owner = { Origin: origin.origin, Cookie: `__Host-portal=${ownerToken}` };
+  const chrome = { Origin: PASSKEY_EXTENSION_ORIGIN, "X-Nako-Extension": "1" };
+  const api = (path: string, headers: Record<string, string>, payload: unknown) => handler(new Request(`${origin.origin}/api/${path}`, {
+    method: "POST", body: JSON.stringify(payload), headers: { "Content-Type": "application/json", ...headers },
+  }));
+  const password = randomUUID();
+  expect((await api("nakopass/password", owner, { password })).status).toBe(200);
+  const { token } = await (await api("nakopass/unlock", chrome, { password })).json();
+  const vault = { ...chrome, "X-Nako-Vault": token };
+  const acme = loginStore.saveFromApi({ label: "Acme", username: "alice@acme.test", password: "acme-pass", totp_secret: "JBSWY3DPEHPK3PXP", uris: ["https://acme.test"] });
+  loginStore.saveFromApi({ label: "Other", username: "bob@other.test", password: "other-pass", uris: ["https://other.test"] });
+  pkStore.saveFromApi({
+    rp_id: "acme.test", origin: "https://acme.test", account: "alice@acme.test", credential_id: Buffer.from(randomUUID()).toString("base64"),
+    private_key: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
+  });
+
+  const onAcme = await (await api("nakopass/suggestions", vault, { url: "https://acme.test/login" })).json();
+  expect(onAcme.logins.map((login: { username: string }) => login.username)).toEqual(["alice@acme.test"]);
+  expect(onAcme.passkeys.map((passkey: { account: string }) => passkey.account)).toEqual(["alice@acme.test"]);
+  expect(JSON.stringify(onAcme)).not.toContain("acme-pass");
+  const fill = (url: string, field: string) => api("nakopass/fill", vault, { url, id: acme.id, field });
+  expect(await (await fill("https://acme.test/login", "password")).json()).toEqual({ value: "acme-pass" });
+  expect(await (await fill("https://acme.test/login", "totp")).json()).toEqual({ value: generateTotp("JBSWY3DPEHPK3PXP")!.code });
+
+  for (const url of ["https://evil.test/login", "https://acme.test.evil.test/login", "http://acme.test/login"]) {
+    expect(await (await api("nakopass/suggestions", vault, { url })).json()).toEqual({ logins: [], passkeys: [] });
+    const refused = await fill(url, "password");
+    expect(refused.status).toBe(403);
+    expect(await refused.text()).not.toContain("acme-pass");
+  }
+  expect((await api("nakopass/suggestions", chrome, { url: "https://acme.test/login" })).status).toBe(401);
+});

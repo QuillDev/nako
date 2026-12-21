@@ -178,7 +178,6 @@ export class CoreAgent implements CoreFacade {
       config,
       liveConfig: () => this.#runtime.config.get(),
       env,
-      auth,
       skills,
       sessions: this.#runtime.store,
       historyPath: this.#historyPath(),

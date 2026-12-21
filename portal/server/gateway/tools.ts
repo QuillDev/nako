@@ -12,8 +12,6 @@ import { type BuiltinTools, type CoreToolDeps, createCoreTools, registerBuiltinT
 import { type CronJob, createCronTools } from "./tools/cron.ts";
 import { portalContextPolicy } from "./context.ts";
 import { createGroupTools, type PortalApiCall } from "./tools/groups.ts";
-import { AuthLoader } from "../../../agent/src/providers/auth.ts";
-import { createImageGenTools } from "./tools/image_gen.ts";
 import { createLocationTools } from "./tools/location.ts";
 import { createMessageLogTools, type SlackHistory } from "./tools/message-log.ts";
 import { createMessagingTools, type SendMessageFn } from "./tools/messaging.ts";
@@ -27,7 +25,6 @@ const DEFERRED = new Set([
   "browser_sign_in",
   "browser_register_passkey",
   "computer_use",
-  "image_generate",
   "message_log",
   "send_message",
   "slack_message",
@@ -55,9 +52,8 @@ export type PortalToolDeps = {
   runCronJob?: (job: CronJob, ctx: ToolContext) => Promise<unknown>;
 };
 
-/** Browser, computer use and image generation: integrations the Portal machine provides. */
+/** Browser and computer use: integrations the Portal machine provides. */
 function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions): RegisteredTool[] {
-  const env = core.env ?? process.env;
   const browserCfg = core.config?.browser ?? {};
   const chats = core.sessions && chatLiveness(core.sessions);
   const desktopEndpoint = async (name: string, ctx: ToolContext) => {
@@ -109,7 +105,6 @@ function integrationTools(core: CoreToolDeps, browserSessions: BrowserSessions):
       chats,
     }),
     ...createComputerUseTools({ rootHome: core.rootHome }),
-    ...createImageGenTools({ rootHome: core.rootHome, env, auth: core.auth ?? new AuthLoader({ rootHome: core.rootHome, env }), config: core.config?.image_gen }),
   ];
 }
 

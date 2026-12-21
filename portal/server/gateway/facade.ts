@@ -86,6 +86,10 @@ class PortalAgent extends CoreAgent {
     super(runtime, options);
   }
 
+  providerAuth(config: AppConfig) {
+    return this.getModelContext(config).auth;
+  }
+
   async prepareSessionModel(body: unknown) {
     return this.modelsService.prepareSessionModel(await this.getContext(), body);
   }

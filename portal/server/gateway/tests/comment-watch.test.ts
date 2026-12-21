@@ -413,7 +413,7 @@ test("prior Drive usage enables both modules and brings watched files along, and
 
   await upgrade(w.runtime, {});
   const { modules } = await w.runtime.config.get();
-  expect(modules).toEqual({ drive_comments: { enabled: true, settings: {} }, drive_sync: { enabled: true, settings: { interval_seconds: 300, alert_target: "slack:D123" } } });
+  expect(modules).toEqual({ drive_comments: { enabled: true, settings: {} }, drive_sync: { enabled: true, settings: { interval_seconds: 300, alert_target: "slack:D123" } }, image: { enabled: true } });
   expect(await w.host.call("drive_comments", "list")).toMatchObject([{ id: FILE, name: "Old sheet", home: w.home.id }]);
 
   await w.host.set("drive_comments", { enabled: false });

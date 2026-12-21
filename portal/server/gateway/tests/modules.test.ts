@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -22,6 +22,7 @@ import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } fro
 import { activeHold, grantDesktopAccess, hasDesktopGrant, privateAccess, registerHold } from "../desktops/privacy.ts";
 import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
+import { createImage } from "../modules/image/index.ts";
 import { createReview } from "../modules/review/index.ts";
 import { checkWatch, type ReviewContext, Watches } from "../modules/review/watches.ts";
 import { PortalLink } from "../transports/portal-link.ts";
@@ -74,7 +75,7 @@ async function world(modules: NakoModule[], speech?: { lines: Array<string | (()
   };
   const host = new ModuleHost({ runtime, modules, portal: call, notify: async (text) => void inbox.push(text), post: async (target, content, options) => {
     await link.post(target.slice("portal:".length), content, options);
-  }, judge: speech?.judge ?? (async () => null), now: () => clock.now });
+  }, judge: speech?.judge ?? (async () => null), providerAuth: (config) => runtime.facade.providerAuth?.(config), now: () => clock.now });
   host.start();
   const api = createApi(runtime, { token: "api-token", webhook: (name, path, request) => host.webhook(name, path, request) });
   const post = (path: string, body: string, headers: Record<string, string> = {}) => api.handle(new Request(`http://localhost${path}`, { method: "POST", body, headers }));
@@ -2186,4 +2187,68 @@ test("local Dive holds Windows ctrl across a shifted shortcut and releases befor
     ]);
     expect(packets().slice(-2).map(p => p.event.held_modifiers)).toEqual([["ctrl"], []]);
   } finally { dive.stop(); }
+});
+
+test("images are made on the signed-in subscription asked for, else the first in the owner's order, and settings offer only those set up", async () => {
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  const bin = mkdtempSync(join(tmpdir(), "nako-agy-"));
+  // A stand-in for agy: saves the first reference image as its result, or explains why it made none.
+  const agy = join(bin, "agy");
+  writeFileSync(agy, `#!/usr/bin/env bun
+import { copyFileSync, mkdirSync } from "node:fs";
+const reference = process.argv.at(-1).match(/^\\/.*reference-1.*$/m)?.[0];
+const chat = crypto.randomUUID();
+const folder = process.env.HOME + "/.gemini/antigravity-cli/brain/" + chat;
+mkdirSync(folder, { recursive: true });
+console.log(JSON.stringify({ event: "init", conversation_id: chat }));
+if (reference) copyFileSync(reference, folder + "/result.jpg");
+console.log(JSON.stringify({ event: "result", result: { response: reference ? "Saved" : "I can't draw that" } }));
+`, { mode: 0o755 });
+  const photo = join(bin, "photo.jpg");
+  writeFileSync(photo, jpeg);
+  const chatgpt = async () => new Response(`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "image_generation_call", result: png.toString("base64") } })}\n\n`);
+
+  const home = async (signedIn: { codex: boolean; agy: boolean }) => {
+    const w = await world([createImage({ fetch: chatgpt, env: { HOME: mkdtempSync(join(tmpdir(), "nako-agy-home-")), PATH: process.env.PATH } })]);
+    // Paid keys are never used, even when nothing else is set up.
+    writeFileSync(join(w.rootHome, ".env"), "OPENAI_API_KEY=oa\nOPENROUTER_API_KEY=or\nGEMINI_API_KEY=g\n");
+    if (signedIn.codex) writeFileSync(join(w.rootHome, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "chatgpt-login" } } } }));
+    w.runtime.facade = createAgentFacade(w.runtime, { modules: w.host, connectMcp: false, agyCommand: signedIn.agy ? agy : null });
+    await w.host.set("image", { enabled: true });
+    const offered = async () => (await w.host.view())[0]!.fields[0]!.choices!.map((c) => c.id);
+    const run = async (args: Record<string, unknown> = {}) => {
+      const tool = (await w.tools())[0]!;
+      return await tool.execute(tool.parameters.parse({ prompt: "a red square", ...args }), { sessionId: "s1", accountId: "default", rootHome: w.rootHome, cwd: w.rootHome }) as Record<string, string>;
+    };
+    return { ...w, offered, run };
+  };
+
+  const both = await home({ codex: true, agy: true });
+  expect(await both.offered()).toEqual(["openai-codex", "antigravity"]);
+  const first = await both.run();
+  expect(first).toMatchObject({ provider: "openai-codex", mime_type: "image/png" });
+  expect(readFileSync(first.path!).equals(png)).toBe(true);
+  expect(await both.run({ provider: "antigravity", reference_images: [photo] })).toMatchObject({ provider: "antigravity" });
+
+  await both.host.set("image", { settings: { providers: ["antigravity", "openai-codex"] } });
+  const edited = await both.run({ reference_images: [photo] });
+  expect(edited).toMatchObject({ provider: "antigravity", mime_type: "image/jpeg" });
+  expect(edited.path).toEndWith(".jpg");
+  expect(readFileSync(edited.path!).equals(jpeg)).toBe(true);
+  // A refusal is reported, not quietly retried on the other subscription.
+  await expect(both.run()).rejects.toThrow("I can't draw that");
+
+  // The saved order names only a provider that isn't set up, so the other one still works and says so when it stood in.
+  const one = await home({ codex: true, agy: false });
+  await one.host.set("image", { settings: { providers: ["antigravity"] } });
+  expect(await one.offered()).toEqual(["openai-codex"]);
+  const plain = await one.run();
+  expect(plain.provider).toBe("openai-codex");
+  expect(plain.note).toBeUndefined();
+  expect(await one.run({ provider: "antigravity" })).toMatchObject({ provider: "openai-codex", note: "antigravity isn't set up here, so openai-codex made this image" });
+
+  const none = await home({ codex: false, agy: false });
+  expect(await none.offered()).toEqual([]);
+  expect((await none.run()).error).toContain("No image provider is set up");
 });

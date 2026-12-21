@@ -17,7 +17,7 @@ import { admissionKey, flushAdmissions, requestAdmission } from "../delegation/a
 import { teamDiscordToken, workspaceEnabled } from "../delegation/people.ts";
 import { flushReplies } from "../delegation/requests.ts";
 import { slackWorkspace } from "../delegation/policy.ts";
-import type { ChatConnector, ChatTarget, RequestAudience, RequestDestination, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ThreadEvent } from "./api.ts";
+import type { ChatConnector, ChatTarget, RequestAudience, RequestDestination, FieldChoice, FieldKind, ModuleActions, ModuleChat, ModuleContext, ModuleStore, NakoModule, ProviderAuth, ThreadEvent } from "./api.ts";
 
 const SYNC_MS = 5_000;
 const FLUSH_MS = 60_000;
@@ -36,7 +36,7 @@ const StoredEntry = OutboxSchema.extend({ profile: z.string().optional() });
 
 type Account = { id: string; label: string };
 type Destination = { target: string; label: string };
-export type ModuleField = { key: string; label: string; kind: FieldKind; setup_prompt?: string; destinations?: Destination[]; accounts?: Account[] };
+export type ModuleField = { key: string; label: string; kind: FieldKind; setup_prompt?: string; destinations?: Destination[]; accounts?: Account[]; choices?: FieldChoice[] };
 /** A module as Portal's settings show it. */
 export type ModuleView = { name: string; title: string; enabled: boolean; error: string | null; fields: ModuleField[]; settings: Record<string, unknown> };
 
@@ -50,6 +50,7 @@ export type ModuleHostDeps = {
   notify: (text: string) => Promise<void>;
   post: (target: string, text: string, options?: { displayOnly?: boolean }) => Promise<void>;
   judge: (ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
+  providerAuth?: (config: AppConfig) => ProviderAuth | undefined;
   /** Modules this process never starts, like Discord under --no-discord. */
   off?: readonly string[];
   noDocSync?: boolean;
@@ -88,7 +89,7 @@ export function secretError(module: NakoModule, settings: Record<string, unknown
   return invalid ? `${invalid.label}: select an existing vault secret` : null;
 }
 
-function fieldsOf(module: NakoModule, destinations?: Destination[], accounts?: Account[]): ModuleField[] {
+function fieldsOf(module: NakoModule, destinations?: Destination[], accounts?: Account[], choices?: Record<string, FieldChoice[]>): ModuleField[] {
   return Object.entries(module.settings.shape).map(([key, schema]) => {
     const meta = schema.meta() as { label?: string; kind?: FieldKind; destinations?: boolean; setupPrompt?: string } | undefined;
     const field: ModuleField = { key, label: meta?.label ?? key, kind: meta?.kind ?? "text" };
@@ -96,6 +97,7 @@ function fieldsOf(module: NakoModule, destinations?: Destination[], accounts?: A
     if (prompt) field.setup_prompt = prompt;
     if (meta?.destinations && destinations) field.destinations = destinations;
     if (key === "my_account" && accounts) field.accounts = accounts;
+    if (choices?.[key]) field.choices = choices[key];
     return field;
   });
 }
@@ -357,7 +359,8 @@ export class ModuleHost {
       }));
       const error = this.#running.get(module.name)?.error ?? this.#check(module, config).error;
       const accounts = module.account ? await this.#accounts(module, settings.my_account) : undefined;
-      return { name: module.name, title: module.title, enabled, error: enabled ? error : null, fields: fieldsOf(module, destinations, accounts), settings };
+      const choices = await module.choices?.(this.#actions(module, settings));
+      return { name: module.name, title: module.title, enabled, error: enabled ? error : null, fields: fieldsOf(module, destinations, accounts, choices), settings };
     }));
   }
 
@@ -653,6 +656,7 @@ export class ModuleHost {
         if (!secrets.has(name)) throw new Error(`Module ${module.name} has no setting naming the secret ${name}`);
         return runtime.vault().get(name);
       },
+      providerAuth: async () => this.#deps.providerAuth?.(await runtime.config.get()) ?? null,
       access: (list) => runtime.access.get(list),
       env: (name) => process.env[name] ?? loadEnv(runtime.rootHome)[name],
       currentThread: async session => {

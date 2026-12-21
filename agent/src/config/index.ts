@@ -151,7 +151,6 @@ export const AppConfigSchema = z
     docs: z.record(z.string(), z.unknown()).optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
     desktops: DesktopsSchema.passthrough().optional(),
-    image_gen: z.record(z.string(), z.unknown()).optional(),
     prompt_caching: z.record(z.string(), z.unknown()).optional(),
     compression: z.record(z.string(), z.unknown()).optional(),
     agent: AgentSchema.passthrough().optional(),

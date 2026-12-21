@@ -469,7 +469,7 @@ pub fn provider_icon_png(bytes: &[u8]) -> Result<Vec<u8>, String> {
     Err("That icon is too detailed to fit in 64 KB.".to_owned())
 }
 
-pub use nako_client_contracts::{ModuleField, ModuleFieldKind, ModuleValue};
+pub use nako_client_contracts::{ModuleChoice, ModuleField, ModuleFieldKind, ModuleValue};
 
 pub use nako_client_contracts::ModuleInfo;
 

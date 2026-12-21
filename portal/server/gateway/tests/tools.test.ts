@@ -8,11 +8,9 @@ import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { hydrateUserImages } from "../../../../agent/src/agent/compaction.ts";
 import { fitAnthropicImages } from "../../../../agent/src/providers/anthropic.ts";
-import { AuthLoader } from "../../../../agent/src/providers/auth.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { SkillsStore } from "../../../../agent/src/skills/store.ts";
 import { nextCronRun } from "../tools/cron.ts";
-import { createImageGenTools } from "../tools/image_gen.ts";
 import { createBuiltinTools, defineTool, ToolRegistry } from "../tools/index.ts";
 import { which } from "../../../../agent/src/tools/shared.ts";
 import type { ProcessExit } from "../../../../agent/src/tools/terminal.ts";
@@ -671,85 +669,5 @@ describe("image size limits", () => {
     expect(userImg?.type).toBe("image");
     if (userImg?.type === "image") expect(userImg.base64.length).toBeLessThanOrEqual(MAX_IMAGE_BASE64_BYTES);
     expect(fitted[1]?.content).toEqual([{ type: "text", text: "[Image omitted: exceeded 5MB API limit]" }]);
-  });
-});
-
-describe("image_generate", () => {
-  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64");
-  function imageTool(env: Record<string, string>, config: Record<string, unknown> = {}, signedIn: { codex?: boolean; agy?: string } = {}) {
-    const home = tempDir();
-    if (signedIn.codex) writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: { access_token: "chatgpt-login" } } } }));
-    const auth = new AuthLoader({ rootHome: home, env, agyCommand: signedIn.agy ?? null });
-    const asked: Array<{ host: string; model: string }> = [];
-    const fetch = async (input: string | URL | Request, init?: RequestInit) => {
-      const url = new URL(String(input));
-      const body = JSON.parse(String(init?.body ?? "{}")) as { model?: string };
-      asked.push({ host: url.host, model: body.model ?? url.pathname.split("/").at(-1)!.split(":")[0]! });
-      if (url.host === "chatgpt.com") {
-        const item = { type: "image_generation_call", result: png.toString("base64") };
-        return new Response(`data: ${JSON.stringify({ type: "response.output_item.done", item })}\n\n`);
-      }
-      if (url.host === "openrouter.ai") return Response.json({ choices: [{ message: { images: [{ image_url: { url: `data:image/png;base64,${png.toString("base64")}` } }] } }] });
-      if (url.host === "api.openai.com") return Response.json({ data: [{ b64_json: png.toString("base64") }] });
-      return Response.json({ candidates: [{ content: { parts: [{ inlineData: { data: png.toString("base64") } }] } }] });
-    };
-    const [tool] = createImageGenTools({ rootHome: home, env: { ...env, HOME: home, PATH: process.env.PATH }, auth, config, fetch });
-    const ctx: ToolContext = { sessionId: "s1", accountId: "default", rootHome: home, cwd: home };
-    const run = async (args: Record<string, unknown>) => (await tool!.execute(tool!.parameters.parse({ prompt: "a red square", ...args }), ctx)) as Any;
-    return { run, asked };
-  }
-
-  test("uses a provider that is set up when the asked-for or configured one is not", async () => {
-    // Only OpenRouter has a key, and the config names a chat provider this tool doesn't know.
-    const only = imageTool({ OPENROUTER_API_KEY: "or-key" }, { provider: "claude-subscription", model: "claude-image" });
-    const plain = await only.run({});
-    expect(plain).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image" });
-    expect(plain.note).toBeUndefined();
-    expect(readFileSync(plain.path).equals(png)).toBe(true);
-
-    // Asking for OpenAI with its own model still gets an image, from OpenRouter's default model, and says so.
-    const asked = await only.run({ provider: "openai", model: "gpt-image-1" });
-    expect(asked).toMatchObject({ provider: "openrouter", model: "google/gemini-2.5-flash-image", note: "openai isn't set up here, so openrouter made this image" });
-    expect(only.asked).toEqual([{ host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }, { host: "openrouter.ai", model: "google/gemini-2.5-flash-image" }]);
-
-    // With both keys the asked-for provider and model are used as given.
-    const both = imageTool({ OPENROUTER_API_KEY: "or-key", OPENAI_API_KEY: "oa-key" });
-    expect(await both.run({ provider: "openai", model: "gpt-image-9" })).toMatchObject({ provider: "openai", model: "gpt-image-9" });
-    expect(both.asked).toEqual([{ host: "api.openai.com", model: "gpt-image-9" }]);
-
-    expect((await imageTool({}).run({ provider: "gemini" })).error).toContain("No image provider configured");
-  });
-
-  test("makes images on a signed-in subscription before any paid key", async () => {
-    const chatgpt = imageTool({ OPENROUTER_API_KEY: "or-key" }, {}, { codex: true });
-    const made = await chatgpt.run({});
-    expect(made).toMatchObject({ provider: "openai-codex", mime_type: "image/png" });
-    expect(readFileSync(made.path).equals(png)).toBe(true);
-    expect(chatgpt.asked.map((a) => a.host)).toEqual(["chatgpt.com"]);
-
-    // A stand-in for agy: saves the first reference image as its result, or explains why it made none.
-    const agy = join(tempDir(), "agy");
-    writeFileSync(agy, `#!/usr/bin/env bun
-import { copyFileSync, mkdirSync } from "node:fs";
-const reference = process.argv.at(-1).match(/^\\/.*reference-1.*$/m)?.[0];
-const folder = process.env.HOME + "/.gemini/antigravity-cli/brain/chat1";
-mkdirSync(folder, { recursive: true });
-console.log(JSON.stringify({ event: "init", conversation_id: "chat1" }));
-if (reference) copyFileSync(reference, folder + "/result.jpg");
-console.log(JSON.stringify({ event: "result", result: { response: reference ? "Saved" : "I can't draw that" } }));
-`, { mode: 0o755 });
-    const google = imageTool({ OPENROUTER_API_KEY: "or-key" }, { provider: "antigravity" }, { codex: true, agy });
-    const photo = join(tempDir(), "photo.jpg");
-    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
-    writeFileSync(photo, jpeg);
-    const edited = await google.run({ reference_images: [photo] });
-    expect(edited).toMatchObject({ provider: "antigravity", mime_type: "image/jpeg" });
-    expect(edited.path).toEndWith(".jpg");
-    expect(readFileSync(edited.path).equals(jpeg)).toBe(true);
-
-    // A refusal is reported, not quietly retried on the paid key.
-    const refused = imageTool({ OPENROUTER_API_KEY: "or-key" }, { provider: "antigravity" }, { agy });
-    await expect(refused.run({})).rejects.toThrow("I can't draw that");
-    expect(refused.asked).toEqual([]);
   });
 });

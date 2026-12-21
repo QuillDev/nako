@@ -12,6 +12,7 @@ import type { Vote } from "../../../../agent/src/db/votes.ts";
 import type { InboundAccepted, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import type { AuthLoader } from "../../../../agent/src/providers/auth.ts";
 import type { ChatLiveness } from "../desktops/manager.ts";
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { captureCommand, grantDesktopAccess, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
@@ -22,7 +23,11 @@ export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, ty
 export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
 export { checkDesktopVaultToken, desktopVaultToken, markVaultDesktop, portalLoopback, provisionNakopass, vaultDesktop } from "../desktops/nakopass.ts";
-export { run, which } from "../../../../agent/src/tools/shared.ts";
+export { expandPath, run, which } from "../../../../agent/src/tools/shared.ts";
+export { sniffImageType } from "../../../../agent/src/tools/vision.ts";
+export type { Credential } from "../../../../agent/src/providers/auth.ts";
+export { type FetchLike as ProviderFetch, readSse } from "../../../../agent/src/providers/http.ts";
+export { CODEX_BASE_URL, openWithRefresh, responsesHeaders } from "../../../../agent/src/providers/openai.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
 export { googleClient, googleSettings } from "../../../../agent/src/providers/google-oauth.ts";
@@ -53,6 +58,12 @@ export function includesGoogleAnswer(message: unknown) {
 
 /** How Portal shows a setting; set with `.meta({ label, kind })` as the last call on the field. Add a static `setupPrompt` for Copy and Ask. */
 export type FieldKind = "text" | "longtext" | "number" | "switch" | "list" | "secret" | "preset";
+
+/** An option of a list setting; Portal lets the owner put them in order. */
+export type FieldChoice = { id: string; label: string };
+
+/** The owner's provider logins, shared with chats so they refresh once. */
+export type ProviderAuth = Pick<AuthLoader, "peek" | "resolve" | "refresh">;
 
 export type ThreadEvent = "turn_finished" | "session_archived" | "session_moved";
 /** `to` is the thread a moved one continues in. */
@@ -143,6 +154,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   readonly store: ModuleStore;
   /** A vault secret one of this module's `secret` settings names. */
   secret(name: string): string | null;
+  /** Null where no agent runs, so there are no logins to use. */
+  providerAuth(): Promise<ProviderAuth | null>;
   /** The ids on one of the access lists, like slack-admins. */
   access(list: AccessList): Promise<string[]>;
   /** A value from .env, like SLACK_BOT_TOKEN. */
@@ -218,6 +231,8 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   logSource?: { id: string; label: string };
   /** Resolve a personal account without connecting or granting access. */
   account?: (ctx: ModuleActions<z.output<T>>, id: string) => Promise<string>;
+  /** The options available now for list settings the owner puts in order, by setting key. */
+  choices?: (ctx: ModuleActions<z.output<T>>) => Promise<Record<string, FieldChoice[]>>;
   /** Where its data already was before it was a module. */
   storePrefix?: string;
   validate?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => string | null;

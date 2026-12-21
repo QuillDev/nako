@@ -58,6 +58,9 @@ const OldPeopleSchema = z.object({
 /** The model settings teammates had before there was one. */
 const OldPresetSchema = z.object({ guest_preset: z.string().optional(), shared_preset: z.string().optional(), shared_preset_include_linked: z.boolean().optional() });
 
+/** The image settings from before image generation was a module. */
+const OldImageSchema = z.object({ provider: z.enum(["openai-codex", "antigravity"]) });
+
 const atLeast = (least: number, seconds: number | undefined) => (seconds === undefined ? {} : { interval_seconds: Math.max(least, seconds) });
 
 /** Where profile settings were when upgrades first ran on this database: "yaml" or "database". */
@@ -226,6 +229,18 @@ const STEPS: Step[] = [
         const old = OldPresetSchema.parse(slack);
         slack.team_preset ??= old.guest_preset ?? old.shared_preset;
         for (const key of Object.keys(OldPresetSchema.shape)) delete (slack as Record<string, unknown>)[key];
+      });
+    },
+  },
+  {
+    // Every home had the image tool before it was a module. A new home turns nothing on.
+    done: "upgrade:image-module:default",
+    run: async (runtime) => {
+      await runtime.config.update((config) => {
+        if (!Object.keys(config).length) return;
+        const old = OldImageSchema.safeParse(config.image_gen).data;
+        config.modules = { image: { enabled: true, ...(old ? { settings: { providers: [old.provider] } } : {}) }, ...config.modules };
+        delete config.image_gen;
       });
     },
   },

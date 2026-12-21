@@ -26,6 +26,7 @@ export * from "../../../agent/src/agent/runtime.ts";
 export interface AgentRuntimeFacade extends CoreFacade {
   hasRunningProcesses?: () => boolean;
   prepareSessionModel?: (body: unknown) => ReturnType<import("../../../agent/src/agent/model-service.ts").ModelService["prepareSessionModel"]>;
+  providerAuth?: (config: AppConfig) => import("../../../agent/src/providers/auth.ts").AuthLoader;
   restrictedReply?: import("../../../agent/src/agent/facade.ts").CoreAgent["restrictedReply"];
   draftSlackChange?: (config: AppConfig, input: import("./delegation/slack-draft.ts").DraftRequest) => Promise<number | undefined>;
   /** Whether Nako should answer a Slack message; null when the judge couldn't decide. */

@@ -264,7 +264,8 @@ pub fn start() {
     #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
     let app = {
         let mut app = app;
-        app.overlay(local_dive::spec(), local_dive::LocalDive::default());
+        let overlay = app.overlay(local_dive::spec(), local_dive::LocalDive::default());
+        handle.update(move |s, _| s.local_dive.overlay = Some(local_dive::overlay(overlay)));
         app
     };
 

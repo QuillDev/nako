@@ -1,11 +1,12 @@
 //! A Dive call on this computer, shown in the overlay instead of the desktop viewer.
 
+use crate::machines::MachineDialog;
 use crate::viewer::Viewer;
 use crate::{ActiveModal, AppState, Screen};
 use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
-    DesktopReply, DesktopRequest as Request, MachineState, SkydiveCommand, SkydiveState,
+    DesktopReply, DesktopRequest as Request, HistoryMessage, MachineState, SkydiveState,
 };
 use rune::{Pixels, Tx};
 use std::sync::Arc;
@@ -13,12 +14,18 @@ use std::sync::Arc;
 /// What the overlay shows. `None` hides it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
+    pub starting: bool,
     pub muted: bool,
     pub level: f32,
+    pub speaking: bool,
+    pub request: Option<String>,
     pub step: Option<String>,
     pub answer: Option<String>,
     pub ended: Option<String>,
 }
+
+/// How long to wait for this computer to come online and be shared.
+const START_SECONDS: f64 = 30.0;
 
 pub type Overlay = Box<dyn Fn(Option<Shown>)>;
 
@@ -30,11 +37,13 @@ pub struct LocalDive {
 
 #[derive(Default)]
 struct Run {
-    asked: bool,
+    deadline: f64,
     /// Sharing was off before, so ending the dive turns it off again.
-    shared: bool,
+    asked: bool,
     viewer: Option<Viewer>,
     ready: bool,
+    /// What the owner last asked for on this call.
+    request: Option<String>,
     ended: Option<(String, f64)>,
 }
 
@@ -73,8 +82,13 @@ impl AppState {
             self.stop_local_dive();
             return;
         }
-        self.local_dive.run = Some(Run::default());
+        self.local_dive.run = Some(Run {
+            deadline: tx.clock() + START_SECONDS,
+            ..Run::default()
+        });
+        self.machines.error = None;
         self.machines.refresh_at = 0.0;
+        self.show_local_dive();
         tx.request_poll();
     }
 
@@ -91,7 +105,13 @@ impl AppState {
         if let Some(cmd) = run.viewer.as_mut().and_then(Viewer::close_request) {
             self.send_cmd(cmd);
         }
-        if run.shared && self.machines.sharing {
+        if !run.asked {
+            return;
+        }
+        if matches!(self.modal, ActiveModal::Machine(MachineDialog::Share { .. })) {
+            self.close_modal();
+        }
+        if self.machines.sharing || self.machines.local_busy {
             self.stop_sharing();
         }
     }
@@ -153,6 +173,13 @@ impl AppState {
             self.end_local_dive(error, tx);
             return;
         }
+        let deadline = self.local_dive.run.as_ref().unwrap().deadline;
+        let choosing = !matches!(self.modal, ActiveModal::None) || self.machines.guiding();
+        if tx.clock() >= deadline && !choosing {
+            self.end_local_dive("Couldn’t share this computer. Check your connection.".into(), tx);
+            return;
+        }
+        tx.wake_at(deadline.max(tx.clock() + 0.5));
         if self.machines.rows.is_none() || self.machines.local_busy {
             return;
         }
@@ -169,7 +196,7 @@ impl AppState {
                     self.local_dive.run.as_mut().unwrap().asked = true;
                     self.begin_sharing(&row.id);
                 }
-            } else if matches!(self.modal, ActiveModal::None) && !self.machines.guiding() {
+            } else if !choosing {
                 // The share dialog was dismissed.
                 self.stop_local_dive();
             }
@@ -180,9 +207,8 @@ impl AppState {
         }
         let viewer = Viewer::for_machine(row.name, row.id);
         self.send_cmd(viewer.open_request());
-        let run = self.local_dive.run.as_mut().unwrap();
-        run.shared = run.asked;
-        run.viewer = Some(viewer);
+        self.local_dive.run.as_mut().unwrap().viewer = Some(viewer);
+        self.show_local_dive();
     }
 
     fn poll_local_call(&mut self, tx: &mut Tx) {
@@ -262,9 +288,48 @@ impl AppState {
                 );
                 return;
             }
+            self.load_local_chat();
             self.show_local_dive();
         }
         tx.request_poll();
+    }
+
+    /// Reads the chat when the server says it changed, for the words of the request.
+    fn load_local_chat(&mut self) {
+        let v = self.local_dive.viewer_mut().unwrap();
+        let Some(status) = &v.skydive.status else {
+            return;
+        };
+        let seq = status.chat_seq.unwrap_or_default();
+        if seq == v.chat.last_seq {
+            return;
+        }
+        let Some(session) = status.session.clone() else {
+            return;
+        };
+        v.chat.last_seq = seq;
+        v.chat.request = Arc::new(());
+        let request = v.chat.request.clone();
+        self.send_cmd(BackendCmd::LoadViewerChat { session, since: None, request });
+    }
+
+    pub fn receive_local_chat(&mut self, request: &Arc<()>, messages: &[HistoryMessage]) {
+        let Some(v) = self.local_dive.viewer_mut() else {
+            return;
+        };
+        if !Arc::ptr_eq(&v.chat.request, request) {
+            return;
+        }
+        let said = messages.iter().rev().find_map(|m| match m {
+            HistoryMessage::User { text, origin, .. }
+                if origin.as_ref().is_none_or(|o| matches!(o.r#type.as_str(), "user" | "owner")) =>
+            {
+                Some(text.clone())
+            }
+            _ => None,
+        });
+        self.local_dive.run.as_mut().unwrap().request = said;
+        self.show_local_dive();
     }
 
     /// The first frame means the server can see this computer, so the call can start.
@@ -287,30 +352,35 @@ impl AppState {
         tx.request_poll();
     }
 
-    pub fn cancel_local_dive_task(&mut self, tx: &mut Tx) {
-        if let Some(v) = self.local_dive.viewer_mut() {
-            v.skydive.pending = Some(SkydiveCommand::CancelTask);
-            tx.request_poll();
-        }
-    }
-
     fn show_local_dive(&self) {
-        let Some(v) = self.local_dive.viewer() else {
+        let Some(run) = &self.local_dive.run else {
             return;
         };
-        // The mic is only live once the call has answered with audio.
-        let Some(call) = v.skydive.call.as_ref().filter(|call| call.ready) else {
+        let live = run.viewer.as_ref().and_then(|v| {
+            // The mic is only live once the call has answered with audio.
+            Some((v, v.skydive.call.as_ref().filter(|call| call.ready)?))
+        });
+        let Some((v, call)) = live else {
+            self.local_dive.show(Some(Shown {
+                starting: true,
+                ..Shown::default()
+            }));
             return;
         };
         let status = v.skydive.status.as_ref();
         let step = v.skydive.activity().and_then(|rows| {
+            // Finished rows stay for a few seconds, which covers the gap between actions.
             rows.iter()
                 .find(|row| matches!(row.state, SkydiveState::Running | SkydiveState::Waiting))
+                .or_else(|| rows.first())
                 .map(|row| row.label.clone())
         });
         self.local_dive.show(Some(Shown {
+            starting: false,
             muted: call.muted,
             level: call.level,
+            speaking: status.is_some_and(|s| s.message == "Listening…"),
+            request: run.request.clone(),
             step,
             answer: status
                 .and_then(|s| s.message.strip_prefix("Nako: "))

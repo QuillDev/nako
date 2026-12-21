@@ -1,11 +1,14 @@
 //! The local dive overlay: a dot at the top of the screen that listens, works and asks.
 
+use nako_client_state::AppState;
+use nako_client_state::local_dive::{Overlay, Shown};
 use nako_rune_ui::theme::rgb;
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
-    LoopSpec, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shape,
+    LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, ScreenEdge, Shape,
     Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, row, text,
 };
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -15,6 +18,9 @@ const PILL: f32 = 200.0;
 const COLUMNS: usize = 38;
 const COLUMN_SECONDS: f64 = 0.035;
 const WORD_GAP: f32 = 3.64;
+const MAX_LINE: f32 = 460.0;
+const CHIP_SECONDS: f64 = 1.7;
+const RESULT_SECONDS: f64 = 6.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -31,7 +37,7 @@ pub enum Phase {
 pub struct LocalDive {
     pub phase: Phase,
     pub muted: bool,
-    pub chip: Option<&'static str>,
+    pub chip: Option<String>,
     pub request: String,
     pub step: String,
     pub question: [String; 2],
@@ -39,20 +45,73 @@ pub struct LocalDive {
     pub result: String,
     /// Current mic level, 0 to 1.
     pub level: f32,
-    pub on_stop: Option<Box<dyn Fn() + Send>>,
     levels: VecDeque<f32>,
     next_column: f64,
     chip_until: f64,
+    result_until: f64,
+    last: Option<Shown>,
+    answer_seen: Option<String>,
     wave: LiveShape,
     ring: Option<Live<[f32; 2]>>,
 }
 
 impl LocalDive {
-    fn toggle_mute(&mut self, tx: &mut Tx) {
-        self.muted = !self.muted;
-        self.chip = Some(if self.muted { "Muted" } else { "Listening" });
-        self.chip_until = tx.clock() + 1.7;
+    fn set_muted(&mut self, muted: bool, tx: &mut Tx) {
+        self.muted = muted;
+        self.chip = Some(if muted { "Muted" } else { "Listening" }.into());
+        self.chip_until = tx.clock() + CHIP_SECONDS;
         tx.wake_at(self.chip_until);
+    }
+
+    /// Follows the call. Returns whether the view has to be drawn again.
+    pub fn follow(&mut self, shown: Shown, tx: &mut Tx) -> bool {
+        self.level = shown.level;
+        if self.last.as_ref().is_some_and(|last| Shown { level: last.level, ..shown.clone() } == *last)
+        {
+            return false;
+        }
+        let before = self.last.replace(shown.clone()).unwrap_or_default();
+        tx.animated();
+        if shown.starting || shown.ended.is_some() {
+            self.muted = false;
+            self.answer_seen = None;
+            self.enter(Phase::Listening);
+            self.chip = Some(shown.ended.map_or("Connecting…".into(), |reason| fit(&reason, 12.0)));
+            self.chip_until = f64::INFINITY;
+            return true;
+        }
+        if before.starting || before.ended.is_some() || shown.muted != self.muted {
+            self.set_muted(shown.muted, tx);
+        }
+        self.request = shown.request.as_deref().map(|line| fit(line, 13.0)).unwrap_or_default();
+        if shown.answer != self.answer_seen {
+            self.answer_seen = shown.answer.clone();
+            if let Some(answer) = &shown.answer {
+                self.result = fit(answer, 13.0);
+                self.result_until = tx.clock() + RESULT_SECONDS;
+                tx.wake_at(self.result_until);
+            }
+        }
+        let phase = if shown.speaking && !shown.muted {
+            // The words on hand are from the request before this one.
+            self.request.clear();
+            Phase::Speaking
+        } else if shown.answer.is_some() && tx.clock() < self.result_until {
+            Phase::Done
+        } else if let Some(step) = &shown.step {
+            self.step = fit(step, 13.0);
+            Phase::Working
+        } else {
+            Phase::Listening
+        };
+        if phase != self.phase {
+            self.enter(phase);
+        }
+        // The card opens where the label sits.
+        if phase != Phase::Listening && !(phase == Phase::Speaking && self.request.is_empty()) {
+            self.chip = None;
+        }
+        true
     }
 
     /// Moves to `phase`, closing or opening the ring from where it is.
@@ -79,6 +138,14 @@ impl LocalDive {
                 self.push_level(self.level);
             }
             tx.wake_after(Duration::from_secs_f64(COLUMN_SECONDS));
+        }
+        if self.phase == Phase::Done && self.result_until > 0.0 && now >= self.result_until {
+            self.result_until = 0.0;
+            self.enter(Phase::Listening);
+            // Lets the next update pick the phase again.
+            self.last = None;
+            tx.animated();
+            return true;
         }
         if self.chip.is_some() && now >= self.chip_until {
             self.chip = None;
@@ -172,7 +239,7 @@ const SCENES: &[(&str, fn(&mut LocalDive))] = &[
     }),
     ("muted", |s| {
         s.muted = true;
-        s.chip = Some("Muted");
+        s.chip = Some("Muted".into());
         s.chip_until = f64::INFINITY;
     }),
 ];
@@ -190,6 +257,47 @@ fn words_width(line: &str) -> f32 {
     line.split_whitespace().map(width).sum::<f32>() + count.saturating_sub(1) as f32 * WORD_GAP
 }
 
+/// One line that fits the overlay, cut at a word.
+fn fit(line: &str, size: f32) -> String {
+    let line = line.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
+    let wide = |line: &str| rune::text::measure(line, &[], TextStyle::new(size, 400.0), None).0 > MAX_LINE;
+    if !wide(line) {
+        return line.to_owned();
+    }
+    let mut end = line.len();
+    while end > 0 && wide(&format!("{}…", &line[..end])) {
+        end = line[..end].trim_end().rfind(char::is_whitespace).unwrap_or(0);
+    }
+    if end == 0 {
+        return line.chars().take(40).chain(['…']).collect();
+    }
+    format!("{}…", line[..end].trim_end())
+}
+
+fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
+    if let Some(app) = nako_client_state::runtime::app_handle() {
+        app.update(f);
+    }
+}
+
+/// Shows, follows and hides the overlay as the call goes.
+pub fn overlay(handle: OverlayHandle<LocalDive>) -> Overlay {
+    let visible = Cell::new(false);
+    Box::new(move |shown| match shown {
+        Some(shown) => {
+            handle.update_if(move |s, tx| s.follow(shown, tx));
+            if !visible.replace(true) {
+                handle.fade_in(Duration::from_millis(200));
+            }
+        }
+        None => {
+            if visible.replace(false) {
+                handle.fade_out(Duration::from_millis(200));
+            }
+        }
+    })
+}
+
 fn fade(seconds: f32) -> Curve {
     Curve::tween(seconds, Easing::EASE_OUT)
 }
@@ -200,11 +308,11 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
     if let Some(card) = card(s) {
         root = root.child(card);
     }
-    if let Some(label) = s.chip {
+    if let Some(label) = &s.chip {
         let w = rune::text::measure(label, &[], TextStyle::new(12.0, 400.0), None).0 + 20.0;
         root = root.child(
             row()
-                .key(label)
+                .key(label.clone())
                 .absolute(center - w / 2.0, 54.0)
                 .size(w, 26.0)
                 .center()
@@ -212,7 +320,7 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
                 .fill(rgb(0x111114))
                 .border(1.0, Color::WHITE.alpha(0.14))
                 .shadow(6.0, 20.0, Color::BLACK.alpha(0.4))
-                .child(text(label).font(TextStyle::new(12.0, 400.0)).color(rgb(0x8e8e99)))
+                .child(text(label.clone()).font(TextStyle::new(12.0, 400.0)).color(rgb(0x8e8e99)))
                 .transition(Transition::offset(0.0, -4.0).combined(Transition::opacity()))
                 .transition_motion(fade(0.25), fade(0.3)),
         );
@@ -254,7 +362,13 @@ fn pill(s: &LocalDive) -> El {
         .scale_motion(Curve::ease_in_out(0.25))
         .hover_scale(1.06)
         .press_scale(0.9)
-        .on_press(LocalDive::toggle_mute);
+        .on_press(|s: &mut LocalDive, tx: &mut Tx| {
+            if s.last.as_ref().is_some_and(|last| last.starting || last.ended.is_some()) {
+                return;
+            }
+            s.set_muted(!s.muted, tx);
+            app(AppState::mute_local_dive);
+        });
 
     let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(DOT / 2.0);
     face = if done {
@@ -364,7 +478,7 @@ fn card(s: &LocalDive) -> Option<El> {
         Phase::Listening => return None,
         Phase::Speaking if s.request.is_empty() => return None,
         Phase::Speaking => (28.0 + words_width(&s.request), 36.0),
-        Phase::Working => (60.0 + words_width(&s.request), 66.0),
+        Phase::Working => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
         Phase::Asking => (60.0 + asked(), 58.0),
         Phase::Answering => (60.0 + asked(), 82.0),
         Phase::Done => (28.0 + words_width(&s.result), 36.0),
@@ -437,11 +551,7 @@ fn card(s: &LocalDive) -> Option<El> {
                 .radius(11.0)
                 .fill(Color::WHITE.alpha(0.06))
                 .child(el().size(7.0, 7.0).radius(1.5).fill(fg))
-                .on_press(|s: &mut LocalDive| {
-                    if let Some(stop) = &s.on_stop {
-                        stop();
-                    }
-                })
+                .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
                 .transition(Transition::opacity())
                 .transition_motion(fade(0.25).delay(0.4), fade(0.15)),
         );

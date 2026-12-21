@@ -817,6 +817,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 opened,
                 since,
             } => {
+                s.receive_local_chat(&request, &opened.messages);
                 if let Some(ref mut v) = s.desktops.viewer
                     && Arc::ptr_eq(&v.chat.request, &request)
                 {

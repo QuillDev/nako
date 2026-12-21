@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { DocStore } from "../../../../agent/src/docs/store.ts";
 import { runDocSyncCycle } from "../docs/sync.ts";
-import type { DocumentProvider } from "../docs/sync-types.ts";
+import type { DocumentProvider, SyncAlert } from "../docs/sync-types.ts";
 import type { ModuleContext } from "./api.ts";
 
 export const documentSettings = z.object({
@@ -14,7 +14,13 @@ type Context = Pick<ModuleContext<z.output<typeof documentSettings>>, "rootHome"
 // Two timers can fire together. Queue behind the other provider instead of timing out on its file lock.
 const running = new Map<string, Promise<void>>();
 
-export function scheduleDocuments(ctx: Context, provider: (env: Record<string, string | undefined>) => DocumentProvider<unknown>): void {
+type Cycle = (store: DocStore, provider: DocumentProvider<unknown>) => Promise<{ alert: SyncAlert | null }>;
+
+export function scheduleDocuments(
+  ctx: Context,
+  provider: (env: Record<string, string | undefined>) => DocumentProvider<unknown>,
+  runCycle: Cycle = runDocSyncCycle,
+): void {
   if (ctx.noDocSync) return;
   ctx.every(ctx.settings.interval_seconds * 1000, async () => {
     const env = { NAKO_DOC_STORE: ctx.env("NAKO_DOC_STORE") };
@@ -22,7 +28,7 @@ export function scheduleDocuments(ctx: Context, provider: (env: Record<string, s
     if (!source.configured) return;
     const store = DocStore.forRoot(ctx.rootHome, env);
     const previous = running.get(store.root) ?? Promise.resolve();
-    const cycle = previous.then(() => runDocSyncCycle(store, source));
+    const cycle = previous.then(() => runCycle(store, source));
     const done = cycle.then(() => undefined, () => undefined);
     running.set(store.root, done);
     try {

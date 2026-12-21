@@ -1,5 +1,5 @@
 /** Static file serving for the web app, with ETag, Range, and precompressed siblings. */
-import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readSync, realpathSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, createReadStream, fstatSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, type BigIntStats } from "node:fs";
 import { Readable } from "node:stream";
 import { resolve } from "node:path";
 import { BadRequestError } from "../errors.ts";
@@ -75,7 +75,9 @@ function readRange(fd: number, start: number, count: number) {
   return out.subarray(0, done);
 }
 
-export function fileResponse(request: Request, path: string, headers: Record<string, string>, download = false) {
+const statTag = (_file: string, st: BigIntStats) => `${st.mtimeNs.toString(16)}-${st.size.toString(16)}`;
+
+export function fileResponse(request: Request, path: string, headers: Record<string, string>, download = false, tagOf = statTag) {
   const accept = download ? "" : (request.headers.get("Accept-Encoding") ?? "").toLowerCase();
   let file = path, encoding: string | null = null, st: BigIntStats;
   try {
@@ -96,7 +98,7 @@ export function fileResponse(request: Request, path: string, headers: Record<str
   } catch (error) {
     return bareResponse(request, (error as NodeJS.ErrnoException).code === "EACCES" || (error as NodeJS.ErrnoException).code === "EPERM" ? 403 : 404, headers);
   }
-  const etagOf = (s: BigIntStats) => `${s.mtimeNs.toString(16)}-${s.size.toString(16)}`;
+  const etagOf = (s: BigIntStats) => tagOf(file, s);
   const ifMatch = etags(request.headers.get("If-Match"));
   if (ifMatch !== null && !etagMatch(etagOf(st!), ifMatch, false)) return new Response(null, { status: 412, headers: { ...headers, "Content-Length": "0" } });
   const unmodified = httpDate(request.headers.get("If-Unmodified-Since"));
@@ -167,10 +169,22 @@ function safeResolve(root: string, rel: string): string | null {
 
 const pathName = (rel: string) => rel.split("/").filter((part) => part && part !== ".").at(-1) ?? "";
 
+/** Tags files by content, so a release that leaves a file unchanged keeps browsers' cached copies valid. */
+function contentTags() {
+  const seen = new Map<string, { stat: string; tag: string }>();
+  return (file: string, st: BigIntStats) => {
+    const stat = statTag(file, st);
+    let entry = seen.get(file);
+    if (entry?.stat !== stat) seen.set(file, entry = { stat, tag: Bun.hash(readFileSync(file)).toString(16) });
+    return entry.tag;
+  };
+}
+
 export type StaticOptions = { webRoot: string };
 
 export function staticRoutes(options: StaticOptions): Record<string, Handler> {
   realpathSync(options.webRoot); // a missing web root fails at start
+  const tagOf = contentTags();
 
   return {
     "GET /{path:.*}": (request, { path: matched }) => {
@@ -185,7 +199,7 @@ export function staticRoutes(options: StaticOptions): Record<string, Handler> {
       }
       const headers: Record<string, string> = { "Cache-Control": "no-cache" };
       if (path.slice(path.lastIndexOf("/") + 1) === "sw.js") headers["Service-Worker-Allowed"] = "/";
-      return fileResponse(request, path, headers);
+      return fileResponse(request, path, headers, false, tagOf);
     },
   };
 }

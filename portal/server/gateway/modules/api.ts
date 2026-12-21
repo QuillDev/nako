@@ -31,6 +31,7 @@ export { type FetchLike, HttpStatusError } from "../docs/http.ts";
 export { Fernet } from "../../../../agent/src/vault/fernet.ts";
 export { documentSettings, scheduleDocuments } from "./documents.ts";
 export { driveProvider } from "../docs/sync-drive.ts";
+export { runDriveCycle } from "../docs/drive-cycle.ts";
 export { erpProvider, erpConfigured } from "../docs/sync-erp.ts";
 export { voteOf, type Vote } from "../../../../agent/src/db/votes.ts";
 export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, SlackVerdict, TurnOutput, TurnSink } from "../runtime.ts";

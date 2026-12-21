@@ -89,7 +89,7 @@ pub fn start() {
             ("settings-providers", |s| demo::load_demo_settings(s, SettingsPage::Providers)),
             ("settings-secrets", |s| demo::load_demo_settings(s, SettingsPage::Secrets)),
             ("settings-usage", |s| demo::load_demo_settings(s, SettingsPage::Usage)),
-            ("settings-logs", |s| demo::load_demo_settings(s, SettingsPage::Logs)),
+            ("settings-context", |s| demo::load_demo_settings(s, SettingsPage::Context)),
             ("settings-mcp", |s| demo::load_demo_settings(s, SettingsPage::Mcp)),
             ("settings-modules", |s| demo::load_demo_settings(s, SettingsPage::Modules)),
             ("module-settings", |s| {
@@ -108,6 +108,7 @@ pub fn start() {
             s.poll_machines(tx);
             s.poll_desktops(tx);
             s.poll_account_signin(now);
+            let context_changed = s.poll_context(now, tx);
             s.poll_services(now);
             let feedback_changed = s.poll_feedback(now);
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -122,6 +123,7 @@ pub fn start() {
                 || original_changed
                 || sidebar_changed
                 || video_changed
+                || context_changed
                 || feedback_changed
         }),
         ..AppSpec::new("Nako", (1180.0, 780.0), init_state, ui::view)

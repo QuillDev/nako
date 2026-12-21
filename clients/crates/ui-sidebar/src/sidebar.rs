@@ -110,17 +110,6 @@ pub fn view(
             );
         }
         sb = sb.child(requests.build(k).key("sb-requests"));
-
-        let docs_selected = matches!(s.route, ActiveRoute::Docs);
-        sb = sb.child(
-            SidebarRow::new("Docs")
-                .icon(&icons::LIBRARY)
-                .selected(docs_selected)
-                .height(32.0)
-                .on_select(|s: &mut AppState, tx| s.open_docs(tx))
-                .build(k)
-                .key("sb-docs"),
-        );
     }
 
     let mut desktops = SidebarRow::new("Desktops")

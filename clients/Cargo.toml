@@ -63,7 +63,7 @@ license = "MIT"
 repository = "https://github.com/QuillDev/nako"
 
 [workspace.dependencies]
-nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "1e64597a1b5e68718af5824c467b750e5f924dbc" }
+nako-rune-ui = { git = "https://github.com/QuillDev/nako-rune-ui", rev = "82ba245146e1f1431adae2562c3b2b06043cb1d5" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", default-features = false }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006", features = ["markdown", "syntax", "mermaid"] }
 rune-notify = { git = "https://github.com/anomalyco/rune", rev = "6b78eef30f5d8a981656457d204fd4df2e324006" }

@@ -38,7 +38,7 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
             (SettingsPage::Errors, &icons::CIRCLE_ALERT),
             (SettingsPage::Performance, &icons::GAUGE),
             (SettingsPage::Usage, &icons::CHART_LINE),
-            (SettingsPage::Logs, &icons::SCROLL_TEXT),
+            (SettingsPage::Context, &icons::LIBRARY),
             (SettingsPage::Providers, &icons::PLUG),
             (SettingsPage::Secrets, &icons::KEY_ROUND),
             (SettingsPage::Mcp, &icons::BLOCKS),
@@ -77,16 +77,30 @@ pub fn view(
         );
     }
 
+    let reading_doc = page == SettingsPage::Context && s.docs.active_doc_id.is_some();
+
     let top = if phone && s.settings_mobile_detail {
-        page_header_with_back(
-            "settings-header",
-            page.label(),
-            s,
-            k,
-            cx,
-            Some(|s: &mut AppState| s.settings_mobile_detail = false),
-            trailing,
-        )
+        if reading_doc {
+            page_header_with_back(
+                "settings-header",
+                s.active_doc_title().unwrap_or("Context"),
+                s,
+                k,
+                cx,
+                Some(|s: &mut AppState| s.close_context_doc()),
+                trailing,
+            )
+        } else {
+            page_header_with_back(
+                "settings-header",
+                page.label(),
+                s,
+                k,
+                cx,
+                Some(|s: &mut AppState| s.settings_mobile_detail = false),
+                trailing,
+            )
+        }
     } else {
         page_header("settings-header", "Settings", s, k, cx, trailing)
     };
@@ -111,7 +125,7 @@ pub fn view(
         .px(pad_x)
         .pt(8.0)
         .pb(28.0 + safe[2]);
-    if page != SettingsPage::Logs {
+    if page != SettingsPage::Context {
         content_col = content_col.max_w(576.0);
     }
 
@@ -129,7 +143,7 @@ pub fn view(
                 .on_edit(|s: &mut AppState| &mut s.settings.environment_filter)
                 .build(k),
         ));
-    } else if !phone && page != SettingsPage::Users {
+    } else if !phone && page != SettingsPage::Users && !reading_doc {
         content_col = content_col.child(
             text(page.label())
                 .font(k.ty.body_medium)
@@ -241,7 +255,12 @@ fn nav_rail(
                     Color::TRANSPARENT
                 })
                 .hover_fill(k.c.hover)
-                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_settings(page, tx))
+                .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+                    if page == SettingsPage::Context {
+                        s.close_context_doc();
+                    }
+                    s.open_settings(page, tx);
+                })
                 .child(
                     icon(glyph, 15.0).color(if active {
                         k.c.text_base

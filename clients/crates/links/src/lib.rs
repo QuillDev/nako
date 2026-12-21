@@ -16,7 +16,7 @@ pub enum SettingsPage {
     Errors,
     Performance,
     Usage,
-    Logs,
+    Context,
     Providers,
     Secrets,
     Mcp,
@@ -36,7 +36,7 @@ impl SettingsPage {
             Self::Errors => "Errors",
             Self::Performance => "Performance",
             Self::Usage => "Usage",
-            Self::Logs => "Logs",
+            Self::Context => "Context",
             Self::Providers => "Providers",
             Self::Secrets => "Secrets",
             Self::Mcp => "MCP servers",
@@ -53,7 +53,6 @@ pub enum ActiveRoute {
     Settings(SettingsPage),
     Desktops,
     Requests,
-    Docs,
 }
 
 use rune_kit::TextLink;
@@ -284,7 +283,6 @@ pub fn route_hash(route: &ActiveRoute) -> String {
         ActiveRoute::Settings(page) => format!("#/settings/{}", settings_slug(*page)),
         ActiveRoute::Desktops => "#/desktops".to_owned(),
         ActiveRoute::Requests => "#/requests".to_owned(),
-        ActiveRoute::Docs => "#/docs".to_owned(),
     }
 }
 
@@ -300,7 +298,7 @@ fn settings_slug(page: SettingsPage) -> &'static str {
         SettingsPage::Errors => "errors",
         SettingsPage::Performance => "performance",
         SettingsPage::Usage => "usage",
-        SettingsPage::Logs => "logs",
+        SettingsPage::Context => "context",
         SettingsPage::Providers => "providers",
         SettingsPage::Secrets => "secrets",
         SettingsPage::Mcp => "mcp",
@@ -320,7 +318,7 @@ fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
         "errors" => Some(SettingsPage::Errors),
         "performance" => Some(SettingsPage::Performance),
         "usage" => Some(SettingsPage::Usage),
-        "logs" | "gateway-log" => Some(SettingsPage::Logs),
+        "context" | "logs" | "gateway-log" => Some(SettingsPage::Context),
         "providers" => Some(SettingsPage::Providers),
         "secrets" => Some(SettingsPage::Secrets),
         "mcp" => Some(SettingsPage::Mcp),
@@ -897,8 +895,16 @@ mod tests {
             Some(PortalTarget::Settings(SettingsPage::Models))
         );
         assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/settings/context", origin),
+            Some(PortalTarget::Settings(SettingsPage::Context))
+        );
+        assert_eq!(
+            parse_portal_target("https://portal.nako.bot/#/settings/logs", origin),
+            Some(PortalTarget::Settings(SettingsPage::Context))
+        );
+        assert_eq!(
             parse_portal_target("https://portal.nako.bot/#/settings/gateway-log", origin),
-            Some(PortalTarget::Settings(SettingsPage::Logs))
+            Some(PortalTarget::Settings(SettingsPage::Context))
         );
         assert_eq!(
             parse_portal_target(

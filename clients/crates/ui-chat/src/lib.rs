@@ -56,7 +56,6 @@ pub fn header(
         ActiveRoute::Settings(page) => format!("Settings · {}", page.label()),
         ActiveRoute::Desktops => "Desktops".to_owned(),
         ActiveRoute::Requests => "Requests".to_owned(),
-        ActiveRoute::Docs => "Docs".to_owned(),
     };
 
     let open_in_browser_url = match &s.route {
@@ -65,7 +64,6 @@ pub fn header(
         ActiveRoute::Settings(_) => format!("{}/#/settings", s.origin_str()),
         ActiveRoute::Desktops => format!("{}/#/desktops", s.origin_str()),
         ActiveRoute::Requests => format!("{}/#/requests", s.origin_str()),
-        ActiveRoute::Docs => format!("{}/#/docs", s.origin_str()),
     };
 
     let mut trailing = Vec::new();
@@ -460,7 +458,7 @@ pub fn body(s: &AppState, k: &Kit, cx: &Cx<AppState>, _layer: &mut Vec<El>) -> E
                 outer.child(empty_new_chat(s, k, true, phone))
             }
         }
-        ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests | ActiveRoute::Docs => outer,
+        ActiveRoute::Settings(_) | ActiveRoute::Desktops | ActiveRoute::Requests => outer,
     }
 }
 

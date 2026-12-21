@@ -127,7 +127,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
         SettingsPage::Errors,
         SettingsPage::Performance,
         SettingsPage::Usage,
-        SettingsPage::Logs,
+        SettingsPage::Context,
         SettingsPage::Environments,
     ];
     for page in all_pages {
@@ -159,12 +159,18 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     rt.frame(1.0 / 60.0);
     assert!(matches!(rt.state.modal, ActiveModal::None));
 
-    // Load Docs demo view and verify folder tree + markdown reader mount.
+    // Docs is no longer on the main sidebar and lives inside Settings > Context.
+    assert!(rt.find("sb-docs").is_none());
     rt.update(|s, _| nako_client_demo::load_demo_docs(s));
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.route, ActiveRoute::Docs);
-    assert!(rt.find("docs-view").is_some());
+    assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::Context));
+    assert!(rt.find("settings-view").is_some());
+    assert!(rt.find("context-doc-back").is_some());
+    assert!(rt.find("doc-md-doc-erp").is_some());
+    rt.click("context-doc-back");
     assert!(rt.find("doc-doc-erp").is_some());
+    rt.click("doc-doc-erp");
+    assert!(rt.find("context-doc-back").is_some());
 }
 
 #[test]

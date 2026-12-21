@@ -76,6 +76,14 @@ impl Machines {
         self.refresh_at = 0.0;
     }
 
+    /// The macOS permission guide is open.
+    pub fn guiding(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.permission_for.is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     pub fn changing(&self) -> bool {
         self.change.is_some()
     }
@@ -110,8 +118,8 @@ impl AppState {
         if !self.demo_mode
             && self.screen == Screen::Main
             && self.me.as_ref().is_some_and(|me| me.signed_in)
-            && self.route == ActiveRoute::Desktops
-            && tx.window_visible()
+            && (self.local_dive.starting()
+                || (self.route == ActiveRoute::Desktops && tx.window_visible()))
             && !self.machines.loading
             && tx.clock() >= self.machines.refresh_at
         {
@@ -228,7 +236,7 @@ extern "C" fn finish_permissions(restart: bool) {
         if restart {
             s.store_drafts();
             tx.relaunch();
-        } else if s.route == ActiveRoute::Desktops
+        } else if (s.route == ActiveRoute::Desktops || s.local_dive.starting())
             && matches!(s.modal, ActiveModal::None)
             && s.can_share(&id)
         {

@@ -9,8 +9,8 @@ mod platform;
 mod platform;
 
 #[cfg(target_os = "macos")]
-pub use platform::guide_permissions;
-pub use platform::{ready, unlocked};
+pub use platform::{guide_permissions, step_aside};
+pub use platform::{ready, see_through, unlocked};
 use std::process::Stdio;
 use tokio::process::Child;
 

@@ -10,6 +10,8 @@ pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
 pub use nako_client_ui_common::icons;
 pub use nako_client_links as links;
+#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+use nako_client_ui_desktops::local_dive;
 pub use nako_client_state::machines;
 pub use nako_client_model as model;
 pub use nako_client_audio::skydive_audio;
@@ -115,6 +117,7 @@ pub fn start() {
         poll: Some(|s, now, tx| {
             s.poll_machines(tx);
             s.poll_desktops(tx);
+            s.poll_local_dive(tx);
             s.poll_account_signin(now);
             let context_changed = s.poll_context(now, tx);
             s.poll_services(now);
@@ -186,7 +189,7 @@ pub fn start() {
             s.machines.refresh_at = 0.0;
             // Forcing a reconnect revokes personal machine sharing and viewing.
             let viewing = s.desktops.viewer.as_ref().is_some_and(|v| v.machine.is_some());
-            if !s.machines.sharing && !s.machines.local_busy && !viewing {
+            if !s.machines.sharing && !s.machines.local_busy && !viewing && !s.local_dive.active() {
                 s.relink();
             }
             s.load_services();
@@ -257,6 +260,15 @@ pub fn start() {
     if let Some(tray) = setup_tray(handle.clone()) {
         handle.update(move |s, _| s.machines.tray = Some(tray));
     }
+
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    let app = {
+        let mut app = app;
+        let overlay = app.overlay(local_dive::spec(), local_dive::LocalDive::default());
+        let pointer = app.overlay(local_dive::pointer_spec(), local_dive::Pointer::default());
+        handle.update(move |s, _| s.local_dive.overlay = Some(local_dive::overlay(overlay, pointer)));
+        app
+    };
 
     app.run();
 

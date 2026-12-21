@@ -199,6 +199,9 @@ fn draw_cursor(dc: HDC, d: Display, w: u32, h: u32) {
     }
 }
 
+/// `WindowFromPoint` already skips windows that pass clicks through.
+pub fn see_through(_: &[u32]) {}
+
 fn external(window: HWND) -> bool {
     // A WebView can live in another process inside our own top-level window.
     let mut pid = 0;

@@ -817,6 +817,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 opened,
                 since,
             } => {
+                s.receive_local_chat(&request, &opened.messages);
                 if let Some(ref mut v) = s.desktops.viewer
                     && Arc::ptr_eq(&v.chat.request, &request)
                 {
@@ -1176,7 +1177,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 s.machines.local(id, sharing, terminal, error);
             }
             BackendEvent::MachineChange(result) => s.machines.changed(result),
-            BackendEvent::DesktopVideoReady(id, pixels) => s.viewer_ready(id, pixels),
+            BackendEvent::DesktopVideoReady(id, pixels) => s.viewer_ready(id, pixels, tx),
             BackendEvent::DesktopReply(id, name, machine, result) => {
                 s.receive_viewer(id, name, machine, result, tx)
             }

@@ -14,6 +14,8 @@ pub struct Call {
     pub muted: bool,
     pub started: bool,
     pub ready: bool,
+    /// Loudness of the latest mic samples, 0 to 1.
+    pub level: f32,
     deadline: f64,
 }
 
@@ -24,6 +26,7 @@ impl Call {
             muted: false,
             started: false,
             ready: false,
+            level: 0.,
             deadline: now + 45.,
         })
     }
@@ -53,6 +56,7 @@ impl Call {
             // Permission may still be pending. Don't start sharing the screen yet.
             return Ok(None);
         }
+        self.level = loudness(&mic);
         if self.muted || !self.ready {
             return Ok(Some(String::new()));
         }
@@ -65,4 +69,14 @@ impl Call {
             .collect();
         Ok(Some(STANDARD.encode(bytes)))
     }
+}
+
+/// Maps -50 dB..-10 dB, the range of speech into a desk mic, onto 0..1.
+fn loudness(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.;
+    }
+    let power: f32 = samples.iter().map(|s| (f32::from(*s) / 32768.).powi(2)).sum();
+    let db = 10. * (power / samples.len() as f32).max(1e-10).log10();
+    ((db + 50.) / 40.).clamp(0., 1.)
 }

@@ -7,7 +7,7 @@ use nako_client_model::{
     group_target_and_child_count, load_alert, partition_sidebar_buckets, version_label,
 };
 use nako_client_state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
-use nako_rune_ui::theme::group_color;
+use nako_rune_ui::theme::{group_color, rgb};
 use nako_client_ui_common::skeleton;
 use rune::{Color, Cx, El, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -537,6 +537,19 @@ fn footer(s: &AppState, k: &Kit, layer: &mut Vec<El>, phone: bool, safe_bottom: 
     }
 
     bar = bar.child(el().grow(1.0));
+    if cfg!(any(target_os = "macos", target_os = "windows")) && s.owner() && s.linked {
+        let diving = s.local_dive.active();
+        let color = if diving { rgb(0xdb2777) } else { k.c.icon_muted };
+        bar = bar.child(
+            IconButton::from_el(icon(&icons::SCREEN_SHARE, 16.0).color(color))
+                .variant(IconButtonVariant::Ghost)
+                .pressed(diving)
+                .label(if diving { "Stop local dive" } else { "Start local dive" })
+                .on_press(AppState::toggle_local_dive)
+                .build(k)
+                .key("local-dive-btn"),
+        );
+    }
     if let Some(alerts) = load_alerts(s, k, layer) {
         bar = bar.child(alerts);
     }

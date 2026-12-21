@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct ViewerChat {
+    pub request: Arc<()>,
+    pub live_since_request: bool,
     pub session: Option<String>,
     pub messages: Vec<HistoryMessage>,
     pub refresh_from: Option<i64>,
@@ -245,11 +247,64 @@ impl AppState {
     }
 
     pub fn disconnect_viewer(&mut self) {
-        if let Some(mut v) = self.desktops.viewer.take()
-            && let Some(cmd) = v.close_request()
-        {
+        let Some(mut v) = self.desktops.viewer.take() else {
+            return;
+        };
+        if let Some(cmd) = v.close_request() {
             self.send_cmd(cmd);
         }
+        self.restore_chat_watch(v.chat.session.as_deref());
+    }
+
+    fn restore_chat_watch(&self, previous: Option<&str>) {
+        if previous.is_none() || previous == self.current_session_id() {
+            return;
+        }
+        self.watch_visible_chat();
+        if let Some(id) = self.current_session_id() {
+            self.refresh_session(id.to_owned());
+        }
+    }
+
+    fn sync_viewer_chat(&mut self) {
+        let Some(v) = self.desktops.viewer.as_mut() else {
+            return;
+        };
+        let status = v.skydive.status.as_ref();
+        let session = status.and_then(|st| st.session.as_deref());
+        let seq = status.and_then(|st| st.chat_seq).unwrap_or_default();
+        if session != v.chat.session.as_deref() {
+            let previous = v.chat.session.take();
+            v.chat = ViewerChat {
+                session: session.map(str::to_owned),
+                last_seq: seq,
+                ..ViewerChat::default()
+            };
+            if session.is_none() {
+                self.restore_chat_watch(previous.as_deref());
+                return;
+            }
+            self.watch_visible_chat();
+        } else if seq != v.chat.last_seq {
+            v.chat.last_seq = seq;
+        } else {
+            return;
+        }
+        self.refresh_viewer_chat();
+    }
+
+    pub fn refresh_viewer_chat(&mut self) {
+        let Some(v) = self.desktops.viewer.as_mut() else {
+            return;
+        };
+        let Some(session) = v.chat.session.clone() else {
+            return;
+        };
+        let request = Arc::new(());
+        v.chat.request = request.clone();
+        v.chat.live_since_request = false;
+        let since = v.chat.refresh_from;
+        self.send_cmd(BackendCmd::LoadViewerChat { session, since, request });
     }
 
     pub fn poll_viewer(&mut self, tx: &mut Tx) {
@@ -356,7 +411,6 @@ impl AppState {
             }
             return;
         };
-        let mut load_chat: Option<(String, Option<i64>)> = None;
         match result {
             Err(error) => {
                 let close = v.close_request();
@@ -397,7 +451,8 @@ impl AppState {
                 }
             }
             Ok(reply) if v.error.is_none() => {
-                if reply.hash.is_none() {
+                let status_update = reply.hash.is_none();
+                if status_update {
                     if v.machine.is_some() {
                         v.local_dive = reply.local_dive == Some(true);
                         if !v.local_dive && v.skydive.prompt == Some(Prompt::Dive) {
@@ -412,22 +467,6 @@ impl AppState {
                             && reply.skydive.as_ref().is_some_and(|s| s.nako == Some(true))
                         {
                             v.skydive.prompt = Some(Prompt::PrivateChat);
-                        }
-                    }
-                    if let Some(ref status) = reply.skydive
-                        && let Some(ref sid) = status.session
-                    {
-                        let seq = status.chat_seq.unwrap_or(0);
-                        if v.chat.session.as_deref() != Some(sid.as_str()) {
-                            v.chat = ViewerChat {
-                                session: Some(sid.clone()),
-                                last_seq: seq,
-                                ..ViewerChat::default()
-                            };
-                            load_chat = Some((sid.clone(), None));
-                        } else if seq != v.chat.last_seq {
-                            v.chat.last_seq = seq;
-                            load_chat = Some((sid.clone(), v.chat.refresh_from));
                         }
                     }
                     v.skydive.receive(reply.skydive);
@@ -464,8 +503,8 @@ impl AppState {
                         v.set_keyboard(reply.editable.unwrap_or(false), tx);
                     }
                 }
-                if let Some((session, since)) = load_chat {
-                    self.send_cmd(BackendCmd::LoadViewerChat { session, since });
+                if status_update {
+                    self.sync_viewer_chat();
                 }
                 tx.request_poll();
             }

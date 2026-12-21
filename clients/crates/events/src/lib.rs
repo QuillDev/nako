@@ -143,6 +143,9 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
             }
             BackendEvent::WsLinked(linked) => {
                 s.linked = linked;
+                if linked {
+                    s.refresh_viewer_chat();
+                }
                 s.machines.refresh_at = 0.0;
             }
             BackendEvent::HubConnected(build) => {
@@ -459,6 +462,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if let Some(ref mut v) = s.desktops.viewer
                     && v.chat.session.as_deref() == Some(session.as_str())
                 {
+                    v.chat.live_since_request = true;
                     v.chat.running = true;
                     v.chat.live = Some(Live::default());
                 }
@@ -478,6 +482,8 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if let Some(ref mut v) = s.desktops.viewer
                     && v.chat.session.as_deref() == Some(session.as_str())
                 {
+                    v.chat.live_since_request = true;
+                    v.chat.running = true;
                     let live = v.chat.live.get_or_insert_with(Live::default);
                     let after = live.tools.len() as u32;
                     if let Some(existing) = live.messages.iter_mut().find(|m| m.id == message.id) {
@@ -644,6 +650,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if let Some(ref mut v) = s.desktops.viewer
                     && v.chat.session.as_deref() == Some(session.as_str())
                 {
+                    v.chat.live_since_request = true;
                     v.chat.running = true;
                     if let Some(l) = live.clone() {
                         v.chat.live = Some(l);
@@ -668,11 +675,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     && v.chat.session.as_deref() == Some(session.as_str())
                 {
                     v.chat.running = false;
-                    let since = v.chat.refresh_from;
-                    s.send_cmd(BackendCmd::LoadViewerChat {
-                        session: session.clone(),
-                        since,
-                    });
+                    s.refresh_viewer_chat();
                 }
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
@@ -810,15 +813,13 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 entry.error = Some(error);
             }
             BackendEvent::ViewerChatLoaded {
-                session,
+                request,
                 opened,
                 since,
             } => {
                 if let Some(ref mut v) = s.desktops.viewer
-                    && (v.chat.session.as_deref() == Some(session.as_str())
-                        || opened.moved_to.as_deref() == Some(session.as_str()))
+                    && Arc::ptr_eq(&v.chat.request, &request)
                 {
-                    v.chat.session = Some(session);
                     if let Some(from) = since {
                         v.chat.messages = nako_client_model::merge_session_page(
                             &v.chat.messages,
@@ -832,15 +833,22 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                         .refresh_from
                         .or_else(|| nako_client_model::last_row_id(&v.chat.messages))
                         .or(since);
-                    v.chat.running = opened.running;
-                    v.chat.live = if opened.running { opened.live } else { None };
+                    // A socket update can overtake the page that was already in flight.
+                    if !v.chat.live_since_request {
+                        v.chat.running = opened.running;
+                        v.chat.live = if opened.running { opened.live } else { None };
+                    }
                     v.chat.loaded = true;
                     v.chat.error = None;
+                    if let Some(target) = opened.moved_to {
+                        v.chat.session = Some(target);
+                        s.watch_visible_chat();
+                    }
                 }
             }
-            BackendEvent::ViewerChatFailed { session, error } => {
+            BackendEvent::ViewerChatFailed { request, error } => {
                 if let Some(ref mut v) = s.desktops.viewer
-                    && v.chat.session.as_deref() == Some(session.as_str())
+                    && Arc::ptr_eq(&v.chat.request, &request)
                 {
                     v.chat.loaded = true;
                     v.chat.error = Some(error);

@@ -1978,10 +1978,7 @@ impl AppState {
         self.group_dock = GroupDockState::default();
         self.close_popovers();
         self.restore_draft("new");
-        self.send_cmd(BackendCmd::Watch {
-            session: None,
-            looking: self.on_screen,
-        });
+        self.watch_visible_chat();
         tx.settle();
         tx.set_title("Nako");
         tx.focus_when_shown("composer-input", false);
@@ -2056,10 +2053,7 @@ impl AppState {
             self.loading_session = false;
             self.sync_chat_files();
             tx.scroll_to_bottom_instant("chat-scroll");
-            self.send_cmd(BackendCmd::Watch {
-                session: Some(id.clone()),
-                looking: self.on_screen,
-            });
+            self.watch_visible_chat();
             self.send_cmd(BackendCmd::LoadSession {
                 id,
                 refresh: true,
@@ -2069,10 +2063,7 @@ impl AppState {
         } else {
             self.current = None;
             self.loading_session = true;
-            self.send_cmd(BackendCmd::Watch {
-                session: Some(id.clone()),
-                looking: self.on_screen,
-            });
+            self.watch_visible_chat();
             self.send_cmd(BackendCmd::LoadSession {
                 id,
                 refresh: false,
@@ -2338,13 +2329,19 @@ impl AppState {
     #[cfg(target_os = "android")]
     pub fn set_on_screen(&mut self, on_screen: bool) {
         self.on_screen = on_screen;
-        let session = match &self.route {
-            ActiveRoute::Chat(id) => Some(id.clone()),
-            _ => None,
-        };
+        self.watch_visible_chat();
+    }
+
+    pub fn watch_visible_chat(&self) {
+        let session = self
+            .desktops
+            .viewer
+            .as_ref()
+            .and_then(|v| v.chat.session.as_deref())
+            .or_else(|| self.current_session_id());
         self.send_cmd(BackendCmd::Watch {
-            session,
-            looking: on_screen,
+            session: session.map(str::to_owned),
+            looking: self.on_screen,
         });
     }
 

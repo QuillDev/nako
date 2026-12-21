@@ -1,9 +1,12 @@
 use std::cell::RefCell;
 
 use nako_client_contracts::{
-    SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydiveCursorDriver,
+    HistoryMessage, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor,
+    SkydiveCursorDriver,
 };
-use nako_client_model::{TranscriptBlock, build_transcript_blocks, format_time};
+use nako_client_model::{
+    LiveTailItem, TranscriptBlock, build_live_tail, build_transcript_blocks, format_time,
+};
 use nako_client_state::{
     AppState, Prompt, SkydiveControls, Viewer, skydive_cancel_task, skydive_send, skydive_set_mode,
     skydive_stop, skydive_voice,
@@ -206,19 +209,6 @@ pub(super) fn chat_panel(
 
 fn transcript_area(v: &Viewer, k: &Kit, stacked: bool, idle: bool, mode: Prompt) -> El {
     let blocks = build_transcript_blocks(&v.chat.messages, &[]);
-    let live_texts: Vec<&str> = v
-        .chat
-        .live
-        .as_ref()
-        .map(|l| {
-            l.messages
-                .iter()
-                .map(|m| m.text.trim())
-                .filter(|t| !t.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
-
     let mut stream = col()
         .w_full()
         .gap(if stacked { 13. } else { 15. })
@@ -288,17 +278,22 @@ fn transcript_area(v: &Viewer, k: &Kit, stacked: bool, idle: bool, mode: Prompt)
         }
     }
 
-    for (idx, live_text) in live_texts.iter().enumerate() {
-        count += 1;
-        stream = stream.child(
-            col().key(format!("dive-live-{idx}")).w_full().child(
-                text(*live_text)
-                    .font(k.ty.ui)
-                    .color(k.c.text_base)
-                    .w_full()
-                    .wrap(),
-            ),
-        );
+    if let Some(live) = &v.chat.live {
+        for item in build_live_tail(&v.chat.messages, live, v.chat.running).items {
+            let LiveTailItem::Message { id, text: body, .. } = item else {
+                continue;
+            };
+            count += 1;
+            stream = stream.child(
+                col().key(format!("dive-live-{id}")).w_full().child(
+                    text(body.trim())
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .w_full()
+                        .wrap(),
+                ),
+            );
+        }
     }
 
     // Empty idle state: show sharing disclosure cleanly aligned at the bottom above the composer.
@@ -443,6 +438,24 @@ fn idle_composer(v: &Viewer, k: &Kit, mode: Prompt) -> El {
     wrapper.child(card)
 }
 
+fn repeats_reply(v: &Viewer, status: &str) -> bool {
+    let Some(preview) = status.strip_prefix("Nako: ") else {
+        return false;
+    };
+    let reply = v.chat.live.as_ref().and_then(|live| live.messages.last());
+    let text = reply.map(|m| &m.text).or_else(|| {
+        v.chat.messages.iter().rev().find_map(|m| match m {
+            HistoryMessage::Assistant { text, .. } => Some(text),
+            _ => None,
+        })
+    });
+    // Dive also sends the first line of the reply as a short status preview.
+    text.is_some_and(|text| {
+        let first = text.trim().lines().next().unwrap_or_default();
+        first == preview || (preview.encode_utf16().count() == 200 && first.starts_with(preview))
+    })
+}
+
 fn active_composer(
     s: &AppState,
     v: &Viewer,
@@ -518,6 +531,7 @@ fn active_composer(
         } else if let Some(st) = status
             && !st.message.is_empty()
             && !st.message.starts_with("Sharing")
+            && !repeats_reply(v, &st.message)
         {
             st.message.clone()
         } else if c.call.as_ref().is_some_and(|call| call.muted) {

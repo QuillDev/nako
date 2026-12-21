@@ -15,6 +15,15 @@ use rune_kit::{
     IconButton, IconButtonVariant, Kit, Placement, Popover, PopupItem, PopupList,
 };
 
+const MENTION_ROWS: usize = 6;
+const MENTION_DIVIDER_HEIGHT: f32 = 10.0;
+
+#[derive(Clone)]
+enum MentionKind {
+    Chat { group: Option<String> },
+    Group { color: String },
+}
+
 #[derive(Clone)]
 enum ComposerPopupItem {
     Slash {
@@ -30,7 +39,7 @@ enum ComposerPopupItem {
     },
     Mention {
         label: String,
-        detail: String,
+        kind: MentionKind,
         token_start: usize,
         insert: String,
     },
@@ -98,50 +107,80 @@ fn active_popup_items(s: &AppState) -> Vec<ComposerPopupItem> {
 
     // 3. Trailing `@mention` token for chats & groups (`@session:<id>`, `@group:<id>`).
     if let Some((start, token)) = last_token_starting_with(raw, '@') {
-        let low = token.to_ascii_lowercase();
-        let mut items = Vec::new();
-        for g in &s.groups {
-            if low.is_empty()
-                || g.name.to_ascii_lowercase().contains(&low)
-                || g.id.to_ascii_lowercase().contains(&low)
-            {
-                items.push(ComposerPopupItem::Mention {
-                    label: g.name.clone(),
-                    detail: format!("group · @group:{}", g.id),
-                    token_start: start,
-                    insert: format!("@group:{} ", g.id),
-                });
-            }
-        }
-        let current_id = match &s.route {
-            ActiveRoute::Chat(id) => Some(id.as_str()),
-            _ => None,
+        let query = token.to_lowercase();
+        let chats = s.sessions.iter().filter(|row| {
+            !row.is_notifications() && !matches!(&s.route, ActiveRoute::Chat(id) if id == &row.id)
+        });
+        let matches = |name: &str| query.is_empty() || name.to_lowercase().contains(&query);
+        // Only fall back to IDs when there are no visible name matches.
+        let by_id = !s.groups.iter().any(|g| matches(&g.name))
+            && !chats.clone().any(|row| matches(&row.title));
+        let groups: Vec<_> = s
+            .groups
+            .iter()
+            .filter(|g| matches(if by_id { &g.id } else { &g.name }))
+            .collect();
+        // Reserve space for groups on bare @, but let a search scroll through every match.
+        let chat_limit = if query.is_empty() {
+            MENTION_ROWS - groups.len().min(MENTION_ROWS / 2)
+        } else {
+            s.sessions.len()
         };
-        for row in &s.sessions {
-            if row.is_notifications() || current_id == Some(row.id.as_str()) {
-                continue;
-            }
-            if low.is_empty()
-                || row.title.to_ascii_lowercase().contains(&low)
-                || row.id.to_ascii_lowercase().contains(&low)
-            {
-                items.push(ComposerPopupItem::Mention {
-                    label: row.title.clone(),
-                    detail: format!("chat · @session:{}", row.id),
-                    token_start: start,
-                    insert: format!("@session:{} ", row.id),
-                });
-            }
-            if items.len() >= 7 {
-                break;
-            }
-        }
-        if !items.is_empty() {
-            return items;
-        }
+        let mut items: Vec<_> = chats
+            .filter(|row| matches(if by_id { &row.id } else { &row.title }))
+            .take(chat_limit)
+            .map(|row| ComposerPopupItem::Mention {
+                label: row.title.clone(),
+                kind: MentionKind::Chat {
+                    group: row.group.as_ref().map(|g| g.name.clone()),
+                },
+                token_start: start,
+                insert: format!("@session:{} ", row.id),
+            })
+            .collect();
+        items.extend(groups.into_iter().map(|g| ComposerPopupItem::Mention {
+            label: g.name.clone(),
+            kind: MentionKind::Group { color: g.color.clone() },
+            token_start: start,
+            insert: format!("@group:{} ", g.id),
+        }));
+        return items;
     }
 
     Vec::new()
+}
+
+fn mention_option(id: String, label: &str, kind: &MentionKind, width: f32, k: &Kit) -> PopupItem {
+    let name = match kind {
+        MentionKind::Chat { group: Some(group) } => format!("Chat: {label}, {group}"),
+        MentionKind::Chat { group: None } => format!("Chat: {label}"),
+        MentionKind::Group { .. } => format!("Group: {label}"),
+    };
+    let option = PopupItem::new(id, name)
+        .label_with(text(label).font(k.ty.ui_compact).color(k.c.text_base).truncate());
+    match kind {
+        MentionKind::Chat { group } => {
+            let option = option.leading(icon(&icons::MESSAGE_SQUARE, 16.0).color(k.c.icon_muted));
+            if let Some(name) = group {
+                option.trailing(
+                    text(name)
+                        .font(k.ty.text_xsmall)
+                        .color(k.c.text_muted)
+                        .max_w(width * 0.32)
+                        .truncate(),
+                )
+            } else {
+                option
+            }
+        }
+        MentionKind::Group { color } => option.leading(
+            el().size(16.0, 16.0).center().child(
+                el().size(10.0, 10.0)
+                    .radius(3.0)
+                    .fill(nako_rune_ui::theme::group_color(color)),
+            ),
+        ),
+    }
 }
 
 fn last_token_starting_with(text: &str, sigil: char) -> Option<(usize, &str)> {
@@ -293,42 +332,57 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, rende
     let popup_items = active_popup_items(s);
     if !popup_items.is_empty() {
         let active_idx = s.composer_menu_idx.min(popup_items.len() - 1);
-        let items_for_choose = popup_items.clone();
-        let rows: Vec<PopupItem> = popup_items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let (title, detail) = match item {
-                    ComposerPopupItem::Slash {
-                        name, description, ..
+        let mentions = matches!(popup_items[0], ComposerPopupItem::Mention { .. });
+        let popup_w = if mentions {
+            vw - 2.0 * pad_x - safe[1] - safe[3]
+        } else {
+            vw - 24.0
+        }
+        .clamp(220.0, 420.0);
+        let row_h = if phone { 42.0 } else { 36.0 };
+        let mut rows = Vec::with_capacity(popup_items.len() + 1);
+        let mut first_group = None;
+        for (i, item) in popup_items.iter().enumerate() {
+            let id = i.to_string();
+            let option = match item {
+                ComposerPopupItem::Slash { name, description, .. }
+                | ComposerPopupItem::Skill { name, description, .. } => PopupItem::new(id, name)
+                    .label_with(text(name).font(k.ty.mono).color(k.c.text_accent))
+                    .description(description),
+                ComposerPopupItem::Mention { label, kind, .. } => {
+                    if matches!(kind, MentionKind::Group { .. }) {
+                        first_group.get_or_insert(i);
                     }
-                    | ComposerPopupItem::Skill {
-                        name, description, ..
-                    } => (name.as_str(), description.as_str()),
-                    ComposerPopupItem::Mention { label, detail, .. } => {
-                        (label.as_str(), detail.as_str())
-                    }
-                };
-                PopupItem::new(i.to_string(), title)
-                    .label_with(text(title).font(k.ty.mono).color(k.c.text_accent))
-                    .description(detail)
-            })
-            .collect();
-
-        let popup_w = (vw - 24.0).clamp(220.0, 420.0);
+                    mention_option(id, label, kind, popup_w, k).height(row_h)
+                }
+            };
+            rows.push(option);
+        }
+        let mut max_height = if mentions { row_h * MENTION_ROWS as f32 } else { 240.0 };
+        let divider = first_group.filter(|&i| i > 0);
+        if let Some(i) = divider {
+            rows.insert(i, PopupItem::divider("groups").height(MENTION_DIVIDER_HEIGHT));
+            if i < MENTION_ROWS {
+                max_height += MENTION_DIVIDER_HEIGHT;
+            }
+        }
+        // PopupList counts the divider; the composer only indexes selectable options.
+        let active_row = active_idx + usize::from(divider.is_some_and(|i| active_idx >= i));
         PopupList::<AppState>::new("composer-popup", "composer-pill")
             .open(true)
             .placement(Placement::TopStart)
             .gutter(6.0)
             .width(popup_w)
-            .max_height(240.0)
+            .max_height(max_height)
             .items(rows)
-            .active(Some(active_idx))
+            .active(Some(active_row))
             .non_blocking_dismiss(true)
-            .on_active(|s, i| s.composer_menu_idx = i)
+            .on_active(move |s, row| {
+                s.composer_menu_idx = row - usize::from(divider.is_some_and(|i| row > i));
+            })
             .on_choose(move |s, id, _| {
                 if let Ok(idx) = id.parse::<usize>()
-                    && let Some(picked) = items_for_choose.get(idx)
+                    && let Some(picked) = popup_items.get(idx)
                 {
                     apply_popup_item(s, picked);
                 }

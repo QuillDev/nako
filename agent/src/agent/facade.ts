@@ -9,7 +9,7 @@ import type { McpSignInSnapshot } from "../mcp/signin.ts";
 import { AuthLoader } from "../providers/auth.ts";
 import { MACHINE_SOURCES } from "../providers/claude-cache-warmer.ts";
 import { ClaudeResets } from "../providers/claude-resets.ts";
-import { canonicalProviderId, hasProviderProxy, isHttpCompletion, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
+import { canonicalProviderId, hasProviderProxy, isCompletionOnly, ProviderRegistry, streamWithFallback } from "../providers/registry.ts";
 import { ProviderSignIns } from "../providers/signin.ts";
 import type { AgentToolHost, ToolCall, ToolSchemaSpec } from "../providers/types.ts";
 import { platformChat, type CoreFacade, type CommandInfo, type CoreRuntime, type TurnCallbacks, type TurnOutput, type TurnRequest } from "./runtime.ts";
@@ -519,8 +519,8 @@ export class CoreAgent implements CoreFacade {
   async #isolatedTurn(request: TurnRequest, config: AppConfig, policy: TurnPolicy) {
     if (policy.guest && policy.reply) return { reply: { text: policy.reply, outcome: "success" as const } };
     const { ctx, routes, reasoningEffort, presetInstructions } = await this.#completionModel(request, config, policy);
-    if (policy.guest && policy.privateTools && !routes.every(isHttpCompletion)) throw new Error("Choose an API model for this chat");
-    if (policy.machineTools && (!routes.length || !routes.every(isHttpCompletion))) {
+    if (policy.guest && policy.privateTools && !routes.every(isCompletionOnly)) throw new Error("Choose an API model for this chat");
+    if (policy.machineTools && (!routes.length || !routes.every(isCompletionOnly))) {
       return { reply: { text: "Choose a connected API model to use this desktop.", outcome: "failure" as const } };
     }
     if (!routes.length) {

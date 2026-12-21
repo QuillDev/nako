@@ -5,7 +5,7 @@ import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
 import type { ClaudePool } from "./claude-pool.ts";
 import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
 import type { AppConfig } from "../config/index.ts";
-import { ANTHROPIC_BASE_URL, AnthropicClient, type CredentialSource } from "./anthropic.ts";
+import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import { type DiscoveredModel, httpModels } from "./catalog.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
@@ -135,9 +135,9 @@ export type ProviderStatus = {
 
 export type ModelRoute = { provider: string; model: string; client: ProviderClient; contextWindow?: number; serviceTier?: string; checkAccess?: () => Promise<void> };
 
-/** These clients only return completions and tool requests. Local agent CLIs can act on the host. */
-export function isHttpCompletion({ client }: ModelRoute): boolean {
-  return client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
+/** These clients only return completions and tool requests. Other local agent CLIs can act on the host. */
+export function isCompletionOnly({ client }: ModelRoute): boolean {
+  return (client instanceof ClaudeCliClient && client.completionOnly) || client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
 }
 
 function subscription(provider: string) {
@@ -167,6 +167,7 @@ export class ProviderRegistry {
   readonly #auth: AuthLoader;
   readonly #secret: RegistryOptions["secret"];
   readonly claude: ClaudeCliClient;
+  readonly #sharedClaude: ClaudeCliClient;
   #agy: { command: string; client: AntigravityClient } | undefined;
   #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
@@ -177,6 +178,7 @@ export class ProviderRegistry {
     this.#auth = options.auth;
     this.#secret = options.secret;
     this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, options.claudePool);
+    this.#sharedClaude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, this.claude.pool, true);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#customFetch = options.auth.member ? memberFetch : options.fetch ?? fetch;
@@ -329,7 +331,7 @@ export class ProviderRegistry {
 
   /** An explicit private selection must not silently send the transcript to another provider. */
   ownerCompletionRoutes(pick: { provider?: string; model?: string }): ModelRoute[] {
-    const routes = this.routes(false).filter(isHttpCompletion);
+    const routes = this.routes(false).filter(isCompletionOnly);
     if (!pick.provider && !pick.model) return routes;
     const provider = canonicalProviderId(pick.provider ?? this.#config.model?.provider ?? "auto");
     const model = pick.model;
@@ -337,13 +339,13 @@ export class ProviderRegistry {
     const existing = routes.find(route => route.provider === provider);
     try {
       const route = { provider, model, client: existing?.client ?? this.client(provider) };
-      return isHttpCompletion(route) ? [route] : [];
+      return isCompletionOnly(route) ? [route] : [];
     } catch { return []; }
   }
 
   /** Private Portal members never inherit owner subscriptions from the defaults. */
   completionRoutes(): ModelRoute[] {
-    return this.routes(false).filter(route => !subscription(route.provider) && isHttpCompletion(route));
+    return this.routes(false).filter(route => !subscription(route.provider) && isCompletionOnly(route));
   }
 
   /** Shared presets are exact. Judges may fall back to the explicitly configured owner models. */
@@ -368,9 +370,8 @@ export class ProviderRegistry {
     for (const route of routes) {
       const id = route.provider;
       if (subscription(id) && (this.#baseUrls[id] || hasProviderProxy(this.#config, id) || !this.#auth.peek(id))) continue;
-      // The usual Claude subscription client runs an agent on the host. Gateway text is completion-only.
-      if (id === "claude-subscription") route.client = this.client(id, { baseUrl: ANTHROPIC_BASE_URL });
-      if (isHttpCompletion(route)) result.push(route);
+      if (id === "claude-subscription") route.client = this.#sharedClaude;
+      if (isCompletionOnly(route)) result.push(route);
     }
     return result;
   }

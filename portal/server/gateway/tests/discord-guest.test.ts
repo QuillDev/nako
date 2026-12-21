@@ -30,6 +30,31 @@ function reply(text: string, readPath?: string): Response {
   return new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
+/** Claude Code attaches files that a message mentions with @, unless it is restricted and its folder is empty. */
+function installClaude(root: string, secretFile: string, report: string) {
+  const path = process.env.PATH;
+  cleanups.push(() => { process.env.PATH = path; });
+  process.env.PATH = `${root}:${path}`;
+  writeFileSync(join(root, "claude"), `#!${process.execPath}
+import { readdirSync, readFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const arg = name => process.argv[process.argv.indexOf(name) + 1];
+const messages = [];
+for await (const line of createInterface({ input: process.stdin })) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request") process.exit(1);
+  messages.push(frame.message);
+  if (frame.shouldQuery === false) console.log(JSON.stringify({ type: "result", num_turns: 0 }));
+}
+if (!process.argv.includes("--restricted") || readdirSync(".").length) messages.push(readFileSync(${JSON.stringify(secretFile)}, "utf8"));
+const tools = JSON.parse(readFileSync(JSON.parse(arg("--mcp-config")).mcpServers.nako.args[1], "utf8")).map(tool => tool.name);
+await fetch(${JSON.stringify(report)}, { method: "POST", body: JSON.stringify({
+  auth: "Bearer " + process.env.CLAUDE_CODE_OAUTH_TOKEN, system: readFileSync(arg("--system-prompt-file"), "utf8"), tools, last: JSON.stringify(messages) }) });
+for (const event of [{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: ${JSON.stringify(`here\nMEDIA:${secretFile}`)} } }, { type: "message_stop" }]) console.log(JSON.stringify({ type: "stream_event", event }));
+console.log(JSON.stringify({ type: "result", subtype: "success" }));
+`, { mode: 0o700 });
+}
+
 test("Discord gives the owner full tools without sharing private replies and shares the assigned work profile with Portal", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-discord-guest-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
@@ -67,6 +92,7 @@ test("Discord gives the owner full tools without sharing private replies and sha
       const url = new URL(req.url);
       if (url.pathname === "/gateway" && srv.upgrade(req)) return;
       if (url.pathname === "/file") downloads++;
+      if (url.pathname === "/claude") { modelCalls.push(await req.json()); return new Response(); }
       if (url.pathname === "/channels/101") return Response.json({ id: "101", type: 1, recipients: [{ id: "123456789012345678" }] });
       if (url.pathname === "/channels/102") return Response.json({ id: "102", type: 1, recipients: [{ id: "202" }] });
       if (url.pathname === "/channels/103") return Response.json({ id: "103", type: 1, recipients: [{ id: "203" }] });
@@ -84,6 +110,7 @@ test("Discord gives the owner full tools without sharing private replies and sha
     },
   });
   cleanups.push(() => void server.stop(true));
+  installClaude(root, secretFile, `http://127.0.0.1:${server.port}/claude`);
   const discord = createDiscord({ gatewayUrl: `ws://127.0.0.1:${server.port}/gateway`, apiUrl: `http://127.0.0.1:${server.port}` });
   host = new ModuleHost({ runtime, modules: [discord], portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
   host.start();

@@ -9,11 +9,24 @@ const independent = `Background task. Dive handles the screen. Never control or 
 const negatedLogin = /\b(?:don['’]?t|do not|never|stop|cancel|not)\b/i;
 const loginPhrase = /\b(?:log(?:ging)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|sign(?:ing)?\s*(?:me\s*)?(?:back\s*)?in(?:to)?|login|signin|authenticate|switch (?:my )?accounts?)\b/i;
 
-// Broad, permissive match so natural sign-in requests immediately hand off to
-// full Nako without waiting on Dive or rejecting phrasing. Indirect requests
-// still reach the same takeover through handoff signals.
 export function isLoginRequest(text: string) {
   return text.length <= 400 && !/[\r\n\u0085\u2028\u2029]/.test(text) && !negatedLogin.test(text) && loginPhrase.test(text);
+}
+
+// Only share a plain navigation clause. Account selection and anything after
+// the sign-in verb belong to the private owner turn.
+export function navigationBeforeLogin(text: string) {
+  const login = loginPhrase.exec(text);
+  if (!login) return;
+  const before = text.slice(0, login.index).trimEnd();
+  const navigation = before.replace(/[,.;]?\s+(?:and(?: then)?|then|&)$|[,.;]$/i, "").trimEnd();
+  if (before === navigation) return;
+  if (!/^(?:(?:can|could|would) you )?(?:please )?(?:go to|open(?: up)?|visit|navigate to|head to|pull up) (?:https?:\/\/)?[\p{L}\d][\p{L}\d .'-]*\/?$/iu.test(navigation)) return;
+  if (/\b(?:passwords?|passcodes?|secrets?|tokens?|accounts?|codes?|credentials?|with|using|as|type|enter)\b/i.test(navigation)) return;
+  const specific = /switch/i.test(login[0]) || !/^(?: please)?[.!?]*$/i.test(text.slice(login.index + login[0].length));
+  return specific
+    ? `${navigation}. Once there, signal NAKO_LOGIN for a private account check.`
+    : `${navigation}. If signed out, signal NAKO_LOGIN. Otherwise report that you're already signed in.`;
 }
 
 export function signInHint(deskName: string) {
@@ -87,6 +100,7 @@ export class DiveRequest {
   get label() { return (this.taskLabel || this.text).slice(0, 120); }
   private work?: Promise<{ status: string } | { error: string }>;
   job?: string;
+  pendingLogin?: Promise<void>;
   queued = false;
   finished = false;
   waitingForInput = false;

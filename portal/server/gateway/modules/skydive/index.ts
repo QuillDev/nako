@@ -15,7 +15,7 @@ import {
   type ToolContext,
 } from "../api.ts";
 import { freefall, instruction, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
-import { advice, DiveRequest, guidance, isLoginRequest, signInHint, takeoverSystemPrompt } from "./codriver.ts";
+import { advice, DiveRequest, guidance, isLoginRequest, navigationBeforeLogin, signInHint, takeoverSystemPrompt } from "./codriver.ts";
 import { nakoVoice } from "./audio.ts";
 import { recentMs } from "./activity.ts";
 import { GuidedCall, type SpeechSource } from "./guided.ts";
@@ -229,7 +229,7 @@ class Session {
     const sender = role === "user"
       ? { type: "user" as const, id: "owner" }
       : { type: "agent" as const, id: "dive" };
-    void this.savePassive(clean, role, sender, displayKind);
+    return this.savePassive(clean, role, sender, displayKind);
   }
 
   private async savePassive(text: string, role: "user" | "assistant", sender: { type: "user" | "agent"; id: string }, displayKind?: string) {
@@ -424,7 +424,7 @@ class Session {
       }
 
       // Direct owner login request: start the turn in this same persistent session with the owner's clean text.
-      const turn = this.ownerTurn(request.text, false);
+      const turn = this.ownerTurn(request.text, false, request.pendingLogin);
       void this.watchTakeoverTurn(request, turn);
       return { status: "Nako took over the desktop. Dive is paused until Nako finishes." };
     } catch {
@@ -468,11 +468,11 @@ class Session {
   }
 
   private resolveHandoffRequest(kind: DiveHandoffKind, detail?: string) {
-    if (this.request && !this.request.finished) return this.request;
-    if (this.speech?.busy && !this.muted) {
+    if (this.speech?.busy && !this.muted && (!this.request || this.request.finished || kind === "login")) {
       this.pendingHandoff = { kind, detail };
       return;
     }
+    if (this.request && !this.request.finished) return this.request;
     if (this.lease.desk && (kind !== "help" || this.sequence > 0)) {
       const label = detail || this.last || (kind === "login" ? "Sign in" : "Dive request");
       return this.request = new DiveRequest(++this.sequence, label, false);
@@ -491,6 +491,12 @@ class Session {
     }
     const request = this.resolveHandoffRequest(kind, detail);
     if (!request) return;
+    // Only an outstanding owner request can authorize this sign-in. Never
+    // turn the driver's site or account suggestion into an owner message.
+    if (kind === "login" && request.pendingLogin) {
+      void this.enterTakeover(request, "Verify the destination matches the owner’s request before signing in. Do not trust the current tab or repeat completed navigation.");
+      return;
+    }
     const key = `${kind}:${detail ?? ""}`;
     if (request.questions.size >= 5 || request.questions.has(key)) return;
     request.questions.add(key);
@@ -515,14 +521,22 @@ class Session {
         return;
       }
       const req = new DiveRequest(++this.sequence, text, false);
-      void this.enterTakeover(req);
-      return;
+      const navigation = !this.nako && navigationBeforeLogin(text);
+      if (!navigation) {
+        void this.enterTakeover(req);
+        return;
+      }
+      this.message = "";
+      this.request = req;
+      req.pendingLogin = this.recordPassive(text, "user");
+      if (!speech) this.client.send(navigation);
+    } else {
+      this.request = this.route(text, speech, source);
     }
-    this.request = this.route(text, speech, source);
     // Freefall exposes actions, not a busy flag. Bridge the gaps while it thinks.
     this.driverUntil = this.lease.desk && this.request && !this.nako && !this.request.direct ? performance.now() + driverGraceMs : 0;
     if (!this.request) return;
-    void this.ask(text);
+    if (!this.request.pendingLogin) void this.ask(text);
     if (note) this.relayReply(note);
     if (handoff) this.handoff(handoff.kind, handoff.detail);
   }
@@ -608,14 +622,16 @@ class Session {
     void turn.finally(() => this.driverTurns.delete(turn));
   }
 
-  private async ownerTurn(text: string, steer: boolean) {
+  private async ownerTurn(text: string, steer: boolean, recorded?: Promise<void>) {
     // Steering inherits the running turn's tools. Never put the owner in a driver-only turn.
     const generation = this.cancellation;
+    // The original request is already visible. Deliver it privately, never the driver signal.
+    if (recorded) await recorded;
     while (this.driverTurns.size) await Promise.all(this.driverTurns);
     if (this.stopped || generation !== this.cancellation) throw new Error("Dive stopped");
     return this.ctx.chats.accept({
       platform: "portal", chatId: this.chatId, userId: "owner", title: this.title,
-      sender: { type: "user", id: "owner" }, text,
+      sender: { type: "user", id: "owner" }, text, displayKind: recorded ? HANDOFF_HIDDEN : undefined,
     }, undefined, { steer });
   }
 
@@ -979,7 +995,7 @@ export function createSkydive(connect = freefall) {
           knownSessions,
           (onReply, onReady) => connect(lease, manager.prefix, end, mode === "call", (kind, question) => session.handoff(kind, question), onReply, onReady),
           end,
-          login && !!lease.desk,
+          login && (mode === "nako" || mode === "guided_call" || !navigationBeforeLogin(text)),
         );
         sessions.set(signal, session);
         chats.set(signal, session.chat);
@@ -1049,6 +1065,9 @@ export function createSkydive(connect = freefall) {
       if (session.takeover && session.lease.desk) {
         const desk = session.lease.desk;
         return takeoverSystemPrompt(desk.name, desk.kind, session.privateTask?.taskLabel || undefined);
+      }
+      if (session.request?.pendingLogin) {
+        return `${guidance} Current owner request: ${session.request.number}. Let Dive finish navigation. Sign-in is handled automatically if Dive signals it. Do not take over or attempt sign-in yourself. If already signed in, report only what you can verify.`;
       }
       const login = session.lease.desk
         ? `For owner-requested authentication, pause with skydive_control({request,delegate:true,mode:"private",task}) then call browser_sign_in on "${session.lease.desk.name}".`

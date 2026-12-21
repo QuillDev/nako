@@ -105,12 +105,15 @@ function startMockGoogleServer() {
       const url = new URL(req.url);
       if (url.pathname === "/youtube") {
         if (signedInUser) {
-          return html(`<button id="avatar-btn" onclick="document.getElementById('acct-menu').style.display='block'">Avatar</button><div id="acct-menu" style="display:none"><yt-formatted-string id="email">${signedInUser}</yt-formatted-string></div><script>window.ytcfg = { get: (k) => k === 'LOGGED_IN' };</script>`);
+          return html(`<button id="avatar-btn" onclick="document.getElementById('acct-menu').style.display='block'">Avatar</button><ytd-multi-page-menu-renderer id="acct-menu" style="display:none">
+            <yt-formatted-string id="email" hidden>other@example.test</yt-formatted-string>
+            <ytd-compact-link-renderer onclick="this.parentElement.textContent='${signedInUser}'">Switch account</ytd-compact-link-renderer>
+          </ytd-multi-page-menu-renderer><script>window.ytcfg = { get: (k) => k === 'LOGGED_IN' };</script>`);
         }
         return html(`<a aria-label="Sign in" href="/ServiceLogin?continue=/youtube">Sign in</a>`);
       }
       if (url.pathname === "/ServiceLogin") {
-        return html(`<form method="POST" action="/identifier"><input id="identifierId" name="identifier" type="text" autocomplete="username" /><div id="identifierNext"><button type="submit">Next</button></div></form>`);
+        return html(`<iframe src="/recaptcha" hidden></iframe><form method="POST" action="/identifier"><input id="identifierId" name="identifier" type="text" autocomplete="username" /><div id="identifierNext"><button type="submit">Next</button></div></form>`);
       }
       if (url.pathname === "/identifier" && req.method === "POST") {
         const id = String((await req.formData()).get("identifier") ?? "");
@@ -293,6 +296,9 @@ test.if(Boolean(CHROME))("submits the Google password only for a Nakopass sign-i
 
   const again = (await signIn.execute({ desktop: "yt-test", url: `${origin}/youtube`, timeout_s: 20 }, ctx)) as Record<string, unknown>;
   expect(again).toMatchObject({ status: "already_signed_in", account: "personal@example.test", verified: "account" });
+  store.saveFromApi({ username: "work@example.test", password: "work-password", uris: [origin] });
+  const wrongTab = await signIn.execute({ desktop: "yt-test", account: "work@example.test", timeout_s: 5 }, ctx);
+  expect(wrongTab).toMatchObject({ status: "account_mismatch", reason: "wrong_signed_in_account" });
   expect(submittedPasswords).toHaveLength(1);
 }, 30_000);
 
@@ -323,6 +329,7 @@ test.if(Boolean(CHROME))("refuses mismatched logins and does not launch a passke
   const badOrigin = (await signIn.execute({ desktop: "safe-test", provider: "nakopass", login_id: other.id, url: `${origin}/evil-login`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(badOrigin).toMatchObject({ status: "origin_mismatch", reason: "origin_mismatch" });
 
+  expect(await signIn.execute({ desktop: "safe-test", login_id: local.id, account: "other@example.test", url: `${origin}/evil-login`, timeout_s: 5 }, ctx)).toMatchObject({ status: "account_mismatch" });
   const badAccount = (await signIn.execute({ desktop: "safe-test", provider: "nakopass", login_id: local.id, url: `${origin}/wrong-account`, timeout_s: 15 }, ctx)) as Record<string, unknown>;
   expect(badAccount).toMatchObject({ status: "account_mismatch", reason: "account_mismatch", account: "other@example.test" });
 

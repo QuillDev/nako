@@ -9,11 +9,11 @@ import { hasDesktopGrant, lockSeat, privateAccess, privateHost, protectedSeat, s
 import { desktopManager } from "../desktops/reaper.ts";
 import { withPrivateDesktop } from "../desktops/viewer.ts";
 import { SignInCdp } from "./cdp.ts";
-import { accountsMatch, runSignInFlow, type SignInResult } from "./flows.ts";
-import { registerPasskeyFlow, signInPasskeyFlow, type PasskeyRegisterResult, type PasskeySignInResult } from "./passkeys.ts";
+import { accountsMatch, matchesSignInSite, runSignInFlow } from "./flows.ts";
+import { registerPasskeyFlow, type PasskeyRegisterResult } from "./passkeys.ts";
 import { LoginStore } from "./logins-store.ts";
 import { isAllowedPasskeyUrl, NAKO_PROVIDER_ID, PASSKEY_PREFIX, PasskeyStore } from "./passkeys-store.ts";
-import { filterLogins, type LoginSummary } from "./providers.ts";
+import { filterLogins, sanitizeUri, type LoginSummary } from "./providers.ts";
 
 const desktopName = z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/);
 const providerId = z.string().trim().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/);
@@ -206,7 +206,7 @@ async function listAcrossProviders(
   return { logins, total, cached, synced_at: syncedAt, errors };
 }
 
-function signInNotice(result: SignInResult | PasskeySignInResult | { status: string; message?: string; account?: string | null }): string {
+function signInNotice(result: { status: string; message?: string; account?: string | null }): string {
   if (result.status === "signed_in" || result.status === "already_signed_in") {
     return "account" in result && result.account ? `Signed in as ${result.account}.` : "Signed in.";
   }
@@ -215,7 +215,7 @@ function signInNotice(result: SignInResult | PasskeySignInResult | { status: str
 }
 
 type ResolvedTarget =
-  | { ok: true; provider: CredentialProvider; loginId: string }
+  | { ok: true; provider: CredentialProvider; loginId: string; username?: string | null }
   | {
       ok: false;
       result: {
@@ -270,13 +270,15 @@ function resolveByLoginId(
   };
 }
 
-async function resolveByHost(
+function resolveByHost(
   providers: readonly CredentialProvider[],
   requestedProvider: string | undefined,
-  host: string,
+  rawUrl: string,
   account: string | undefined,
-  url: string,
-): Promise<ResolvedTarget> {
+): ResolvedTarget {
+  const site = new URL(rawUrl);
+  const host = site.hostname;
+  const url = sanitizeUri(rawUrl) ?? "";
   const pool = requestedProvider ? providers.filter((p) => p.id === requestedProvider) : providers;
   if (requestedProvider && pool.length === 0) {
     return {
@@ -290,10 +292,9 @@ async function resolveByHost(
     };
   }
 
-  const { logins } = await listAcrossProviders(pool, { query: host });
-  const candidates = account
-    ? logins.filter((item) => accountsMatch(item.username, account))
-    : logins;
+  // Listing is a fuzzy, capped search. Never use its first page to decide uniqueness.
+  const candidates = pool.flatMap((p) => p.signInCandidates(site.origin)).filter((item) =>
+    (!account || accountsMatch(item.username, account)) && matchesSignInSite(site, item));
 
   if (candidates.length === 0) {
     return {
@@ -306,24 +307,15 @@ async function resolveByHost(
       },
     };
   }
-  if (candidates.length === 1 && candidates[0]) {
-    const pick = candidates[0];
+  const first = candidates[0];
+  const logins = candidates.filter((c) => c.provider !== NAKO_PROVIDER_ID);
+  const keys = candidates.filter((c) => c.provider === NAKO_PROVIDER_ID);
+  const pick = logins[0] ?? first;
+  const sameAccount = candidates.every((c) => accountsMatch(c.username, first?.username));
+  const sameRp = keys.every((c) => c.passkey_rp_ids?.[0] === keys[0]?.passkey_rp_ids?.[0]);
+  if (pick && (candidates.length === 1 || (sameAccount && sameRp && logins.length <= 1))) {
     const chosen = pool.find((p) => p.id === pick.provider);
-    if (chosen) return { ok: true, provider: chosen, loginId: pick.id };
-  }
-
-  // A single login can use a matching saved passkey, password or authenticator code.
-  const loginsForSite = candidates.filter((c) => c.provider !== NAKO_PROVIDER_ID);
-  const passkeys = candidates.filter((c) => c.provider === NAKO_PROVIDER_ID);
-  if (
-    loginsForSite.length === 1 &&
-    loginsForSite[0] &&
-    passkeys.length > 0 &&
-    passkeys.every((c) => accountsMatch(c.username, loginsForSite[0]?.username))
-  ) {
-    const pick = loginsForSite[0];
-    const chosen = pool.find((p) => p.id === pick.provider);
-    if (chosen) return { ok: true, provider: chosen, loginId: pick.id };
+    if (chosen) return { ok: true, provider: chosen, loginId: pick.id, username: pick.username };
   }
 
   return {
@@ -333,27 +325,7 @@ async function resolveByHost(
       reason: "multiple_logins",
       url,
       candidates,
-      message: `Multiple logins match ${host}; specify provider and login_id (or account).`,
-    },
-  };
-}
-
-function verifyNakoAccount(
-  entry: { name: string; record: { account: string | null; userName?: string } },
-  account: string | undefined,
-  url: string,
-): { ok: true } | { ok: false; result: PasskeySignInResult } {
-  if (!account) return { ok: true };
-  const matches = accountsMatch(entry.record.account, account) || accountsMatch(entry.record.userName, account);
-  if (matches) return { ok: true };
-  return {
-    ok: false,
-    result: {
-      status: "failed",
-      credential_provider: NAKO_PROVIDER_ID,
-      url,
-      reason: "account_mismatch",
-      message: `Passkey ${entry.name} belongs to ${entry.record.account ?? entry.record.userName ?? "another account"}, not ${account}.`,
+      message: `Multiple logins match ${host}. Use the exact account from the owner’s messages or ask which one.`,
     },
   };
 }
@@ -395,7 +367,7 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
   const signIn = defineTool({
     name: "browser_sign_in",
     description:
-      "Sign in on a named desktop using a Nakopass login or passkey from browser_list_logins. Verifies exact origin and account before filling passwords, TOTP, or passkeys, and automatically uses a matching Nako passkey on task desktops when available. Check reason on needs_user_action; do not retry a pending passkey or assume the owner must approve it.",
+      "Sign in privately with Nakopass. Pass desktop, destination url (or current tab), and the exact account from owner context if known. Automatically selects credentials and verifies the destination account. Ask on ambiguity; never retry a pending challenge.",
     parameters: z.strictObject({
       desktop: desktopName.describe("Named desktop to sign in on (opened with the desktop tool)."),
       provider: providerId.optional().describe("Credential provider ID from browser_list_logins (e.g. 'nakopass' for passwords and TOTP, 'nako' for passkeys)."),
@@ -418,10 +390,9 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
       // Resolve target login up front when login_id or url is provided.
       let target: ResolvedTarget | null = null;
       if (login_id) {
-        target = resolveByLoginId(providers, passkeyStore, loginStore, provider, login_id, url ?? "");
+        target = resolveByLoginId(providers, passkeyStore, loginStore, provider, login_id, sanitizeUri(url ?? "") ?? "");
       } else if (url) {
-        const host = URL.parse(url)?.hostname.toLowerCase();
-        if (host) target = await resolveByHost(providers, provider, host, account, url);
+        target = resolveByHost(providers, provider, url, account);
       }
       if (target && !target.ok) return target.result;
 
@@ -436,57 +407,37 @@ export function createBrowserAuthTools(deps: BrowserAuthDeps): RegisteredTool[] 
         call,
         timeoutMs,
         run: async (cdp, assertHold) => {
-          let chosen: { provider: CredentialProvider; loginId: string };
-          if (target) {
-            chosen = { provider: target.provider, loginId: target.loginId };
-          } else {
+          let chosen = target;
+          if (!chosen) {
             await cdp.connect();
             const curUrl = await cdp.currentUrl();
             const host = URL.parse(curUrl)?.hostname.toLowerCase();
             if (!host) {
-              return { status: "not_found" as const, reason: "missing_selector", url: curUrl, message: "Specify login_id or url, or open a site on the desktop first." };
+              return { status: "not_found" as const, reason: "missing_selector", url: "", message: "Specify login_id or url, or open a site on the desktop first." };
             }
-            const resolved = await resolveByHost(providers, provider, host, account, curUrl);
+            const resolved = resolveByHost(providers, provider, curUrl, account);
             if (!resolved.ok) return resolved.result;
-            chosen = { provider: resolved.provider, loginId: resolved.loginId };
-          }
-
-          if (chosen.provider.id === NAKO_PROVIDER_ID) {
-            if (desk.name === "main" || desk.pinned) {
-              return { error: "Nako passkeys cannot run on the main or pinned desktop; use a task desktop." };
-            }
-            const entry = passkeyStore?.get(chosen.loginId);
-            if (!entry || !passkeyStore) {
-              return {
-                status: "not_found" as const,
-                credential_provider: NAKO_PROVIDER_ID,
-                reason: "passkey_not_found",
-                url: url ?? "",
-                message: `No Nako passkey stored as ${chosen.loginId}.`,
-              };
-            }
-            const acctCheck = verifyNakoAccount(entry, account, url ?? "");
-            if (!acctCheck.ok) return acctCheck.result;
-            return signInPasskeyFlow({
-              cdp,
-              store: passkeyStore,
-              entry,
-              url,
-              selector,
-              clickText: click_text,
-              timeoutMs,
-              assertHold,
-            });
+            chosen = resolved;
           }
 
           const allowAgentPasskeys = desk.name !== "main" && !desk.pinned && (protectedSeat(desk) || !privateHost(manager));
+          const direct = chosen.provider.id === NAKO_PROVIDER_ID;
+          if (direct && !allowAgentPasskeys) return { error: "Nako passkeys require a private task desktop." };
+          const entry = direct ? passkeyStore?.get(chosen.loginId) : undefined;
+          if (direct && !entry) {
+            return { status: "not_found", reason: "passkey_not_found", message: "No such saved passkey." };
+          }
           return runSignInFlow({
             cdp,
-            credentialProvider: chosen.provider,
+            credentialProvider: loginStore,
             passkeys: allowAgentPasskeys && passkeyStore ? passkeyStore : undefined,
+            entry: entry ?? undefined,
+            selector,
+            clickText: click_text,
             itemId: chosen.loginId,
             url,
             account,
+            selectedUsername: chosen.username,
             viewer,
             timeoutMs,
             assertHold,

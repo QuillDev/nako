@@ -1,9 +1,9 @@
 /** Nakopass browser sign-in flow (Google, Okta, generic password/TOTP/passkeys). */
 import { z } from "zod";
 import type { SignInCdp } from "./cdp.ts";
-import { assertStoredPasskey } from "./passkeys.ts";
-import type { PasskeyEntry, PasskeyStore } from "./passkeys-store.ts";
-import { baseDomain, isGooglePropertyHost, type LoginSecret } from "./providers.ts";
+import { assertStoredPasskey, triggerElement } from "./passkeys.ts";
+import { rpIdMatchesHost, toLoginSummary, type PasskeyEntry, type PasskeyStore, type PasskeySummary } from "./passkeys-store.ts";
+import { isGooglePropertyHost, sanitizeUri, type LoginSecret, type LoginSummary } from "./providers.ts";
 import type { LoginStore } from "./logins-store.ts";
 
 export type SignInProvider = "google" | "okta" | "generic";
@@ -27,6 +27,7 @@ export type SignInResult = {
   reason?: string;
   message: string;
   steps: string[];
+  passkey?: PasskeySummary;
   timing_ms: {
     vault: number;
     browser: number;
@@ -107,7 +108,7 @@ function uriMatchesOrigin(page: URL, pageHost: string, isLoopback: boolean, rawU
   if (!candidate) return false;
   const itemHost = candidate.hostname.toLowerCase();
   if (isLoopback) return candidate.protocol === "http:" && candidate.origin === page.origin;
-  if (candidate.protocol !== "https:") return false;
+  if (candidate.protocol !== "https:" || candidate.port !== page.port) return false;
   if (OKTA_HOST_RE.test(pageHost) || OKTA_HOST_RE.test(itemHost)) return pageHost === itemHost;
   if (pageHost === "accounts.google.com" && GOOGLE_AUTH_HOSTS.has(itemHost)) return true;
   return pageHost === itemHost || pageHost === `www.${itemHost}` || `www.${pageHost}` === itemHost;
@@ -126,6 +127,20 @@ export function originAllowedForItem(pageUrl: string, item: Pick<LoginSecret, "u
   return item.uris.some((raw) => uriMatchesOrigin(page, pageHost, isLoopback, raw));
 }
 
+const googleSignIn = "https://accounts.google.com";
+
+function googleDestination(site: URL): boolean {
+  return site.protocol === "https:" && !site.port && GOOGLE_AUTH_HOSTS.has(site.hostname);
+}
+
+export function matchesSignInSite(site: URL, item: Pick<LoginSummary, "uris" | "passkey_rp_ids">): boolean {
+  if (googleDestination(site)) {
+    return originAllowedForItem(googleSignIn, item) && (!item.passkey_rp_ids ||
+      item.passkey_rp_ids.some((rp) => rp === "google.com" || rp === "accounts.google.com"));
+  }
+  return originAllowedForItem(site.href, item) && (!item.passkey_rp_ids || item.passkey_rp_ids.some((rp) => rpIdMatchesHost(rp, site.hostname)));
+}
+
 export function detectProvider(state: Pick<DomState, "hostname" | "hasGoogleForm" | "hasOktaForm">): SignInProvider {
   const host = state.hostname.toLowerCase();
   if (OKTA_HOST_RE.test(host) || state.hasOktaForm) return "okta";
@@ -137,11 +152,6 @@ function isAuthPath(pathname: string): boolean {
   return /(?:^|\/)(?:login|signin|sign-in|auth|oauth|saml|sso|challenge|servicelogin|accountchooser|identifier|pwd)(?:\/|$)/i.test(pathname);
 }
 
-function isOnIdpHost(hostname: string): boolean {
-  const h = hostname.toLowerCase();
-  return h === "accounts.google.com" || OKTA_HOST_RE.test(h);
-}
-
 function hasPendingAuthUi(state: DomState): boolean {
   return Boolean(
     state.hasError || state.hasCaptcha || state.hasPasskeyOption || state.hasPasskeyPrompt || state.hasDevicePrompt || state.hasPostAuthNudge ||
@@ -150,38 +160,23 @@ function hasPendingAuthUi(state: DomState): boolean {
   );
 }
 
-function hasSignedInSignal(state: DomState): boolean {
-  return Boolean(state.signedInAccount || state.signedInHint || state.hasYoutubeAvatar);
+function targetReached(state: DomState, target: URL): boolean {
+  if (hasPendingAuthUi(state) || isAuthPath(state.pathname)) return false;
+  if (!state.signedInAccount && !state.hasYoutubeAvatar) return false;
+  if (state.origin === googleSignIn) return false;
+  if (state.origin === target.origin) return true;
+  if (!googleDestination(target)) return false;
+  if (target.hostname === "accounts.google.com") return googleDestination(new URL(state.url));
+  if (target.hostname === "google.com") return state.origin === "https://www.google.com";
+  return (target.hostname === "youtube.com" && state.origin === "https://www.youtube.com") ||
+    (target.hostname === "gmail.com" && state.origin === "https://mail.google.com");
 }
 
-function reachedExplicitTarget(state: DomState, cur: URL, target: URL): boolean {
-  const targetHost = target.hostname.toLowerCase();
-  const curHost = cur.hostname.toLowerCase();
-  const targetIsIdp = isOnIdpHost(targetHost);
-  if (!targetIsIdp && isOnIdpHost(curHost)) return false;
-  if (isLoopbackHost(targetHost)) {
-    if (cur.origin !== target.origin) return false;
-    if (isAuthPath(cur.pathname) && !isAuthPath(target.pathname)) return false;
-    return hasSignedInSignal(state) || !isAuthPath(cur.pathname);
-  }
-  const sameSite = curHost === targetHost || baseDomain(curHost) === baseDomain(targetHost);
-  if (!sameSite && !targetIsIdp) return false;
-  if (targetHost === "accounts.google.com") return curHost === "myaccount.google.com" || Boolean(state.signedInAccount);
-  return hasSignedInSignal(state) || (!isAuthPath(cur.pathname) && !state.hasSignInLink);
-}
-
-function targetReached(state: DomState, targetUrl: string | undefined, initialUrl: string): boolean {
-  if (hasPendingAuthUi(state)) return false;
-  if (state.hasSignInLink && !hasSignedInSignal(state)) return false;
-  const cur = URL.parse(state.url);
-  if (!cur) return false;
-  const target = targetUrl ? URL.parse(targetUrl) : null;
-  if (target) return reachedExplicitTarget(state, cur, target);
-  const init = URL.parse(initialUrl);
-  if (init && isOnIdpHost(init.hostname) && !isOnIdpHost(cur.hostname)) return !state.hasSignInLink;
-  if (isAuthPath(cur.pathname)) return false;
-  return hasSignedInSignal(state) || Boolean(init && state.url !== initialUrl && !state.hasSignInLink);
-}
+const chooserMatch = String.raw`(el, expected) => {
+  const id = el.getAttribute('data-identifier');
+  if (id) return id.trim().toLowerCase() === expected;
+  return el.innerText.toLowerCase().split(/\s+/).includes(expected);
+}`;
 
 export function scrubSecrets(text: string, secrets: readonly (string | null | undefined)[]): string {
   let out = text;
@@ -249,13 +244,13 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
 
   let signedInAccount = null;
   const googleAcctBtn = document.querySelector('a[aria-label*="Google Account:"], a[href*="SignOutOptions"][aria-label], button[aria-label*="Google Account:"]');
-  if (googleAcctBtn) {
+  if (visible(googleAcctBtn)) {
     const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i.exec(googleAcctBtn.getAttribute('aria-label') || '');
     if (m) signedInAccount = m[0];
   }
   if (!signedInAccount) {
-    const explicit = document.querySelector('[data-signed-in-account], [data-se="user-menu"], yt-formatted-string#email');
-    if (explicit) {
+    const explicit = document.querySelector('[data-signed-in-account], [data-se="user-menu"]');
+    if (visible(explicit)) {
       const raw = explicit.getAttribute('data-signed-in-account') || explicit.getAttribute('aria-label') || explicit.textContent || '';
       const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i.exec(raw);
       if (m) signedInAccount = m[0];
@@ -265,7 +260,8 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
 
   const ytLoggedIn = Boolean(window.ytcfg && typeof window.ytcfg.get === 'function' && window.ytcfg.get('LOGGED_IN'));
   const avatarBtn = document.querySelector('button#avatar-btn');
-  const hasYoutubeAvatar = Boolean(avatarBtn && visible(avatarBtn));
+  const hasYoutubeAvatar = ytLoggedIn && visible(avatarBtn);
+  if (ytLoggedIn || location.hostname === 'www.youtube.com' || location.hostname === 'youtube.com') signedInAccount = null;
   const signedInHint = Boolean(
     signedInAccount || ytLoggedIn || hasYoutubeAvatar ||
     document.querySelector('[data-signed-in="true"], [data-se="user-menu"], .okta-dashboard, a[href*="logout" i], button[aria-label*="Account menu" i]')
@@ -279,7 +275,7 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
   const chooserItems = Array.from(document.querySelectorAll('[data-identifier], li[data-authuser]')).filter(visible);
   const hasAccountChooser = !identifierSelector && !passwordSelector && !totpSelector && chooserItems.length > 0;
   const chooserHasExpected = Boolean(expected && chooserItems.some((el) =>
-    (el.getAttribute('data-identifier') || '').toLowerCase() === expected || (el.textContent || '').toLowerCase().includes(expected)
+    (${chooserMatch})(el, expected)
   ));
   const hasUseAnotherAccount = hasAccountChooser && clickables.some((el) => matchesLabel(el, /use another account/i));
 
@@ -296,10 +292,11 @@ const SIGN_IN_PAGE_SCRIPT = `(expected, passkeyUrl) => {
   const hasTotpOption = isPickerPage && optionMatches(/(?:google authenticator|google_otp|authenticator app|verification code from.*authenticator)/i);
   const hasTryAnotherWay = clickables.some((el) => matchesLabel(el, /^(?:try another way|verify with something else|more ways to verify)$/i));
 
-  const hasCaptcha = Boolean(document.querySelector('iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], #captchaimg'))
+  const hasCaptcha = Boolean(firstVisible(['iframe[src*="recaptcha"], iframe[src*="hcaptcha"], iframe[src*="turnstile"], #captchaimg'],
+    el => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })))
     || /(?:verify you are human|type the text you hear or see|i.?m not a robot)/i.test(bodyText);
   const pickerHasSavedFactor = isPickerPage && (hasPasswordOption || hasTotpOption);
-  const passkeyLabel = /^(?:(?:sign in|log in|continue) with|use) (?:(?:a|your) )?passkey$/i;
+  const passkeyLabel = /^(?:passkey|(?:(?:sign in|log in|continue) with|use) (?:(?:a|your) )?passkey)$/i;
   const passkeyOptions = Array.from(document.querySelectorAll('a, button, input[type="submit"], input[type="button"], [role="button"], [role="link"]')).filter((el) => {
     if (!visible(el)) return false;
     const label = ariaOf(el);
@@ -372,7 +369,7 @@ const CLICK_SCRIPT = `(kind, expected) => {
 
   if (kind === 'chooser_account' && expected) {
     const items = Array.from(document.querySelectorAll('[data-identifier], li[data-authuser]')).filter(visible);
-    const hit = items.find((el) => (el.getAttribute('data-identifier') || '').toLowerCase() === expected || (el.textContent || '').toLowerCase().includes(expected));
+    const hit = items.find((el) => (${chooserMatch})(el, expected));
     return hit ? click(hit) : false;
   }
   const clickables = Array.from(document.querySelectorAll('a, button, input[type="submit"], [role="button"], [role="link"]')).filter(visible);
@@ -435,34 +432,49 @@ async function clickMatching(cdp: SignInCdp, kind: ClickKind, expectedAccount?: 
   return cdp.evalBool(`(${CLICK_SCRIPT})(${JSON.stringify(kind)}, ${JSON.stringify(expectedAccount?.toLowerCase() ?? "")})`);
 }
 
-async function verifyYoutubeAccount(cdp: SignInCdp): Promise<string | null> {
-  const opened = await cdp.evalBool(`(() => {
-    const btn = document.querySelector('button#avatar-btn');
-    if (!(btn instanceof HTMLElement)) return false;
-    btn.click();
-    return true;
-  })()`);
-  if (!opened) return null;
-  let email: string | null = null;
-  const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    email = await cdp.evalString(`(() => {
-      const el = document.querySelector('yt-formatted-string#email, #account-header #email');
-      const m = /[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}/i.exec(el?.textContent?.trim() || '');
-      return m ? m[0] : null;
-    })()`).catch(() => null);
-    if (email) break;
-    await Bun.sleep(50);
+async function verifyYoutubeAccount(flow: FlowContext, state: DomState): Promise<string | null> {
+  const { cdp, assertHold } = flow.opts;
+  const deadline = Math.min(flow.deadline, Date.now() + 2500);
+  let opened = false;
+  let switchedView = false;
+  try {
+    while (Date.now() < deadline) {
+      assertHold();
+      const result = await cdp.evalString(String.raw`(() => {
+        if (location.href !== ${JSON.stringify(state.url)} || !window.ytcfg?.get('LOGGED_IN')) return null;
+        const visible = el => el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) && el.getClientRects().length;
+        const menus = Array.from(document.querySelectorAll('ytd-multi-page-menu-renderer, ytd-account-section-list-renderer, #account-header')).filter(visible);
+        if (!menus.length && !${opened}) {
+          document.querySelector('button#avatar-btn')?.click();
+          return 'opened';
+        }
+        const emails = new Set(menus.flatMap(menu => menu.innerText.toLowerCase().match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/g) ?? []));
+        if (emails.size) return emails.size === 1 ? [...emails][0] : 'ambiguous';
+        if (!${switchedView}) {
+          const link = menus.flatMap(menu => [...menu.querySelectorAll('ytd-compact-link-renderer')])
+            .find(el => visible(el) && el.innerText.trim() === 'Switch account');
+          if (link) { link.click(); return 'switcher'; }
+        }
+        return null;
+      })()`).catch(() => null);
+      if (result === "ambiguous") return null;
+      if (result === "opened") opened = true;
+      else if (result === "switcher") switchedView = true;
+      else if (result) return result;
+      await Bun.sleep(80);
+    }
+    return null;
+  } finally {
+    assertHold();
+    if (opened || switchedView) await cdp.pressEscape().catch(() => undefined);
   }
-  await cdp.pressEscape().catch(() => undefined);
-  return email;
 }
 
 function stateSignature(s: DomState): string {
   return JSON.stringify([
     s.url, s.identifierSelector, s.passwordSelector, s.totpSelector, s.hasAccountChooser,
     s.hasPasswordOption, s.hasTotpOption, s.hasPasskeyOption, s.hasPasskeyPrompt, s.hasDevicePrompt, s.hasCaptcha,
-    s.hasPostAuthNudge, s.hasError, s.errorSummary, s.signedInAccount, s.signedInHint, s.hasSignInLink,
+    s.hasPostAuthNudge, s.hasError, s.errorSummary, s.signedInAccount, s.signedInHint, s.hasYoutubeAvatar, s.hasSignInLink,
   ]);
 }
 
@@ -493,9 +505,13 @@ export type RunSignInOptions = {
   cdp: SignInCdp;
   credentialProvider: LoginStore;
   passkeys?: PasskeyStore;
+  entry?: PasskeyEntry;
+  selector?: string;
+  clickText?: string;
   itemId: string;
   url?: string;
   account?: string;
+  selectedUsername?: string | null;
   viewer?: string;
   timeoutMs: number;
   assertHold: () => void;
@@ -507,7 +523,9 @@ type FlowContext = {
   opts: RunSignInOptions;
   secret: LoginSecret;
   expectedAccount: string | null;
-  initialUrl: string;
+  target: URL;
+  asserted?: PasskeyEntry;
+  passkey?: PasskeySummary;
   deadline: number;
   provider: SignInProvider;
   steps: string[];
@@ -527,12 +545,16 @@ async function submitForm(cdp: SignInCdp): Promise<void> {
 }
 
 async function handleTargetReached(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue"> {
-  let actual = state.signedInAccount;
-  if (!actual && state.hasYoutubeAvatar) actual = await verifyYoutubeAccount(flow.opts.cdp);
-  if (actual && flow.expectedAccount && !accountsMatch(actual, flow.expectedAccount)) {
-    if (!flow.performedAuthAction && flow.provider === "google") {
-      const cont = encodeURIComponent(flow.opts.url ?? state.url);
-      await flow.opts.cdp.navigate(`https://accounts.google.com/ServiceLogin?continue=${cont}`, Math.max(3000, flow.deadline - Date.now()));
+  const actual = state.hasYoutubeAvatar ? await verifyYoutubeAccount(flow, state) : state.signedInAccount;
+  flow.opts.assertHold();
+  if (await flow.opts.cdp.currentUrl() !== state.url) return "continue";
+  if (!actual) {
+    return { status: "needs_user_action", account: null, verified: "unverified", url: state.url, reason: "account_unverified", message: "Could not verify the active destination account." };
+  }
+  if (!accountsMatch(actual, flow.expectedAccount)) {
+    if (!flow.performedAuthAction && flow.opts.account && googleDestination(flow.target)) {
+      const cont = encodeURIComponent(flow.target.href);
+      await flow.opts.cdp.navigate(`${googleSignIn}/ServiceLogin?continue=${cont}`, Math.max(3000, flow.deadline - Date.now()));
       flow.steps.push("switch_account");
       flow.performedAuthAction = true;
       return "continue";
@@ -546,13 +568,13 @@ async function handleTargetReached(flow: FlowContext, state: DomState): Promise<
       message: `Signed-in account (${actual}) does not match expected account (${flow.expectedAccount}).`,
     };
   }
-  const verified = actual ? "account" : state.signedInHint ? "session" : "unverified";
+  if (flow.asserted && !flow.triedPassword) flow.opts.passkeys?.markVerified(flow.asserted, flow.target.origin);
   return {
     status: flow.performedAuthAction ? "signed_in" : "already_signed_in",
-    account: actual ?? flow.expectedAccount ?? null,
-    verified,
+    account: actual,
+    verified: "account",
     url: state.url,
-    message: flow.performedAuthAction ? `Signed in${actual ? ` as ${actual}` : ""}.` : `Already signed in${actual ? ` as ${actual}` : ""}.`,
+    message: flow.performedAuthAction ? `Signed in as ${actual}.` : `Already signed in as ${actual}.`,
   };
 }
 
@@ -567,31 +589,73 @@ function passkeyPending(url: string, providerTitle: string): FlowOutcome {
   };
 }
 
-async function runAgentPasskeyAssertion(
-  flow: FlowContext,
-  state: DomState,
-  entry: PasskeyEntry,
-): Promise<FlowOutcome | "continue"> {
+function matchingKey(flow: FlowContext, state: DomState): PasskeyEntry | null {
+  const { entry, passkeys } = flow.opts;
+  const account = flow.expectedAccount;
+  if (!passkeys || !account || flow.triedAgentPasskey) return null;
+  if (googleDestination(flow.target) && state.origin !== googleSignIn) return null;
+  if (entry) return entry;
+  const matches = passkeys.signInCandidates(flow.target.origin).filter((key) =>
+    accountsMatch(key.username, account) && matchesSignInSite(flow.target, key));
+  const first = matches[0];
+  if (!first || matches.some((key) => key.passkey_rp_ids?.[0] !== first.passkey_rp_ids?.[0])) return null;
+  return passkeys.get(first.id);
+}
+
+async function clickPasskey(flow: FlowContext, state: DomState): Promise<string | null> {
+  const { opts, expectedAccount } = flow;
+  opts.assertHold();
+  if (opts.selector || opts.clickText) {
+    const result = await triggerElement(opts.cdp, "signin", opts.selector, opts.clickText);
+    return result.ok ? null : result.message;
+  }
+  if (!state.hasPasskeyOption) return null;
+  const clicked = await opts.cdp.evalBool(
+    `(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`,
+  );
+  return clicked ? null : "Could not confirm a single passkey sign-in option for this account.";
+}
+
+function shouldArmBeforeSubmit(state: DomState, opts: RunSignInOptions): boolean {
+  if (opts.selector || opts.clickText || state.hasPasskeyOption || state.passwordSelector) return false;
+  return (state.origin === googleSignIn || Boolean(opts.entry)) && Boolean(state.identifierSelector || state.chooserHasExpected);
+}
+
+async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   const { opts, expectedAccount } = flow;
   const store = opts.passkeys;
-  if (!store) return passkeyPending(state.url, opts.credentialProvider.title);
+  if (!store || state.hasDevicePrompt) return null;
+  // Google can request WebAuthn as soon as the identifier or account is submitted.
+  const prearm = shouldArmBeforeSubmit(state, opts);
+  if (!prearm && !state.hasPasskeyOption && !state.hasPasskeyPrompt && !opts.selector && !opts.clickText) return null;
+  const entry = matchingKey(flow, state);
+  if (!entry) return null;
+  const verified = await verifySecretTarget(flow, state, "passkey");
+  if (!verified.ok) return verified.outcome;
+  if (!rpIdMatchesHost(entry.record.rpId, state.hostname) || !originAllowedForItem(state.url, toLoginSummary(entry))) {
+    return { status: "origin_mismatch", account: null, verified: "unverified", url: state.url, reason: "rp_id_mismatch", message: "The passkey does not match this origin." };
+  }
+  flow.triedAgentPasskey = true;
   flow.sensitiveValues.push(entry.record.privateKey);
   const outcome = await assertStoredPasskey({
-    cdp: opts.cdp,
-    store,
-    entry,
+    cdp: opts.cdp, store, entry,
     deadline: Math.min(flow.deadline, Date.now() + 10_000),
     assertHold: opts.assertHold,
-    trigger: async () => {
-      if (!state.hasPasskeyOption) return null;
-      opts.assertHold();
-      const clicked = await opts.cdp.evalBool(
-        `(${SIGN_IN_PAGE_SCRIPT})(${JSON.stringify(expectedAccount?.toLowerCase())}, ${JSON.stringify(state.url)})`,
-      );
-      return clicked ? null : "Could not confirm a single passkey sign-in option for this account.";
+    trigger: async (asserted) => {
+      if (asserted()) return null;
+      if (!prearm) return clickPasskey(flow, state);
+      if (state.chooserHasExpected) await handleNavigationChoices(flow, state);
+      else await handleIdentifierStep(flow, state);
+      if (asserted()) return null;
+      const next = await inspectPage(opts.cdp, expectedAccount);
+      if (next.origin !== state.origin || next.passwordSelector || next.totpSelector || next.hasError || next.hasDevicePrompt || next.hasCaptcha) return false;
+      if (!next.hasPasskeyOption || asserted()) return null;
+      return clickPasskey(flow, next);
     },
-  });
+  }).catch(() => ({ asserted: false as const, triggerError: "Could not complete the private passkey step." }));
   if (outcome.asserted) {
+    flow.asserted = entry;
+    flow.passkey = outcome.passkey;
     flow.performedAuthAction = true;
     flow.steps.push("nako_passkey");
     await waitForStateChange(opts.cdp, state, expectedAccount, flow.deadline);
@@ -600,21 +664,11 @@ async function runAgentPasskeyAssertion(
   if (outcome.triggerError) {
     return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "passkey_target_changed", message: outcome.triggerError };
   }
-  return passkeyPending(state.url, opts.credentialProvider.title);
-}
-
-async function tryAgentPasskey(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
-  if ((!state.hasPasskeyOption && !state.hasPasskeyPrompt) || state.hasDevicePrompt || flow.triedAgentPasskey) return null;
-  const agentMatches = flow.opts.passkeys?.find(state.hostname, flow.expectedAccount) ?? [];
-  const firstMatch = agentMatches[0];
-  if (agentMatches.length !== 1 || !firstMatch) return null;
-  if (!accountsMatch(flow.secret.username, flow.expectedAccount)) {
-    return { status: "account_mismatch", account: null, verified: "unverified", url: state.url, reason: "account_mismatch", message: "Passkey sign-in requires the selected login's username." };
+  if (prearm) {
+    const next = await inspectPage(opts.cdp, expectedAccount);
+    if (!next.hasPasskeyPrompt && !next.hasPasskeyOption) return "continue";
   }
-  const verified = await verifySecretTarget(flow, state, "passkey");
-  if (!verified.ok) return verified.outcome;
-  flow.triedAgentPasskey = true;
-  return runAgentPasskeyAssertion(flow, state, firstMatch);
+  return passkeyPending(state.url, opts.credentialProvider.title);
 }
 
 async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
@@ -629,6 +683,11 @@ async function handleBlockersAndPrompts(flow: FlowContext, state: DomState): Pro
     flow.steps.push("dismiss_prompt");
     await waitForStateChange(flow.opts.cdp, state, flow.expectedAccount, flow.deadline);
     return "continue";
+  }
+  if (flow.asserted && state.hasPasskeyPrompt) {
+    const next = await waitForStateChange(flow.opts.cdp, state, flow.expectedAccount, flow.deadline);
+    if (stateSignature(next) !== stateSignature(state)) return "continue";
+    return passkeyPending(state.url, flow.opts.credentialProvider.title);
   }
   const agentPasskey = await tryAgentPasskey(flow, state);
   if (agentPasskey) return agentPasskey;
@@ -692,7 +751,7 @@ async function handleNavigationChoices(flow: FlowContext, state: DomState): Prom
 async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "password" | "TOTP" | "passkey"): Promise<{ ok: true; liveUrl: string } | { ok: false; outcome: FlowOutcome }> {
   flow.opts.assertHold();
   const liveUrl = await flow.opts.cdp.currentUrl();
-  if (!originAllowedForItem(liveUrl, flow.secret) || (kind === "passkey" && liveUrl !== state.url)) {
+  if (liveUrl !== state.url || !originAllowedForItem(liveUrl, flow.secret)) {
     return {
       ok: false,
       outcome: {
@@ -723,11 +782,9 @@ async function verifySecretTarget(flow: FlowContext, state: DomState, kind: "pas
 
 async function handleIdentifierStep(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | null> {
   if (!state.identifierSelector || flow.identifierOrigins.has(state.origin)) return null;
-  if (!flow.expectedAccount) {
-    return { status: "failed", account: null, verified: "unverified", url: state.url, reason: "missing_username", message: `Selected ${flow.opts.credentialProvider.title} login has no username.` };
-  }
-  const allowed = originAllowedForItem(state.url, flow.secret) || state.hostname.toLowerCase() === "accounts.google.com";
-  if (!allowed) {
+  if (!flow.expectedAccount) return null;
+  flow.opts.assertHold();
+  if (!originAllowedForItem(state.url, flow.secret) || await flow.opts.cdp.currentUrl() !== state.url) {
     return {
       status: "origin_mismatch",
       account: flow.expectedAccount,
@@ -793,7 +850,12 @@ async function handleTotpStep(flow: FlowContext, state: DomState): Promise<FlowO
 }
 
 async function stepFlow(flow: FlowContext, state: DomState): Promise<FlowOutcome | "continue" | "idle"> {
-  if (targetReached(state, flow.opts.url, flow.initialUrl)) return handleTargetReached(flow, state);
+  if (targetReached(state, flow.target)) return handleTargetReached(flow, state);
+  if (state.url === "about:blank") return "idle";
+  if (state.origin !== flow.target.origin && !originAllowedForItem(state.url, flow.secret) &&
+    !(googleDestination(flow.target) && googleDestination(new URL(state.url)))) {
+    return { status: "origin_mismatch", account: null, verified: "unverified", url: state.url, reason: "origin_mismatch", message: "The page left the expected sign-in site." };
+  }
   const blocked = await handleBlockersAndPrompts(flow, state);
   if (blocked) return blocked;
   if (await handleNavigationChoices(flow, state)) return "continue";
@@ -818,7 +880,9 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
 
   const vaultPromise = (async () => {
     const t0 = performance.now();
-    const secret = await opts.credentialProvider.getLoginSecret(opts.itemId);
+    const secret: LoginSecret = opts.entry
+      ? { ...toLoginSummary(opts.entry), password: null, totpSecret: null }
+      : await opts.credentialProvider.getLoginSecret(opts.itemId);
     vaultMs = performance.now() - t0;
     return secret;
   })();
@@ -828,7 +892,7 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     await opts.cdp.connect(opts.url);
     if (opts.url) {
       const current = await opts.cdp.currentUrl().catch(() => "");
-      if (current !== opts.url) await opts.cdp.navigate(opts.url, Math.max(3000, deadline - Date.now()));
+      if (current !== new URL(opts.url).href) await opts.cdp.navigate(opts.url, Math.max(3000, deadline - Date.now()));
       steps.push("navigate");
     }
   })();
@@ -838,8 +902,8 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
   const flow: FlowContext = {
     opts,
     secret,
-    expectedAccount: opts.account?.trim() || secret.username,
-    initialUrl,
+    expectedAccount: opts.account ?? opts.selectedUsername ?? secret.username,
+    target: new URL(opts.url ?? initialUrl),
     deadline,
     provider: "generic",
     steps,
@@ -856,7 +920,9 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
 
   const finish = (outcome: FlowOutcome): SignInResult => ({
     ...outcome,
-    credential_provider: opts.credentialProvider.id,
+    credential_provider: secret.provider,
+    url: sanitizeUri(outcome.url) ?? "",
+    passkey: flow.passkey,
     provider: outcome.provider ?? flow.provider,
     message: scrubSecrets(outcome.message, flow.sensitiveValues),
     viewer: opts.viewer,
@@ -868,6 +934,15 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     },
   });
 
+  if (flow.expectedAccount && !accountsMatch(secret.username, flow.expectedAccount)) {
+    return finish({ status: "account_mismatch", account: null, verified: "unverified", url: initialUrl, reason: "account_mismatch", message: "Selected credential does not belong to the requested account." });
+  }
+  if (!matchesSignInSite(flow.target, opts.entry ? toLoginSummary(opts.entry) : secret)) {
+    return finish({ status: "origin_mismatch", account: null, verified: "unverified", url: initialUrl, reason: opts.entry ? "rp_id_mismatch" : "origin_mismatch", message: "The credential does not match this site." });
+  }
+  if (!flow.expectedAccount) {
+    return finish({ status: "needs_user_action", account: null, verified: "unverified", url: initialUrl, reason: "missing_username", message: "The saved credential has no account to verify." });
+  }
   let lastUrl = initialUrl;
   for (let iteration = 0; iteration < 20 && Date.now() < deadline; iteration++) {
     opts.assertHold();
@@ -885,12 +960,14 @@ export async function runSignInFlow(opts: RunSignInOptions): Promise<SignInResul
     const result = await stepFlow(flow, state);
     if (result === "continue") continue;
     if (result === "idle") {
-      await Bun.sleep(150);
+      const next = await waitForStateChange(opts.cdp, state, flow.expectedAccount, deadline);
+      if (stateSignature(next) === stateSignature(state)) break;
       continue;
     }
     return finish(result);
   }
 
+  if (flow.asserted) return finish(passkeyPending(lastUrl, opts.credentialProvider.title));
   return finish({
     status: "needs_user_action",
     account: flow.expectedAccount,

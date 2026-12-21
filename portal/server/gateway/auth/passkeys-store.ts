@@ -26,6 +26,7 @@ export const StoredPasskeySchema = z.object({
   userDisplayName: z.string().max(200).optional(),
   createdAt: z.number(),
   lastUsedAt: z.number().optional(),
+  verifiedAt: z.record(z.string(), z.number()).optional(),
 });
 
 export type StoredPasskey = z.infer<typeof StoredPasskeySchema>;
@@ -137,12 +138,6 @@ function normalizePasskeyName(name: string): string {
     throw new Error(`Passkey secret names must start with ${PASSKEY_PREFIX}`);
   }
   return valid;
-}
-
-function accountMatches(record: StoredPasskey, expected: string): boolean {
-  const want = expected.trim().toLowerCase();
-  if (!want) return true;
-  return record.account?.trim().toLowerCase() === want || record.userName?.trim().toLowerCase() === want;
 }
 
 export function toPasskeySummary(name: string, note: string, record: StoredPasskey): PasskeySummary {
@@ -264,12 +259,20 @@ export class PasskeyStore {
     return parseEntry(valid, meta.note, this.#vault.get(valid));
   }
 
-  find(hostname: string, account?: string | null): PasskeyEntry[] {
-    return this.#allEntries().filter((e) => {
-      if (!rpIdMatchesHost(e.record.rpId, hostname)) return false;
-      if (account && !accountMatches(e.record, account)) return false;
-      return true;
-    });
+  signInCandidates(site: string): LoginSummary[] {
+    // Assertion counters and lastUsedAt advance even if the site rejects the login.
+    return this.#allEntries()
+      .toSorted(({ record: a }, { record: b }) =>
+        (b.verifiedAt?.[site] ?? 0) - (a.verifiedAt?.[site] ?? 0) || b.createdAt - a.createdAt)
+      .map(toLoginSummary);
+  }
+
+  markVerified(entry: PasskeyEntry, site: string): void {
+    const current = this.get(entry.name);
+    if (!current || current.record.credentialId !== entry.record.credentialId || current.record.rpId !== entry.record.rpId ||
+      current.record.account !== entry.record.account || current.record.userName !== entry.record.userName) return;
+    const next = { ...current.record, verifiedAt: { ...current.record.verifiedAt, [site]: Date.now() } };
+    this.#vault.put(current.name, JSON.stringify(next), { origin: "agent", note: current.note });
   }
 
   findByCredentialId(rpId: string, credentialId: string): PasskeyEntry | null {

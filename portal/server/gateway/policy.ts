@@ -71,7 +71,7 @@ function permissionCaller({ session }: TurnRequest, config: AppConfig, portal?: 
 
 function desktopAuthHint(config: AppConfig) {
   if (!config.modules?.desktops?.enabled) return undefined;
-  return "Desktop sign-in uses built-in Nakopass only. Call browser_list_logins for the site without a provider filter. Match the exact site and account, then call browser_sign_in with the returned provider and login_id on the intended desktop. Keep credentials in the tools and verify the destination account. Don't retry a pending passkey or assume the owner must approve it. Use browser_register_passkey only when asked to save a new passkey.";
+  return `For desktop sign-in use Nakopass directly: tool_call({calls:[{name:"browser_sign_in",arguments:{desktop,url,account}}]}). Omit url for the current tab. Use the exact account from owner context, ask if unclear, and never retry a pending challenge. Only use browser_register_passkey when asked to save a passkey.`;
 }
 
 async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: ModuleChat, modules?: ModulePolicy) {

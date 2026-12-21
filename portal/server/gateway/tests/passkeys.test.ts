@@ -144,6 +144,10 @@ function startWebAuthnServer() {
         return Response.json({ ok: true });
       }
 
+      if (url.pathname === "/start") return htmlPage(`<a href="/identify">Sign in</a>`);
+      if (url.pathname === "/identify") {
+        return htmlPage(`<form action="/login"><input name="identifier"><button type="submit">Next</button></form>`);
+      }
       if (url.pathname === "/login") {
         const challenge = randomBytes(32);
         challenges.set("auth", challenge);
@@ -172,7 +176,7 @@ function startWebAuthnServer() {
                   signature: b64u(cred.response.signature),
                 }),
               });
-              if (resp.ok) location.href = '/dashboard';
+              if (resp.ok) location.href = location.search === '?password' ? '/challenge/pk' : '/dashboard';
             });
           </script>
         `);
@@ -199,6 +203,11 @@ function startWebAuthnServer() {
         return Response.json({ ok: true, signCount: nextSignCount });
       }
 
+      if (url.pathname === "/challenge/pk") {
+        return htmlPage(`<script>setTimeout(() => location.href = '/challenge/pwd', 600)</script>`);
+      }
+      if (url.pathname === "/challenge/pwd") return htmlPage(`<input type="password">`);
+
       if (url.pathname === "/dashboard") {
         return htmlPage(`<div data-signed-in-account="${signedInAccount ?? ""}">${signedInAccount ?? ""}</div><h1>Dashboard</h1>`);
       }
@@ -215,7 +224,7 @@ function startWebAuthnServer() {
   };
 }
 
-test.if(Boolean(CHROME))("registers a passkey and signs in on a fresh desktop both directly and through the matching Nakopass login", async () => {
+test.if(Boolean(CHROME))("signs in directly or through a matching login and prefers verified keys only within the chosen account", async () => {
   const rootHome = tempDir("nako-pk-world-");
   ensureRootDirs(rootHome);
   const runtime = new NakoRuntime({ rootHome, database: await openDatabase(":memory:") });
@@ -315,6 +324,28 @@ test.if(Boolean(CHROME))("registers a passkey and signs in on a fresh desktop bo
   expect(server.verifiedAssertions).toBe(2);
   const persistedAfterSecond = JSON.parse(runtime.vault().get(reg.passkey.name)!) as { signCount: number };
   expect(persistedAfterSecond.signCount).toBeGreaterThan(countAfterFirst);
+
+  // A newer key completes WebAuthn but leaves the user at a password challenge.
+  const second = await byName("browser_register_passkey").execute({
+    desktop: "desk-a", url: `${server.origin}/settings/passkeys`, selector: "#add-passkey", label: "second", timeout_s: 10,
+  }, ownerCtx) as typeof reg;
+  const sign = (args: Record<string, string>) => byName("browser_sign_in").execute({
+    desktop: "desk-b", url: `${server.origin}/login`, timeout_s: 5, ...args,
+  }, ownerCtx);
+  expect(await sign({ login_id: second.passkey.name, url: `${server.origin}/login?password` })).toMatchObject({
+    status: "needs_user_action", reason: "missing_password", verified: "unverified",
+  });
+  expect(server.verifiedAssertions).toBe(3);
+
+  runtime.logins().remove(login.id);
+  runtime.logins().saveFromApi({ username: "work@example.test", password: "work-password", uris: [server.origin] });
+  expect(await sign({})).toMatchObject({ status: "ambiguous" });
+  expect(await sign({ account: "unknown@example.test" })).toMatchObject({ status: "not_found" });
+  expect(server.verifiedAssertions).toBe(3);
+  expect(await sign({ account: "alice@example.test", url: `${server.origin}/start` })).toMatchObject({
+    status: "signed_in", verified: "account", passkey: { name: reg.passkey.name },
+  });
+  expect(server.verifiedAssertions).toBe(4);
 }, 40_000);
 
 test.if(Boolean(CHROME))("enforces owner-only access, refuses main/pinned desktops for Nako passkeys, and blocks mismatched RP origin without loading credentials", async () => {

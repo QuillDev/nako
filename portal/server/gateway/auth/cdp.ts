@@ -338,52 +338,6 @@ export class SignInCdp {
     })()`);
   }
 
-  async fillIdentifierAndSubmit(account: string): Promise<boolean> {
-    const focused = await this.evalBool(`(() => {
-      const visible = (el) => {
-        if (!(el instanceof HTMLInputElement) || el.disabled || el.readOnly) return false;
-        if (el.type === 'hidden' || el.type === 'password') return false;
-        const s = getComputedStyle(el);
-        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      const selectors = [
-        'input#identifierId', 'input[name="identifier"]', 'input#okta-signin-username',
-        'input[name="username"]', 'input[name="email"]', 'input[autocomplete="username"]', 'input[type="email"]',
-      ];
-      for (const sel of selectors) {
-        const el = Array.from(document.querySelectorAll(sel)).find(visible);
-        if (el) {
-          el.scrollIntoView({ block: 'center', inline: 'center' });
-          el.focus();
-          el.value = '';
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          return document.activeElement === el;
-        }
-      }
-      return false;
-    })()`);
-    if (!focused) return false;
-    await this.cdp("Input.insertText", { text: account });
-    const submitted = await this.evalBool(`(() => {
-      const visible = (el) => {
-        if (!(el instanceof HTMLElement) || el.disabled) return false;
-        const s = getComputedStyle(el);
-        if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0;
-      };
-      for (const sel of ['#identifierNext button', '#identifierNext', 'button[type="submit"]', 'input[type="submit"]']) {
-        const el = Array.from(document.querySelectorAll(sel)).find(visible);
-        if (el) { el.click(); return true; }
-      }
-      return false;
-    })()`);
-    if (!submitted) await this.pressEnter();
-    return true;
-  }
-
   async pressEnter(): Promise<void> {
     await this.cdp("Input.dispatchKeyEvent", {
       type: "rawKeyDown",

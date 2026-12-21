@@ -83,7 +83,7 @@ export const AgentPasskeyAssertSchema = z.object({
   name: z.string().min(1).max(64),
   origin: z.string().min(1).max(512),
   rp_id: z.string().min(1).max(255).optional(),
-  challenge: z.string().min(1).max(2048),
+  challenge: z.string().min(1).max(65536),
   cross_origin: z.boolean().optional(),
   allow_credentials: z.array(z.string().min(1).max(2048)).max(64).optional(),
 });
@@ -421,7 +421,7 @@ export class PasskeyStore {
     }
 
     const challengeBytes = Buffer.from(d.challenge, "base64url");
-    if (challengeBytes.length === 0 || challengeBytes.length > 1024 || challengeBytes.toString("base64url") !== d.challenge) {
+    if (challengeBytes.length === 0 || challengeBytes.toString("base64url") !== d.challenge) {
       throw new Error("Invalid WebAuthn challenge");
     }
 

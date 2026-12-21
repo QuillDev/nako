@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { createDesktopTools, defineModule, desktopManager, reapDesktops, viewDesktop } from "../api.ts";
+import { checkDesktopVaultToken, createDesktopTools, defineModule, desktopManager, desktopVaultToken, portalLoopback, provisionNakopass, reapDesktops, viewDesktop } from "../api.ts";
 
 const Name = z.string();
 
@@ -35,9 +35,26 @@ export const desktops = defineModule({
       purge: (value) => action("purge", value),
       view: (name, request) => viewDesktop(manager, Name.parse(name), request),
       preview: (value) => manager.preview(Name.parse(value)),
+      vault_check: (token) => checkDesktopVaultToken(manager, z.string().parse(token)),
     };
   },
   start: async (ctx) => {
+    // Chrome forgets unpacked extensions on restart, so each running task desktop is checked often.
+    ctx.every(15_000, async () => {
+      const config = await ctx.config();
+      const portalUrl = ctx.portalDir && portalLoopback(ctx.portalDir);
+      if (!config.modules?.desktops?.enabled || !portalUrl) return;
+      const manager = desktopManager(config, ctx.rootHome);
+      for (const status of await manager.statuses()) {
+        if (status.pinned || status.state !== "running") continue;
+        try {
+          const version = await (await fetch(`${status.cdp}/json/version`, { signal: AbortSignal.timeout(3000) })).json() as { webSocketDebuggerUrl?: string };
+          if (version.webSocketDebuggerUrl) await provisionNakopass(version.webSocketDebuggerUrl, { portalUrl, vaultToken: desktopVaultToken(manager, status) });
+        } catch (error) {
+          console.warn(`desktops: Nakopass on ${status.name} failed:`, error instanceof Error ? error.message : error);
+        }
+      }
+    });
     ctx.every(5 * 60_000, async () => {
       const config = await ctx.config();
       if (!config.modules?.desktops?.enabled) return;

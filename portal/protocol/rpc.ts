@@ -25,7 +25,7 @@ export const BACKEND_SYNC = [
   "chat_votes", "set_vote",
   "gateway_log", "gateway_filters", "gateway_message", "gateway_context", "active_turns",
   "docs_list", "docs_read", "docs_search", "docs_asset",
-  "desktops", "chat_desktops", "desktop_open", "desktop_view", "desktop_stop", "desktop_purge",
+  "desktops", "chat_desktops", "desktop_open", "desktop_view", "desktop_stop", "desktop_purge", "desktop_vault_check",
 ] as const;
 
 export const BACKEND_ASYNC = [

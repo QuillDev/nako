@@ -571,6 +571,7 @@ export class Hub {
     return removed;
   }
   async vaultLogins() { return this.backend("vault_logins"); }
+  async desktopVaultCheck(token: string) { return this.backend("desktop_vault_check", token); }
   async saveVaultLogin(input: unknown) { return this.backend("save_vault_login", input); }
   async vaultLoginSecret(id: unknown) { return this.backend("vault_login_secret", strOr(id)); }
   async vaultLoginTotp(id: unknown) { return this.backend("vault_login_totp", strOr(id)); }

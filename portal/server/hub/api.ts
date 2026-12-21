@@ -102,6 +102,7 @@ export interface Hub {
   assertAgentPasskey(input: unknown, verified?: boolean): Promise<unknown>;
   removeAgentPasskey(name: unknown): Promise<unknown>;
   vaultLogins(): Promise<unknown>;
+  desktopVaultCheck(token: string): Promise<unknown>;
   saveVaultLogin(input: unknown): Promise<unknown>;
   vaultLoginSecret(id: unknown): Promise<unknown>;
   vaultLoginTotp(id: unknown): Promise<unknown>;

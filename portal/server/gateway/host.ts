@@ -104,6 +104,7 @@ function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string
     noDocSync,
     off,
     portal: makePortalCaller(portalDir),
+    portalDir,
     notify: async (text) => { await sendMessage({ target: "portal:inbox", message: text }); },
     post: async (target, message, options) => { await sendMessage({ target, message }, options); },
     judge: async ({ session, instructions, text }) => (await runtime.facade.judgeComment?.({ sessionId: session, instructions, text })) ?? null,

@@ -32,12 +32,13 @@ type SecretsHub = Pick<
   | "vaultLoginTotp"
   | "removeVaultLogin"
   | "importBitwarden"
+  | "desktopVaultCheck"
 >;
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const verification = vaultVerification(store, origin, cookie);
-  const vault = vaultPassword(store, origin, cookie);
+  const vault = vaultPassword(store, origin, cookie, token => hub.connected ? hub.desktopVaultCheck(token) : Promise.resolve(false));
   function exactSite(site: { origin: string; rp_id?: string | undefined; cross_origin?: boolean | undefined }) {
     const url = URL.parse(site.origin);
     if (site.cross_origin || url?.protocol !== "https:" || url.origin !== site.origin || url.hostname !== site.rp_id ||
@@ -81,14 +82,14 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     }),
     ...vault.routes,
     "POST /api/nakopass/save": async request => {
-      vault.verify(request);
+      await vault.verify(request);
       const { passkey } = await readBody(request, VaultPasskeySave);
       exactSite(passkey);
       await available();
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },
     "POST /api/nakopass/assert": async request => {
-      vault.verify(request);
+      await vault.verify(request);
       const body = await readBody(request, AgentPasskeyAssert);
       exactSite(body);
       await available();

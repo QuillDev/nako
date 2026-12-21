@@ -12,6 +12,90 @@ async function readLocal() {
   });
 }
 
+// Desktop provisioning stores portalUrl and vaultToken. Both set means suggestions run on every page.
+async function readVault() {
+  const { portalUrl, vaultToken } = await chrome.storage.local.get({ portalUrl: "", vaultToken: "" });
+  return portalUrl && vaultToken ? { portalUrl, vaultToken } : null;
+}
+
+const SUGGEST_SCRIPTS = ["nakopass-suggest", "nakopass-hook"];
+
+let syncing = Promise.resolve();
+function syncSuggestions() {
+  syncing = syncing.then(registerSuggestions, registerSuggestions);
+  return syncing;
+}
+
+async function registerSuggestions() {
+  const vault = await readVault();
+  const registered = await chrome.scripting.getRegisteredContentScripts({ ids: SUGGEST_SCRIPTS });
+  if (registered.length) await chrome.scripting.unregisterContentScripts({ ids: registered.map((script) => script.id) });
+  if (!vault) return;
+  const matches = ["https://*/*", "http://localhost/*", "http://127.0.0.1/*"];
+  const portal = new URL(vault.portalUrl);
+  const excludeMatches = [`${portal.protocol}//${portal.hostname}/*`];
+  await chrome.scripting.registerContentScripts([
+    { id: "nakopass-hook", matches, excludeMatches, js: ["page-hook.js", "page-suggest.js"], world: "MAIN", runAt: "document_start" },
+    { id: "nakopass-suggest", matches, excludeMatches, js: ["suggest.js"], runAt: "document_start" },
+  ]);
+}
+
+async function vaultPost(path, payload) {
+  const vault = await readVault();
+  if (!vault) return { ok: false, locked: true };
+  let res;
+  try {
+    res = await fetch(`${vault.portalUrl}${path}`, {
+      method: "POST",
+      credentials: "omit",
+      redirect: "error",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-Nako-Extension": "1", "X-Nako-Vault": vault.vaultToken },
+      body: JSON.stringify(payload),
+    });
+  } catch {
+    return { ok: false, error: `Could not reach Nako Portal at ${vault.portalUrl}` };
+  }
+  if (res.status === 401) return { ok: false, locked: true };
+  const body = await res.json().catch(() => null);
+  if (!res.ok) return { ok: false, error: body && typeof body.error === "string" ? body.error : `Portal returned HTTP ${res.status}` };
+  return { ok: true, data: body };
+}
+
+// The page URL comes from Chrome's sender, never from the page, so Portal matches logins to the real site.
+async function handleSuggestion(msg, sender) {
+  const url = sender.url || "";
+  if (msg.type === "suggest_list") {
+    const res = await vaultPost("/api/nakopass/suggestions", { url });
+    return res.ok ? { ok: true, ...res.data } : res;
+  }
+  if (msg.type === "suggest_fill") {
+    const res = await vaultPost("/api/nakopass/fill", { url, id: String(msg.id || ""), field: msg.field });
+    return res.ok ? { ok: true, value: res.data.value } : res;
+  }
+  const page = URL.parse(url);
+  if (!page) return { ok: false, error: "Invalid page URL" };
+  const armed = { passkeyName: String(msg.name || "") };
+  const payload = buildAssertPayload(armed, page.origin, msg);
+  // Portal's vault assert also reports user verification, but only for an exact top-level site.
+  const exact = !payload.cross_origin && page.protocol === "https:" && (payload.rp_id ?? page.hostname) === page.hostname;
+  const res = await vaultPost(exact ? "/api/nakopass/assert" : "/api/agent-passkeys/assert", exact ? { ...payload, rp_id: page.hostname } : payload);
+  if (!res.ok) return res.locked ? { ok: false, error: "Nakopass is locked" } : res;
+  const data = res.data;
+  return {
+    ok: true,
+    publicResponse: {
+      id: data.credential_id,
+      rawId: data.credential_id,
+      authenticatorAttachment: data.authenticator_attachment || "platform",
+      clientDataJSON: data.client_data_json,
+      authenticatorData: data.authenticator_data,
+      signature: data.signature,
+      userHandle: data.user_handle ?? null,
+    },
+  };
+}
+
 async function readArmedTabs() {
   const { armedTabs } = await chrome.storage.session.get({ armedTabs: {} });
   return armedTabs && typeof armedTabs === "object" ? armedTabs : {};
@@ -339,6 +423,12 @@ async function removePasskey(name, tabId) {
   return { ok: true, removed: Boolean(res.data?.removed) };
 }
 
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && (changes.portalUrl || changes.vaultToken)) void syncSuggestions();
+});
+chrome.runtime.onStartup.addListener(() => { void syncSuggestions(); });
+chrome.runtime.onInstalled.addListener(() => { void syncSuggestions(); });
+
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (!alarm.name.startsWith(DISARM_ALARM_PREFIX)) return;
   const tabId = Number(alarm.name.slice(DISARM_ALARM_PREFIX.length));
@@ -359,6 +449,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== "object") return false;
+
+  if (msg.type === "suggest_list" || msg.type === "suggest_fill" || msg.type === "suggest_passkey") {
+    handleSuggestion(msg, sender).then(sendResponse);
+    return true;
+  }
 
   if (msg.type === "webauthn_native") {
     const tabId = sender.tab?.id;

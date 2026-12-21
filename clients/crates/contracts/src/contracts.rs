@@ -2536,6 +2536,65 @@ impl Mood {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum NakopassField {
+    #[serde(rename = "username")]
+    Username,
+    #[serde(rename = "password")]
+    Password,
+    #[serde(rename = "totp")]
+    Totp,
+}
+
+impl NakopassField {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Username => "username",
+            Self::Password => "password",
+            Self::Totp => "totp",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NakopassFill {
+    #[serde(deserialize_with = "nonempty")]
+    pub url: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    pub field: NakopassField,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NakopassFillValue {
+    #[serde(deserialize_with = "nonempty")]
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NakopassLogin {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub label: String,
+    #[serde(deserialize_with = "required")]
+    pub username: Option<String>,
+    pub has_password: bool,
+    pub has_totp: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NakopassSite {
+    #[serde(deserialize_with = "nonempty")]
+    pub url: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct NakopassSuggestions {
+    pub logins: Vec<NakopassLogin>,
+    pub passkeys: Vec<AgentPasskeyInfo>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Default)]
 pub struct OpenSession {
     #[serde(deserialize_with = "nonempty")]

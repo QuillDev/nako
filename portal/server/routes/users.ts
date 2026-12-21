@@ -25,7 +25,7 @@ const vaultRoutes = new Set([
   "GET /api/agent-passkeys", "POST /api/agent-passkeys", "POST /api/agent-passkeys/assert",
   "POST /api/agent-passkeys/{name}/remove", "GET /api/vault-logins", "POST /api/vault-logins",
   "POST /api/vault-logins/{id}/secret", "POST /api/vault-logins/{id}/totp", "POST /api/vault-logins/{id}/remove",
-  "POST /api/vault-logins/import/bitwarden",
+  "POST /api/vault-logins/import/bitwarden", "POST /api/nakopass/suggestions", "POST /api/nakopass/fill",
 ]);
 const publicRoutes = new Set([
   "GET /{path:.*}", "GET /api/me", "POST /api/login/options", "POST /api/register/options",

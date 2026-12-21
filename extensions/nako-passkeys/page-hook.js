@@ -1,4 +1,4 @@
-/** MAIN-world click-to-arm WebAuthn hook for create & get. Completely passive whenever disarmed. */
+/** MAIN-world WebAuthn hook: click-to-arm create & get, plus Nakopass suggestions on unlocked desktops. Passive otherwise. */
 (() => {
   const LOADED = Symbol.for("nako.pk.hook.loaded");
   const INIT = Symbol.for("nako.pk.hook.init");
@@ -9,6 +9,7 @@
   const origGet = CredentialsContainer.prototype.get;
 
   let armedMode = null;
+  let suggesting = false;
   let activeChannel = null;
   let onRes = null;
   let onDisarm = null;
@@ -246,7 +247,40 @@
     );
   };
 
+  // Unlocked desktops: the page's passkey request waits until a Nakopass suggestion is clicked.
+  function askSuggestion(container, options) {
+    if (options.signal?.aborted) return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
+    const reqId = `s${nextReqId++}`;
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        window.removeEventListener("nakopass:res", onRes);
+        window.dispatchEvent(new CustomEvent("nakopass:cancel", { detail: reqId }));
+        reject(new DOMException("The operation was aborted.", "AbortError"));
+      };
+      const onRes = (event) => {
+        let msg;
+        try {
+          msg = JSON.parse(event.detail);
+        } catch {
+          return;
+        }
+        if (msg.reqId !== reqId) return;
+        window.removeEventListener("nakopass:res", onRes);
+        options.signal?.removeEventListener("abort", onAbort);
+        if (msg.native) resolve(origGet.call(container, options));
+        else if (msg.ok && msg.publicResponse) resolve(buildAssertionCredential(msg.publicResponse));
+        else reject(new DOMException(msg.error || "Nakopass sign-in failed", "NotAllowedError"));
+      };
+      window.addEventListener("nakopass:res", onRes);
+      options.signal?.addEventListener("abort", onAbort, { once: true });
+      window.dispatchEvent(new CustomEvent("nakopass:req", {
+        detail: JSON.stringify({ reqId, publicKey: serializeGetPublicKey(options.publicKey), crossOrigin: window.top !== window.self }),
+      }));
+    });
+  }
+
   CredentialsContainer.prototype.get = function nakoCredentialsGet(options) {
+    if (suggesting && armedMode !== "assert" && options?.publicKey) return askSuggestion(this, options);
     if (
       armedMode !== "assert"
       || !activeChannel
@@ -269,6 +303,10 @@
   };
 
   globalThis[INIT] = (channel, mode = "create") => {
+    if (mode === "suggest") {
+      suggesting = true;
+      return;
+    }
     disarmLocal();
     activeChannel = channel;
     armedMode = mode === "assert" ? "assert" : "create";

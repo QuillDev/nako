@@ -785,6 +785,11 @@ pub fn vault_assert_passkey(body: AgentPasskeyAssert) -> Call<AgentPasskeyAssert
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn vault_fill_login(body: NakopassFill) -> Call<NakopassFillValue> {
+    let path = "/api/nakopass/fill".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn lock_vault() -> Call<Acknowledged> {
     let path = "/api/nakopass/lock".to_owned();
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))
@@ -797,6 +802,11 @@ pub fn set_master_password(body: MasterPasswordWrite) -> Call<Acknowledged> {
 
 pub fn vault_save_passkey(body: VaultPasskeySave) -> Call<AgentPasskeyInfo> {
     let path = "/api/nakopass/save".to_owned();
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
+pub fn vault_site_suggestions(body: NakopassSite) -> Call<NakopassSuggestions> {
+    let path = "/api/nakopass/suggestions".to_owned();
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 

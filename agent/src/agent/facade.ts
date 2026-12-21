@@ -803,6 +803,11 @@ export class CoreAgent implements CoreFacade {
     return this.#context?.tools.terminal.list().some(proc => proc.exitCode === null) ?? false;
   }
 
+  async stopProcesses(sessionId: string): Promise<void> {
+    const { terminal } = (await this.getContext()).tools;
+    for (const entry of terminal.list()) if (entry.sessionId === sessionId) terminal.kill(entry);
+  }
+
   async processes(sessionId: string): Promise<unknown[]> {
     const ctx = await this.getContext();
     return ctx.tools.terminal

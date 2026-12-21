@@ -219,6 +219,13 @@ export class TurnTracker {
     }
   }
 
+  forget(session: string) {
+    for (const [id, request] of this.requests) if (request.session === session) this.requests.delete(id);
+    for (const held of [this.running, this.progress, this.queued, this.lastText, this.#turnTouched]) held.delete(session);
+    for (const [chat, [sid]] of this.turnSessions) if (sid === session) this.turnSessions.delete(chat);
+    for (const [chat, sid] of this.startedIn) if (sid === session) this.startedIn.delete(chat);
+  }
+
   async reconcileTurns(turns: unknown, beforeEpoch = this.#turnEpoch) {
     const items = Array.isArray(turns) ? turns.filter(isRecord) : [];
     const active = new Set<string>();

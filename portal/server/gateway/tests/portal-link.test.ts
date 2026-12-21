@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ServerWebSocket } from "bun";
@@ -493,5 +493,43 @@ describe("PortalLink mid-turn delivery", () => {
     expect(wokeRow!.started_at).toBeGreaterThanOrEqual(now);
     const remainingSnoozed = (await portal.result("snoozed_sessions")) as Array<{ id: string }>;
     expect(remainingSnoozed).toEqual([]);
+  });
+});
+
+const file = (name: string) => [{ filename: name, content_type: "text/plain", data: Buffer.from(name).toString("base64") }];
+
+describe("PortalLink chat deletion", () => {
+  test("deleting a chat mid-turn stops it and removes every thread and file, and nothing from other chats", async () => {
+    const { portal, runtime } = await setup({
+      ...createStubFacade(),
+      runTurn: (request) => request.text.startsWith("work forever")
+        ? new Promise((_resolve, reject) => request.signal.addEventListener("abort", () => reject(new Error("aborted"))))
+        : Promise.resolve({ text: "ok", outcome: "success" }),
+    });
+    const { store } = runtime;
+    const attached = () => readdirSync(join(runtime.rootHome, "attachments")).map((name) => name.slice(9)).toSorted();
+
+    const kept = await portal.result("new_thread", "kept", "Kept") as string;
+    await portal.result("inbound", "kept", "pineapple stays", file("kept.txt"));
+    const first = await portal.result("new_thread", "doomed", "Doomed") as string;
+    await store.appendMessage({ sessionId: first, role: "user", content: "pineapple goes" });
+    const live = (await store.handOff(first))!.id;
+    await store.setKv(`session_effort:${live}`, "high");
+    await portal.result("inbound", "doomed", "work forever", file("doomed.txt"));
+    await portal.result("inbound", "doomed", "shared", file("shared.txt"));
+    const shared = readdirSync(join(runtime.rootHome, "attachments")).find((name) => name.endsWith("shared.txt"))!;
+    await store.appendMessage({ sessionId: kept, role: "user", content: `[attached: ${join(runtime.rootHome, "attachments", shared)}]` });
+    await portal.waitFor((c) => c.call === "turn_started" && c.args[0] === "doomed");
+    expect(attached()).toEqual(["doomed.txt", "kept.txt", "shared.txt"]);
+
+    expect((await portal.result("delete_chat", live) as string[]).toSorted()).toEqual([first, live].toSorted());
+
+    expect(await store.getSession(first)).toBeNull();
+    expect(await store.getSession(live)).toBeNull();
+    expect(await store.getKv(`session_effort:${live}`)).toBeNull();
+    expect(await portal.result("session_of", "doomed")).toBeNull();
+    const hits = await portal.result("search_sessions", "pineapple") as Array<{ id: string }>;
+    expect(hits.map((hit) => hit.id)).toEqual([kept]);
+    expect(attached()).toEqual(["kept.txt", "shared.txt"]);
   });
 });

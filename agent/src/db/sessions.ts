@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
+import { basename, dirname, join } from "node:path";
 import { sql } from "kysely";
 import { FROM_THREAD_PREVIEW } from "../transcript/transcript.ts";
 import { toolFailure } from "../tools/failure.ts";
-import { GOOGLE_CHAT, GOOGLE_HISTORY } from "./work.ts";
+import { GOOGLE_CHAT, GOOGLE_HISTORY, googleHistory } from "./work.ts";
 import { MACHINE_CHAT_PREFIX } from "./machine-chat.ts";
 import { storedToolCalls } from "./tool-calls.ts";
 import { z } from "zod";
@@ -22,6 +23,12 @@ import {
 } from "./schemas.ts";
 
 const SIX_HOURS = 6 * 60 * 60;
+
+/** Settings saved per thread as `<key>:<session id>`. */
+const THREAD_KEYS = [
+  "session_effort", "session_speed", "session_preset", "handoff_from", "context_measured", "resume_turn", "task_origin",
+  "portal:work-scope", "team-drive-reference", "member_personal_chat", "migrate:messages",
+];
 
 function isRoutineShellExit(toolName: string | null, value: unknown): boolean {
   if (toolName !== "terminal" || !value || typeof value !== "object") return false;
@@ -118,6 +125,7 @@ export const UNTITLED = "Untitled";
 type TitledRow = Pick<SessionRow, "id" | "title" | "parent_session_id" | "account_id" | "chat_id" | "source" | "user_id">;
 /** The line Slack and Discord put above a message, and the thread Slack quotes under it. */
 const TRANSPORT_HEADER = /^\[(?:Slack|Discord): from <@[^\n]*\]\n(?:\[Thread context: [^\n]*\]\n[\s\S]*?\n\[End of thread context\]\n+)?/;
+const ATTACHED_PATH = /\[(?:Image attached at|attached): ([^\n\]]+)\]/g;
 const ATTACHMENT_LINE = /^\[(?:Image attached at|attached): [^\n\]]*\]$/gm;
 
 /** Up to 280 characters of `content`, starting just before the first query word when it sits further in. */
@@ -547,6 +555,77 @@ export class SessionStore {
       .set(archived ? { archived: 1, snoozed_until: null } : { archived: 0 })
       .where("id", "=", id)
       .execute();
+  }
+
+  /** Every thread of a chat, including the ones handoffs ended. */
+  async threadsOfChat(session: SessionRow): Promise<string[]> {
+    if (!session.chat_id) return [session.id];
+    const rows = await this.#appDb.db.selectFrom("sessions").select("id")
+      .where("source", "=", session.source).where("chat_id", "=", session.chat_id)
+      .where(sessionAccount(session.account_id)).execute();
+    return rows.map((row) => row.id);
+  }
+
+  /** Permanently deletes a chat, all of its threads and everything saved for them. `files` are attachments nothing names anymore. */
+  async deleteChat(session: SessionRow, rootHome: string): Promise<{ ids: string[]; files: string[] }> {
+    const { account_id: account, chat_id: chat, source } = session;
+    return this.#appDb.db.transaction().execute(async (trx) => {
+      const store = new SessionStore({ ...this.#appDb, db: trx });
+      const ids = await store.threadsOfChat(session);
+      const attached = await store.#attachmentsIn(ids, join(rootHome, "attachments"));
+      const keys = ids.flatMap((id) => [
+        ...THREAD_KEYS.map((key) => `${key}:${id}`),
+        ...["member_model", "nako_prompt"].map((key) => `${key}:${JSON.stringify([account, id])}`),
+        ...["claude_cache", "claude_account"].map((key) => `${key}:${JSON.stringify([rootHome, id])}`),
+      ]);
+      if (chat) keys.push(`yolo:${source}:${account}:${chat}`, `worker-origin:${chat}`, googleHistory(account, chat));
+      for (let i = 0; i < keys.length; i += 500) await trx.deleteFrom("kv").where("key", "in", keys.slice(i, i + 500)).execute();
+      const refs = chat ? [...ids, chat] : ids;
+      for (let i = 0; i < refs.length; i += 500) {
+        const part = refs.slice(i, i + 500);
+        await trx.deleteFrom("chat_group_members").where("chat", "in", part).execute();
+        await trx.deleteFrom("chat_thread_meta").where("chat", "in", part).execute();
+        await trx.deleteFrom("session_prs").where("session", "in", part).execute();
+        await trx.updateTable("chat_groups").set({ lead_session: null }).where("lead_session", "in", part).execute();
+        await trx.deleteFrom("turn_traces").where("session_id", "in", part).execute();
+        await trx.deleteFrom("owner_requests").where("session_id", "in", part).execute();
+        await trx.deleteFrom("reply_messages").where("session_id", "in", part).execute();
+        await trx.deleteFrom("reply_votes").where((eb) => eb.or([
+          eb("session_id", "in", part), eb.and([eb("platform", "=", "portal"), eb("channel", "in", part)]),
+        ])).execute();
+        // These log GitHub and Drive activity, so only the link to the chat goes.
+        await trx.updateTable("platform_events").set({ session_id: null }).where("session_id", "in", part).execute();
+        await trx.deleteFrom("sessions").where("id", "in", part).execute();
+      }
+      const files: string[] = [];
+      for (const path of attached) if (!await store.#namesFile(path)) files.push(path);
+      return { ids, files };
+    });
+  }
+
+  async #attachmentsIn(ids: readonly string[], dir: string): Promise<Set<string>> {
+    const paths = new Set<string>();
+    for (let i = 0; i < ids.length; i += 500) {
+      const rows = await this.#appDb.db.selectFrom("messages").select("content")
+        .where("session_id", "in", ids.slice(i, i + 500)).where("role", "=", "user").where("content", "like", "%attached%").execute();
+      for (const { content } of rows) {
+        for (const [, path] of (content ?? "").matchAll(ATTACHED_PATH)) {
+          if (dirname(path!) === dir && /^[0-9a-f]{8}-/.test(basename(path!))) paths.add(path!);
+        }
+      }
+    }
+    return paths;
+  }
+
+  /** Whether any message still names an attachment. */
+  async #namesFile(path: string): Promise<boolean> {
+    const name = basename(path);
+    // The random prefix is its own search token, so SQLite needn't scan every message.
+    const token = `"${name.slice(0, 8)}"`;
+    const found = await this.#appDb.db.selectFrom("messages").select("id")
+      .$if(this.kind === "sqlite", (q) => q.where(sql<boolean>`id IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ${token})`))
+      .where(sql<boolean>`${sql.ref("content")} LIKE ${`%${name.slice(0, 9)}%`}`).limit(1).executeTakeFirst();
+    return found !== undefined;
   }
 
   async setSnoozedUntil(id: string, until: number | null): Promise<void> {

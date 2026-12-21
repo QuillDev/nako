@@ -898,6 +898,24 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::DeleteSession(session) => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        if let Err(e) = c.call(api::delete_session(&session)).await {
+                            emit(BackendEvent::Error(e));
+                        }
+                        // After a failure too, so the chat comes back to the list.
+                        if let Ok(rows) = c.call(api::sessions()).await {
+                            emit(BackendEvent::SessionsLoaded(rows));
+                        }
+                        if owner && let Ok(rows) = c.call(api::snoozed_sessions()).await {
+                            emit(BackendEvent::SnoozedSessionsLoaded(rows));
+                        }
+                    });
+                }
+            }
+
             BackendCmd::ArchiveSession { session, archived } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();

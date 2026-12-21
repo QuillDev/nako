@@ -160,6 +160,10 @@ export function memberRoutes(store: Store, origin: Origin, hub: Hub, stateDb: St
     },
     "POST /api/sessions/{session}/archive": async (request, { session }) =>
       edit(request, session!, "archive", (await readBody(request, ArchiveSession)).archived),
+    "POST /api/sessions/{session}/delete": async (request, { session }) => {
+      await hub.forget(await hub.backend("member_delete_chat", accountOf(request), session));
+      return json({ ok: true });
+    },
     "POST /api/sessions/{session}/pin": async (request, { session }) =>
       edit(request, session!, "pin", (await readBody(request, PinSession)).pinned),
     "POST /api/sessions/{session}/title": async (request, { session }) =>

@@ -1,5 +1,5 @@
 import { teamUploadRoot, TeamUploads } from "./team-uploads.ts";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { basename, join } from "node:path";
 import type { ProviderSignIns } from "../providers/signin.ts";
@@ -178,6 +178,8 @@ export interface CoreFacade {
   mcpOauthCallback?: (name: string, code: string | null, state: string | null, error: string | null, iss: string | null) => Promise<string>;
   commands: () => Promise<CommandInfo[]>;
   processes?: (sessionId: string) => Promise<unknown[]>;
+  /** Kills a thread's background commands without telling the chat. */
+  stopProcesses?: (sessionId: string) => Promise<void>;
   processLog?: (sessionId: string, procId: string, lines?: number) => Promise<unknown>;
   shutdown?: () => Promise<void>;
 }
@@ -301,6 +303,7 @@ type TurnInput = Pick<TurnRequest, "text" | "literal" | "attachments" | "inputs"
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
+const DELETE_WAIT_MS = 30_000;
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp)$/i;
 
@@ -672,6 +675,34 @@ export class CoreRuntime {
     checkMessage(message);
     checkSender(active.accountId, message.platform, message.userId);
     return this.#joinTurn(sessionId, message);
+  }
+
+  /** Stops a chat's work, then permanently deletes the chat and its files. Returns the deleted thread ids. */
+  async deleteChat(session: SessionRow): Promise<string[]> {
+    const { source: platform, account_id: accountId } = session;
+    const chatId = session.chat_id ?? session.id;
+    this.#followups.get(chatId)?.controller.abort();
+    this.#followups.delete(chatId);
+    this.#turns.get(session.id)?.controller.abort();
+    // An older Nako may still run this chat's turn. It accepts a stop until that turn is over.
+    const stop: InboundMessage = { platform, chatId, accountId, text: "/stop", userId: session.user_id ?? undefined };
+    for (const deadline = Date.now() + DELETE_WAIT_MS; !this.#turns.has(session.id); await Bun.sleep(200)) {
+      if (!await this.relay?.(session.id, stop)) break;
+      if (Date.now() > deadline) throw new Error("This chat is still stopping. Try again in a moment.");
+    }
+    return this.#enqueue(session.id, async () => {
+      const live = await this.store.liveSession(session.id);
+      if (!live) return [];
+      if (live.id !== session.id) return this.deleteChat(live);
+      const threads = await this.store.threadsOfChat(live);
+      for (const id of threads) await this.facade.stopProcesses?.(id);
+      const { ids, files } = await this.store.deleteChat(live, this.rootHome);
+      const uploads = live.source === "portal" && !live.chat_id ? [] : [teamUploadRoot(this.rootHome, live)];
+      const exports = ids.map((id) => join(this.rootHome, "team-exports", id));
+      for (const path of [...files, ...uploads, ...exports]) rmSync(path, { recursive: true, force: true });
+      this.emit("sessions_changed");
+      return ids;
+    });
   }
 
   /** Saves a message to its chat without starting a turn. */

@@ -195,7 +195,7 @@ export function sessionsRoutes(store: Store, origin: Origin, hub: SessionsHub, s
   };
 }
 
-export type WritesHub = Pick<Hub, "connected" | "running" | "backend" | "interrupt" | "archive" | "snooze" | "pin" | "rename"> & {
+export type WritesHub = Pick<Hub, "connected" | "running" | "backend" | "interrupt" | "archive" | "deleteChat" | "snooze" | "pin" | "rename"> & {
   sessionModel(session: string): Promise<unknown>;
   setSessionModel(session: string, body: unknown): Promise<unknown>;
   processes(session: string): Promise<unknown>;
@@ -287,6 +287,10 @@ export function sessionWriteRoutes(store: Store, origin: Origin, hub: WritesHub)
       const session = target(params);
       const { archived } = await readBody(request, ArchiveSession, "Invalid session update");
       return json(Acknowledged.parse(await hub.archive(session, archived)));
+    },
+    "POST /api/sessions/{session}/delete": async (request, params) => {
+      signedIn(request);
+      return json(Acknowledged.parse(await hub.deleteChat(target(params))));
     },
     "POST /api/sessions/{session}/snooze": async (request, params) => {
       signedIn(request);

@@ -2,6 +2,8 @@
 (() => {
   const LOADED = Symbol.for("nako.pk.hook.loaded");
   const INIT = Symbol.for("nako.pk.hook.init");
+  // Set by browser_sign_in while it answers the passkey request itself.
+  const NATIVE = Symbol.for("nako.pk.native");
   if (globalThis[LOADED]) return;
   globalThis[LOADED] = true;
 
@@ -252,7 +254,14 @@
     if (options.signal?.aborted) return Promise.reject(new DOMException("The operation was aborted.", "AbortError"));
     const reqId = `s${nextReqId++}`;
     return new Promise((resolve, reject) => {
+      const onNative = () => {
+        window.removeEventListener("nakopass:res", onRes);
+        options.signal?.removeEventListener("abort", onAbort);
+        window.dispatchEvent(new CustomEvent("nakopass:cancel", { detail: reqId }));
+        resolve(origGet.call(container, options));
+      };
       const onAbort = () => {
+        window.removeEventListener("nakopass:native", onNative);
         window.removeEventListener("nakopass:res", onRes);
         window.dispatchEvent(new CustomEvent("nakopass:cancel", { detail: reqId }));
         reject(new DOMException("The operation was aborted.", "AbortError"));
@@ -266,12 +275,14 @@
         }
         if (msg.reqId !== reqId) return;
         window.removeEventListener("nakopass:res", onRes);
+        window.removeEventListener("nakopass:native", onNative);
         options.signal?.removeEventListener("abort", onAbort);
         if (msg.native) resolve(origGet.call(container, options));
         else if (msg.ok && msg.publicResponse) resolve(buildAssertionCredential(msg.publicResponse));
         else reject(new DOMException(msg.error || "Nakopass sign-in failed", "NotAllowedError"));
       };
       window.addEventListener("nakopass:res", onRes);
+      window.addEventListener("nakopass:native", onNative, { once: true });
       options.signal?.addEventListener("abort", onAbort, { once: true });
       window.dispatchEvent(new CustomEvent("nakopass:req", {
         detail: JSON.stringify({ reqId, publicKey: serializeGetPublicKey(options.publicKey), crossOrigin: window.top !== window.self }),
@@ -280,7 +291,7 @@
   }
 
   CredentialsContainer.prototype.get = function nakoCredentialsGet(options) {
-    if (suggesting && armedMode !== "assert" && options?.publicKey) return askSuggestion(this, options);
+    if (suggesting && !globalThis[NATIVE] && armedMode !== "assert" && options?.publicKey) return askSuggestion(this, options);
     if (
       armedMode !== "assert"
       || !activeChannel

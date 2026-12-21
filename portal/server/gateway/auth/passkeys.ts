@@ -77,6 +77,12 @@ function scrubKey(text: string, keys: readonly (string | null | undefined)[]): s
   return out;
 }
 
+// The Nakopass extension holds passkey requests for a click. Let them reach the virtual authenticator
+// instead, including one already waiting on the page and any made after the next navigation.
+const NATIVE_ON = `globalThis[Symbol.for("nako.pk.native")] = true; window.dispatchEvent(new Event("nakopass:native"));`;
+const NATIVE_OFF = `delete globalThis[Symbol.for("nako.pk.native")];`;
+const ScriptSchema = z.object({ identifier: z.string() });
+
 export async function withVirtualAuthenticator<T>(
   cdp: SignInCdp,
   assertHold: () => void,
@@ -85,13 +91,17 @@ export async function withVirtualAuthenticator<T>(
   assertHold();
   await cdp.cdp("WebAuthn.enable", { enableUI: false });
   let authenticatorId: string | null = null;
+  let script: string | undefined;
   try {
     const added = AddVirtualAuthResultSchema.parse(
       await cdp.cdp("WebAuthn.addVirtualAuthenticator", { options: VIRTUAL_AUTH_OPTIONS }),
     );
     authenticatorId = added.authenticatorId;
+    script = ScriptSchema.safeParse(await cdp.cdp("Page.addScriptToEvaluateOnNewDocument", { source: NATIVE_ON })).data?.identifier;
     return await fn(authenticatorId);
   } finally {
+    if (script) await cdp.cdp("Page.removeScriptToEvaluateOnNewDocument", { identifier: script }, { ignoreAbort: true, timeoutMs: 3000 }).catch(() => undefined);
+    await cdp.cdp("Runtime.evaluate", { expression: NATIVE_OFF }, { ignoreAbort: true, timeoutMs: 3000 }).catch(() => undefined);
     if (authenticatorId) {
       await cdp.cdp("WebAuthn.removeVirtualAuthenticator", { authenticatorId }, { ignoreAbort: true, timeoutMs: 3000 }).catch(() => undefined);
     }
@@ -149,6 +159,7 @@ export async function assertStoredPasskey(opts: {
         authenticatorId,
         credential: toAddCredentialParam(record),
       });
+      await opts.cdp.cdp("Runtime.evaluate", { expression: NATIVE_ON });
 
       const triggerError = await opts.trigger(() => state.asserted);
       if (triggerError === false && !state.asserted) return;

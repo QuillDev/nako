@@ -1389,6 +1389,46 @@ test.each(["Which color?", ""])("Dive acts without waiting for Nako, keeps repli
   }
 });
 
+test("Dive opens the destination before private sign-in and never sees account details", async () => {
+  const { host, runtime, open, manager, sent, signal, close } = await skydiveWorld();
+  const finish = Promise.withResolvers<void>();
+  const goal = "go to docs.test and login";
+  const turns: string[] = [];
+  runtime.facade.runTurn = async ({ text }) => {
+    turns.push(text);
+    await finish.promise;
+    return { outcome: "success", text: "Signed in." };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = async (text?: string) => (await viewDesktop(manager, "studio", {
+      action: "input", ticket, events: [], skydive: text ? { kind: "direct", text } : undefined,
+    })).skydive;
+    expect((await input(goal))?.takeover).toBeUndefined();
+    expect(sent[1]).toContain("go to docs.test");
+    await waitFor(async () => !!(await input())?.session);
+    const correction = "open example.test then sign me in as alex@example.test";
+    expect((await input(correction))?.takeover).toBeUndefined();
+    expect(sent[2]).toContain("open example.test");
+    expect(sent.join(" ")).not.toContain("alex@");
+    signal("login", "use a different account");
+    await waitFor(() => turns.length > 0);
+    expect(turns).toEqual([correction]);
+    expect((await input())?.takeover).toBe(true);
+    expect(sent.at(-1)).toBe("stop");
+    finish.resolve();
+    await waitFor(async () => !(await input())?.takeover);
+    const session = (await input())!.session!;
+    const page = await readThreadPage(runtime.store, (await runtime.store.getSession(session))!, null, null);
+    expect(page.messages.map(m => m.text)).toEqual([goal, correction, "Dive → Nako", "Signed in."]);
+  } finally {
+    finish.resolve();
+    await close();
+  }
+});
+
 test("Dive stays paused for a login queued behind navigation and never sees the private reply", async () => {
   const { host, runtime, open, manager, sent, close } = await skydiveWorld();
   const release = Promise.withResolvers<void>();

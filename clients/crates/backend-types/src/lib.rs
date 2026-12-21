@@ -224,6 +224,7 @@ pub enum BackendCmd {
     },
     LoadViewerChat {
         session: String,
+        request: std::sync::Arc<()>,
         since: Option<i64>,
     },
     SendMiniMessage {
@@ -664,12 +665,12 @@ pub enum BackendEvent {
         error: String,
     },
     ViewerChatLoaded {
-        session: String,
+        request: std::sync::Arc<()>,
         opened: Box<OpenSession>,
         since: Option<i64>,
     },
     ViewerChatFailed {
-        session: String,
+        request: std::sync::Arc<()>,
         error: String,
     },
     RemoteInvalidated(&'static str),

@@ -42,7 +42,7 @@ The Linux client needs `pacat`; the host uses private audio pipes, not its own m
 
 ### Sign in or hand a task to Nako
 
-On a hosted Linux desktop, ask Nako to sign in or handle a complex task. Dive pauses the remote stream to OpenAI while Nako takes over the desktop in the same session. You can still follow the work in the viewer. Pausing Dive alone doesn't hide the screen from the viewer or prevent the agent from using screenshots.
+On a hosted Linux desktop, ask Nako to sign in or handle a complex task. Dive pauses the remote stream to OpenAI while Nako takes over the desktop in the same session. Progress messages appear in the viewer as Nako works and stay in the same chat when Dive resumes. Pausing Dive alone doesn't hide the screen from the viewer or prevent the agent from using screenshots.
 
 On a supported protected task desktop, Nako can also pause managed screen sharing during sign-in. To enable this on a supported older Waydesk, stop it, run `nako desktop enable-private-sign-in studio --profile default` on the host (replace `studio` with the desktop name), then start it again. Use only trusted desktops and sites. When sharing resumes, the signed-in desktop is visible again.
 

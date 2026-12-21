@@ -33,12 +33,13 @@ type SecretsHub = Pick<
   | "vaultLoginTotp"
   | "removeVaultLogin"
   | "importBitwarden"
+  | "desktopVaultCheck"
 >;
 
 export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const verification = vaultVerification(store, origin, cookie);
-  const vault = vaultPassword(store, origin, cookie);
+  const vault = vaultPassword(store, origin, cookie, token => hub.connected ? hub.desktopVaultCheck(token) : Promise.resolve(false));
   function requireSite(site: { origin: string; rp_id?: string | undefined; cross_origin?: boolean | undefined }, matches: (rpId: string, host: string) => boolean) {
     const url = URL.parse(site.origin);
     if (site.cross_origin || url?.protocol !== "https:" || url.origin !== site.origin || !site.rp_id || !matches(site.rp_id, url.hostname) ||
@@ -82,14 +83,14 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     }),
     ...vault.routes,
     "POST /api/nakopass/save": async request => {
-      vault.verify(request);
+      await vault.verify(request);
       const { passkey } = await readBody(request, VaultPasskeySave);
       requireSite(passkey, (rpId, host) => rpId === host);
       await available();
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },
     "POST /api/nakopass/assert": async request => {
-      vault.verify(request);
+      await vault.verify(request, true);
       const body = await readBody(request, AgentPasskeyAssert);
       requireSite(body, rpIdMatchesHost);
       await available();
@@ -108,7 +109,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
         logins: logins.map(({ id, label, username, has_password, has_totp }) => ({ id, label, username, has_password, has_totp })),
         passkeys,
       });
-    }),
+    }, true),
     "POST /api/nakopass/fill": vault.auth(async request => {
       const { url, id, field } = await readBody(request, NakopassFill);
       await available();
@@ -119,7 +120,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
         : item.has_totp && VaultTotpCode.parse(await hub.vaultLoginTotp(id)).code;
       if (!value) throw httpError(404, `This login has no ${field}`);
       return json({ value });
-    }),
+    }, true),
     "GET /api/agent-passkeys": vault.auth(async () => {
       await available();
       return json(await hub.agentPasskeys());
@@ -149,7 +150,7 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
       await available();
       const body = await readBody(request, AgentPasskeyAssert);
       return json(await hub.assertAgentPasskey(body));
-    }),
+    }, true),
     "POST /api/agent-passkeys/{name}/remove": vault.auth(async (_request, { name }) => {
       await available();
       return json({ removed: await hub.removeAgentPasskey(name) });

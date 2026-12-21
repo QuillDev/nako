@@ -19,8 +19,9 @@ export { clearDesktopPointer, getDesktopPointer, reportDesktopPointer } from "..
 export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydivePoint, SkydiveStatus } from "../desktops/request.ts";
 export { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
-export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager } from "../desktops/manager.ts";
+export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
 export { desktopManager } from "../desktops/reaper.ts";
+export { checkDesktopVaultToken, desktopVaultToken, markVaultDesktop, portalLoopback, provisionNakopass, vaultDesktop } from "../desktops/nakopass.ts";
 export { run, which } from "../../../../agent/src/tools/shared.ts";
 export { createDesktopTools } from "../tools/desktop.ts";
 export { DOC_MIME, type DriveChange, type DriveComment, type DriveCommentReply, type DriveFileMeta, FOLDER_MIME, googleBackendFor, inaccessibleDriveItem, RealGoogleBackend, SHEET_MIME, SLIDES_MIME } from "../docs/google.ts";
@@ -135,6 +136,8 @@ export type ModuleStore = {
 /** What a module's tools can use, whether or not the module's own work runs in this process. */
 export type ModuleActions<S = Record<string, unknown>> = {
   readonly rootHome: string;
+  /** Portal's folder, holding its server.json; null when this process has no Portal. */
+  readonly portalDir: string | null;
   readonly chatLiveness: ChatLiveness;
   readonly settings: S;
   readonly store: ModuleStore;

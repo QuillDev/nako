@@ -45,6 +45,8 @@ export type ModuleHostDeps = {
   modules: readonly NakoModule[];
   /** Portal's loopback API. */
   portal: PortalApiCall;
+  /** Portal's folder, holding its server.json. */
+  portalDir?: string;
   notify: (text: string) => Promise<void>;
   post: (target: string, text: string, options?: { displayOnly?: boolean }) => Promise<void>;
   judge: (ask: Parameters<ModuleActions["judge"]>[0]) => ReturnType<ModuleActions["judge"]>;
@@ -643,6 +645,7 @@ export class ModuleHost {
     const secrets = new Set(fieldsOf(module).filter((f) => f.kind === "secret").map((f) => settings[f.key]));
     return {
       rootHome: runtime.rootHome,
+      portalDir: this.#deps.portalDir ?? null,
       chatLiveness: chatLiveness(runtime.store),
       settings,
       store: prefixedStore(runtime.store, `${module.storePrefix ?? `module:${module.name}:`}default:`),

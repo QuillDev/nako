@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { run } from "../../../../agent/src/tools/shared.ts";
+import { dropDesktopVaultToken } from "./nakopass.ts";
 import { canUpgrade, captureCommand, hasDesktopGrant, lockSeat, privacy, privateAccess, privateDisplay, privateHost, resume, sharedGeneration } from "./privacy.ts";
 
 export type DesktopsConfig = {
@@ -475,6 +476,7 @@ export class DesktopManager {
     const release = lockSeat(this, d);
     try { await this.#systemctl("stop", d.target); }
     finally { release?.(); }
+    dropDesktopVaultToken(this, d);
     for (const file of readdirSync(this.#dir(name))) if (file.startsWith("chat-")) writeFileSync(join(this.#dir(name), file), "");
   }
 

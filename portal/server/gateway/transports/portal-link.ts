@@ -954,6 +954,7 @@ export class PortalLink {
       desktop_view: (name: string, request: unknown) => this.#desktop("view", name, request),
       desktop_stop: (name: string) => this.#desktop("stop", name),
       desktop_purge: (name: string) => this.#desktop("purge", name),
+      desktop_vault_check: (token: string) => this.#desktop("vault_check", String(token)),
       chat_votes: async (session: string) => {
         const row = await this.#portalSession(String(session));
         return row ? rt.votes.portalVotes(row.id) : {};

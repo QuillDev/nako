@@ -79,9 +79,13 @@ async function makePortalHarness(clock = () => Date.now() / 1000) {
     if (method === "vault_login_totp") return wrap(() => loginStore.totpCode(String(args[0])));
     if (method === "remove_vault_login") return wrap(() => loginStore.remove(String(args[0])));
     if (method === "import_bitwarden") return wrap(() => loginStore.importBitwarden(String(args[0] ?? ""), pkStore));
+    if (method === "remove_agent_passkey") return wrap(() => pkStore.remove(String(args[0])));
+    if (method === "desktop_vault_check") return hub.desktopCheck(String(args[0]));
     return null;
   };
-  return { rootHome, runtime, pkStore, loginStore, handler: p.handler, origin, ownerToken, memberToken };
+  // Stands in for the gateway's answer about which desktop tokens belong to a running owner desktop.
+  const hub = { desktopCheck: async (_token: string) => false };
+  return { rootHome, runtime, pkStore, loginStore, handler: p.handler, origin, ownerToken, memberToken, hub };
 }
 
 function buildSyntheticBitwardenFixture() {
@@ -452,4 +456,44 @@ test("Chrome suggestions only offer and fill a login on the site it was saved fo
     expect(await refused.text()).not.toContain("acme-pass");
   }
   expect((await api("nakopass/suggestions", chrome, { url: "https://acme.test/login" })).status).toBe(401);
+});
+
+test("a task desktop's token only reaches suggestions, fill and passkey sign-in, and only while the gateway vouches for it", async () => {
+  const { handler, origin, loginStore, pkStore, hub } = await makePortalHarness();
+  const running = new Set(["desk_running"]);
+  hub.desktopCheck = async token => running.has(token);
+  const desk = { Origin: PASSKEY_EXTENSION_ORIGIN, "X-Nako-Extension": "1", "X-Nako-Vault": "desk_running" };
+  const api = (path: string, payload?: unknown, headers: Record<string, string> = desk) => handler(new Request(`${origin.origin}/api/${path}`, {
+    method: payload === undefined ? "GET" : "POST", body: payload === undefined ? undefined : JSON.stringify(payload),
+    headers: { "Content-Type": "application/json", ...headers },
+  }));
+  const acme = loginStore.saveFromApi({ label: "Acme", username: "alice@acme.test", password: "acme-pass", uris: ["https://acme.test"] });
+  const { name } = pkStore.saveFromApi({
+    rp_id: "acme.test", origin: "https://acme.test", account: "alice@acme.test", credential_id: Buffer.from(randomUUID()).toString("base64"),
+    private_key: generateKeyPairSync("ec", { namedCurve: "P-256" }).privateKey.export({ format: "der", type: "pkcs8" }).toString("base64"),
+  });
+  const site = { origin: "https://acme.test", rp_id: "acme.test", name, challenge: "AQID" };
+
+  expect((await (await api("nakopass/suggestions", { url: "https://acme.test/login" })).json()).logins).toHaveLength(1);
+  expect(await (await api("nakopass/fill", { url: "https://acme.test/login", id: acme.id, field: "password" })).json()).toEqual({ value: "acme-pass" });
+  expect((await api("nakopass/assert", site)).status).toBe(200);
+  expect((await api("agent-passkeys/assert", site)).status).toBe(200);
+
+  const refused = [
+    await api("vault-logins"),
+    await api(`vault-logins/${acme.id}/secret`, {}),
+    await api(`vault-logins/${acme.id}/totp`, {}),
+    await api("vault-logins", { label: "x", username: "x" }),
+    await api("vault-logins/import/bitwarden", { json: "{}" }),
+    await api(`vault-logins/${acme.id}/remove`, {}),
+    await api("agent-passkeys"),
+    await api(`agent-passkeys/${name}/remove`, {}),
+  ];
+  expect(refused.map(r => r.status)).toEqual(Array(refused.length).fill(401));
+  expect(loginStore.list().map(login => login.id)).toEqual([acme.id]);
+  expect(pkStore.list().map(passkey => passkey.name)).toEqual([name]);
+
+  running.clear();
+  expect((await api("nakopass/suggestions", { url: "https://acme.test/login" })).status).toBe(401);
+  expect((await api("nakopass/fill", { url: "https://acme.test/login", id: acme.id, field: "password" })).status).toBe(401);
 });

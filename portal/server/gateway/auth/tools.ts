@@ -4,6 +4,7 @@ import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import type { ToolContext } from "../../../../agent/src/providers/types.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
+import { ownerCall } from "../desktops/nakopass.ts";
 import { assertDesktopAccess, type ChatLiveness, type Desktop, type DesktopManager } from "../desktops/manager.ts";
 import { hasDesktopGrant, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
 import { desktopManager } from "../desktops/reaper.ts";
@@ -38,7 +39,7 @@ const passkeyName = z.string().trim().regex(
 );
 
 function assertOwnerCall(call: ToolContext): void {
-  if (call.accountId !== "default" || call.restricted || call.coworker || call.coworkerAccess || call.work || call.checkJob) {
+  if (!ownerCall(call)) {
     throw new Error("Browser sign-in tools are only available in owner chats.");
   }
 }

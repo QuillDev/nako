@@ -9,6 +9,7 @@ import { createDesktopTools } from "../tools/desktop.ts";
 import { DesktopManager, reapDesktops } from "../desktops/manager.ts";
 import { viewDesktop } from "../desktops/viewer.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
+import { checkDesktopVaultToken, desktopVaultToken } from "../desktops/nakopass.ts";
 
 const root = mkdtempSync(join(tmpdir(), "nako-desktops-test-"));
 const service = `test-${crypto.randomUUID()}`;
@@ -50,6 +51,9 @@ const tools = new ToolRegistry();
 tools.registerAll(createDesktopTools({ rootHome: root, config: () => ({ desktops: manager.config }) }));
 const desktop = (sessionId: string, name: string, action: string, labels = {}, signal?: AbortSignal) =>
   tools.call("desktop", { action, name, ...labels }, { sessionId, signal, rootHome: root, accountId: "default", cwd: root });
+
+const coworker = (sessionId: string, name: string, action: string, labels = {}) =>
+  tools.call("desktop", { action, name, ...labels }, { sessionId, rootHome: root, accountId: "default", cwd: root, coworkerAccess: true });
 
 afterAll(async () => {
   for (const d of manager.list()) {
@@ -157,6 +161,31 @@ describe.if(ready)("desktops", () => {
     await expect(viewDesktop(manager, "shared", { action: "open", instance: first.instance })).rejects.toThrow("changed");
     await manager.purge("shared");
   });
+
+  test("only a desktop an owner opened holds a vault token, coworkers can't use it, and stopping it ends the token", async () => {
+    const labels = { task: "Vault reports" };
+
+    // A coworker's desktop never gets a working token, even if one were written for it.
+    expect(await coworker("cw", "cw-desk", "open", labels)).toMatchObject({ state: "running" });
+    expect(await checkDesktopVaultToken(manager, desktopVaultToken(manager, manager.read("cw-desk")!))).toBe(false);
+    await manager.purge("cw-desk");
+
+    // An owner's desktop does, and from then on a coworker can't open, list, screenshot or drive it.
+    expect(await desktop("owner", "vault-desk", "open", labels)).toMatchObject({ state: "running" });
+    const token = desktopVaultToken(manager, manager.read("vault-desk")!);
+    expect(await checkDesktopVaultToken(manager, token)).toBe(true);
+    for (const action of ["open", "info", "screenshot", "stop"]) {
+      expect(await coworker("cw", "vault-desk", action, action === "open" ? labels : {})).toMatchObject({ error: expect.stringContaining("owner") });
+    }
+    expect(JSON.stringify(await coworker("cw", "", "list"))).not.toContain("vault-desk");
+    expect(await checkDesktopVaultToken(manager, token)).toBe(true);
+
+    await desktop("owner", "vault-desk", "stop");
+    expect(await checkDesktopVaultToken(manager, token)).toBe(false);
+    await desktop("owner", "vault-desk", "open", labels);
+    expect(await checkDesktopVaultToken(manager, token)).toBe(false);
+    await manager.purge("vault-desk");
+  }, 90_000);
 
   test("desktops nobody owns are never reaped, and can still be purged explicitly", async () => {
     const db = await openDatabase(":memory:");

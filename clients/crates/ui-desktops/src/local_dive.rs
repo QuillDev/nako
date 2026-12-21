@@ -275,7 +275,8 @@ pub fn drawings_spec() -> OverlaySpec<Drawings> {
             display: DisplayTarget::Primary,
             placement: Some(OverlayPlacement::FullScreen),
             input: OverlayInput::None,
-            exclude_from_capture: true,
+            // Dive checks its own marks in the next frame.
+            exclude_from_capture: false,
             keys: KeyPolicy::None,
             ..Default::default()
         })

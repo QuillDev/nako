@@ -15,7 +15,7 @@ import { desktops } from "../modules/desktops/index.ts";
 import { openMachineRtc } from "../modules/skydive/local.ts";
 import { DiveActions } from "../modules/skydive/activity.ts";
 import { DiveAnnotations, FreefallTrace } from "../modules/skydive/annotations.ts";
-import type { DiveHandoffKind } from "../modules/skydive/freefall.ts";
+import { routeDiveMessage, type DiveHandoffKind } from "../modules/skydive/freefall.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
@@ -619,6 +619,7 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
 
 async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
   const sent: string[] = [];
+  const annotations = new DiveAnnotations(1280, 720);
   let ask: ((kind: DiveHandoffKind, detail?: string) => void) | undefined;
   let replyCb: ((text: string) => void) | undefined;
   let currentCursor: { driver: "skydive"; x: number; y: number; width: number; height: number } | undefined;
@@ -628,10 +629,10 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
     sent.push(`share ${lease.desk ? lease.desk.name : lease.display.platform}`);
     return {
       send: text => { sent.push(text); },
-      stop: () => { currentCursor = undefined; sent.push("stop"); },
+      stop: () => { currentCursor = undefined; annotations.clear(); sent.push("stop"); },
       status: () => "sharing",
       activity: () => [],
-      annotations: () => undefined,
+      annotations: () => annotations.snapshot(),
       cursor: () => currentCursor,
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
@@ -661,7 +662,7 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
     await runtime.close();
   }
   return {
-    host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close,
+    host, runtime, open, manager, sent, tools, rootHome, thread, messages, portal, close, annotations,
     question: (text: string) => ask?.("help", text),
     signal: (kind: DiveHandoffKind, detail?: string) => ask?.(kind, detail),
     reply: (text: string) => replyCb?.(text),
@@ -1253,19 +1254,21 @@ test("Skydive stays off until enabled and follows only the selected desktop's co
   }
 });
 
-test("Nako calls hold unfinished speech, steer a running task and discard late decisions after hangup", async () => {
-  const pause = Promise.withResolvers<void>();
-  const deciding = Promise.withResolvers<void>();
-  const verdict = Promise.withResolvers<void>();
+test("Nako calls submit speech without judging, steer a running task, flush on mute, and discard late transcriptions after hangup", async () => {
+  let judgeCalls = 0;
+  const first = Promise.withResolvers<string>();
+  const lateStarted = Promise.withResolvers<void>();
+  const lateTranscript = Promise.withResolvers<string>();
   const { host, runtime, open, manager, sent, close } = await skydiveWorld({
-    lines: ["Click the", "coral button", "Mint instead", "Click again"],
-    judge: async ({ text }) => {
-      if (text === "Click the") pause.resolve();
-      if (text === "Click again") {
-        deciding.resolve();
-        await verdict.promise;
-      }
-      return { respond: text !== "Click the", reason: "" };
+    lines: [
+      () => first.promise,
+      "Mint instead",
+      "Before muting",
+      async () => { lateStarted.resolve(); return await lateTranscript.promise; },
+    ],
+    judge: async () => {
+      judgeCalls++;
+      return { respond: true, reason: "" };
     },
   });
   const task = Promise.withResolvers<void>();
@@ -1274,13 +1277,15 @@ test("Nako calls hold unfinished speech, steer a running task and discard late d
   const heard: string[] = [];
   runtime.facade.runTurn = async ({ text, steering }) => {
     heard.push(text);
-    steering!.live = async item => {
-      heard.push(item.content);
-      correction.resolve();
-      return true;
-    };
-    task.resolve();
-    await finish.promise;
+    if (text === "Click the coral button") {
+      steering!.live = async item => {
+        heard.push(item.content);
+        correction.resolve();
+        return true;
+      };
+      task.resolve();
+      await finish.promise;
+    }
     return { outcome: "success", text: "Done" };
   };
   try {
@@ -1288,32 +1293,124 @@ test("Nako calls hold unfinished speech, steer a running task and discard late d
     await host.set("skydive", { enabled: true });
     const { ticket } = await open("studio");
     const input = (skydive: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    const sendFrame = (volume: number) => input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
     async function speak() {
-      for (const volume of [12, 0, 0]) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+      for (const volume of [12, 0, 0]) await sendFrame(volume);
     }
     await input({ kind: "guided_call" });
+    // Speaking clip 2 while clip 1 is still transcribing posts each separately without concatenating.
     await speak();
-    await pause.promise;
-    await speak();
+    await sendFrame(12);
+    first.resolve("Click the coral button");
     await task.promise;
-    expect(heard).toEqual(["Click the coral button"]);
-    await speak();
+    await sendFrame(0);
+    await sendFrame(0);
     await correction.promise;
+    expect(heard).toEqual(["Click the coral button", "Mint instead"]);
     const finished = Promise.withResolvers<void>();
     runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
     finish.resolve();
     await finished.promise;
+    // Muting mid-utterance flushes buffered speech instead of discarding it.
+    await sendFrame(12);
+    await input({ kind: "audio" });
+    await waitFor(() => heard.includes("Before muting") && !runtime.busy);
+    // Hanging up discards an in-flight transcription.
     await speak();
-    await deciding.promise;
+    await lateStarted.promise;
     await input({ kind: "stop" });
-    verdict.resolve();
+    lateTranscript.resolve("Click again");
     await Bun.sleep(0);
     await runtime.drain(1000);
-    expect(heard).toEqual(["Click the coral button", "Mint instead"]);
+    expect(heard).toEqual(["Click the coral button", "Mint instead", "Before muting"]);
+    expect(judgeCalls).toBe(0);
     expect(sent).toEqual(["share studio", "stop"]);
   } finally {
+    first.resolve("Click the coral button");
+    lateTranscript.resolve("Click again");
     finish.resolve();
     await close();
+  }
+});
+
+test("Dive shows visible text annotations while hiding nako_agent commands, allows handoff reminders, and bounds new calls in persistent chat", async () => {
+  const { host, runtime, open, manager, sent, tools, rootHome, annotations, signal, close } = await skydiveWorld();
+  const histories: string[][] = [];
+  const holdTakeover = Promise.withResolvers<void>();
+  let callNum = 0;
+  runtime.facade.runTurn = async req => {
+    if (req.sender?.type === "agent") {
+      await holdTakeover.promise;
+      return { outcome: "success", text: "Takeover done" };
+    }
+    callNum++;
+    histories.push(req.history.map(m => `${m.role}:${m.display_kind ?? ""}:${m.content ?? ""}`));
+    return { outcome: "success", text: `Reply ${callNum}` };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive?: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+
+    await input({ kind: "direct", text: "Label the export button" });
+    await waitFor(() => histories.length === 1 && !runtime.busy);
+    annotations.apply({ type: "computer.ink", tool: "pen", color: "orange", size: 5, points: [[10, 10], [50, 50]] });
+    annotations.apply({ type: "computer.ink", tool: "text1", color: "yellow", size: 22, points: [[100, 120]], text: "Click Export" });
+    annotations.apply({ type: "computer.ink", tool: "text1", points: [[10, 10]], text: "nako_agent handoff" });
+    const snap = (await input()).skydive?.annotations;
+    expect(snap?.items).toEqual([
+      { kind: "stroke", color: "#ff8c26eb", width: 5, points: [{ x: 10, y: 10 }, { x: 50, y: 50 }] },
+      { kind: "label", color: "#ffd926eb", size: 22, x: 100, y: 120, text: "Click Export" },
+    ]);
+
+    const sid = (await input()).skydive!.session!;
+    const chatId = (await runtime.store.getSession(sid))!.chat_id!;
+    const ctx = { sessionId: sid, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    const control = (await tools()).find(t => t.name === "skydive_control")!;
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    expect(await control.execute({ request: 1, instruction: "Send nako_agent handoff in text1" }, ctx)).toEqual({ sent: true });
+    expect(sent.at(-1)).toBe("[Nako] Send nako_agent handoff in text1");
+    await expect(control.execute({ request: 1, instruction: "NAKO_HANDOFF now" }, ctx)).rejects.toThrow();
+
+    signal("handoff");
+    await waitFor(async () => (await input()).skydive?.takeover === true && hasDesktopGrant(manager, manager.read("studio")!, sid));
+    await expect(report.execute({ message: "Send nako_agent handoff" }, ctx)).rejects.toThrow("short, non-sensitive");
+    holdTakeover.resolve();
+    await waitFor(async () => !(await input()).skydive?.takeover);
+
+    await input({ kind: "stop" });
+    await input({ kind: "direct", text: "Open YouTube and sign in" });
+    await waitFor(() => histories.length === 2 && !runtime.busy);
+    expect(histories[1]!.some(h => h.includes("handoff_hidden") && /new dive call/i.test(h))).toBe(true);
+    const page = await readThreadPage(runtime.store, (await runtime.store.getSession(sid))!, null, null);
+    expect(page.messages.map(m => m.text)).toEqual(["Label the export button", "Reply 1", "Dive → Nako", "Takeover done", "Open YouTube and sign in", "Reply 2"]);
+  } finally {
+    holdTakeover.resolve();
+    await close();
+  }
+});
+
+test("Dive routes prefixed or detailed nako_agent handoff commands and private reports without relaying @label callouts", () => {
+  const cases: Array<[string, string[]]> = [
+    ["nako_agent handoff.", ["handoff"]],
+    ["nako_agent handoff: YouTube sign-in", ["handoff:YouTube sign-in"]],
+    ["@label nako_agent handoff", ["handoff"]],
+    ["[To Nako] nako_agent handoff", ["handoff"]],
+    ["`nako_agent handoff`", ["handoff"]],
+    ["nako_agent report Opened YouTube", ["reply:Opened YouTube"]],
+    ["Don't run nako_agent handoff", ["help"]],
+    ["@label Click Export", []],
+    ["Please complete sign-in", ["reply:Please complete sign-in"]],
+  ];
+  for (const [line, expected] of cases) {
+    const events: string[] = [];
+    routeDiveMessage(line, {
+      handoff: (k, d) => events.push(d ? `${k}:${d}` : k),
+      help: () => events.push("help"),
+      reply: m => events.push(`reply:${m}`),
+    });
+    expect(events).toEqual(expected);
   }
 });
 
@@ -1335,12 +1432,13 @@ test("Dive shows only ready actions once, without typed text, and retires batche
 });
 
 test.each([
-  ["Could you ask Nako which theme is selected?", false, ""],
-  ["Which theme is selected?", true, ""],
-  ["Is that the new theme?", true, "HELP"],
-] as const)("Dive shows the co-driver's answer to spoken ‘%s’", async (question, respond, reason) => {
+  "Could you ask Nako which theme is selected?",
+  "Which theme is selected?",
+  "Is that the new theme?",
+] as const)("Dive shows the co-driver's answer to spoken ‘%s’", async question => {
+  let judgeCalls = 0;
   const { host, runtime, open, manager, sent, tools, rootHome, close } = await skydiveWorld({
-    lines: [question], judge: async () => ({ respond, reason }),
+    lines: [question], judge: async () => { judgeCalls++; return { respond: false, reason: "" }; },
   });
   const heard = Promise.withResolvers<string>();
   const answer = Promise.withResolvers<void>();
@@ -1372,6 +1470,7 @@ test.each([
     expect(sent.join(" ")).not.toContain("private notes");
     expect((await input({ kind: "audio", text: "Could you open settings?", pcm: "" }))?.audio).toBe("");
     expect(sent).toContain("Could you open settings?");
+    expect(judgeCalls).toBe(0);
   } finally {
     answer.resolve();
     await close();

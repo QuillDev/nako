@@ -771,6 +771,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                 setup_prompt: None,
                 destinations: None,
                 accounts: None,
+                choices: None,
             })
             .to_vec(),
             settings: HashMap::from([

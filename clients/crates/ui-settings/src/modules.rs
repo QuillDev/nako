@@ -1,7 +1,7 @@
 use super::control_row;
 use nako_client_backend_types::BackendCmd;
 use nako_client_ui_common::icons;
-use nako_client_model::{ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
+use nako_client_model::{ModuleChoice, ModuleField, ModuleFieldKind, ModuleInfo, ModuleValue};
 use nako_client_state::{ActiveModal, AppState};
 use nako_rune_ui::modal::{MODAL_PADDING, Modal};
 use nako_rune_ui::slide_confirm::slide_to_confirm;
@@ -165,6 +165,9 @@ fn field_el(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> 
         }
         ModuleFieldKind::Secret | ModuleFieldKind::Preset => {
             control_row(field_label(field, k), picker(s, field, k, layer))
+        }
+        ModuleFieldKind::List if let Some(choices) = &field.choices => {
+            labeled(field, k, order_list(s, field, choices, k))
         }
         ModuleFieldKind::List => labeled(field, k, list_box(s, field, k)),
         ModuleFieldKind::Longtext => labeled(
@@ -366,6 +369,66 @@ fn picker(s: &AppState, field: &ModuleField, k: &Kit, layer: &mut Vec<El>) -> El
         picker = picker.configure(|menu| menu.footer(footer));
     }
     picker.build(k, layer)
+}
+
+/// The options available now, in the saved order, with arrows to move them.
+fn order_list(s: &AppState, field: &ModuleField, choices: &[ModuleChoice], k: &Kit) -> El {
+    if choices.is_empty() {
+        return text("None set up").font(k.ty.text_small).color(k.c.text_muted);
+    }
+    // Saved options that aren't available now keep their place in the list.
+    let mut order = s.settings.module_form.list(&field.key);
+    for choice in choices {
+        if !order.contains(&choice.id) {
+            order.push(choice.id.clone());
+        }
+    }
+    let shown: Vec<(usize, &ModuleChoice)> = order
+        .iter()
+        .enumerate()
+        .filter_map(|(at, id)| Some((at, choices.iter().find(|c| c.id == *id)?)))
+        .collect();
+    let mut list = col().w_full().gap(2.0);
+    for (i, (at, choice)) in shown.iter().enumerate() {
+        let arrow = |icon, name: &str, other: Option<&(usize, &ModuleChoice)>| {
+            let (key, mut moved) = (field.key.clone(), order.clone());
+            if let Some((other, _)) = other {
+                moved.swap(*at, *other);
+            }
+            IconButton::new(icon)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(format!("Move {} {name}", choice.label))
+                .disabled(other.is_none())
+                .on_press(move |s: &mut AppState| {
+                    let value = Some(ModuleValue::List(moved.clone()));
+                    s.settings.module_form.values.insert(key.clone(), value);
+                })
+                .build(k)
+                .key(format!("move-{name}-{}", choice.id))
+        };
+        let up = arrow(&icons::CHEVRON_UP, "up", i.checked_sub(1).and_then(|i| shown.get(i)));
+        let down = arrow(&icons::CHEVRON_DOWN, "down", shown.get(i + 1));
+        list = list.child(
+            row()
+                .key(format!("choice-{}", choice.id))
+                .w_full()
+                .min_h(36.0)
+                .center_y()
+                .gap(4.0)
+                .child(
+                    text(format!("{}. {}", i + 1, choice.label))
+                        .font(k.ty.ui)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(up)
+                .child(down),
+        );
+    }
+    list
 }
 
 /// A list's entries as chips inside its box, with the next one typed after them.

@@ -2446,6 +2446,13 @@ pub struct ModuleChange {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleChoice {
+    #[serde(deserialize_with = "nonempty")]
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleDestination {
     pub target: String,
     pub label: String,
@@ -2462,6 +2469,8 @@ pub struct ModuleField {
     pub destinations: Option<Vec<ModuleDestination>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub accounts: Option<Vec<ModuleAccount>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub choices: Option<Vec<ModuleChoice>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]

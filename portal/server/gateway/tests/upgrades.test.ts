@@ -27,7 +27,7 @@ async function home0312() {
   const db = join(home, "elsewhere", "nako.db");
   mkdirSync(join(home, "elsewhere"));
   mkdirSync(join(home, "profiles", "work"), { recursive: true });
-  writeFileSync(join(home, "config.yaml"), `database:\n  url: ${db}\nmodel:\n  provider: anthropic\n  default: claude-sonnet-5-5\nplatforms:\n  slack:\n    extra:\n      allow_admin_from: UADMIN\n`);
+  writeFileSync(join(home, "config.yaml"), `database:\n  url: ${db}\nmodel:\n  provider: anthropic\n  default: claude-sonnet-5-5\nplatforms:\n  slack:\n    extra:\n      allow_admin_from: UADMIN\nimage_gen:\n  provider: antigravity\n`);
   writeFileSync(join(home, ".env"), "SLACK_BOT_TOKEN=xoxb\nSLACK_APP_TOKEN=xapp\nSLACK_ALLOWED_USERS=UQ,UK\nDISCORD_BOT_TOKEN=d\n");
   writeFileSync(join(home, "profiles", "work", "config.yaml"), "model:\n  provider: openai\n  default: gpt-6\n");
   writeFileSync(join(home, "profiles", "work", ".env"), "SLACK_BOT_TOKEN=xoxb-work\nSLACK_APP_TOKEN=xapp-work\n");
@@ -56,7 +56,7 @@ test("a 0.3.12 home updated straight to this release keeps its database, setting
   expect(config(home)).toEqual({
     model: { provider: "anthropic", default: "claude-sonnet-5-5" },
     platforms: { slack: { extra: { allow_admin_from: "UADMIN" } } },
-    modules: { slack: { enabled: true }, discord: { enabled: true } },
+    modules: { slack: { enabled: true }, discord: { enabled: true }, image: { enabled: true, settings: { providers: ["antigravity"] } } },
   });
   expect(nako(home, "access", "list")).toMatch(/slack-users\s+UQ,UK\n.*slack-admins\s+UADMIN/s);
 
@@ -67,7 +67,7 @@ test("a 0.3.12 home updated straight to this release keeps its database, setting
   expect(config(home)).toEqual({
     model: { provider: "anthropic" },
     platforms: { slack: { extra: { allow_admin_from: "UADMIN" } } },
-    modules: { slack: { enabled: false }, discord: { enabled: true } },
+    modules: { slack: { enabled: false }, discord: { enabled: true }, image: { enabled: true, settings: { providers: ["antigravity"] } } },
   });
   expect(nako(home, "access", "list")).toMatch(/slack-users\s+UQ\n/);
   await start();
@@ -108,11 +108,12 @@ test("a database that already held settings keeps them over any old config.yaml,
 
   expect(nako(home, "status")).toContain(join(home, "state.db"));
   await start();
-  expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false }, discord: { enabled: true }, desktops: { enabled: true } } });
+  expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false }, discord: { enabled: true }, desktops: { enabled: true }, image: { enabled: true } } });
 
   // A module the user removes after the upgrade isn't turned back on by the next start.
   nako(home, "config", "unset", "modules.discord");
   nako(home, "config", "unset", "modules.desktops");
+  nako(home, "config", "unset", "modules.image");
   await start();
   expect(config(home)).toEqual({ terminal: { cwd: "/w" }, modules: { slack: { enabled: false } } });
 

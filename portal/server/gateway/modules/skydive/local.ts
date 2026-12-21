@@ -4,7 +4,7 @@ import { z } from "zod";
 import type { MachineLease } from "../api.ts";
 import type { DriverEvents } from "./freefall.ts";
 import { signalOffer } from "./local-signal.ts";
-import { desktopStep, commandType, type Step } from "./local-input.ts";
+import { desktopStep, type Held, type Step } from "./local-input.ts";
 import { openRtc, type Peer } from "./local-rtc.ts";
 
 export type LocalDiveOffer = { session: Record<string, unknown>; transport: { type: "webrtc"; dcid: 0; sdp: string } };
@@ -17,10 +17,9 @@ const confirmation = "Dive needs confirmation. Take over manually.";
 const description = z.string().min(1).max(256 * 1024);
 const packet = z.object({ kind: z.string(), raw: z.string().optional(), state: z.string().optional(), sdp: description.optional() });
 const event = z.object({ type: z.string(), outcome: z.string().optional(), updates: z.unknown().optional(), title: z.string().optional(), text: z.string().optional(), label: z.string().optional() });
-const incoming = commandType.or(z.literal(["computer.confirm", "computer.stop", "computer.hangup"]));
 const updates = z.array(z.object({
   op: z.enum(["begin", "delta", "ready"]), command_id: z.string().min(1).max(128),
-  command_type: incoming.optional(), command: z.looseObject({ type: incoming.optional() }).optional(),
+  command_type: z.string().optional(), command: z.looseObject({ type: z.string().optional() }).optional(),
 })).max(64);
 const eventId = () => `evt_${randomUUID().replaceAll("-", "")}`;
 
@@ -59,13 +58,29 @@ function reportMotion(events: Step["events"], display: MachineLease["display"], 
   }
 }
 
+function checkDisplay({ width, height }: MachineLease["display"]) {
+  for (const n of [width, height]) {
+    if (!Number.isInteger(n) || n < 2 || n > 1600 || n % 2) throw new Error("Invalid Dive display");
+  }
+}
+
+function oversized(steps: Step[]) {
+  const events = steps.flatMap(step => step.events);
+  const bytes = events.reduce((sum, e) => sum + (e.kind === "text" ? Buffer.byteLength(e.value) : 0), 0);
+  return bytes > 8192 || events.length > 256;
+}
+
+function annotate(step: Step, driver: DriverEvents) {
+  if (step.clear) driver.annotations.clear();
+  if (step.draw) driver.annotations.apply(step.draw);
+  if (step.reply) driver.reply(step.reply);
+}
+
 /** The caller owns the live viewer lease and cancels input and releases keys on stop. */
 export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioHome?: string,
   peer?: () => Peer, signalSession = signalOffer) {
   lease.signal.throwIfAborted();
-  for (const n of [lease.display.width, lease.display.height]) {
-    if (!Number.isInteger(n) || n < 2 || n > 1600 || n % 2) throw new Error("Invalid Dive display");
-  }
+  checkDisplay(lease.display);
   const lifetime = new AbortController();
   const { signal } = lifetime;
   const start = performance.now();
@@ -76,7 +91,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   let requested = false;
   const goals: { text: string; advice: boolean }[] = [];
   const seen = new Set<string>();
-  const held = new Map<number, string>();
+  let held: Held = { keys: new Map(), x: lease.display.width / 2, y: lease.display.height / 2 };
   let backlog = 0;
   let driving = Promise.resolve();
   const rtc = openRtc(receive, () => close(mediaFailed), peer, audioHome);
@@ -93,7 +108,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
 
     lifetime.abort();
     goals.length = 0;
-    held.clear();
+    held.keys.clear();
     seen.clear();
     rtc.close();
     if (reason) {
@@ -181,8 +196,9 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   function enqueue(raw: unknown) {
     const at = performance.now();
     const steps: (Step & { id: string })[] = [];
-    let bytes = 0, events = 0;
     const batch = updates.parse(raw);
+    const next: Held = { ...held, keys: new Map(held.keys) };
+    let unsupported = false;
     for (const update of batch) {
       for (const type of [update.command_type, update.command?.type]) {
         if (type === "computer.confirm") return close(confirmation);
@@ -192,34 +208,39 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       if (update.op !== "ready" || seen.has(id)) continue;
       if (seen.size >= 8192) return close(limit);
       seen.add(id);
-      const step = desktopStep(lease.display, update.command, held);
+      let step: Step = { events: [] };
+      try { step = desktopStep(lease.display, update.command, next); } catch { unsupported = true; }
       checkFresh(at, !!step.events.length);
-      for (const e of step.events) if (e.kind === "text") bytes += Buffer.byteLength(e.value);
-      events += step.events.length;
-      if (bytes > 8192 || events > 256) return close(limit);
       steps.push({ ...step, id });
+      if (oversized(steps)) return close(limit);
     }
     if (!steps.length) return;
     if ((backlog += steps.length) > 64) return close(limit);
     driver.actions.begin(batch);
-    const modifiers = Array.from(held.values());
+    // One unsupported action skips its whole batch and lets go of everything. Dive hears about it and can try another way.
+    const letGo = unsupported && (held.keys.size > 0 || held.button !== undefined);
+    held = unsupported ? { keys: new Map(), x: held.x, y: held.y } : next;
+    const modifiers = Array.from(held.keys.values());
     driving = driving.then(async () => {
-      const results = [];
+      const results: object[] = [];
+      const report = (id: string, outcome: object) => {
+        results.push({ command_id: id, timestamp: Math.round((performance.now() - start) * 1000), ...outcome });
+        backlog--;
+      };
+      if (letGo) await lease.input([{ kind: "release" }], () => checkFresh(at, true));
       for (const step of steps) {
+        if (unsupported) {
+          report(step.id, { status: "failed", code: "execution_failed" });
+          continue;
+        }
         checkFresh(at, !!step.events.length);
         if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
         else if (step.events.length) {
           await lease.input(step.events, () => checkFresh(at, true));
           reportMotion(step.events, lease.display, driver);
-        } else if (step.clear) {
-          driver.annotations.clear();
-        } else {
-          if (step.draw) driver.annotations.apply(step.draw);
-          if (step.reply) driver.reply(step.reply);
-        }
+        } else annotate(step, driver);
         checkFresh(at, !!step.events.length);
-        results.push({ command_id: step.id, timestamp: Math.round((performance.now() - start) * 1000), status: "succeeded" });
-        backlog--;
+        report(step.id, { status: "succeeded" });
       }
       driver.actions.complete(results.length);
       return sendEvent({ type: "computer.command.results", results, held_modifiers: modifiers });

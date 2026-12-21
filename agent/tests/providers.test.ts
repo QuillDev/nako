@@ -2,6 +2,7 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { runAgentTurn } from "../src/agent/loop.ts";
 import { AnthropicClient } from "../src/providers/anthropic.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
@@ -301,6 +302,44 @@ if (JSON.parse(input).type === "control_request") {
     expect(readFileSync(join(home, "attempts"), "utf8")).toBe("A");
     rmSync(join(home, "claude-logins", "A"), { recursive: true });
     expect(await send("one")).toBe("B");
+  } finally {
+    await db.close();
+  }
+});
+
+test("a chat Claude Code rejects as too long is shortened and answered", async () => {
+  const home = tempDir("nako-claude-overflow-");
+  const login = join(home, "claude-logins", "account");
+  mkdirSync(login, { recursive: true });
+  writeFileSync(join(login, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "test" } }));
+  const command = join(home, "claude");
+  writeFileSync(command, `#!/usr/bin/env bun
+let size = 0;
+for await (const line of require("node:readline").createInterface({input: process.stdin})) {
+  const frame = JSON.parse(line);
+  if (frame.type === "control_request") process.exit(0);
+  size += line.length;
+  if (frame.shouldQuery === false) console.log(JSON.stringify({type:"result",num_turns:0}));
+}
+if (size > 100_000) {
+  console.log(JSON.stringify({type:"result",subtype:"success",is_error:true,result:"Prompt is too long"}));
+  process.exit(1);
+}
+for (const event of [{type:"content_block_start",index:0,content_block:{type:"text",text:""}},
+  {type:"content_block_delta",index:0,delta:{type:"text_delta",text:"Answered"}}, {type:"content_block_stop",index:0}, {type:"message_stop"}
+]) console.log(JSON.stringify({type:"stream_event",event}));
+console.log(JSON.stringify({type:"result",subtype:"success"}));
+`, { mode: 0o700 });
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const { id: sessionId } = await store.createSession({ source: "portal" });
+    await store.appendMessage({ sessionId, role: "user", content: "Read the log" });
+    await store.appendMessage({ sessionId, role: "assistant", content: "x".repeat(150_000) });
+    const client = new ClaudeCliClient(new AuthLoader({ rootHome: home, env: {} }), command);
+    const result = await runAgentTurn({ store, sessionId, routes: [{ provider: client.id, model: "claude-opus-5-6", client }], systemPrompt: "sys",
+      userMessage: "What failed?", executor: { execute: () => Promise.reject(new Error("no tools")) }, toolContext: { accountId: "default", rootHome: home, cwd: home } });
+    expect(result).toMatchObject({ status: "completed", text: "Answered" });
   } finally {
     await db.close();
   }
@@ -720,6 +759,7 @@ if (request.subtype !== "initialize") process.exit(1);
 const models = [
   { value: "opus", resolvedModel: "claude-opus-5-5", displayName: "Opus", supportedEffortLevels: ["high", "max"] },
   { value: "claude-fable-5-1[1m]", resolvedModel: "claude-fable-5-1", displayName: "Fable", supportedEffortLevels: ["medium"] },
+  { value: "claude-opus-9", displayName: "Unreleased" },
 ];
 console.log(JSON.stringify({ type: "control_response", response: { request_id, response: { models } } }));
 `, { mode: 0o700 });
@@ -728,6 +768,7 @@ console.log(JSON.stringify({ type: "control_response", response: { request_id, r
     try {
       const models = await new ProviderRegistry({ auth }).listModels("claude-subscription");
       expect(models.find(row => row.id === "claude-fable-5-1[1m]")).toMatchObject({ contextWindow: 1_000_000, efforts: ["medium"] });
+      expect(models.find(row => row.id === "claude-opus-9")).toMatchObject({ contextWindow: 1_000_000 });
       expect(models.find(row => row.id === "claude-opus-5-5[1m]")).toMatchObject({ contextWindow: 1_000_000, efforts: ["high", "max"] });
     } finally {
       process.env.PATH = path;

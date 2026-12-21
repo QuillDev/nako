@@ -41,6 +41,8 @@ function loginEnvironment(auth: AuthLoader, credential: Credential, maxTokens?: 
   env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
   env.CLAUDE_CODE_DISABLE_CLAUDE_MDS = "1";
   env.ENABLE_TOOL_SEARCH = "false";
+  // Nako shortens chats itself. Claude Code would drop history on its own, on some logins at under half the window.
+  env.DISABLE_AUTO_COMPACT = "1";
   if (maxTokens !== undefined) env.CLAUDE_CODE_MAX_OUTPUT_TOKENS = String(maxTokens);
   return env;
 }
@@ -155,6 +157,12 @@ function checkAccountError(frame: Frame) {
   }
 }
 
+function replyError(message?: string) {
+  // Typed so the chat is shortened and sent again.
+  if (message && /prompt is too long/i.test(message)) return new ProviderHttpError("claude-subscription", 400, message);
+  return new Error(message || "Claude Code did not complete the request. Check the Claude subscription and CLI.");
+}
+
 async function* readReply(
   lines: AsyncIterableIterator<string>, exit: Promise<number | null>, toolNames: Map<string, string>, signal?: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
@@ -178,7 +186,7 @@ async function* readReply(
   signal?.throwIfAborted();
   const toolBoundary = toolRequested && result?.subtype === "error_max_turns";
   if (!completed || !result || (!toolBoundary && (code !== 0 || result.is_error || result.subtype !== "success"))) {
-    throw new Error(result?.result || "Claude Code did not complete the request. Check the Claude subscription and CLI.");
+    throw replyError(result?.result);
   }
   for (const event of decoder.finish()) yield stripNakoPrefix(event);
 }

@@ -29,6 +29,8 @@ export const DEFAULT_CONTEXT_WINDOW = 200_000;
 const m = (id: string, name: string, contextWindow: number): ModelInfo => ({ id, name, contextWindow });
 
 const CLAUDE_MODELS = [
+  m("claude-opus-5-6", "Claude Opus 5.6", 1_000_000),
+  m("claude-sonnet-5-6", "Claude Sonnet 5.6", 1_000_000),
   m("claude-opus-5-5", "Claude Opus 5.5", 1_000_000),
   m("claude-sonnet-5-5", "Claude Sonnet 5.5", 1_000_000),
   m("claude-haiku-5-5", "Claude Haiku 5.5", 1_000_000),
@@ -75,13 +77,26 @@ export function canonicalProviderId(id: string): string {
   return PROVIDERS.find((p) => p.id === lower || p.aliases.includes(lower))?.id ?? lower;
 }
 
+const guessedModels = new Set<string>();
+
+/** Claude Code lists models without their size, so a new Claude model gets the current 1M until it is added above. */
+function guessClaudeWindow(model: string): number {
+  if (/^claude-(3|(opus|sonnet|haiku)-4(-[015])?(-\d{8})?$)/.test(model)) return 200_000;
+  if (!guessedModels.has(model)) {
+    guessedModels.add(model);
+    console.warn(`models: no context window known for ${model}, assuming 1M tokens`);
+  }
+  return 1_000_000;
+}
+
 export function contextWindowFor(model: string): number {
   const base = model.replace(/\[1m\]$/, "");
   for (const provider of PROVIDERS) {
     const hit = provider.models.find((x) => x.id === base);
     if (hit) return hit.contextWindow;
   }
-  return model.endsWith("[1m]") ? 1_000_000 : DEFAULT_CONTEXT_WINDOW;
+  if (model.endsWith("[1m]")) return 1_000_000;
+  return model.startsWith("claude-") ? guessClaudeWindow(model) : DEFAULT_CONTEXT_WINDOW;
 }
 
 // Some catalogs (notably OpenAI's /models) return IDs without capability metadata.

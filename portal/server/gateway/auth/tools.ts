@@ -54,7 +54,7 @@ type DesktopRunOutcome<T> = T | { error: string };
 
 function assertDivePaused(manager: DesktopManager, desk: Desktop, call: ToolContext) {
   if (call.platform === "portal" && call.chatId?.startsWith("skydive-") && !hasDesktopGrant(manager, desk, call.sessionId)) {
-    throw new Error("Pause Dive with skydive_control in private mode before using sign-in tools on this desktop.");
+    throw new Error("Wait for the desktop handoff before using sign-in tools.");
   }
 }
 

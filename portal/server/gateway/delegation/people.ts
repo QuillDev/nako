@@ -41,6 +41,10 @@ export function workSources(config: AppConfig) {
   return config.slack?.default_profile && erp ? [...sources, erp] : sources;
 }
 
+export function teamPreset(config: AppConfig, source: string): string | undefined {
+  return (source === "slack" ? config.slack?.chat_preset : undefined) ?? config.slack?.team_preset;
+}
+
 /** Discord chat keys have one token slot. Rotate it on a link or policy change. */
 export function teamDiscordToken(config: AppConfig, user: string, bindingToken?: string): string {
   const slack = config.slack;

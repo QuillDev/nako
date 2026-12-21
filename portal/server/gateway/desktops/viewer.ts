@@ -3,7 +3,7 @@ import { DesktopRequest, type DesktopInput, type DesktopReply, type SkydiveComma
 import { activeHold, hold, lockSeat, privacy, privateHost, protectedSeat, registerHold, resume, sharedGeneration } from "./privacy.ts";
 import { type Desktop, type DesktopManager, grim } from "./manager.ts";
 import { editableFocus } from "./focus.ts";
-import { DesktopVideo } from "./video.ts";
+import { capturePng, DesktopVideo, ownerFrame } from "./video.ts";
 
 // Only the loopback Portal link reads individual video packets.
 const ViewerRequest = z.union([DesktopRequest, z.object({ action: z.literal("video"), ticket: z.string() })]);
@@ -54,7 +54,8 @@ class Viewer {
   generation?: string;
   socket?: WebSocket;
   readonly handoff: DesktopLease["handoff"] = {};
-  paused?: ReturnType<typeof Promise.withResolvers<void>>;
+  paused = false;
+  watch?: { desk: Desktop; valid: (live: Desktop) => boolean };
   readonly instance: string;
   readonly name: string;
   readonly root: string;
@@ -129,6 +130,7 @@ class Viewer {
   disconnect() {
     clearTimeout(this.timeout);
     viewers.delete(this.ticket);
+    this.watch = undefined;
     this.stopVideo();
     this.capturing = false;
     if (!this.handoff.working) return this.close();
@@ -155,7 +157,7 @@ class Viewer {
     parked.delete(this);
     this.lifetime.abort();
     viewers.delete(this.ticket);
-    this.paused?.resolve();
+    this.watch = undefined;
     this.detach();
   }
 
@@ -215,33 +217,32 @@ class Viewer {
     this.socket.send(record);
   }
 
-  // The logical owner lease outlives the capture processes. Never reconnect a
-  // stream until the host rotated its sharing generation and we own control.
-  async packet(manager: DesktopManager, ticket: string) {
-    while (viewers.get(ticket) === this) {
-      if (this.paused) { await this.paused.promise; continue; }
-      const desk = this.check(current(manager, this.name, this.instance));
-      if (this.hidden) return "";
-      const video = this.video ??= new DesktopVideo(desk.viewerPort);
-      try {
-        const packet = await video.next();
-        if (this.video === video) return packet;
-      } catch (error) {
-        if (this.video === video) throw error;
-      }
+  // Shared capture and input stay disconnected until we regain control.
+  async packet(desk: Desktop) {
+    if (this.hidden) return "";
+    if (this.paused) {
+      const watch = this.watch;
+      if (!watch) return "";
+      // Limit sign-in previews to a few frames per second.
+      await Bun.sleep(150);
+      const valid = () => this.watch === watch && !this.hidden && watch.valid(current(this.manager, this.name, this.instance));
+      if (!valid()) return "";
+      return ownerFrame(watch.desk, valid).catch(() => "");
     }
-    throw new Error("Desktop viewer closed");
+    this.check(desk);
+    const video = this.video ??= new DesktopVideo(desk.viewerPort);
+    try {
+      const packet = await video.next();
+      return this.video === video ? packet : "";
+    } catch (error) {
+      if (this.video === video) throw error;
+      return "";
+    }
   }
 }
 
 async function frame(desk: Desktop, prefix: string, previous: string) {
-  const { cmd, env } = grim(desk, prefix, "-c", "-t", "png", "-l", "0", "-");
-  const maxBuffer = 32 * 1024 * 1024;
-  const proc = Bun.spawn(cmd, {
-    env, stdout: "pipe", stderr: "ignore", timeout: 2000, killSignal: "SIGKILL", maxBuffer,
-  });
-  const [bytes, code] = await Promise.all([Bun.readableStreamToBytes(proc.stdout), proc.exited]);
-  if (code || !bytes.length || bytes.length > maxBuffer) throw new Error("Desktop capture unavailable");
+  const bytes = await capturePng(grim(desk, prefix, "-c", "-t", "png", "-l", "0", "-"));
   const hash = Bun.hash(bytes).toString(16);
   if (previous === hash) return { hash };
   const image = new Bun.Image(bytes);
@@ -251,17 +252,22 @@ async function frame(desk: Desktop, prefix: string, previous: string) {
   return { hash, jpeg: jpeg.toString("base64") };
 }
 
-export function pauseViewers(manager: DesktopManager, desk: Desktop) {
+function pauseViewers(manager: DesktopManager, desk: Desktop, generation: string) {
   const group = [...viewers.values(), ...parked].filter(v => v.root === manager.root && v.name === desk.name && v.instance === desk.instance);
   for (const v of group) {
     v.revision++;
-    v.paused = Promise.withResolvers<void>();
+    v.paused = true;
     v.handoff.pause?.();
     v.detach();
   }
   return {
-    connected: () => group.some(v => !v.lifetime.signal.aborted),
-    acquired: () => { for (const v of group) v.handoff.acquired?.(); },
+    acquired: (watch?: Viewer["watch"]) => {
+      for (const v of group) {
+        if (v.generation === generation && viewers.has(v.ticket)) v.watch = watch;
+        v.handoff.acquired?.();
+      }
+    },
+    stopWatching: () => { for (const v of group) v.watch = undefined; },
     close: () => { for (const v of group) { v.handoff.failed?.(); v.close(); } },
     async resume(notice: string) {
       for (const v of group) {
@@ -270,8 +276,7 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
           await v.acquire(current(manager, v.name, v.instance));
           v.lifetime.signal.throwIfAborted();
           v.revision++;
-          v.paused?.resolve();
-          v.paused = undefined;
+          v.paused = false;
           v.handoff.resume?.(notice);
         } catch { v.handoff.failed?.(); v.close(); }
       }
@@ -282,6 +287,7 @@ export function pauseViewers(manager: DesktopManager, desk: Desktop) {
 export type PrivateHandoffOptions = {
   sessionId: string;
   label: string;
+  credentials?: boolean;
   signal: AbortSignal;
   run: (ctx: { signal: AbortSignal; check: () => boolean; move: (sessionId: string) => void }) => Promise<string>;
 };
@@ -295,7 +301,7 @@ export async function withPrivateDesktop(manager: DesktopManager, desk: Desktop,
   try {
     const before = privacy(desk);
     if (!before?.shared || before.blocked || opts.signal.aborted) return { error: "Desktop is unavailable." };
-    const paused = pauseViewers(manager, desk);
+    const paused = pauseViewers(manager, desk, before.generation);
     let notice = "Nako finished.";
     let generation = "";
     try {
@@ -303,18 +309,24 @@ export async function withPrivateDesktop(manager: DesktopManager, desk: Desktop,
         generation = fresh;
         const stop = AbortSignal.any([opts.signal, lost]);
         if (stop.aborted || !check()) return true;
+        const valid = () => !stop.aborted && check();
         const registered = registerHold(manager, desk, {
           generation: fresh,
           sessionId: opts.sessionId,
           label: opts.label,
-          check: () => check() && !stop.aborted,
+          credentials: opts.credentials,
+          check: valid,
         });
         try {
-          paused.acquired();
-          notice = await opts.run({ signal: stop, check: () => check() && !stop.aborted, move: registered.move });
+          paused.acquired(opts.credentials ? {
+            desk,
+            valid: live => valid() && privacy(live)?.generation === fresh,
+          } : undefined);
+          notice = await opts.run({ signal: stop, check: valid, move: registered.move });
         } catch {
           notice = "Nako stopped.";
         } finally {
+          paused.stopWatching();
           registered.release();
         }
         return check();
@@ -346,7 +358,7 @@ function status(manager: DesktopManager, viewer: Viewer, desk: Desktop, command?
     return jpeg!;
   };
   const skydive = skydiveControl(manager)?.({ desk, signal, capture, handoff: viewer.handoff }, command);
-  const held = viewer.paused ? activeHold(manager, desk) : undefined;
+  const held = viewer.paused && !viewer.watch ? activeHold(manager, desk) : undefined;
   return { revision: viewer.revision || undefined, skydive, signingIn: held?.label };
 }
 
@@ -428,15 +440,18 @@ export async function viewDesktop(manager: DesktopManager, name: string, value: 
     if (request.action !== "video") viewer.check(desk);
     if (viewer.capturing) throw new Error("Desktop capture already in progress");
     viewer.capturing = true;
-    let data;
-    if (request.action === "video") {
-      data = { video: await viewer.packet(manager, ticket) };
-    } else {
-      data = await frame(desk, manager.prefix, request.previous);
-    }
+    const watch = viewer.watch;
+    const data = request.action === "video"
+      ? { video: await viewer.packet(desk) }
+      : await frame(desk, manager.prefix, request.previous);
     viewer.checkTicket(ticket);
     viewer.capturing = false;
-    viewer.check(current(manager, name, viewer.instance));
+    const live = current(manager, name, viewer.instance);
+    if ("video" in data) {
+      if (!data.video || viewer.hidden || watch !== viewer.watch) return { ticket, video: "" };
+      if (watch) return { ticket, video: watch.valid(live) ? data.video : "" };
+    }
+    viewer.check(live);
     return { ticket, ...data };
   } catch (error) {
     if (viewers.has(ticket)) viewer.disconnect();

@@ -102,6 +102,7 @@ async function runOnDesktop<T>(opts: {
     let failure: Error | null = null;
     const handoff = await withPrivateDesktop(manager, desk, {
       sessionId: call.sessionId,
+      credentials: true,
       label,
       signal: call.signal ?? new AbortController().signal,
       run: async ({ signal, check }) => {

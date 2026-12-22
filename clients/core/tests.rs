@@ -117,6 +117,7 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     // Walk the settings pages available in the demo.
     let all_pages = [
         SettingsPage::General,
+        SettingsPage::Appearance,
         SettingsPage::Notifications,
         SettingsPage::Account,
         SettingsPage::Models,

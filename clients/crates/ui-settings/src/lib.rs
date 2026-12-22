@@ -23,6 +23,7 @@ const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
         "App",
         &[
             (SettingsPage::General, &icons::SLIDERS_HORIZONTAL),
+            (SettingsPage::Appearance, &icons::PALETTE),
             (SettingsPage::Notifications, &icons::BELL),
             (SettingsPage::Account, &icons::USER),
             (SettingsPage::Connections, &icons::MESSAGE_SQUARE),
@@ -156,6 +157,7 @@ pub fn view(
 
     let page_body = render_extra_page(s, page, k, phone, layer).unwrap_or_else(|| match page {
         SettingsPage::General => general_page(s, k),
+        SettingsPage::Appearance => appearance_page(s, k),
         SettingsPage::Notifications => notifications_page(s, k),
         SettingsPage::Account => account_page(s, k),
         SettingsPage::Models => models::view(s, k, layer),
@@ -417,7 +419,7 @@ fn build_row(s: &AppState, k: &Kit) -> El {
     control_row(text("Nako build").font(k.ty.text_small).color(k.c.text_muted), controls)
 }
 
-fn general_page(s: &AppState, k: &Kit) -> El {
+fn appearance_page(s: &AppState, k: &Kit) -> El {
     let theme_idx = match s.config.theme {
         ThemePref::System => 0,
         ThemePref::Light => 1,
@@ -442,6 +444,14 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .on_toggle(|s: &mut AppState| s.set_nest_chats(!s.config.nest_chats))
         .build(k);
 
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(setting_row("Theme", k, theme_seg))
+        .child(setting_row("Nest spawned chats", k, nest_toggle))
+}
+
+fn general_page(s: &AppState, k: &Kit) -> El {
     let feedback = s.settings.feedback.get(&Setting::Name);
     let name_control = row()
         .center_y()
@@ -468,8 +478,6 @@ fn general_page(s: &AppState, k: &Kit) -> El {
     col()
         .w_full()
         .gap(6.0)
-        .child(setting_row("Theme", k, theme_seg))
-        .child(setting_row("Nest spawned chats", k, nest_toggle))
         .child(setting_row("Your name", k, name_control))
         .children(action_error(feedback, k))
         .child(section_heading("Server & client", k))

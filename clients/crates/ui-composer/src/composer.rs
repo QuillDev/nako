@@ -535,6 +535,81 @@ pub fn view(s: &AppState, k: &Kit, cx: &Cx<AppState>, layer: &mut Vec<El>, rende
         .on_submit(|s: &mut AppState, tx| s.send_composer(tx))
         .build(k);
 
+    #[cfg(target_os = "ios")]
+    let attach_btn = {
+        let open = matches!(s.popover, ActivePopover::AttachPicker);
+        let item = |label: &'static str, glyph: &'static rune::Icon| {
+            row()
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .gap(9.0)
+                .center_y()
+                .radius(6.0)
+                .role("menuitem")
+                .focusable(true)
+                .label(label)
+                .hover_fill(k.c.hover)
+                .child(icon(glyph, 16.0).color(k.c.icon_muted))
+                .child(text(label).font(k.ty.ui).color(k.c.text_base))
+        };
+        Popover::new("attach-picker")
+            .trigger(
+                IconButton::new(&icons::PAPERCLIP)
+                    .variant(IconButtonVariant::Ghost)
+                    .label("Attach photos or files")
+                    .on_press(|s: &mut AppState| {
+                        let was_open = matches!(s.popover, ActivePopover::AttachPicker);
+                        s.close_popovers();
+                        if !was_open {
+                            s.popover = ActivePopover::AttachPicker;
+                        }
+                    })
+                    .build(k),
+            )
+            .open(open)
+            .placement(Placement::TopStart)
+            .width(184.0)
+            .padding(5.0)
+            .on_close(AppState::close_popovers)
+            .child(
+                item("Photo library", &icons::PHOTO_LIBRARY)
+                    .key("attach-photos")
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                        s.close_popovers();
+                        let opts = rune::PhotoPickerOptions::new()
+                            .filter(rune::PhotoFilter::ImagesAndVideos)
+                            .unlimited();
+                        tx.pick_photos(opts, |s: &mut AppState, res, _| match res {
+                            Ok(Some(handles)) => s.add_attachment_handles(&handles),
+                            Ok(None) => {}
+                            Err(err) => {
+                                s.banner_error =
+                                    Some(format!("Could not open photo picker: {err}"));
+                            }
+                        });
+                    }),
+            )
+            .child(
+                item("Choose files", &icons::PAPERCLIP)
+                    .key("attach-files")
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                        s.close_popovers();
+                        tx.pick_files(FileDialogOptions::default(), |s: &mut AppState, res, _| {
+                            match res {
+                                Ok(Some(handles)) => s.add_attachment_handles(&handles),
+                                Ok(None) => {}
+                                Err(err) => {
+                                    s.banner_error =
+                                        Some(format!("Could not open file picker: {err}"));
+                                }
+                            }
+                        });
+                    }),
+            )
+            .build(k, layer)
+    };
+    #[cfg(not(target_os = "ios"))]
     let attach_btn = IconButton::new(&icons::PAPERCLIP)
         .variant(IconButtonVariant::Ghost)
         .label("Attach files")

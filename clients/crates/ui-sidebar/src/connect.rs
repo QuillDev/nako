@@ -319,7 +319,7 @@ fn caps_action(label: &'static str, go: bool, disabled: bool, k: &Kit) -> Button
 }
 
 fn auth_titlebar(k: &Kit, cx: &Cx<AppState>) -> El {
-    if cfg!(target_os = "android") {
+    if cfg!(any(target_os = "android", target_os = "ios")) {
         return col().key("auth-titlebar");
     }
     let insets = cx.chrome_insets();

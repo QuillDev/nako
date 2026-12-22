@@ -444,7 +444,7 @@ pub enum BackendCmd {
     },
 
     // Native app self-updater
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     StartAutoUpdater,
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     CheckAppUpdate {
@@ -789,7 +789,7 @@ pub enum BackendEvent {
     // Native app self-updater
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     AppUpdate(AppUpdateState),
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    #[cfg_attr(any(target_arch = "wasm32", target_os = "ios"), allow(dead_code))]
     QuitForUpdate,
 
     // Server / portal release updater (`/api/release`)

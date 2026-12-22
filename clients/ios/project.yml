@@ -1,0 +1,77 @@
+name: Nako
+options:
+  bundleIdPrefix: bot.nako
+  deploymentTarget:
+    iOS: "15.0"
+  xcodeVersion: "16.0"
+
+settings:
+  base:
+    IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+    PRODUCT_BUNDLE_IDENTIFIER: bot.nako.rune
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+targets:
+  Nako:
+    type: application
+    platform: iOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: Sources
+      - path: Resources/Assets.xcassets
+      - path: Resources/PrivacyInfo.xcprivacy
+    settings:
+      base:
+        PRODUCT_NAME: Nako
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: $(SRCROOT)/Sources/RuneBridge.h
+        NAKO_RUST_LIB_DIR[sdk=iphonesimulator*]: $(SRCROOT)/../target/aarch64-apple-ios-sim/debug
+        NAKO_RUST_LIB_DIR[sdk=iphoneos*]: $(SRCROOT)/../target/aarch64-apple-ios/debug
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(NAKO_RUST_LIB_DIR)"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lnako_desktop_rune"
+          - "-framework"
+          - "UIKit"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "CoreGraphics"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "UniformTypeIdentifiers"
+          - "-framework"
+          - "PhotosUI"
+          - "-framework"
+          - "AuthenticationServices"
+          - "-framework"
+          - "AVFoundation"
+          - "-framework"
+          - "AudioToolbox"
+          - "-framework"
+          - "CoreAudio"
+          - "-framework"
+          - "CoreMedia"
+          - "-framework"
+          - "Network"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+      configs:
+        Release:
+          NAKO_RUST_LIB_DIR[sdk=iphonesimulator*]: $(SRCROOT)/../target/aarch64-apple-ios-sim/release
+          NAKO_RUST_LIB_DIR[sdk=iphoneos*]: $(SRCROOT)/../target/aarch64-apple-ios/release

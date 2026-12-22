@@ -1,8 +1,8 @@
 use crate::AppState;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use crate::NAKO_AVATAR_PNG;
 use rune::AppHandle;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use rune::{Tray, TrayIcon, TrayItem};
 use std::sync::Mutex;
 
@@ -17,7 +17,7 @@ pub fn app_handle() -> Option<AppHandle<AppState>> {
     WAKE_SLOT.lock().unwrap().clone()
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub fn tray_menu(sharing: bool) -> Vec<TrayItem> {
     let mut menu = vec![
         TrayItem::Action {
@@ -55,7 +55,7 @@ pub fn tray_menu(sharing: bool) -> Vec<TrayItem> {
     menu
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub fn update_tray(tray: &Tray, sharing: bool) {
     tray.set_menu(tray_menu(sharing));
     tray.set_tooltip(if sharing {

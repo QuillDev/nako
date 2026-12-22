@@ -2,6 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 #[cfg_attr(target_arch = "wasm32", path = "skydive_audio/web.rs")]
 #[cfg_attr(target_os = "android", path = "skydive_audio/android.rs")]
+#[cfg_attr(target_os = "ios", path = "skydive_audio/ios.rs")]
 #[cfg_attr(target_os = "linux", path = "skydive_audio/linux.rs")]
 #[cfg_attr(
     any(target_os = "macos", target_os = "windows"),

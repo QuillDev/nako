@@ -27,7 +27,7 @@ pub struct Machines {
     pub local_busy: bool,
     change: Option<Change>,
     pub error: Option<String>,
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     pub tray: Option<rune::Tray>,
     loading: bool,
 }
@@ -52,7 +52,7 @@ impl Machines {
     }
 
     pub fn set_sharing(&mut self, sharing: bool) {
-        #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+        #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
         if self.sharing != sharing
             && let Some(tray) = &self.tray
         {

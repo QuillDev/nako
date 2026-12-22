@@ -550,6 +550,8 @@ export class ModuleHost {
       threadStates: ids => new Map((ids.size ? runtime.activePortalTurns() : [])
         .filter(turn => ids.has(turn.session))
         .map(turn => [turn.session, turn.requests?.length ? "waiting" : "running"])),
+      threadRequests: ids => (ids.size ? runtime.activePortalTurns() : []).filter(turn => ids.has(turn.session))
+        .flatMap(({ session, requests }) => (requests ?? []).map(({ id, method, params }) => ({ session, id, method, params }))),
       chats: {
         accept: async (inbound, sink, options) => {
           const turn = await runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {});

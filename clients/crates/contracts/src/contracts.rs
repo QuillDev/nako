@@ -3696,6 +3696,37 @@ impl SkydiveCursorDriver {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveNeed {
+    pub session: String,
+    pub kind: SkydiveNeedKind,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum SkydiveNeedKind {
+    #[serde(rename = "approval")]
+    Approval,
+    #[serde(rename = "question")]
+    Question,
+    #[serde(rename = "secret")]
+    Secret,
+}
+
+impl SkydiveNeedKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Approval => "approval",
+            Self::Question => "question",
+            Self::Secret => "secret",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkydiveNotice {
     pub kind: SkydiveNoticeKind,
     pub text: String,
@@ -3783,6 +3814,8 @@ pub struct SkydiveStatus {
     pub tasks: Option<Vec<SkydiveTask>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub question: Option<SkydiveQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub needs: Option<Vec<SkydiveNeed>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub annotations: Option<SkydiveAnnotations>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

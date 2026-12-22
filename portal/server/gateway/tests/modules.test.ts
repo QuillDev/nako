@@ -1831,6 +1831,23 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
     expect((await messages(job.id))[0]).toContain("Pull last month's numbers");
     await waitFor(() => dive.frame(frame).status.tasks?.[0]?.state === "done" || !runtime.busy);
     expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, label: "Pull last month's numbers" }]);
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const jobTurn = (text: string) => runtime.handleInbound({
+      platform: "portal", accountId: "default", chatId: job.chat_id!, userId: "owner", text, sender: { type: "user", id: "owner" },
+    }, {});
+    runtime.facade.runTurn = async ({ session, text }) => {
+      if (text === "go") {
+        await report.execute({ message: "Which month?", need_input: true },
+          { sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome });
+      }
+      return { outcome: "success", text: "" };
+    };
+    await jobTurn("go");
+    expect(dive.frame(frame).status.needs).toEqual([{ session: job.id, kind: "question", text: "Which month?" }]);
+    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "waiting" }]);
+    await jobTurn("November");
+    expect(dive.frame(frame).status.needs).toEqual([]);
+    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "done" }]);
     expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
     expect(dive.frame(frame).status.active).toBe(true);
     dive.stop();

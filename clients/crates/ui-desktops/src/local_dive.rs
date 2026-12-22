@@ -2,7 +2,7 @@
 
 use crate::desktop_viewer::skydive::annotations_overlay;
 use nako_client_backend_types::overlay::{self, OVERLAY};
-use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNoticeKind, SkydivePoint, SkydiveTask as Task, SkydiveTaskState as TaskState};
+use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNeed, SkydiveNeedKind, SkydiveNoticeKind, SkydivePoint, SkydiveTask as Task, SkydiveTaskState as TaskState};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
 use nako_client_ui_common::icons;
@@ -10,10 +10,10 @@ use nako_rune_ui::theme::{nako_kit, rgb};
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
     LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Pixels,
-    PointerEdgePolicy, ScreenEdge, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row,
+    PointerEdgePolicy, ScreenEdge, Shape, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, canvas, canvas_live, col, el, icon, row,
     text,
 };
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -509,20 +509,37 @@ fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
 
 struct Floating {
     dive: OverlayHandle<LocalDive>,
+    need: OverlayHandle<NeedCard>,
     visible: Arc<AtomicBool>,
+    needed: Arc<AtomicBool>,
 }
 
 impl overlay::Overlay for Floating {
     fn let_go(&self, done: Box<dyn FnOnce() + Send>) {
+        // Also while hidden, so a card that opens meanwhile lets clicks through too.
+        self.need.set_input(OverlayInput::None);
         if !self.visible.load(Ordering::Relaxed) {
             return done();
         }
         self.dive.set_input(OverlayInput::None);
-        self.dive.after_committed(move |_, _, _| done());
+        if !self.needed.load(Ordering::Relaxed) {
+            return self.dive.after_committed(move |_, _, _| done());
+        }
+        let need = self.need.clone();
+        self.dive.after_committed(move |_, _, _| need.after_committed(move |_, _, _| done()));
+    }
+
+    fn guarded(&self) -> bool {
+        self.needed.load(Ordering::Relaxed)
+    }
+
+    fn typing(&self) -> bool {
+        self.needed.load(Ordering::Relaxed) && TYPING.load(Ordering::Relaxed)
     }
 
     fn take_back(&self) {
         self.dive.set_input(OverlayInput::Regions);
+        self.need.set_input(OverlayInput::Regions);
     }
 }
 
@@ -531,11 +548,15 @@ pub fn overlay(
     dive: OverlayHandle<LocalDive>,
     pointer: OverlayHandle<Pointer>,
     drawings: OverlayHandle<Drawings>,
+    need: OverlayHandle<NeedCard>,
 ) -> Overlay {
     let visible = Arc::new(AtomicBool::new(false));
+    let needed = Arc::new(AtomicBool::new(false));
     let _ = OVERLAY.set(Box::new(Floating {
         dive: dive.clone(),
+        need: need.clone(),
         visible: visible.clone(),
+        needed: needed.clone(),
     }));
     let fade = Duration::from_millis(200);
     Box::new(move |mut shown| {
@@ -550,9 +571,31 @@ pub fn overlay(
             s.shown = drawn;
             changed
         });
+        let first = shown.as_ref().and_then(|shown| shown.needs.first().cloned());
+        let more = shown.as_ref().map_or(0, |shown| shown.needs.len().saturating_sub(1));
+        let task = first.as_ref().and_then(|need| shown.as_ref()?.tasks.iter().find(|t| t.session == need.session));
+        let label = task.map(|task| task.label.clone()).unwrap_or_default();
+        let open = first.is_some();
+        if let Some(first) = first {
+            need.update_if(move |s, tx| s.follow(first, label, more, tx));
+        }
+        if needed.swap(open, Ordering::Relaxed) != open {
+            if open {
+                need.fade_in(fade);
+            } else {
+                TYPING.store(false, Ordering::Relaxed);
+                need.fade_out(fade);
+            }
+        }
         match shown {
             Some(shown) => {
-                dive.update_if(move |s, tx| s.follow(shown, tx));
+                let need = need.clone();
+                dive.update_if(move |s, tx| {
+                    let changed = s.follow(shown, tx);
+                    let top = 54.0 + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
+                    need.update_if(move |s, _| std::mem::replace(&mut s.top, top) != top);
+                    changed
+                });
                 if !visible.swap(true, Ordering::Relaxed) {
                     dive.fade_in(fade);
                     // Up front, so its window never appears in the middle of an input batch.
@@ -599,7 +642,8 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
         );
     }
     if !s.tasks.is_empty() {
-        if s.listing {
+        let needed = s.last.as_ref().is_some_and(|last| !last.needs.is_empty());
+        if s.listing && !needed {
             root = root.child(task_list(s));
         }
         root = root.child(task_chip(s));
@@ -681,6 +725,199 @@ fn task_chip(s: &LocalDive) -> El {
         .transition_motion(fade(0.25), fade(0.2))
 }
 
+static TYPING: AtomicBool = AtomicBool::new(false);
+/// A longer command doesn't fit, so it is reviewed in the chat.
+const DETAIL: usize = 280;
+/// Ignores a click already on its way when the card appears.
+const SETTLE: f64 = 0.5;
+
+/// Drops down when a thread can't go on without the owner. It has its own window, because
+/// one that takes typing also takes the keyboard on any click.
+pub struct NeedCard {
+    need: Option<SkydiveNeed>,
+    task: String,
+    more: usize,
+    top: f32,
+    since: f64,
+    draft: TextEdit,
+    kit: Kit,
+}
+
+impl Default for NeedCard {
+    fn default() -> Self {
+        Self { need: None, task: String::new(), more: 0, top: 54.0, since: 0.0, draft: TextEdit::default(), kit: nako_kit(true) }
+    }
+}
+
+impl NeedCard {
+    fn follow(&mut self, need: SkydiveNeed, task: String, more: usize, tx: &mut Tx) -> bool {
+        let new = self.need.as_ref() != Some(&need);
+        if new {
+            self.draft = TextEdit::default();
+            self.since = tx.clock();
+            tx.animated();
+        }
+        let changed = new || self.more != more || self.task != task;
+        (self.need, self.task, self.more) = (Some(need), task, more);
+        changed
+    }
+
+    /// The need, once the card has been up long enough to be read as one.
+    fn settled(&self, tx: &Tx) -> Option<SkydiveNeed> {
+        self.need.clone().filter(|_| tx.clock() - self.since >= SETTLE)
+    }
+
+    fn approve(&mut self, approve: bool, tx: &mut Tx) {
+        if let Some(need) = self.settled(tx) {
+            app(move |s, tx| s.answer_local_approval(need, approve, tx));
+        }
+    }
+
+    fn reply(&mut self, tx: &mut Tx) {
+        let text = self.draft.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(need) = self.settled(tx) {
+            self.draft = TextEdit::default();
+            app(move |s, tx| s.reply_local_need(need, text, tx));
+        }
+    }
+
+    fn open_chat(&mut self) {
+        if let Some(need) = &self.need {
+            open_thread(need.session.clone());
+        }
+    }
+}
+
+fn open_thread(session: String) {
+    app(move |s, tx| {
+        let _ = tx.open_url(&format!("{}/#/c/{session}", s.origin_str()));
+    });
+}
+
+fn need_scene(s: &mut NeedCard, kind: SkydiveNeedKind, task: &str, text: &str, detail: Option<&str>) {
+    let detail = detail.map(str::to_owned);
+    s.need = Some(SkydiveNeed { session: "s".into(), kind, text: text.into(), request: detail.as_ref().map(|_| "r".into()), detail });
+    s.task = task.into();
+}
+
+pub fn need_spec() -> OverlaySpec<NeedCard> {
+    OverlaySpec::new("local-dive-need", (560.0, 440.0), need_card)
+        .options(OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: true,
+            placement: Some(OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 0.0,
+                align: Align::Center,
+                inset: 0.0,
+            }),
+            input: OverlayInput::Regions,
+            exclude_from_capture: true,
+            keys: KeyPolicy::OnDemand,
+            ..Default::default()
+        })
+        .srgb_blend(true)
+        .scenes(&[
+            ("approval", |s| need_scene(s, SkydiveNeedKind::Approval, "Clean up old invoice exports", "Run a terminal command", Some("rm -r ~/exports/invoices-2025"))),
+            ("long", |s| need_scene(s, SkydiveNeedKind::Approval, "Clean up old invoice exports", "Run a terminal command", Some(&"rm -r ~/exports/invoices-2025 ".repeat(12)))),
+            ("question", |s| need_scene(s, SkydiveNeedKind::Question, "Draft the reply to Alex", "Should I send it from your work or personal email?", None)),
+            ("secret", |s| need_scene(s, SkydiveNeedKind::Secret, "Check the shipping dashboard", "Password for the shipping dashboard", None)),
+        ])
+}
+
+fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
+    let root = el().w_full().h_full().on_window_focus(|_: &mut NeedCard, focused, _| TYPING.store(focused, Ordering::Relaxed));
+    let Some(need) = &s.need else { return root };
+    let (fg, muted, amber) = (rgb(0xececef), rgb(0x8e8e99), rgb(0xf59e0b));
+    let small = TextStyle::new(12.0, 400.0);
+    let button = |label: &'static str, main: bool| {
+        row()
+            .key(label)
+            .hit()
+            .label(label)
+            .h(30.0)
+            .px(14.0)
+            .center()
+            .radius(15.0)
+            .fill(if main { rgb(0xdb2777) } else { Color::WHITE.alpha(0.08) })
+            .hover_scale(1.03)
+            .press_scale(0.96)
+            .child(text(label).font(TextStyle::new(13.0, 500.0)).color(if main { Color::WHITE } else { fg }).nowrap())
+    };
+    let mut head = row().w_full().center_y().gap(8.0).child(state_mark(TaskState::Waiting)).child(
+        text(s.task.clone()).font(small).color(muted).truncate().grow(1.0).min_w(0.0),
+    );
+    if s.more > 0 {
+        head = head.child(text(format!("{} more", s.more)).font(small).color(amber).nowrap());
+    }
+    let mut card = col()
+        .key("need")
+        .hit()
+        .w(380.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(rgb(0x111114))
+        .border(1.0, amber.alpha(0.55))
+        .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
+        .child(head)
+        .child(text(short(&need.text, 160)).font(TextStyle::new(14.0, 500.0)).color(fg).w_full().wrap());
+    let detail = need.detail.as_deref().unwrap_or_default();
+    if !detail.is_empty() {
+        card = card.child(el().w_full().padding(9.0).radius(8.0).fill(Color::WHITE.alpha(0.06)).child(
+            text(short(detail, DETAIL)).font(small).color(rgb(0xc9c9d1)).w_full().wrap_anywhere(),
+        ));
+    }
+    let mut actions = row().w_full().center_y().gap(8.0);
+    actions = match need.kind {
+        SkydiveNeedKind::Approval if detail.chars().count() <= DETAIL => actions
+            .child(button("Approve once", true).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(true, tx)))
+            .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
+        SkydiveNeedKind::Approval => actions
+            .child(button("Review in chat", true).on_press(NeedCard::open_chat))
+            .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
+        SkydiveNeedKind::Question => actions
+            .child(
+                row().h(32.0).grow(1.0).min_w(0.0).center_y().px(6.0).radius(10.0).fill(Color::WHITE.alpha(0.08)).child(
+                    TextInput::new(&s.draft)
+                        .plain()
+                        .width(None)
+                        .height(30.0)
+                        .label("Your answer")
+                        .placeholder("Your answer")
+                        .on_edit(|s: &mut NeedCard| &mut s.draft)
+                        .on_submit(NeedCard::reply)
+                        .build(&s.kit)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+            )
+            .child(button("Send", true).on_press(NeedCard::reply)),
+        SkydiveNeedKind::Secret => actions.child(button("Enter it in chat", true).on_press(NeedCard::open_chat)),
+    };
+    if need.kind == SkydiveNeedKind::Approval && detail.chars().count() <= DETAIL || need.kind == SkydiveNeedKind::Question {
+        if need.kind == SkydiveNeedKind::Approval {
+            actions = actions.child(el().grow(1.0));
+        }
+        actions = actions.child(
+            row().key("open").hit().label("Open chat").h(30.0).center_y()
+                .child(text("Open chat").font(small).color(muted).nowrap())
+                .on_press(NeedCard::open_chat),
+        );
+    }
+    root.child(row().key("need-row").absolute(0.0, s.top).w_full().justify_center().child(card.child(actions)))
+}
+
+fn short(line: &str, limit: usize) -> String {
+    if line.chars().count() <= limit {
+        return line.to_owned();
+    }
+    line.chars().take(limit).chain(['…']).collect()
+}
+
 fn task_list(s: &LocalDive) -> El {
     let note = |state| match state {
         TaskState::Waiting => "Needs you",
@@ -712,12 +949,7 @@ fn task_list(s: &LocalDive) -> El {
                 .hover_fill(Color::WHITE.alpha(0.06))
                 .on_press({
                     let session = task.session.clone();
-                    move |_: &mut LocalDive| {
-                        let session = session.clone();
-                        app(move |s, tx| {
-                            let _ = tx.open_url(&format!("{}/#/c/{session}", s.origin_str()));
-                        });
-                    }
+                    move |_: &mut LocalDive| open_thread(session.clone())
                 })
                 .child(state_mark(task.state))
                 .child(

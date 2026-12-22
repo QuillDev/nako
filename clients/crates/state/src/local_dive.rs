@@ -3,11 +3,11 @@
 use crate::machines::MachineDialog;
 use crate::viewer::Viewer;
 use crate::{ActiveModal, AppState, Screen};
-use nako_client_audio::skydive_audio::Call;
+use nako_client_audio::skydive_audio::{Call, Sound};
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
     DesktopReply, DesktopRequest as Request, MachineState, SkydiveAnnotations,
-    SkydiveNotice, SkydiveQuestion, SkydiveState, SkydiveTask,
+    SkydiveNeed, SkydiveNotice, SkydiveQuestion, SkydiveState, SkydiveTask,
 };
 use rune::{Pixels, Tx};
 use std::sync::Arc;
@@ -24,6 +24,8 @@ pub struct Shown {
     pub question: Option<SkydiveQuestion>,
     /// Nako's threads for this call, oldest first.
     pub tasks: Vec<SkydiveTask>,
+    /// What her threads wait on the owner for.
+    pub needs: Vec<SkydiveNeed>,
     /// Dive has the pointer.
     pub driving: bool,
     /// What Dive has drawn on the screen.
@@ -52,7 +54,23 @@ struct Run {
     asked: bool,
     viewer: Option<Viewer>,
     ready: bool,
+    /// Needs that already made their sound.
+    heard: Vec<SkydiveNeed>,
+    /// Answered needs, hidden until then. One the answer never reached comes back.
+    answered: Vec<(SkydiveNeed, f64)>,
+    /// The next card waits, so this one closes and gives the keyboard back.
+    pause: f64,
     ended: Option<(String, f64)>,
+}
+
+impl Run {
+    /// What still waits on the owner.
+    fn needs(&self, now: f64) -> Vec<SkydiveNeed> {
+        let status = self.viewer.as_ref().and_then(|v| v.skydive.status.as_ref());
+        let needs = status.and_then(|s| s.needs.as_ref()).filter(|_| now >= self.pause);
+        let waits = |need: &&SkydiveNeed| !self.answered.iter().any(|(done, until)| done == *need && now < *until);
+        needs.into_iter().flatten().filter(waits).cloned().collect()
+    }
 }
 
 impl LocalDive {
@@ -308,9 +326,50 @@ impl AppState {
                 );
                 return;
             }
+            self.sound_local_needs(tx.clock());
             self.show_local_dive(tx);
         }
         tx.request_poll();
+    }
+
+    /// Plays a sound once for each new need.
+    fn sound_local_needs(&mut self, now: f64) {
+        let Some(run) = &mut self.local_dive.run else {
+            return;
+        };
+        let needs = run.needs(now);
+        let new = needs.iter().any(|need| !run.heard.contains(need));
+        if !needs.is_empty() || now >= run.pause {
+            run.heard = needs;
+        }
+        if new && let Some(call) = run.viewer.as_mut().and_then(|v| v.skydive.call.as_mut()) {
+            call.play(Sound::Need);
+        }
+    }
+
+    fn settle_local_need(&mut self, need: SkydiveNeed, sound: Sound, tx: &mut Tx) {
+        let Some(run) = &mut self.local_dive.run else {
+            return;
+        };
+        run.answered.push((need, tx.clock() + 8.0));
+        run.pause = tx.clock() + 0.6;
+        if let Some(call) = run.viewer.as_mut().and_then(|v| v.skydive.call.as_mut()) {
+            call.play(sound);
+        }
+        self.show_local_dive(tx);
+    }
+
+    pub fn answer_local_approval(&mut self, need: SkydiveNeed, approve: bool, tx: &mut Tx) {
+        let Some(id) = need.request.clone() else {
+            return;
+        };
+        self.answer_approval(id, if approve { "once" } else { "deny" }.into());
+        self.settle_local_need(need, if approve { Sound::Yes } else { Sound::No }, tx);
+    }
+
+    pub fn reply_local_need(&mut self, need: SkydiveNeed, text: String, tx: &mut Tx) {
+        self.send_cmd(BackendCmd::ReplyToThread { session: need.session.clone(), text });
+        self.settle_local_need(need, Sound::Yes, tx);
     }
 
     /// The first frame means the server can see this computer, so the call can start.
@@ -367,6 +426,7 @@ impl AppState {
             speaking: call.speaking(now),
             question: status.and_then(|s| s.question.clone()),
             tasks,
+            needs: run.needs(now),
             driving: step.is_some() && v.skydive.cursor().is_some(),
             drawings: v.skydive.annotations().cloned(),
             step,

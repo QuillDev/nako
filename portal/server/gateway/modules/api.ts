@@ -17,7 +17,7 @@ import type { ChatLiveness } from "../desktops/manager.ts";
 export type { ToolContext } from "../../../../agent/src/providers/types.ts";
 export { captureCommand, grantDesktopAccess, lockSeat, privateAccess, privateHost, protectedSeat, sharedGeneration } from "../desktops/privacy.ts";
 export { clearDesktopPointer, getDesktopPointer, reportDesktopPointer } from "../desktops/pointer.ts";
-export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydiveNotice, SkydivePoint, SkydiveQuestion, SkydiveStatus, SkydiveTask } from "../desktops/request.ts";
+export type { DesktopInput, SkydiveActivity, SkydiveAnnotation, SkydiveAnnotations, SkydiveCursor, SkydiveNeed, SkydiveNotice, SkydivePoint, SkydiveQuestion, SkydiveStatus, SkydiveTask } from "../desktops/request.ts";
 export { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
 export { viewDesktop, registerSkydive, withPrivateDesktop, type DesktopLease, type DiveLease, type MachineLease } from "../desktops/viewer.ts";
 export { assertDesktopAccess, reapDesktops, waylandEnv, type Desktop, type DesktopManager, type DesktopStatus } from "../desktops/manager.ts";
@@ -215,6 +215,8 @@ export type ModuleContext<S = Record<string, unknown>> = ModuleActions<S> & {
   chats: ModuleChats;
   /** Only the live state of the requested Portal threads, never tools or message contents. */
   threadStates(ids: Set<string>): Map<string, "running" | "waiting">;
+  /** The open approvals and secret requests of these Portal threads. */
+  threadRequests(ids: Set<string>): { session: string; id: string; method: string; params: Record<string, unknown> }[];
   kv: LegacyKv;
   /** The Slack judge, when the agent has one: whether Nako should answer a message; null when it couldn't decide. */
   judgeSlack?: (input: SlackJudgeInput) => Promise<SlackVerdict | null>;

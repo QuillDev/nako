@@ -18,6 +18,8 @@ pub struct Call {
     /// Loudness of the latest mic samples, 0 to 1.
     pub level: f32,
     voice: Voice,
+    /// What is left of a sound to play.
+    sound: Vec<i16>,
     deadline: f64,
 }
 
@@ -30,6 +32,7 @@ impl Call {
             ready: false,
             level: 0.,
             voice: Voice::default(),
+            sound: Vec::new(),
             deadline: now + 45.,
         })
     }
@@ -37,6 +40,10 @@ impl Call {
     /// The owner is talking, or stopped a moment ago.
     pub fn speaking(&self, now: f64) -> bool {
         !self.muted && now < self.voice.until
+    }
+
+    pub fn play(&mut self, sound: Sound) {
+        self.sound = sound.samples();
     }
 
     pub fn toggle_mute(&mut self) -> Result<(), String> {
@@ -59,6 +66,14 @@ impl Call {
             );
             self.ready = true;
         }
+        if samples.is_empty() {
+            samples = std::mem::take(&mut self.sound);
+        } else {
+            let take = self.sound.len().min(samples.len());
+            for (sample, sound) in samples.iter_mut().zip(self.sound.drain(..take)) {
+                *sample = sample.saturating_add(sound);
+            }
+        }
         let mic = self.device.exchange(&samples, self.muted)?;
         if !self.started && mic.is_empty() {
             // Permission may still be pending. Don't start sharing the screen yet.
@@ -79,6 +94,38 @@ impl Call {
             .flat_map(|s| s.to_le_bytes())
             .collect();
         Ok(Some(STANDARD.encode(bytes)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sound {
+    /// Nako needs the owner.
+    Need,
+    Yes,
+    No,
+}
+
+impl Sound {
+    /// Soft, low pops at 48 kHz: pitch, start, length and volume of each.
+    fn samples(self) -> Vec<i16> {
+        let pops: &[(f32, f32, f32, f32)] = match self {
+            Self::Need => &[(294., 0., 0.24, 0.24)],
+            Self::Yes => &[(294., 0., 0.14, 0.13), (392., 0.07, 0.2, 0.13)],
+            Self::No => &[(294., 0., 0.14, 0.13), (233., 0.07, 0.2, 0.14)],
+        };
+        let mut out = vec![0f32; 14_400];
+        for &(pitch, start, length, volume) in pops {
+            let mut phase = 0f32;
+            for (i, sample) in out.iter_mut().skip((start * 48_000.) as usize).take((length * 48_000.) as usize).enumerate() {
+                let t = i as f32 / 48_000.;
+                phase += std::f32::consts::TAU * pitch * (1. - 0.22 * (-t * 30.).exp()) / 48_000.;
+                // Eased at both ends, so it never clicks.
+                let ease = |x: f32| 0.5 - 0.5 * (std::f32::consts::PI * x.clamp(0., 1.)).cos();
+                let shape = ease(t / 0.016) * ease((length - t) / 0.05) * (-t * 4.5 / length).exp();
+                *sample += volume * shape * phase.sin();
+            }
+        }
+        out.into_iter().map(|s| (s * 32_767.) as i16).collect()
     }
 }
 

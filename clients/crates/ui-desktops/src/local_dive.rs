@@ -2,7 +2,7 @@
 
 use crate::desktop_viewer::skydive::annotations_overlay;
 use nako_client_backend_types::overlay::{self, OVERLAY};
-use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNoticeKind, SkydivePoint};
+use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNoticeKind, SkydivePoint, SkydiveTask as Task, SkydiveTaskState as TaskState};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
 use nako_client_ui_common::icons;
@@ -10,7 +10,7 @@ use nako_rune_ui::theme::{nako_kit, rgb};
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
     LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Pixels,
-    PointerEdgePolicy, ScreenEdge, Shape, Spring, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row,
+    PointerEdgePolicy, ScreenEdge, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row,
     text,
 };
 use rune_kit::Kit;
@@ -19,9 +19,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const SIZE: (f32, f32) = (560.0, 200.0);
-const DOT: f32 = 34.0;
-const PILL: f32 = 200.0;
+const SIZE: (f32, f32) = (560.0, 340.0);
+const DOT: f32 = 40.0;
+const PILL: f32 = 206.0;
 const COLUMNS: usize = 38;
 const COLUMN_SECONDS: f64 = 0.035;
 const WORD_GAP: f32 = 3.64;
@@ -43,6 +43,8 @@ pub enum Phase {
     Unheard,
     /// A safety check refused the action.
     Blocked,
+    /// Nako couldn't answer what Dive asked.
+    Unanswered,
     Asking,
     Answering,
     Done,
@@ -50,6 +52,10 @@ pub enum Phase {
 
 #[derive(Default)]
 pub struct LocalDive {
+    /// Nako's threads on this call, oldest first.
+    pub tasks: Vec<Task>,
+    /// The list under the dot is open.
+    pub listing: bool,
     pub phase: Phase,
     pub muted: bool,
     pub chip: Option<String>,
@@ -66,6 +72,7 @@ pub struct LocalDive {
     result_until: f64,
     last: Option<Shown>,
     answer_seen: Option<String>,
+    failed_until: f64,
     wave: LiveShape,
     ring: Option<Live<[f32; 2]>>,
 }
@@ -87,6 +94,8 @@ impl LocalDive {
         }
         let before = self.last.replace(shown.clone()).unwrap_or_default();
         tx.animated();
+        self.tasks.clone_from(&shown.tasks);
+        self.listing &= !self.tasks.is_empty();
         if shown.starting || shown.ended.is_some() {
             self.muted = false;
             self.answer_seen = None;
@@ -105,7 +114,7 @@ impl LocalDive {
         if before.starting || before.ended.is_some() || shown.muted != self.muted {
             self.set_muted(shown.muted, tx);
         }
-        self.request = shown.request.as_deref().map(|line| fit(line, 13.0)).unwrap_or_default();
+        self.request.clear();
         if shown.answer != self.answer_seen {
             self.answer_seen = shown.answer.clone();
             if let Some(answer) = &shown.answer {
@@ -114,9 +123,12 @@ impl LocalDive {
                 tx.wake_at(self.result_until);
             }
         }
+        let failed = |shown: &Shown| shown.question.as_ref().is_some_and(|q| q.failed);
+        if failed(&shown) && !failed(&before) {
+            self.failed_until = tx.clock() + RESULT_SECONDS;
+            tx.wake_at(self.failed_until);
+        }
         let phase = if shown.speaking && !shown.muted {
-            // The words on hand are from the request before this one.
-            self.request.clear();
             Phase::Speaking
         } else if let Some(notice) = &shown.notice {
             self.step = fit(&notice.text, 13.0);
@@ -128,6 +140,16 @@ impl LocalDive {
             }
         } else if shown.answer.is_some() && tx.clock() < self.result_until {
             Phase::Done
+        } else if let Some(question) = shown.question.as_ref().filter(|q| !q.failed || tx.clock() < self.failed_until) {
+            if question.failed {
+                self.request = "Nako couldn’t answer".into();
+                self.step = "Open the chat in Portal to see why".into();
+                Phase::Unanswered
+            } else {
+                self.request = fit(&question.text, 13.0);
+                self.step = "Asking Nako…".into();
+                Phase::Working
+            }
         } else if let Some(step) = &shown.step {
             self.step = fit(step, 13.0);
             Phase::Working
@@ -174,6 +196,16 @@ impl LocalDive {
             self.enter(Phase::Listening);
             // Lets the next update pick the phase again.
             self.last = None;
+            tx.animated();
+            return true;
+        }
+        if self.phase == Phase::Unanswered && self.failed_until > 0.0 && now >= self.failed_until {
+            self.failed_until = 0.0;
+            // Keeps the failure on record, so the next update doesn't show it again.
+            let step = self.last.as_ref().and_then(|last| last.step.clone());
+            self.request.clear();
+            self.step = step.as_deref().map(|step| fit(step, 13.0)).unwrap_or_default();
+            self.enter(if step.is_some() { Phase::Working } else { Phase::Listening });
             tx.animated();
             return true;
         }
@@ -232,7 +264,7 @@ pub fn spec() -> OverlaySpec<LocalDive> {
         .scenes(SCENES)
 }
 
-/// The tag that rides on the pointer while Nako has it.
+/// The tag that rides on the pointer while Dive has it.
 #[derive(Default)]
 pub struct Pointer {
     driving: bool,
@@ -265,7 +297,7 @@ fn pointer(s: &Pointer, _: &mut Cx<Pointer>) -> El {
         .py(1.0)
         .radius(5.0)
         .fill(rgb(0xdb2777))
-        .child(text("Nako").font(TextStyle::new(10.0, 500.0)).color(Color::WHITE).nowrap());
+        .child(text("Dive").font(TextStyle::new(10.0, 500.0)).color(Color::WHITE).nowrap());
     root.child(
         el().key("pointer")
             .absolute(0.0, 0.0)
@@ -334,7 +366,47 @@ fn drawings(s: &Drawings, cx: &mut Cx<Drawings>) -> El {
     root.child(annotations_overlay(shown, &Pixels::default(), &s.kit, width, height))
 }
 
+fn sample(s: &mut LocalDive, tasks: &[(&str, TaskState)]) {
+    s.tasks = tasks
+        .iter()
+        .map(|(label, state)| Task { session: (*label).into(), label: (*label).into(), state: *state })
+        .collect();
+}
+
 const SCENES: &[(&str, fn(&mut LocalDive))] = &[
+    ("asking", |s| {
+        s.enter(Phase::Working);
+        s.request = "What did we decide about the launch date?".into();
+        s.step = "Asking Nako…".into();
+    }),
+    ("unanswered", |s| {
+        s.enter(Phase::Unanswered);
+        s.request = "Nako couldn’t answer".into();
+        s.step = "Open the chat in Portal to see why".into();
+    }),
+    ("task", |s| {
+        s.enter(Phase::Working);
+        s.step = "Click".into();
+        sample(s, &[("Pull last month’s sales numbers", TaskState::Running)]);
+    }),
+    ("tasks", |s| {
+        s.enter(Phase::Working);
+        s.step = "Type text".into();
+        s.listing = true;
+        sample(s, &[
+            ("Pull last month’s sales numbers", TaskState::Running),
+            ("Find the launch thread in Slack", TaskState::Running),
+            ("Draft the reply to Alex", TaskState::Done),
+        ]);
+    }),
+    ("needs-you", |s| {
+        s.listing = true;
+        sample(s, &[
+            ("Pull last month’s sales numbers", TaskState::Running),
+            ("Send the invoice to Alex", TaskState::Waiting),
+            ("Find the launch thread in Slack", TaskState::Failed),
+        ]);
+    }),
     ("listening", |_| {}),
     ("speech", |s| {
         s.enter(Phase::Speaking);
@@ -386,7 +458,13 @@ const SCENES: &[(&str, fn(&mut LocalDive))] = &[
     }),
     ("done", |s| {
         s.enter(Phase::Done);
-        s.result = "Pasted the Q3 total into Notes".into();
+        s.result = "The 14th. Alex confirmed it in the launch channel".into();
+    }),
+    ("muted-working", |s| {
+        s.muted = true;
+        s.enter(Phase::Working);
+        s.step = "Type text".into();
+        sample(s, &[("Pull last month’s sales numbers", TaskState::Running), ("Find the launch thread in Slack", TaskState::Running)]);
     }),
     ("muted", |s| {
         s.muted = true;
@@ -522,7 +600,146 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
                 .transition_motion(fade(0.25), fade(0.3)),
         );
     }
+    if !s.tasks.is_empty() {
+        if s.listing {
+            root = root.child(task_list(s));
+        }
+        root = root.child(task_chip(s));
+    }
     root.child(pill(s))
+}
+
+const ROW: f32 = 32.0;
+const ROWS: usize = 5;
+
+/// The newest threads, as many as fit. One that needs the owner always gets a row.
+fn recent(s: &LocalDive) -> Vec<&Task> {
+    let (waiting, rest): (Vec<_>, Vec<_>) = s.tasks.iter().rev().partition(|t| t.state == TaskState::Waiting);
+    let mut rows: Vec<_> = waiting.into_iter().chain(rest).take(ROWS).collect();
+    rows.sort_by_key(|row| s.tasks.iter().position(|t| t.session == row.session));
+    rows
+}
+
+fn state_color(state: TaskState) -> Color {
+    match state {
+        TaskState::Running => rgb(0xdb2777),
+        TaskState::Waiting => rgb(0xf59e0b),
+        TaskState::Done => rgb(0xececef),
+        TaskState::Failed => rgb(0xf87171),
+    }
+}
+
+/// A 14 px mark: a turning arc, an exclamation mark, a check or a cross.
+fn state_mark(state: TaskState) -> El {
+    let color = state_color(state);
+    let stroke = |d: &str| {
+        canvas(Shape::new().stroke_svg(d, 2.6 * 14.0 / 24.0, LineCap::Round, color).view_box(24.0, 24.0)).size(14.0, 14.0)
+    };
+    match state {
+        TaskState::Running => canvas(
+            Shape::new()
+                .stroke_svg("M12 3a9 9 0 1 1 0 18a9 9 0 1 1 0-18", 1.5, LineCap::Round, Color::WHITE.alpha(0.16))
+                .stroke_svg("M12 3a9 9 0 0 1 9 9", 1.5, LineCap::Round, color)
+                .view_box(24.0, 24.0),
+        )
+        .size(14.0, 14.0)
+        .looping(LoopSpec::rotation(1.2)),
+        TaskState::Waiting => stroke("M12 5v9M12 19h.01"),
+        TaskState::Done => stroke("M20 6 9 17l-5-5"),
+        TaskState::Failed => stroke("M6 6 18 18M18 6 6 18"),
+    }
+    .key(format!("{state:?}"))
+}
+
+/// Sits beside the dot while Nako has threads on this call. Press it to list them.
+fn task_chip(s: &LocalDive) -> El {
+    let has = |state| s.tasks.iter().any(|t| t.state == state);
+    let state = [TaskState::Waiting, TaskState::Running, TaskState::Failed]
+        .into_iter()
+        .find(|state| has(*state))
+        .unwrap_or(TaskState::Done);
+    let count = s.tasks.iter().filter(|t| t.state == state).count();
+    let left = SIZE.0 / 2.0 + if s.open() { PILL } else { DOT } / 2.0 + 8.0;
+    row()
+        .key("tasks")
+        .hit()
+        .label("Nako's tasks")
+        .absolute(left, 16.0)
+        .h(26.0)
+        .px(8.0)
+        .gap(5.0)
+        .center_y()
+        .radius(13.0)
+        .fill(rgb(0x111114))
+        .border(1.0, if state == TaskState::Waiting { state_color(state).alpha(0.7) } else { Color::WHITE.alpha(0.14) })
+        .shadow(6.0, 20.0, Color::BLACK.alpha(0.4))
+        .child(state_mark(state))
+        .child(text(count.to_string()).font(TextStyle::new(12.0, 500.0)).color(rgb(0xececef)).nowrap())
+        .on_press(|s: &mut LocalDive, tx: &mut Tx| {
+            s.listing = !s.listing;
+            tx.animated();
+        })
+        .transition(Transition::scale(0.8).combined(Transition::opacity()))
+        .transition_motion(fade(0.25), fade(0.2))
+}
+
+fn task_list(s: &LocalDive) -> El {
+    let note = |state| match state {
+        TaskState::Waiting => "Needs you",
+        TaskState::Failed => "Stopped",
+        TaskState::Done => "Done",
+        TaskState::Running => "",
+    };
+    let top = 54.0 + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
+    let list = el()
+        .key("task-list")
+        .w(340.0)
+        .h(recent(s).len() as f32 * ROW + 10.0)
+        .radius(14.0)
+        .fill(rgb(0x111114))
+        .border(1.0, Color::WHITE.alpha(0.14))
+        .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
+        .children(recent(s).iter().enumerate().map(|(i, task)| {
+            let quiet = matches!(task.state, TaskState::Done | TaskState::Failed);
+            row()
+                .key(task.session.clone())
+                .hit()
+                .label(format!("Open {}", task.label))
+                .absolute(5.0, 5.0 + i as f32 * ROW)
+                .size(330.0, ROW)
+                .px(10.0)
+                .gap(10.0)
+                .center_y()
+                .radius(9.0)
+                .hover_fill(Color::WHITE.alpha(0.06))
+                .on_press({
+                    let session = task.session.clone();
+                    move |_: &mut LocalDive| {
+                        let session = session.clone();
+                        app(move |s, tx| {
+                            let _ = tx.open_url(&format!("{}/#/c/{session}", s.origin_str()));
+                        });
+                    }
+                })
+                .child(state_mark(task.state))
+                .child(
+                    text(task.label.clone())
+                        .font(body())
+                        .color(if quiet { rgb(0x8e8e99) } else { rgb(0xececef) })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(note(task.state))
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(if quiet { rgb(0x8e8e99) } else { state_color(task.state) })
+                        .nowrap(),
+                )
+        }))
+        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
+        .transition_motion(fade(0.25), fade(0.2));
+    row().key("task-list-row").absolute(0.0, top).w(SIZE.0).justify_center().child(list)
 }
 
 const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
@@ -539,23 +756,54 @@ fn sign(s: &LocalDive) -> Option<(&'static str, &'static str, &'static str, Colo
             amber,
         ),
         Phase::Skipped => ("sign-skipped", "M5 4 15 12 5 20z", "M19 5v14", amber),
+        Phase::Unanswered => ("sign-unanswered", "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z", "M14.5 7.5 9.5 12.5M9.5 7.5 14.5 12.5", rgb(0xf87171)),
         Phase::Blocked => ("sign-blocked", SHIELD, "M14.5 9.5 9.5 14.5M9.5 9.5 14.5 14.5", rgb(0xf87171)),
         _ => return None,
     })
 }
 
+static FACE: std::sync::LazyLock<rune::Image> = std::sync::LazyLock::new(|| {
+    let face = rune::ImageCache::new(Arc::new(|| {})).load(Arc::<[u8]>::from(nako_client_state::NAKO_AVATAR_PNG));
+    let _ = face.wait();
+    face
+});
+
+/// The small mark on Nako's corner. A muted mic wins, so the owner can always tell.
+fn badge(s: &LocalDive) -> Option<El> {
+    let mark = |key: &'static str, outline: &str, inner: &str, fill: Color, ink: Color| {
+        let w = 2.6 * 11.0 / 24.0;
+        row()
+            .key(key)
+            .absolute(SIZE.0 / 2.0 + 6.0, 24.0)
+            .size(19.0, 19.0)
+            .center()
+            .radius(9.5)
+            .fill(fill)
+            .border(1.5, rgb(0x111114))
+            .child(
+                canvas(
+                    Shape::new()
+                        .stroke_svg(outline, w, LineCap::Round, ink)
+                        .stroke_svg(inner, w, LineCap::Round, ink)
+                        .view_box(24.0, 24.0),
+                )
+                .size(11.0, 11.0),
+            )
+            .transition(Transition::scale(0.6).combined(Transition::opacity()))
+            .transition_motion(fade(0.2), fade(0.15))
+    };
+    if s.muted {
+        let mic = "M12 19v3M19 10v2a7 7 0 0 1-14 0v-2M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z";
+        return Some(mark("badge-muted", mic, "M3 3 21 21", rgb(0xececef), rgb(0x111114)));
+    }
+    if s.phase == Phase::Done {
+        return Some(mark("badge-done", "M20 6 9 17l-5-5", "", rgb(0xdb2777), Color::WHITE));
+    }
+    sign(s).map(|(key, outline, inner, color)| mark(key, outline, inner, color, rgb(0x111114)))
+}
+
 fn pill(s: &LocalDive) -> El {
     let open = s.open();
-    let done = s.phase == Phase::Done;
-    let color = if open {
-        rgb(0xdb2777)
-    } else if s.muted {
-        rgb(0x8e8e99)
-    } else {
-        rgb(0xececef)
-    };
-    let glyph = |shape: Shape| canvas(shape.view_box(24.0, 24.0)).absolute(9.0, 9.0).size(16.0, 16.0);
-    let stroke = |d: &str, w: f32, c: Color| Shape::new().stroke_svg(d, w * 16.0 / 24.0, LineCap::Round, c);
 
     let shell = el()
         .key("pill")
@@ -574,8 +822,6 @@ fn pill(s: &LocalDive) -> El {
                 Curve::ease_in_out(0.38)
             },
         )
-        .scale(if s.muted { 0.8 } else { 1.0 })
-        .scale_motion(Curve::ease_in_out(0.25))
         .hover_scale(1.06)
         .press_scale(0.9)
         .on_press(|s: &mut LocalDive, tx: &mut Tx| {
@@ -587,47 +833,21 @@ fn pill(s: &LocalDive) -> El {
         });
 
     let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(DOT / 2.0);
-    face = if done {
-        face.child(
-            glyph(stroke("M20 6 9 17l-5-5", 2.0, rgb(0xececef)))
-                .key("check")
-                .transition(Transition::draw())
-                .transition_motion(fade(0.35).delay(0.2), fade(0.25)),
-        )
-    } else if let Some((key, outline, mark, color)) = sign(s).filter(|_| !s.muted) {
-        face.child(
-            glyph(stroke(outline, 2.0, color).stroke_svg(mark, 2.0 * 16.0 / 24.0, LineCap::Round, color))
-                .key(key)
-                .transition(Transition::scale(0.7).combined(Transition::opacity()))
-                .transition_motion(fade(0.25), fade(0.15)),
-        )
-    } else {
-        let mic = "M12 19v3M19 10v2a7 7 0 0 1-14 0v-2M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z";
-        face.child(
-            glyph(stroke(mic, 2.0, color))
-                .key(if open { "mic-live" } else if s.muted { "mic-muted" } else { "mic" })
-                .transition(Transition::opacity())
-                .transition_motion(fade(0.2), fade(0.25)),
-        )
-    };
-    if s.muted {
-        face = face.child(
-            glyph(stroke("M3 3 21 21", 6.0, rgb(0x111114)).stroke_svg(
-                "M3 3 21 21",
-                2.0 * 16.0 / 24.0,
-                LineCap::Round,
-                color,
-            ))
-                .key("slash")
-                .transition(Transition::draw())
-                .transition_motion(Curve::ease_in_out(0.25), Curve::ease_in_out(0.25)),
-        );
-    }
+    face = face.child(
+        el().key("nako")
+            .absolute(4.0, 4.0)
+            .size(32.0, 32.0)
+            .radius(16.0)
+            .clip_rounded(16.0)
+            .pixels_fit(FACE.pixels(), SurfaceFit::Fit)
+            .opacity(if s.muted { 0.45 } else { 1.0 })
+            .opacity_motion(Curve::ease_in_out(0.25)),
+    );
     if open {
         face = face.child(
             canvas_live(&s.wave)
                 .key("wave")
-                .absolute(37.0, 6.5)
+                .absolute(43.0, 8.5)
                 .size(150.0, 23.0)
                 .transition(Transition::opacity())
                 .transition_motion(fade(0.1), fade(0.26)),
@@ -635,17 +855,17 @@ fn pill(s: &LocalDive) -> El {
     }
 
     let mut holder = row()
-        .absolute(0.0, 12.0)
+        .absolute(0.0, 9.0)
         .size(SIZE.0, DOT)
         .center()
         .key("pill-row")
         .child(shell.child(face));
     if let Some(trim) = &s.ring {
         let asking = matches!(s.phase, Phase::Asking | Phase::Checking | Phase::Skipped | Phase::Unheard);
-        let blocked = s.phase == Phase::Blocked;
+        let blocked = matches!(s.phase, Phase::Blocked | Phase::Unanswered);
         let mut ring = el()
             .key("ring")
-            .absolute(SIZE.0 / 2.0 - 20.0, -3.0)
+            .absolute(SIZE.0 / 2.0 - 20.0, 0.0)
             .size(40.0, 40.0)
             .child(arc("ring-work", rgb(0xdb2777), trim, !asking && !blocked))
             .child(arc("ring-ask", rgb(0xf59e0b), trim, asking))
@@ -657,6 +877,9 @@ fn pill(s: &LocalDive) -> El {
         }
         holder = holder.child(ring);
     }
+    if let Some(badge) = badge(s).filter(|_| !open) {
+        holder = holder.child(badge);
+    }
     holder
 }
 
@@ -664,7 +887,7 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
     let points: Vec<[f32; 2]> = (0..=96)
         .map(|i| {
             let a = i as f32 / 96.0 * std::f32::consts::TAU;
-            [20.0 + 16.25 * a.cos(), 20.0 + 16.25 * a.sin()]
+            [20.0 + 18.25 * a.cos(), 20.0 + 18.25 * a.sin()]
         })
         .collect();
     canvas(Shape::new().stroke_with(points, false, 1.75, LineCap::Round, color))
@@ -696,22 +919,26 @@ fn words(key: &str, line: &str, top: f32, color: Color) -> El {
         .transition_motion(fade(0.16).delay(0.09), fade(0.12))
 }
 
-fn card(s: &LocalDive) -> Option<El> {
-    let (fg, muted) = (rgb(0xececef), rgb(0x8e8e99));
+fn card_size(s: &LocalDive) -> Option<(f32, f32)> {
     let asked = || words_width(&s.question[0]).max(words_width(&s.question[1]));
-    let (w, h) = match s.phase {
+    Some(match s.phase {
         Phase::Listening => return None,
         Phase::Speaking if s.request.is_empty() => return None,
         Phase::Speaking => (28.0 + words_width(&s.request), 36.0),
         Phase::Unheard => (28.0 + words_width(&s.step), 36.0),
-        Phase::Checking | Phase::Skipped if s.request.is_empty() => (60.0 + words_width(&s.step), 36.0),
-        Phase::Blocked if s.step.is_empty() => (28.0 + words_width(&s.request), 36.0),
+        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => (60.0 + words_width(&s.step), 36.0),
+        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => (28.0 + words_width(&s.request), 36.0),
         Phase::Working | Phase::Checking | Phase::Skipped => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
-        Phase::Blocked => (30.0 + words_width(&s.request).max(width(&s.step)), 66.0),
+        Phase::Blocked | Phase::Unanswered => (30.0 + words_width(&s.request).max(width(&s.step)), 66.0),
         Phase::Asking => (60.0 + asked(), 58.0),
         Phase::Answering => (60.0 + asked(), 82.0),
         Phase::Done => (28.0 + words_width(&s.result), 36.0),
-    };
+    })
+}
+
+fn card(s: &LocalDive) -> Option<El> {
+    let (fg, muted) = (rgb(0xececef), rgb(0x8e8e99));
+    let (w, h) = card_size(s)?;
     let card = el()
         .key("card")
         .radius(14.0)
@@ -734,10 +961,10 @@ fn card(s: &LocalDive) -> Option<El> {
     face = match s.phase {
         Phase::Speaking => face.child(words("request", &s.request, 0.0, fg)),
         Phase::Unheard => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Blocked if s.step.is_empty() => face.child(words("request", &s.request, 0.0, fg)),
-        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Blocked => face.child(
-            words("request", &s.request, 0.0, if s.phase == Phase::Blocked { fg } else { muted })
+        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, 0.0, fg)),
+        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => face.child(words("request", &s.request, 0.0, fg)),
+        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Blocked | Phase::Unanswered => face.child(
+            words("request", &s.request, 0.0, if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { fg } else { muted })
                 .transition_motion(fade(0.14).delay(0.2), fade(0.12)),
         ).child(
             el().key("steps")
@@ -750,7 +977,7 @@ fn card(s: &LocalDive) -> Option<El> {
                         .absolute(15.0, 0.0)
                         .h(26.0)
                         .center_y()
-                        .child(text(s.step.clone()).font(body()).color(if s.phase == Phase::Blocked { muted } else { fg }).nowrap())
+                        .child(text(s.step.clone()).font(body()).color(if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { muted } else { fg }).nowrap())
                         .transition(Transition::roll(rune::Edge::Bottom).combined(Transition::opacity()))
                         .transition_motion(Curve::ease_in_out(0.36), Curve::ease_in_out(0.36)),
                 )

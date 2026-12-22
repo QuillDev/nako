@@ -40,13 +40,15 @@ Nako can start independent work in a separate Portal chat with normal tools and 
 
 ### Dive on your own computer
 
-In the desktop app on macOS or Windows, press the Dive button at the bottom of the sidebar. If this computer isn't shared yet, the app asks first. The main window minimizes and a dot appears at the top center of the screen. The call shares your screen and mic with OpenAI. There is no wake word: while the dot is live, Dive can act on anything it hears.
+In the desktop app on macOS or Windows, press the Dive button at the bottom of the sidebar. If this computer isn't shared yet, the app asks first. The main window minimizes and Nako appears at the top center of the screen. The call shares your screen and mic with OpenAI. There is no wake word: while she isn't muted, Dive can act on anything it hears.
 
 Only Dive hears you. Nothing is transcribed, and Nako stays out of the call until Dive sends it a question or a task with `nako_agent`. Ask for Nako by name, or for something outside the desktop. Nako's answer goes to Dive and is read aloud. Longer work runs in its own Portal chat. Nako can look at the screen but not control it.
 
-Click the dot to mute or unmute. The card under it shows the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
+Click Nako to mute or unmute. While you're muted she dims and shows a crossed-out mic. While you talk, a waveform follows your mic. It is measured in the app and never holds Dive back. The card under her shows the current step, what Dive asked Nako and her answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Dive moves the mouse, clicks pass through the overlay, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
 
-The dot shows an orange shield while OpenAI checks an action, an orange skip icon when an action didn't run, and a red shield when a safety check blocked one. The call continues, and the card gives the reason. Dive can't ask you to confirm an action during a call, so it skips actions that need confirmation.
+A counter appears beside Nako when she has threads running for the call. Click it to list up to five, with any that need you always included, and click one to open its chat in Portal. It turns orange when a thread needs you. Finished threads stay listed until the call ends.
+
+A badge on Nako shows an orange shield while OpenAI checks an action, an orange skip icon when an action didn't run, a red shield when a safety check blocked one, and a red speech bubble when Nako couldn't answer. The call continues, and the card gives the reason. While you're muted, the crossed-out mic takes the badge's place. Dive can't ask you to confirm an action during a call, so it skips actions that need confirmation.
 
 ### Voice calls
 

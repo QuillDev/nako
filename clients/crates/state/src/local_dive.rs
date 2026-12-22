@@ -6,8 +6,8 @@ use crate::{ActiveModal, AppState, Screen};
 use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
-    DesktopReply, DesktopRequest as Request, HistoryMessage, MachineState, SkydiveAnnotations,
-    SkydiveNotice, SkydiveState,
+    DesktopReply, DesktopRequest as Request, MachineState, SkydiveAnnotations,
+    SkydiveNotice, SkydiveQuestion, SkydiveState, SkydiveTask,
 };
 use rune::{Pixels, Tx};
 use std::sync::Arc;
@@ -19,9 +19,12 @@ pub struct Shown {
     pub muted: bool,
     pub level: f32,
     pub speaking: bool,
-    pub request: Option<String>,
     pub step: Option<String>,
-    /// Nako has the pointer.
+    /// What Dive asked Nako, until she answers.
+    pub question: Option<SkydiveQuestion>,
+    /// Nako's threads for this call, oldest first.
+    pub tasks: Vec<SkydiveTask>,
+    /// Dive has the pointer.
     pub driving: bool,
     /// What Dive has drawn on the screen.
     pub drawings: Option<SkydiveAnnotations>,
@@ -49,8 +52,6 @@ struct Run {
     asked: bool,
     viewer: Option<Viewer>,
     ready: bool,
-    /// What the owner last asked for on this call.
-    request: Option<String>,
     ended: Option<(String, f64)>,
 }
 
@@ -95,7 +96,7 @@ impl AppState {
         });
         self.machines.error = None;
         self.machines.refresh_at = 0.0;
-        self.show_local_dive();
+        self.show_local_dive(tx);
         tx.request_poll();
     }
 
@@ -154,7 +155,7 @@ impl AppState {
             self.end_local_dive(error, tx);
             return;
         }
-        self.show_local_dive();
+        self.show_local_dive(tx);
         tx.request_poll();
     }
 
@@ -220,7 +221,7 @@ impl AppState {
         let viewer = Viewer::for_machine(row.name, row.id);
         self.send_cmd(viewer.open_request());
         self.local_dive.run.as_mut().unwrap().viewer = Some(viewer);
-        self.show_local_dive();
+        self.show_local_dive(tx);
         // Out of the way of what Dive works on.
         #[cfg(target_os = "macos")]
         nako_local_driver::step_aside();
@@ -264,7 +265,7 @@ impl AppState {
             events: Vec::new(),
         });
         self.send_cmd(cmd);
-        self.show_local_dive();
+        self.show_local_dive(tx);
     }
 
     pub(crate) fn receive_local_dive(&mut self, result: Result<DesktopReply, String>, tx: &mut Tx) {
@@ -307,48 +308,9 @@ impl AppState {
                 );
                 return;
             }
-            self.load_local_chat();
-            self.show_local_dive();
+            self.show_local_dive(tx);
         }
         tx.request_poll();
-    }
-
-    /// Reads the chat when the server says it changed, for the words of the request.
-    fn load_local_chat(&mut self) {
-        let v = self.local_dive.viewer_mut().unwrap();
-        let Some(status) = &v.skydive.status else {
-            return;
-        };
-        let seq = status.chat_seq.unwrap_or_default();
-        if seq == v.chat.last_seq {
-            return;
-        }
-        let Some(session) = status.session.clone() else {
-            return;
-        };
-        v.chat.last_seq = seq;
-        v.chat.request = Arc::new(());
-        let request = v.chat.request.clone();
-        self.send_cmd(BackendCmd::LoadViewerChat { session, since: None, request });
-    }
-
-    pub fn receive_local_chat(&mut self, request: &Arc<()>, messages: &[HistoryMessage]) {
-        let Some(v) = self.local_dive.viewer_mut() else {
-            return;
-        };
-        if !Arc::ptr_eq(&v.chat.request, request) {
-            return;
-        }
-        let said = messages.iter().rev().find_map(|m| match m {
-            HistoryMessage::User { text, origin, .. }
-                if origin.as_ref().is_none_or(|o| matches!(o.r#type.as_str(), "user" | "owner")) =>
-            {
-                Some(text.clone())
-            }
-            _ => None,
-        });
-        self.local_dive.run.as_mut().unwrap().request = said;
-        self.show_local_dive();
     }
 
     /// The first frame means the server can see this computer, so the call can start.
@@ -367,11 +329,12 @@ impl AppState {
                 return;
             }
         }
-        self.show_local_dive();
+        self.show_local_dive(tx);
         tx.request_poll();
     }
 
-    fn show_local_dive(&self) {
+    fn show_local_dive(&self, tx: &Tx) {
+        let now = tx.clock();
         let Some(run) = &self.local_dive.run else {
             return;
         };
@@ -387,7 +350,10 @@ impl AppState {
             return;
         };
         let status = v.skydive.status.as_ref();
+        let tasks = status.and_then(|s| s.tasks.clone()).unwrap_or_default();
         let step = v.skydive.activity().and_then(|rows| {
+            // Nako's threads have their own list.
+            let rows: Vec<_> = rows.iter().filter(|row| row.session.is_none()).collect();
             // Finished rows stay for a few seconds, which covers the gap between actions.
             rows.iter()
                 .find(|row| matches!(row.state, SkydiveState::Running | SkydiveState::Waiting))
@@ -398,8 +364,9 @@ impl AppState {
             starting: false,
             muted: call.muted,
             level: call.level,
-            speaking: status.is_some_and(|s| s.message == "Listening…"),
-            request: run.request.clone(),
+            speaking: call.speaking(now),
+            question: status.and_then(|s| s.question.clone()),
+            tasks,
             driving: step.is_some() && v.skydive.cursor().is_some(),
             drawings: v.skydive.annotations().cloned(),
             step,

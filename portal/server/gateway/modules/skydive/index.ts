@@ -14,6 +14,8 @@ import {
   type SkydiveCursor,
   type ToolContext,
   type SkydiveNotice,
+  type SkydiveQuestion,
+  type SkydiveTask,
 } from "../api.ts";
 import { freefall, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
 import { advice, DiveRequest, guidance, loginRequest, relayGuidance, signInHint, takeoverSystemPrompt } from "./codriver.ts";
@@ -34,6 +36,8 @@ type Handback = { notice: string; resume?: string };
 const cancelCommand = /^(?:stop|cancel|never ?mind)[.!]?$/i;
 const askNako = /^(?:(?:hey[, ]+)?dive[, ]+)?(?:(?:can|could|would) you )?(?:please )?ask nako[, ]+\S/i;
 const asking = "Asking Nako…";
+const noAnswer = "No answer from Nako. Try again or check Portal.";
+const unreachable = "Couldn’t reach Nako.";
 const driverGraceMs = 15_000;
 
 // Immediate feedback for clear requests.
@@ -95,6 +99,9 @@ class Session {
   private sequence = 0;
   readonly tasks = new Map<string, DiveRequest>();
   private guide?: string;
+  /** Every thread this call started, by session. */
+  private readonly started = new Map<string, { label: string; state: "done" | "failed" }>();
+  private asked = "";
   private readonly recent = new Map<string, { label: string; until: number }>();
   private pendingReply?: string;
   private readonly ownerTurns = new Set<Promise<void>>();
@@ -477,6 +484,7 @@ class Session {
   private resolveHandoffRequest(kind: DiveHandoffKind, detail?: string) {
     if (this.relay) {
       this.message = asking;
+      this.asked = detail || "";
       return this.request = new DiveRequest(++this.sequence, `Relayed by Dive from the owner's call: ${detail || "Dive asked for help"}`, true);
     }
     if (this.speech?.busy) {
@@ -599,7 +607,7 @@ class Session {
 
   private finishDirect(request: DiveRequest) {
     if (this.request !== request || this.message !== asking) return;
-    this.message = request.job ? "Nako is working…" : "No answer from Nako. Try again or check Portal.";
+    this.message = request.job ? "Nako is working…" : noAnswer;
   }
 
   // A steered message has no completion promise of its own.
@@ -680,7 +688,7 @@ class Session {
       }
       this.chat.seq++;
       if (this.stopped || (!this.nako && !this.request && !this.privateTask)) await this.cancel();
-      if (accepted.delivery === "queued") return remote ? undefined : this.trackQueued(request);
+      if (accepted.delivery === "queued") return remote && !this.relay ? undefined : this.trackQueued(request);
       const reply = await done;
       this.chat.seq++;
       const activeTakeover = this.privateTask;
@@ -699,7 +707,7 @@ class Session {
     if (activeTakeover?.inPlace && !activeTakeover.finished) {
       this.finishTakeover(activeTakeover, "Couldn’t reach Nako.");
     } else if (request === this.request && !this.paused && !this.privateTask) {
-      this.message = "Couldn’t reach Nako.";
+      this.message = unreachable;
     }
   }
 
@@ -739,6 +747,11 @@ class Session {
       }
     }
     this.recent.delete(id);
+    const started = this.started.get(id);
+    if (started) {
+      this.started.delete(id);
+      this.started.set(to, started);
+    }
   }
 
   private finishGuide(id: string, outcome: "reported" | "failed" | "finished") {
@@ -755,6 +768,8 @@ class Session {
 
   finish(id: string, outcome: "reported" | "failed" | "finished") {
     if (id === this.guide) this.finishGuide(id, outcome);
+    const started = this.started.get(id);
+    if (started) started.state = outcome === "failed" ? "failed" : "done";
     for (const task of this.tasks.values()) {
       if (task.job !== id) continue;
       task.finished = true;
@@ -791,6 +806,23 @@ class Session {
       else if (!live.has(session)) rows.push({ session, label, state: "recent" });
     }
     return rows;
+  }
+
+  threads(): SkydiveTask[] | undefined {
+    if (this.stopped || !this.relay) return;
+    for (const { job, label } of this.tasks.values()) {
+      if (job && !this.started.has(job)) this.started.set(job, { label, state: "done" });
+    }
+    const live = this.ctx.threadStates(new Set(this.started.keys()));
+    const queued = new Set([...this.tasks.values()].filter(task => !task.finished).map(task => task.job));
+    return [...this.started].map(([session, { label, state }]) =>
+      ({ session, label, state: live.get(session) ?? (queued.has(session) ? "running" : state) }));
+  }
+
+  question(): SkydiveQuestion | undefined {
+    if (this.stopped || !this.relay || !this.request) return;
+    const failed = this.message === noAnswer || this.message === unreachable;
+    if (failed || this.message === asking) return { text: this.asked, failed };
   }
 
   reportPrivate(request: DiveRequest, update: string, progress?: boolean, needInput?: boolean, resume?: string) {
@@ -1050,6 +1082,8 @@ export function createSkydive(connect = freefall) {
           session: sessionId,
           chatSeq: chats.get(signal)?.seq,
           activity: session?.activity(),
+          tasks: session?.threads(),
+          question: session?.question(),
           annotations: session?.annotations(),
           cursor: session?.cursor(),
           notice: session ? session.client.notice() : notices.get(signal),

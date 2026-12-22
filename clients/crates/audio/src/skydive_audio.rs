@@ -17,6 +17,7 @@ pub struct Call {
     pub ready: bool,
     /// Loudness of the latest mic samples, 0 to 1.
     pub level: f32,
+    voice: Voice,
     deadline: f64,
 }
 
@@ -28,8 +29,14 @@ impl Call {
             started: false,
             ready: false,
             level: 0.,
+            voice: Voice::default(),
             deadline: now + 45.,
         })
+    }
+
+    /// The owner is talking, or stopped a moment ago.
+    pub fn speaking(&self, now: f64) -> bool {
+        !self.muted && now < self.voice.until
     }
 
     pub fn toggle_mute(&mut self) -> Result<(), String> {
@@ -57,7 +64,10 @@ impl Call {
             // Permission may still be pending. Don't start sharing the screen yet.
             return Ok(None);
         }
-        self.level = loudness(&mic);
+        if !mic.is_empty() {
+            self.level = loudness(&mic);
+            self.voice.hear(now, self.level);
+        }
         if self.muted || !self.ready {
             return Ok(Some(String::new()));
         }
@@ -69,6 +79,24 @@ impl Call {
             .flat_map(|s| s.to_le_bytes())
             .collect();
         Ok(Some(STANDARD.encode(bytes)))
+    }
+}
+
+/// Tells a voice from the steady noise of the room. Only drives the overlay.
+#[derive(Default)]
+struct Voice {
+    room: Option<f32>,
+    until: f64,
+}
+
+impl Voice {
+    fn hear(&mut self, now: f64, level: f32) {
+        let room = self.room.get_or_insert(level);
+        // Drops at once in a pause and climbs slowly, so a fan fades out but a sentence doesn't.
+        *room = if level < *room { level } else { *room + (level - *room) * 0.01 };
+        if level > *room + 0.18 {
+            self.until = now + 0.7;
+        }
     }
 }
 

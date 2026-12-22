@@ -43,6 +43,13 @@ export type SkydiveAnnotations = z.infer<typeof SkydiveAnnotations>;
 export const SkydiveNoticeKind = z.enum(["checking", "skipped", "unheard", "blocked"]);
 export const SkydiveNotice = z.object({ kind: SkydiveNoticeKind, text: z.string() });
 export type SkydiveNotice = z.infer<typeof SkydiveNotice>;
+/** One of Nako's threads for a call. Finished ones stay until the call ends. */
+export const SkydiveTaskState = z.enum(["running", "waiting", "done", "failed"]);
+export const SkydiveTask = z.object({ session: z.string(), label: z.string(), state: SkydiveTaskState });
+export type SkydiveTask = z.infer<typeof SkydiveTask>;
+/** What Dive asked Nako, until she answers. */
+export const SkydiveQuestion = z.object({ text: z.string(), failed: z.boolean() });
+export type SkydiveQuestion = z.infer<typeof SkydiveQuestion>;
 export const SkydiveStatus = z.object({
   active: z.boolean(),
   nako: z.boolean().optional(),
@@ -54,6 +61,8 @@ export const SkydiveStatus = z.object({
   notice: SkydiveNotice.optional(),
   audio: z.string().optional(),
   activity: SkydiveActivity.array().optional(),
+  tasks: SkydiveTask.array().optional(),
+  question: SkydiveQuestion.optional(),
   annotations: SkydiveAnnotations.optional(),
   cursor: SkydiveCursor.optional(),
 });

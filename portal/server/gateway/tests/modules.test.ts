@@ -1815,18 +1815,22 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
     signal("help", "What color is this?");
     await waitFor(() => turns.length === 1 && !runtime.busy);
     expect(turns[0]).toMatchObject({ sender: "agent", text: expect.stringContaining("What color is this?") });
+    await waitFor(() => dive.frame(frame).status.question?.failed === true);
     const ctx = { sessionId: turns[0]!.session, chatId: turns[0]!.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     const tool = (await tools()).find(t => t.name === "skydive_control")!;
     expect(await tool.execute({ request: 1 }, ctx)).toMatchObject({ content: [{ type: "image", base64: frame }] });
     await tool.execute({ request: 1, answer: true, instruction: "Coral" }, ctx);
     expect(sent.at(-1)).toBe("[Nako] Coral");
     expect(dive.frame(frame).status.message).toBe("Nako: Coral");
+    expect(dive.frame(frame).status.question).toBeUndefined();
 
     signal("task", "Pull last month's numbers");
     await waitFor(() => turns.length === 2 && !runtime.busy);
     await tool.execute({ request: 2, delegate: true, mode: "work", task: "Pull last month's numbers" }, ctx);
     const job = (await runtime.store.listSessions({ source: "portal" })).find(s => s.chat_id?.startsWith("dive-work-"))!;
     expect((await messages(job.id))[0]).toContain("Pull last month's numbers");
+    await waitFor(() => dive.frame(frame).status.tasks?.[0]?.state === "done" || !runtime.busy);
+    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, label: "Pull last month's numbers" }]);
     expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
     expect(dive.frame(frame).status.active).toBe(true);
     dive.stop();

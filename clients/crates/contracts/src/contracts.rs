@@ -3730,6 +3730,12 @@ pub struct SkydivePoint {
     pub y: f64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveQuestion {
+    pub text: String,
+    pub failed: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
 pub enum SkydiveState {
     #[serde(rename = "running")]
@@ -3774,9 +3780,43 @@ pub struct SkydiveStatus {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub activity: Option<Vec<SkydiveActivity>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub tasks: Option<Vec<SkydiveTask>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub question: Option<SkydiveQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub annotations: Option<SkydiveAnnotations>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub cursor: Option<SkydiveCursor>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveTask {
+    pub session: String,
+    pub label: String,
+    pub state: SkydiveTaskState,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum SkydiveTaskState {
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "waiting")]
+    Waiting,
+    #[serde(rename = "done")]
+    Done,
+    #[serde(rename = "failed")]
+    Failed,
+}
+
+impl SkydiveTaskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Waiting => "waiting",
+            Self::Done => "done",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

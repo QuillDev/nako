@@ -137,15 +137,18 @@ export function readDocWithChunks(
   docId: string,
   limit: number,
 ): { doc: FullIndexedDocRow; chunks: DocChunkRow[]; totalChunks: number } | null {
-  const doc = db.query<FullIndexedDocRow, [string]>("SELECT * FROM docs WHERE doc_id = ?").get(docId);
+  const matches = db
+    .query<FullIndexedDocRow, [string, string, string]>("SELECT * FROM docs WHERE doc_id = ? OR remote_id = ? ORDER BY doc_id = ? DESC LIMIT 2")
+    .all(docId, docId, docId);
+  const doc = matches.length === 1 || matches[0]?.doc_id === docId ? matches[0] : undefined;
   if (!doc) return null;
-  const totalRow = db.query<{ total: number }, [string]>("SELECT COUNT(*) AS total FROM chunks WHERE doc_id = ?").get(docId);
+  const totalRow = db.query<{ total: number }, [string]>("SELECT COUNT(*) AS total FROM chunks WHERE doc_id = ?").get(doc.doc_id);
   const totalChunks = Number(totalRow?.total ?? 0);
   const chunks = db
     .query<DocChunkRow, [string, number]>(
       "SELECT chunk_index, location, deep_link, content FROM chunks WHERE doc_id = ? ORDER BY chunk_index ASC LIMIT ?",
     )
-    .all(docId, limit);
+    .all(doc.doc_id, limit);
   return { doc, chunks, totalChunks };
 }
 

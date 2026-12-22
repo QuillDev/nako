@@ -212,6 +212,7 @@ describe("search_context", () => {
     expect(await search(ctx)).toMatchObject({ rows: [["doc", "Close Schedule"], ["doc", "Op Model Logic"], ["github", "example/project"]] });
     expect(await search(member)).toMatchObject({ rows: [["doc", "Op Model Logic"]] });
     expect(await built.registry.call("search_context", { doc_id: "erp:one" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
+    expect(await built.registry.call("search_context", { doc_id: "sheet1" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
   });
 
   test("searches chats, Slack and docs in one ranked list of same-shaped rows, with filters, sql and doc reads", async () => {
@@ -269,6 +270,7 @@ describe("search_context", () => {
 
     // Read one chunk by id and record a judgment against the index commit.
     const single = await call({ doc_id: "gdrive:work:doc1", limit: 1 });
+    expect(await call({ doc_id: "doc1", limit: 1 })).toEqual(single);
     expect(single).toMatchObject({ doc: { name: "Op Model Logic" }, total_chunks: 2, has_more: true });
     expect(await call({ log_outcome: "miss", query: "bad debt", doc_id: "gdrive:work:doc1", how_found: "rg" })).toMatchObject({ recorded: true, index_commit: "abc123def4567890abc123def4567890abc123de" });
     const logDb = new Database(join(storeRoot, "search_log.sqlite"), { readonly: true });

@@ -16,7 +16,7 @@ import {
   type SkydiveNotice,
 } from "../api.ts";
 import { freefall, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
-import { advice, DiveRequest, guidance, loginRequest, signInHint, takeoverSystemPrompt } from "./codriver.ts";
+import { advice, DiveRequest, guidance, loginRequest, relayGuidance, signInHint, takeoverSystemPrompt } from "./codriver.ts";
 import { nakoVoice } from "./audio.ts";
 import { recentMs } from "./activity.ts";
 import { GuidedCall } from "./guided.ts";
@@ -120,14 +120,13 @@ class Session {
     this.guide = knownSessions.get(this.chatId);
     this.client = connect(text => this.onDiveReply(text));
     if (mode === "call") this.voice = nakoVoice(() => { console.warn("Dive voice playback unavailable"); });
-    if (mode === "call" || this.guided) this.speech = new GuidedCall(ctx, {
+    if (this.guided || (mode === "call" && !this.relay)) this.speech = new GuidedCall(ctx, {
       submit: text => {
         if (!this.paused && !this.privateTask) this.submit(text, "speech");
         else this.replyPrivate(text, true);
       },
       onStart: () => this.voice?.interrupt(),
       onSpeech: () => {
-        if (!this.paused && !this.privateTask) this.client.speech?.();
         if (this.request?.direct) this.message = "";
       },
       onIdle: () => this.flushPendingHandoff(),
@@ -186,6 +185,8 @@ class Session {
     }
     if (value && this.speech && !this.speech.busy) this.speech.notice = "";
   }
+  /** A call to the owner's own computer. Only Dive hears them, and Nako joins when Dive asks. */
+  get relay() { return this.mode === "call" && !this.lease.desk; }
   get guided() { return this.mode === "guided_call"; }
   get nako() { return this.mode === "nako" || this.mode === "guided_call"; }
   get takeover() { return !this.stopped && (this.paused || !!this.privateTask); }
@@ -474,6 +475,10 @@ class Session {
   }
 
   private resolveHandoffRequest(kind: DiveHandoffKind, detail?: string) {
+    if (this.relay) {
+      this.message = asking;
+      return this.request = new DiveRequest(++this.sequence, `Relayed by Dive from the owner's call: ${detail || "Dive asked for help"}`, true);
+    }
     if (this.speech?.busy) {
       if (this.pendingHandoff?.kind !== "handoff") this.pendingHandoff = { kind, detail };
       return;
@@ -494,10 +499,8 @@ class Session {
   handoff(kind: DiveHandoffKind, detail?: string) {
     if (this.stopped || this.paused || this.privateTask) return;
     if (kind === "handoff" && this.nako) return;
-    if (kind === "handoff" && !this.lease.desk) {
-      this.end("Desktop handoff requires a hosted desktop. Take over manually.");
-      return;
-    }
+    // Nako can't drive the owner's own computer, but it can still answer.
+    if (kind === "handoff" && !this.lease.desk) kind = "help";
     const request = this.resolveHandoffRequest(kind, detail);
     if (!request) return;
     if (kind === "handoff") {
@@ -513,11 +516,13 @@ class Session {
     if (request.questions.size >= 5 || request.questions.has(key)) return;
     request.questions.add(key);
     if (kind === "task" && !this.message) this.message = asking;
-    void this.reportToNako(handoffPrompt(kind, request.number, detail, this.recentActions()));
+    void this.reportToNako(this.relay ? `Dive sent nako_agent ${kind === "task" ? "task" : "ask"} as request ${request.number}: ${JSON.stringify(detail || "Dive asked for help")}`
+      : handoffPrompt(kind, request.number, detail, this.recentActions()));
   }
 
   submit(text: string, source: InputSource) {
     const speech = source !== "typed";
+    if (this.relay) return this.client.send(text);
     if (this.paused || this.privateTask) return this.replyPrivate(text);
     const note = speech ? this.pendingReply : undefined;
     this.pendingReply = undefined;
@@ -1102,6 +1107,7 @@ export function createSkydive(connect = freefall) {
       const login = session.lease.desk
         ? `For owner-requested authentication, pause with skydive_control({request,delegate:true,mode:"private",task}) then call browser_sign_in on "${session.lease.desk.name}".`
         : "For sign-in on this computer, tell the owner to sign in manually with Dive off.";
+      if (session.relay) return `${relayGuidance} Current request: ${session.request?.number ?? "none"}. This call started at ${session.startedAt}.`;
       if (!session.nako) {
         const request = session.request;
         const current = request ? `Current owner request: ${request.number}. Dive is already listening.` : "No active request.";

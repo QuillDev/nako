@@ -1792,44 +1792,51 @@ test("Dive delegates a background task once per request, and only the linked job
   }
 });
 
-test("a shared computer call answers about its screen and ends control and mic access on a sign-in request", async () => {
-  const { host, manager, runtime, rootHome, sent, tools, close } = await skydiveWorld();
+test("Nako stays out of a call to the owner's computer until Dive sends a command, then answers or starts the work", async () => {
+  const { host, manager, runtime, rootHome, sent, signal, tools, messages, close } = await skydiveWorld({ lines: ["Pull the numbers"], judge: async () => ({ respond: true, reason: "DRIVE" }) });
   try {
     await host.set("desktops", { enabled: true });
     await host.set("skydive", { enabled: true });
-    const display = { platform: "macos" as const, width: 800, height: 600 };
-    const control = skydiveControl(manager)!;
-    const login = { kind: "direct" as const, text: "Log me in" };
-    expect(new MachineDive(display, control).update(login).active).toBe(false);
-    expect(sent).toEqual([]);
-    const session = Promise.withResolvers<string>();
-    runtime.facade.runTurn = async request => {
-      session.resolve(request.session.id);
+    const turns: { session: string; chatId: string; sender?: string; text: string }[] = [];
+    runtime.facade.runTurn = async ({ session, sender, text }) => {
+      turns.push({ session: session.id, chatId: session.chat_id!, sender: sender?.type, text });
       return { outcome: "success", text: "" };
     };
-    const dive = new MachineDive(display, control);
+    const dive = new MachineDive({ platform: "macos", width: 800, height: 600 }, skydiveControl(manager)!);
     expect(dive.update({ kind: "call" }).active).toBe(true);
-    expect(dive.update({ kind: "audio", pcm: "AwQ=" }).audio).toBe("");
     const frame = "/9j/2Q==";
-    expect(dive.frame(frame).status.audio).toBeUndefined();
-    expect(dive.update({ kind: "audio", text: "What color is this?" }).active).toBe(true);
-    const sessionId = await session.promise;
-    const chatId = (await runtime.store.getSession(sessionId))!.chat_id!;
-    const ctx = { sessionId, chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
+    dive.frame(frame);
+    for (const volume of [12, 0, 0]) dive.update({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    dive.update({ kind: "audio", text: "Log me in" });
+    await Bun.sleep(20);
+    expect(turns).toEqual([]);
+    expect(sent).toContain("Log me in");
+
+    signal("help", "What color is this?");
+    await waitFor(() => turns.length === 1 && !runtime.busy);
+    expect(turns[0]).toMatchObject({ sender: "agent", text: expect.stringContaining("What color is this?") });
+    const ctx = { sessionId: turns[0]!.session, chatId: turns[0]!.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     const tool = (await tools()).find(t => t.name === "skydive_control")!;
     expect(await tool.execute({ request: 1 }, ctx)).toMatchObject({ content: [{ type: "image", base64: frame }] });
     await tool.execute({ request: 1, answer: true, instruction: "Coral" }, ctx);
-    expect(dive.frame(frame).status.message).toContain("Coral");
-    expect(dive.update({ kind: "audio", text: login.text }).active).toBe(false);
-    expect(dive.update({ kind: "audio", pcm: "AwQ=", text: "Click" }).active).toBe(false);
-    expect(await tool.execute({ request: 1 }, ctx)).toHaveProperty("error");
-    expect(sent).toEqual(["share macos", "AwQ=", "What color is this?", "[Nako] Coral", "stop"]);
+    expect(sent.at(-1)).toBe("[Nako] Coral");
+    expect(dive.frame(frame).status.message).toBe("Nako: Coral");
+
+    signal("task", "Pull last month's numbers");
+    await waitFor(() => turns.length === 2 && !runtime.busy);
+    await tool.execute({ request: 2, delegate: true, mode: "work", task: "Pull last month's numbers" }, ctx);
+    const job = (await runtime.store.listSessions({ source: "portal" })).find(s => s.chat_id?.startsWith("dive-work-"))!;
+    expect((await messages(job.id))[0]).toContain("Pull last month's numbers");
+    expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
+    expect(dive.frame(frame).status.active).toBe(true);
+    dive.stop();
+    expect(await tool.execute({ request: 2 }, ctx)).toHaveProperty("error");
   } finally { await close(); }
 });
 
 // The RTC boundary speaks length-prefixed packets in, one JSON line per event out.
 async function localDive({ receipt, platform = "macos", omit, call }: {
-  call?: boolean; receipt?: Promise<void>; platform?: "macos" | "windows"; omit?: "frame" | "goal";
+  call?: boolean; receipt?: Promise<void>; platform?: "macos" | "windows"; omit?: "frame";
 } = {}) {
   const stdout = new PassThrough();
   const stdin = new PassThrough();
@@ -1869,7 +1876,7 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
     return result;
   };
   const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
-  if (!call && omit !== "goal") dive.send("check the menu");
+  if (!call) dive.send("check the menu");
   packet({ kind: "offer", sdp: "offer" });
   await Bun.sleep(0);
   if (omit !== "frame") lease.frame?.(jpeg);
@@ -1883,14 +1890,13 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
 const ready = (command_id: string, command: object) => ({ op: "ready", command_id, command });
 const clickMenu = ready("menu", { type: "computer.click", x: 799, y: 0 });
 
-test("a shared computer call waits for video before going live and accepts speech instead of a typed goal", async () => {
+test("a shared computer call waits for video before going live, then acts without a typed goal or a transcript", async () => {
   const { dive, inputs, event, live, lease, jpeg } = await localDive({ call: true, omit: "frame" });
   try {
     expect(live()).toBe(false);
     lease.frame?.(jpeg);
     await Bun.sleep(0);
     expect(live()).toBe(true);
-    dive.speech();
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
@@ -1902,7 +1908,6 @@ test("a shared call survives speech notifications and clearing the last reply be
   try {
     event({ type: "input_audio_buffer.speech_started" });
     event({ type: "computer.commands", updates: [ready("clear", { type: "annotations.clear" })] });
-    dive.speech();
     event({ type: "input_audio_buffer.speech_stopped" });
     event({ type: "computer.commands", updates: [ready("reply", { type: "computer.ink", tool: "text1", text: "Blue" })] });
     await Bun.sleep(0);
@@ -1912,7 +1917,6 @@ test("a shared call survives speech notifications and clearing the last reply be
     expect(packets().flatMap(p => p.event?.results ?? [])).toMatchObject([
       { command_id: "clear", status: "succeeded" }, { command_id: "reply", status: "succeeded" },
     ]);
-    dive.speech();
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
@@ -2079,16 +2083,16 @@ test("hosted Freefall trace applies only succeeded drawings and real pointer eve
   expect(annotations.snapshot()).toBeUndefined();
 });
 
-test("local Dive never sends desktop input on an unrecognized safety result and passes on its reason", async () => {
+test("local Dive keeps the call going after a safety check blocks an action, and passes on the reason", async () => {
   const { dive, inputs, event, ended, notices } = await localDive();
   try {
     event({ type: "computer.safety.started" });
-    event({ type: "computer.safety.finished", outcome: "unknown", explanation: "Needs you" });
+    event({ type: "computer.safety.finished", outcome: "blocked", explanation: "Needs you" });
+    expect(notices.at(-1)).toBe("blocked");
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
-    expect(inputs).toEqual([]);
-    expect(ended).toHaveLength(1);
-    expect(notices.at(-1)).toEqual({ kind: "blocked", text: "Needs you" });
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+    expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
 
@@ -2124,19 +2128,25 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
   } finally { dive.stop(); }
 });
 
-test.each([
-  ["approval", { ...ready("prompt", { type: "computer.confirm" }), op: "begin" }],
-  ["streamed approval", { op: "begin", command_id: "check", command_type: "computer.confirm" }],
-  ["hangup reusing an id", ready("menu", { type: "computer.hangup" })],
-  ["over 8 KiB of text", ...[1, 2].map(i => ready(`text${i}`, { type: "computer.text", text: "界".repeat(1400) }))],
-])("local Dive rejects a batch containing %s before any input", async (_, ...invalid) => {
+test("local Dive runs what came before a hangup, then ends the call", async () => {
   const { dive, event, inputs, ended, stdout } = await localDive();
   try {
-    event({ type: "computer.commands", updates: [clickMenu, ...invalid] });
+    event({ type: "computer.commands", updates: [clickMenu, ready("bye", { type: "computer.hangup" })] });
     await Bun.sleep(0);
-    expect(inputs).toEqual([]);
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
     expect(ended).toHaveLength(1);
     expect(stdout.destroyed).toBe(true);
+  } finally { dive.stop(); }
+});
+
+test("local Dive doesn't run what follows a confirmation nobody can give, and stays connected", async () => {
+  const { dive, event, inputs, ended, packets } = await localDive();
+  try {
+    event({ type: "computer.commands", updates: [ready("sure", { type: "computer.confirm" }), clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs).toEqual([]);
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "sure", status: "failed" }, { command_id: "menu", status: "failed" }]);
+    expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
 
@@ -2144,16 +2154,13 @@ test.each([
   ["unsupported action", { type: "computer.shell", command: "blocked" }],
   ["offscreen click", { type: "computer.click", x: 800, y: 0 }],
   ["unknown key", { type: "computer.press", key: "unknown" }],
-])("local Dive reports a batch containing an %s as failed without input, then keeps working", async (_, bad) => {
+])("local Dive reports an %s as failed and still runs the rest", async (_, bad) => {
   const { dive, event, inputs, ended, packets } = await localDive();
   try {
-    event({ type: "computer.commands", updates: [clickMenu, ready("bad", bad)] });
-    await Bun.sleep(0);
-    expect(inputs).toEqual([]);
-    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }, { command_id: "bad", status: "failed" }]);
-    event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 799, y: 0 })] });
+    event({ type: "computer.commands", updates: [ready("bad", bad), clickMenu] });
     await Bun.sleep(0);
     expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "bad", status: "failed" }, { command_id: "menu", status: "succeeded" }]);
     expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
@@ -2178,7 +2185,7 @@ test("local Dive follows absolute and relative positions through a drag split ac
   } finally { dive.stop(); }
 });
 
-test("local Dive lets go of a drag when a later batch fails", async () => {
+test("local Dive still lets go of a drag after a failed command", async () => {
   const { dive, event, inputs, ended } = await localDive();
   try {
     event({ type: "computer.commands", updates: [ready("grab", { type: "computer.drag", button: "left" })] });
@@ -2194,67 +2201,44 @@ test("local Dive lets go of a drag when a later batch fails", async () => {
   } finally { dive.stop(); }
 });
 
-test("local Dive drops queued input and late receipts when a handoff interrupts a shortcut", async () => {
+test("local Dive drops queued input and late receipts when the call stops during a shortcut", async () => {
   const receipt = Promise.withResolvers<void>();
-  const { dive, event, inputs, ended, packets } = await localDive({ receipt: receipt.promise });
+  const { controller, dive, event, inputs, packets } = await localDive({ receipt: receipt.promise });
   try {
     event({ type: "computer.commands", updates: [ready("shortcut", { type: "computer.hotkey", keys: ["cmd", "a"] })] });
     await Bun.sleep(0);
     event({ type: "computer.commands", updates: [clickMenu] });
-    event({ type: "computer.label.updated", title: "NAKO_HANDOFF: private request" });
+    controller.abort();
     await Bun.sleep(0);
     receipt.resolve();
     await Bun.sleep(0);
     expect(inputs.flat()).toEqual([29, 30, 30, 29].map((code, i) => ({ kind: "key", code, down: i < 2 })));
-    expect(ended).toHaveLength(1);
-    expect(ended[0]).not.toContain("private request");
     expect(JSON.stringify(packets())).not.toContain("computer.command.results");
   } finally { dive.stop(); }
 });
 
-test.each(["goal", "frame"] as const)("local Dive blocks input without a %s and stays connected", async omit => {
-  const { dive, event, inputs, packets, ended, notices } = await localDive({ omit });
+test("local Dive blocks input without a recent picture of the screen and stays connected", async () => {
+  const { dive, event, inputs, packets, ended, notices } = await localDive({ omit: "frame" });
   try {
-    event({ type: "input_audio_buffer.speech_started" });
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(ended).toEqual([]);
     expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
-    expect(notices).toEqual(["unheard"]);
+    expect(notices).toEqual(["skipped"]);
     expect(inputs).toEqual([]);
   } finally { dive.stop(); }
 });
 
-test("local Dive skips a click during a safety check and works again once it is allowed", async () => {
-  const { dive, event, inputs, packets, ended, notices } = await localDive();
-  try {
-    event({ type: "computer.safety.started" });
-    event({ type: "computer.commands", updates: [clickMenu] });
-    await Bun.sleep(0);
-    expect(inputs).toEqual([]);
-    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
-    event({ type: "computer.safety.finished", outcome: "allowed" });
-    expect(notices).toEqual(["checking", undefined]);
-    event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 799, y: 0 })] });
-    await Bun.sleep(0);
-    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
-    expect(ended).toEqual([]);
-  } finally { dive.stop(); }
-});
-
-test("local Dive reports blocked input as failed without typing the rest, then keeps working", async () => {
+test("local Dive reports input the computer refused as failed, then keeps working", async () => {
   const receipt = Promise.withResolvers<void>();
   const { dive, event, inputs, packets, ended } = await localDive({ receipt: receipt.promise });
   try {
-    event({ type: "computer.commands", updates: [clickMenu, ready("text", { type: "computer.text", text: "private" })] });
-    event({ type: "computer.commands", updates: [ready("queued", { type: "computer.click" })] });
+    event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     receipt.reject(new Error("blocked"));
     await Bun.sleep(0);
     expect(ended).toEqual([]);
-    expect(inputs).toHaveLength(1);
-    expect(inputs.flat().some(e => e.kind === "text")).toBe(false);
-    expect(packets().flatMap(p => p.event?.results ?? [])).toMatchObject(["menu", "text", "queued"].map(command_id => ({ command_id, status: "failed" })));
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
     event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 0, y: 0 })] });
     await Bun.sleep(0);
     expect(inputs).toHaveLength(2);

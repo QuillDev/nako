@@ -14,7 +14,6 @@ use rune::{
     text,
 };
 use rune_kit::Kit;
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -22,10 +21,10 @@ use std::time::Duration;
 const SIZE: (f32, f32) = (560.0, 340.0);
 const DOT: f32 = 40.0;
 const PILL: f32 = 240.0;
-/// Waveform columns on each side of Nako.
-const COLUMNS: usize = 22;
+/// Waveform bars on each side of Nako.
+const BARS: usize = 12;
 const WAVE: f32 = 216.0;
-const COLUMN_SECONDS: f64 = 0.035;
+const WAVE_SECONDS: f64 = 1.0 / 60.0;
 const WORD_GAP: f32 = 3.64;
 const MAX_LINE: f32 = 460.0;
 const CHIP_SECONDS: f64 = 1.7;
@@ -68,8 +67,9 @@ pub struct LocalDive {
     pub result: String,
     /// Current mic level, 0 to 1.
     pub level: f32,
-    levels: VecDeque<f32>,
-    next_column: f64,
+    /// The mic level the bars show, which trails the real one.
+    heard: f32,
+    drawn: f64,
     chip_until: f64,
     result_until: f64,
     last: Option<Shown>,
@@ -187,11 +187,8 @@ impl LocalDive {
 
     fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         if self.open() {
-            if now >= self.next_column {
-                self.next_column = now + COLUMN_SECONDS;
-                self.push_level(self.level);
-            }
-            tx.wake_after(Duration::from_secs_f64(COLUMN_SECONDS));
+            self.draw_wave(now);
+            tx.wake_after(Duration::from_secs_f64(WAVE_SECONDS));
         }
         if self.phase == Phase::Done && self.result_until > 0.0 && now >= self.result_until {
             self.result_until = 0.0;
@@ -219,25 +216,25 @@ impl LocalDive {
         false
     }
 
-    fn push_level(&mut self, level: f32) {
-        self.levels.push_back(level.clamp(0.0, 1.0));
-        while self.levels.len() > COLUMNS {
-            self.levels.pop_front();
-        }
-        let levels = &self.levels;
+    /// The bars stay put and bounce with the voice, tallest beside Nako.
+    fn draw_wave(&mut self, now: f64) {
+        // Quick to rise and slower to fall, like a voice meter.
+        let settle = if self.level > self.heard { 0.04 } else { 0.13 };
+        let passed = (now - self.drawn).max(0.0) as f32;
+        self.drawn = now;
+        self.heard += (self.level - self.heard) * (1.0 - (-passed / settle).exp());
+        let heard = self.heard;
         self.wave.update(|mut shape| {
-            // The newest level sits next to Nako and moves out both ways.
-            for column in 0..COLUMNS {
-                let level = levels.iter().rev().nth(column).map_or(0.0, |level| level * 3.4);
-                let out = 21.0 + column as f32 * 4.0;
-                for line in 0..7usize {
-                    let away = line.abs_diff(3) as f32;
-                    let low = if away == 0.0 { 0.5 } else { 0.12 };
-                    let lit = (level - away + if away == 0.0 { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
-                    let color = Color::WHITE.alpha(low + (0.95 - low) * lit);
-                    for x in [WAVE / 2.0 - out - 2.0, WAVE / 2.0 + out] {
-                        shape = shape.rounded_rect([x, line as f32 * 3.5, 2.0, 2.0], 1.0, color);
-                    }
+            for bar in 0..BARS {
+                let out = bar as f32 / BARS as f32;
+                // Each bar has its own pace, so they never move as one block.
+                let pace = 7.0 + (bar * 5 % 7) as f64;
+                let bounce = 0.62 + 0.38 * (now * pace + bar as f64 * 1.7).sin() as f32;
+                let height = 4.0 + 18.0 * heard * bounce * (1.0 - 0.7 * out * out);
+                let color = rgb(0xf9a8d4).alpha((0.4 + 0.55 * heard) * (1.0 - 0.6 * out));
+                for side in [-1.0, 1.0] {
+                    let x = WAVE / 2.0 + side * (23.0 + out * 87.0) - 2.0;
+                    shape = shape.rounded_rect([x, 11.5 - height / 2.0, 4.0, height], 2.0, color);
                 }
             }
             shape
@@ -413,10 +410,8 @@ const SCENES: &[(&str, fn(&mut LocalDive))] = &[
     ("speech", |s| {
         s.enter(Phase::Speaking);
         s.request = "Nako, total the Q3 column and paste it".into();
-        for i in 0..COLUMNS {
-            let x = i as f32;
-            s.push_level((x * 0.46).sin().abs() * 0.6 + (x * 1.03 + 1.3).sin().abs() * 0.4);
-        }
+        s.level = 0.9;
+        s.draw_wave(1.0);
     }),
     ("working", |s| {
         s.enter(Phase::Working);
@@ -456,7 +451,8 @@ const SCENES: &[(&str, fn(&mut LocalDive))] = &[
             "Which one goes in your notes?".into(),
         ];
         s.answer = "Without tax".into();
-        s.push_level(0.7);
+        s.level = 0.7;
+        s.draw_wave(1.0);
     }),
     ("done", |s| {
         s.enter(Phase::Done);

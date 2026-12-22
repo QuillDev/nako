@@ -1522,7 +1522,7 @@ export class SlackTransport {
   async #command(event: SlackMessage, said: string, owner: boolean) {
     const name = said.split(/\s+/)[0]!;
     const command = SLACK_COMMANDS.has(name) || (!owner && name === "/handoff");
-    if (command && (!owner || event.channel_type !== "im")) {
+    if (command && !owner) {
       await this.post(event.channel, "only the owner can run commands here.", event.thread_ts ?? null)
         .catch((error: unknown) => console.error("slack: sending failed", error));
       await this.#decided(event, "ignored", "command from someone other than the owner");

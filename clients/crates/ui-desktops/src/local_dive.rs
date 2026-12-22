@@ -21,8 +21,10 @@ use std::time::Duration;
 
 const SIZE: (f32, f32) = (560.0, 340.0);
 const DOT: f32 = 40.0;
-const PILL: f32 = 206.0;
-const COLUMNS: usize = 38;
+const PILL: f32 = 240.0;
+/// Waveform columns on each side of Nako.
+const COLUMNS: usize = 22;
+const WAVE: f32 = 216.0;
 const COLUMN_SECONDS: f64 = 0.035;
 const WORD_GAP: f32 = 3.64;
 const MAX_LINE: f32 = 460.0;
@@ -222,20 +224,20 @@ impl LocalDive {
         while self.levels.len() > COLUMNS {
             self.levels.pop_front();
         }
-        let blank = COLUMNS - self.levels.len();
         let levels = &self.levels;
         self.wave.update(|mut shape| {
+            // The newest level sits next to Nako and moves out both ways.
             for column in 0..COLUMNS {
-                let level = column.checked_sub(blank).map_or(0.0, |i| levels[i]) * 3.4;
+                let level = levels.iter().rev().nth(column).map_or(0.0, |level| level * 3.4);
+                let out = 21.0 + column as f32 * 4.0;
                 for line in 0..7usize {
                     let away = line.abs_diff(3) as f32;
                     let low = if away == 0.0 { 0.5 } else { 0.12 };
                     let lit = (level - away + if away == 0.0 { 0.0 } else { 1.0 }).clamp(0.0, 1.0);
-                    shape = shape.rounded_rect(
-                        [column as f32 * 4.0, line as f32 * 3.5, 2.0, 2.0],
-                        1.0,
-                        Color::WHITE.alpha(low + (0.95 - low) * lit),
-                    );
+                    let color = Color::WHITE.alpha(low + (0.95 - low) * lit);
+                    for x in [WAVE / 2.0 - out - 2.0, WAVE / 2.0 + out] {
+                        shape = shape.rounded_rect([x, line as f32 * 3.5, 2.0, 2.0], 1.0, color);
+                    }
                 }
             }
             shape
@@ -833,26 +835,28 @@ fn pill(s: &LocalDive) -> El {
         });
 
     let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(DOT / 2.0);
+    // Everything is laid out from the middle, so the pill opens evenly around Nako.
+    let middle = |key: &'static str, child: El| {
+        row().key(key).absolute(0.0, 0.0).w_full().h_full().center().child(child)
+    };
+    // An empty anchor keeps the wave centered while the pill is narrower than it. It stays
+    // mounted and only fades, because a leaving element would hold its old place as the pill closes.
+    let wave = el().size(0.0, 0.0).child(canvas_live(&s.wave).absolute(-WAVE / 2.0, -11.5).size(WAVE, 23.0));
     face = face.child(
-        el().key("nako")
-            .absolute(4.0, 4.0)
-            .size(32.0, 32.0)
+        middle("wave", wave)
+            .opacity(if open { 1.0 } else { 0.0 })
+            .opacity_motion(fade(if open { 0.1 } else { 0.26 })),
+    );
+    face = face.child(middle(
+        "nako",
+        el().size(32.0, 32.0)
+            .shrink()
             .radius(16.0)
             .clip_rounded(16.0)
             .pixels_fit(FACE.pixels(), SurfaceFit::Fit)
             .opacity(if s.muted { 0.45 } else { 1.0 })
             .opacity_motion(Curve::ease_in_out(0.25)),
-    );
-    if open {
-        face = face.child(
-            canvas_live(&s.wave)
-                .key("wave")
-                .absolute(43.0, 8.5)
-                .size(150.0, 23.0)
-                .transition(Transition::opacity())
-                .transition_motion(fade(0.1), fade(0.26)),
-        );
-    }
+    ));
 
     let mut holder = row()
         .absolute(0.0, 9.0)

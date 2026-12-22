@@ -25,19 +25,21 @@ test("only a linked and allowed owner can run commands, in a Slack DM, group DM 
     },
   } });
   const posts: Array<{ channel: string; text: string }> = [];
+  const hints: string[] = [];
   let sockets: ServerWebSocket<undefined>[] = [];
   const server = Bun.serve<undefined>({ port: 0, hostname: "127.0.0.1",
     async fetch(req, local) {
       const url = new URL(req.url);
       if (url.pathname === "/socket" && local.upgrade(req)) return;
-      const audience = await slackAudience(req, ["UOWNER", "UCOWORKER", "UOTHER"], { UCOWORKER: "D2", UOTHER: "D3" });
+      const audience = await slackAudience(req, ["UOWNER", "UCOWORKER", "UOTHER"], { UOWNER: "D1", UCOWORKER: "D2", UOTHER: "D3" });
       if (audience) return audience;
       if (url.pathname === "/users.info") return slackUser(req);
       if (url.pathname === "/auth.test") return Response.json({ ok: true, team_id: "TTEST", user_id: "UBOT" });
       if (url.pathname === "/apps.connections.open") return Response.json({ ok: true, url: `ws://${url.host}/socket` });
       if (url.pathname === "/chat.postMessage") { const b = await req.json(); posts.push({ channel: b.channel, text: b.text }); }
       return Response.json({ ok: true, ts: `${posts.length}.5` });
-    }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); }, message() {} },
+    }, websocket: { open(ws) { sockets = [...sockets, ws]; ws.send(JSON.stringify({ type: "hello" })); },
+      message(_ws, data) { const { payload } = JSON.parse(String(data)); if (payload) hints.push(payload.text); } },
   });
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", myAccount: "UOWNER", apiUrl: `http://127.0.0.1:${server.port}` });
   await runtime.config.set({ modules: { slack: { enabled: true, settings: { my_account: "UOWNER" } } } });
@@ -51,6 +53,8 @@ test("only a linked and allowed owner can run commands, in a Slack DM, group DM 
     sockets.at(-1)!.send(JSON.stringify({ type: "events_api", envelope_id: String(n++), payload: { team_id: "TTEST", event: { type: "message", ts: `${n}.0`, ...event } } }));
     if (answer) await until(() => posts.length > before);
   };
+  const slash = (user: string, channel: string, text: string) => sockets.at(-1)!.send(JSON.stringify({ type: "slash_commands", envelope_id: String(n++),
+    payload: { command: "/model", text, team_id: "TTEST", user_id: user, channel_id: channel } }));
   try {
     await slack.start(); await until(() => sockets.length === 1);
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "/model openai/gpt-5" });
@@ -64,12 +68,16 @@ test("only a linked and allowed owner can run commands, in a Slack DM, group DM 
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> !model reset" });
     await send({ user: "UOWNER", channel: "C1", channel_type: "channel", text: "<@UBOT> hello" });
     expect((await runtime.findChat("slack", `C1:${n}.0:owner-channel:UOWNER`))?.user_id).toBe("UOWNER");
+    slash("UOWNER", "D1", "OPUS"); await until(() => posts.length === 11);
+    slash("UCOWORKER", "D2", "OPUS"); await until(() => posts.length === 12);
+    slash("UOWNER", "C1", "OPUS"); await until(() => hints.length === 1);
+    slash("UOWNER", "D9", "OPUS"); await until(() => hints.length === 2);
     await runtime.access.remove("slack-admins", ["UOWNER"]);
     await send({ user: "UOWNER", channel: "D1", channel_type: "im", text: "/status" }, false);
     const revoked = `${n}.0`;
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "control" });
     expect(await runtime.platformLog.message("slack", "D1", revoked)).toEqual([]);
-    expect(ran).toEqual(["/compact", "/status", "/model openai/gpt-5", "/model reset"]);
+    expect(ran).toEqual(["/compact", "/status", "/model openai/gpt-5", "/model reset", "/model OPUS"]);
     const refused = "only the owner can run commands here.";
     expect(posts).toEqual([
       { channel: "D2", text: refused },
@@ -82,6 +90,8 @@ test("only a linked and allowed owner can run commands, in a Slack DM, group DM 
       { channel: "C1", text: "ran /model openai/gpt-5" },
       { channel: "C1", text: "ran /model reset" },
       { channel: "C1", text: "chat reply" },
+      { channel: "D1", text: "ran /model OPUS" },
+      { channel: "D2", text: refused },
       { channel: "D2", text: "chat reply" },
     ]);
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }

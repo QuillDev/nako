@@ -10,7 +10,7 @@ For Slack or Discord, enable the module and admit the person's exact platform ID
 
 To connect an admitted identity, DM `!link` to Nako on that platform. Enter the single-use code in Portal → Settings → Connected accounts within ten minutes. Never pass a code to someone else. A connection starts fresh conversations. Disconnect there or have the owner manage it under Settings → Users. Revoking Portal access disconnects linked accounts. Check platform admission separately. Slack needs `users:read` and `im:write` for verification and DMs.
 
-For owner access, match **My account** to the verified platform ID, include it in `slack-admins` or `discord-owners` and, if the platform user list is nonempty, include it there too. Owner tools can be available in channels. In Slack, the owner can also run commands in channels; in Discord, commands are one-on-one only. Everyone in a channel can read a thread reply.
+For owner access, match **My account** to the verified platform ID, include it in `slack-admins` or `discord-owners` and, if the platform user list is nonempty, include it there too. Owner tools can be available in channels. In Slack, the owner can also run commands in channels, using `!model` in threads because the registered `/model` slash command only works in a DM; in Discord, commands are one-on-one only. Everyone in a channel can read a thread reply.
 
 ## Enable the shared workspace
 

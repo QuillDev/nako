@@ -23,24 +23,24 @@ const DOT: f32 = 40.0;
 /// The island's top edge, and its corners once it opens. Everything round inside keeps
 /// this radius from the corner: its own radius plus its distance to the edge.
 const TOP: f32 = 9.0;
-const ROUND: f32 = 24.0;
-/// Text inset, and the stop button's size.
-const INSET: f32 = 20.0;
+const ROUND: f32 = 28.0;
 const STOP: f32 = 24.0;
-/// Middle of the first line under Nako, and the step to the next.
-const FIRST: f32 = 58.0;
-const LINE: f32 = 22.0;
+/// The top row once it holds two lines or has something under it.
+const TALL: f32 = 56.0;
+/// From Nako's middle to the text beside her, and the step between two lines.
+const BESIDE: f32 = 26.0;
+const LINE: f32 = 19.0;
 /// The need's controls, their distance to the edge and the inset of their text.
 const CONTROL: f32 = 32.0;
-const EDGE: f32 = 8.0;
+const EDGE: f32 = 12.0;
 const LABEL: f32 = 14.0;
-const NEED: f32 = 396.0;
+const NEED: f32 = 404.0;
 const PILL: f32 = 240.0;
 /// Waveform bars on each side of Nako.
 const BARS: usize = 12;
 const WAVE: f32 = 216.0;
 const WAVE_SECONDS: f64 = 1.0 / 60.0;
-const MAX_LINE: f32 = 370.0;
+const MAX_LINE: f32 = 340.0;
 const CHIP_SECONDS: f64 = 1.7;
 const RESULT_SECONDS: f64 = 6.0;
 
@@ -654,9 +654,13 @@ fn inside(size: (f32, f32), stage: El) -> El {
     row().key("inside-row").absolute(0.0, TOP).w(SIZE.0).justify_center().child(edge)
 }
 
-/// Puts `child` at `x`, and slides it there with the island when `x` changes.
+/// Puts `child` at `x`, `y`, and moves it there with the island when they change.
 fn rail(size: (f32, f32), key: &str, x: f32, y: f32, child: El) -> El {
-    row().key(key.to_owned()).absolute(0.0, y).child(el().animated_width(x, morph(size))).child(child)
+    col()
+        .key(key.to_owned())
+        .absolute(0.0, 0.0)
+        .child(el().animated_height(y, morph(size)))
+        .child(row().child(el().animated_width(x, morph(size))).child(child))
 }
 
 /// Content comes into focus once the island has room for it, and leaves before it shrinks.
@@ -679,20 +683,36 @@ fn listed(s: &LocalDive) -> bool {
     s.listing && !s.tasks.is_empty() && needed(s).is_none()
 }
 
-/// Where the thread list or a need starts, under what the call shows.
+/// The height of the row with Nako in it. The thread list or a need starts under it.
 fn below(s: &LocalDive) -> f32 {
-    card_size(s).map_or(48.0, |(_, h)| h - 8.0)
+    let two = matches!(lines(s), Some((_, Some(_))));
+    if two || listed(s) || needed(s).is_some() { TALL } else { DOT }
+}
+
+/// Nako's middle, from the island's left edge. She leads the row, and takes the middle
+/// when there is nothing beside her or the waveform runs both ways.
+fn nako_x(s: &LocalDive, w: f32) -> f32 {
+    if lines(s).is_none() { w / 2.0 } else { below(s) / 2.0 }
 }
 
 /// The one shape everything sits in.
 fn island(s: &LocalDive) -> (f32, f32) {
-    let (mut w, mut h) = card_size(s).unwrap_or((if s.open() { PILL } else { DOT }, DOT));
+    let row = below(s);
+    let w = match lines(s) {
+        None => if s.open() { PILL } else { DOT },
+        Some((first, second)) => {
+            let text = width(&first).max(second.as_deref().map_or(0.0, width));
+            let end = if stoppable(s) { 10.0 + STOP / 2.0 + row / 2.0 } else { 18.0 };
+            row / 2.0 + BESIDE + text + end
+        }
+    };
     if let Some(need) = needed(s) {
-        (w, h) = (w.max(NEED), below(s) + need_height(need));
+        (w.max(NEED), row + need_height(need))
     } else if listed(s) {
-        (w, h) = (w.max(340.0), below(s) + recent(s).len() as f32 * ROW + EDGE);
+        (w.max(340.0), row + recent(s).len() as f32 * ROW + EDGE)
+    } else {
+        (w, row)
     }
-    (w, h)
 }
 
 fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
@@ -712,11 +732,11 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
         .key("wave")
         .absolute(0.0, 0.0)
         .w_full()
-        .h(DOT)
+        .animated_height(below(s), morph((w, h)))
         .center()
         .child(wave)
         .opacity(if s.open() { 1.0 } else { 0.0 })
-        .opacity_motion(fade(if s.open() { 0.2 } else { 0.12 }));
+        .opacity_motion(fade(if s.open() { 0.2 } else { 0.07 }));
     let face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(ROUND).child(wave);
     let mut root = el()
         .w_full()
@@ -728,9 +748,9 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
     }
     root = root.child(inside((w, h), stage));
     if !s.tasks.is_empty() {
-        root = root.child(rail((w, h), "chip", SIZE.0 / 2.0 + w / 2.0 + 8.0, TOP + 7.0, task_chip(s)));
+        root = root.child(rail((w, h), "chip", SIZE.0 / 2.0 + w / 2.0 + 8.0, TOP + below(s) / 2.0 - 13.0, task_chip(s)));
     }
-    root.child(pill(s))
+    root.child(rail((w, h), "nako-rail", SIZE.0 / 2.0 - w / 2.0 + nako_x(s, w) - DOT / 2.0, TOP + below(s) / 2.0 - DOT / 2.0, pill(s)))
 }
 
 const ROW: f32 = 32.0;
@@ -1038,8 +1058,9 @@ fn task_list(s: &LocalDive) -> El {
                 .label(format!("Open {}", task.label))
                 .absolute(EDGE, i as f32 * ROW)
                 .size(340.0 - 2.0 * EDGE, ROW)
-                .px(12.0)
-                .gap(10.0)
+                .pl(9.0)
+                .pr(12.0)
+                .gap(19.0)
                 .center_y()
                 .radius(ROW / 2.0)
                 .hover_fill(Color::WHITE.alpha(0.06))
@@ -1099,7 +1120,7 @@ fn badge(s: &LocalDive) -> Option<El> {
         let w = 2.6 * 12.0 / 24.0;
         row()
             .key(key)
-            .absolute(SIZE.0 / 2.0 + 4.0, 24.0)
+            .absolute(24.0, 24.0)
             .size(20.0, 20.0)
             .center()
             .radius(10.0)
@@ -1127,7 +1148,7 @@ fn badge(s: &LocalDive) -> Option<El> {
     sign(s).map(|(key, outline, inner, color)| mark(key, outline, inner, color, rgb(0x111114)))
 }
 
-/// Nako never moves. The island opens around her. Press her to mute.
+/// Nako with her ring and badge. Press her to mute.
 fn pill(s: &LocalDive) -> El {
     let nako = el()
         .key("nako")
@@ -1148,13 +1169,13 @@ fn pill(s: &LocalDive) -> El {
             s.set_muted(!s.muted, tx);
             app(AppState::mute_local_dive);
         });
-    let mut holder = row().absolute(0.0, TOP).size(SIZE.0, DOT).center().key("pill-row").child(nako);
+    let mut holder = row().size(DOT, DOT).center().key("pill-row").child(nako);
     if let Some(trim) = &s.ring {
         let asking = matches!(s.phase, Phase::Asking | Phase::Checking | Phase::Skipped | Phase::Unheard);
         let blocked = matches!(s.phase, Phase::Blocked | Phase::Unanswered);
         let mut ring = el()
             .key("ring")
-            .absolute(SIZE.0 / 2.0 - 20.0, 0.0)
+            .absolute(0.0, 0.0)
             .size(40.0, 40.0)
             .child(arc("ring-work", rgb(0xdb2777), trim, !asking && !blocked))
             .child(arc("ring-ask", rgb(0xf59e0b), trim, asking))
@@ -1188,23 +1209,11 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
         .opacity_motion(Curve::ease_in_out(0.4))
 }
 
-/// The island's size for what the call shows, without threads or needs.
-fn card_size(s: &LocalDive) -> Option<(f32, f32)> {
-    let one = FIRST + ROUND;
-    if let Some(label) = s.chip.as_ref().filter(|_| s.phase == Phase::Listening) {
-        return Some((width(label).max(48.0) + 2.0 * INSET, one));
-    }
-    let (first, second) = lines(s)?;
-    let stop = if stoppable(s) { 10.0 + STOP / 2.0 + ROUND - INSET } else { 0.0 };
-    let text = width(&first).max(second.as_deref().map_or(0.0, width));
-    Some((text + 2.0 * INSET + stop, if second.is_some() { one + LINE } else { one }))
-}
-
 fn stoppable(s: &LocalDive) -> bool {
     matches!(s.phase, Phase::Working | Phase::Checking | Phase::Skipped)
 }
 
-/// What the call shows under Nako: one line, or a quiet line with the main one below.
+/// What the call shows beside Nako: one line, or a quiet line with the main one below.
 fn lines(s: &LocalDive) -> Option<(String, Option<String>)> {
     let two = |a: &String, b: &String| match (a.is_empty(), b.is_empty()) {
         (true, _) => (b.clone(), None),
@@ -1212,7 +1221,13 @@ fn lines(s: &LocalDive) -> Option<(String, Option<String>)> {
         _ => (a.clone(), Some(b.clone())),
     };
     Some(match s.phase {
-        Phase::Listening | Phase::Speaking => return None,
+        Phase::Speaking => return None,
+        Phase::Listening => match &s.chip {
+            Some(label) => (label.clone(), None),
+            None if needed(s).is_some() => ("Nako needs you".into(), None),
+            None if listed(s) => ("Nako’s tasks".into(), None),
+            None => return None,
+        },
         Phase::Unheard => (s.step.clone(), None),
         Phase::Done => (s.result.clone(), None),
         _ => two(&s.request, &s.step),
@@ -1223,24 +1238,28 @@ fn card(s: &LocalDive, mut root: El) -> El {
     let (fg, muted) = (rgb(0xececef), rgb(0x8e8e99));
     let size = island(s);
     let w = size.0;
-    let left = SIZE.0 / 2.0 - w / 2.0 + INSET;
+    let (first, second) = lines(s).unwrap_or_default();
     let line = |key: String, value: &str, color: Color| {
         row().key(key).h(26.0).center_y().child(text(value.to_owned()).font(body()).color(color).nowrap()).focus()
     };
-    if let Some(label) = s.chip.as_ref().filter(|_| s.phase == Phase::Listening) {
-        let x = SIZE.0 / 2.0 - width(label) / 2.0;
-        return root.child(rail(size, "label", x, TOP + FIRST - 13.0, line(label.clone(), label, muted)));
-    }
-    let Some((first, second)) = lines(s) else { return root };
+    let start = SIZE.0 / 2.0 - w / 2.0;
+    let left = start + nako_x(s, w) + BESIDE;
+    let middle = TOP + below(s) / 2.0;
     let warns = matches!(s.phase, Phase::Blocked | Phase::Unanswered);
-    let last = FIRST + if second.is_some() { LINE } else { 0.0 };
-    // Nako's own words sit in the middle, like her. Anything with a button reads from the left.
-    let left = if stoppable(s) { left } else { SIZE.0 / 2.0 - width(&first).max(second.as_deref().map_or(0.0, width)) / 2.0 };
-    let quiet = second.is_some() && !warns;
-    root = root.child(rail(size, "first", left, TOP + FIRST - 13.0, line(format!("1-{first}"), &first, if quiet { muted } else { fg })));
-    if let Some(second) = second {
-        root = root.child(rail(size, "second", left, TOP + last - 13.0, line(format!("2-{second}"), &second, if warns { muted } else { fg })));
+    let quiet = if second.is_some() { !warns } else { s.phase == Phase::Listening && s.chip.is_some() };
+    let up = if second.is_some() { LINE / 2.0 } else { 0.0 };
+    // The rails stay mounted, so a line that is leaving still travels with Nako.
+    let mut top = row();
+    if !first.is_empty() {
+        top = top.child(line(format!("1-{first}"), &first, if quiet { muted } else { fg }));
     }
+    let mut bottom = row();
+    if let Some(second) = &second {
+        bottom = bottom.child(line(format!("2-{second}"), second, if warns { muted } else { fg }));
+    }
+    root = root
+        .child(rail(size, "first", left, middle - up - 13.0, top))
+        .child(rail(size, "second", left, middle + LINE / 2.0 - 13.0, bottom));
     if stoppable(s) {
         let stop = row()
             .key("stop")
@@ -1255,7 +1274,7 @@ fn card(s: &LocalDive, mut root: El) -> El {
             .child(el().size(8.0, 8.0).radius(2.0).fill(fg))
             .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
             .focus();
-        root = root.child(rail(size, "stop", SIZE.0 / 2.0 + w / 2.0 - ROUND - STOP / 2.0, TOP + last - STOP / 2.0, stop));
+        root = root.child(rail(size, "stop", start + w - below(s) / 2.0 - STOP / 2.0, middle - STOP / 2.0, stop));
     }
     root
 }

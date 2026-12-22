@@ -13,7 +13,7 @@ async function until(check: () => boolean) {
   throw new Error("Slack did not answer");
 }
 
-test("only a linked and allowed owner in a Slack DM can run commands", async () => {
+test("only a linked and allowed owner can run commands, in a Slack DM, group DM or channel", async () => {
   const root = mkdtempSync(join(tmpdir(), "nako-slack-admin-"));
   const ran: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {
@@ -69,18 +69,18 @@ test("only a linked and allowed owner in a Slack DM can run commands", async () 
     const revoked = `${n}.0`;
     await send({ user: "UCOWORKER", channel: "D2", channel_type: "im", text: "control" });
     expect(await runtime.platformLog.message("slack", "D1", revoked)).toEqual([]);
-    expect(ran).toEqual(["/status"]);
+    expect(ran).toEqual(["/compact", "/status", "/model openai/gpt-5", "/model reset"]);
     const refused = "only the owner can run commands here.";
     expect(posts).toEqual([
       { channel: "D2", text: refused },
       { channel: "D2", text: refused },
       { channel: "C1", text: refused },
       { channel: "D3", text: refused },
-      { channel: "G1", text: refused },
+      { channel: "G1", text: "ran /compact" },
       { channel: "D2", text: "chat reply" },
       { channel: "D1", text: "ran /status" },
-      { channel: "C1", text: refused },
-      { channel: "C1", text: refused },
+      { channel: "C1", text: "ran /model openai/gpt-5" },
+      { channel: "C1", text: "ran /model reset" },
       { channel: "C1", text: "chat reply" },
       { channel: "D2", text: "chat reply" },
     ]);

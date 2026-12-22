@@ -764,6 +764,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
         s.settings.modules = Some(vec![ModuleInfo {
             name: "desktops".into(),
             title: "Desktops".into(),
+            custom: None,
             enabled: true,
             error: None,
             fields: Vec::new(),
@@ -771,6 +772,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
         }, ModuleInfo {
             name: "review".into(),
             title: "Pull request reviews".into(),
+            custom: None,
             enabled: true,
             error: None,
             fields: [

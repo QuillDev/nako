@@ -132,7 +132,7 @@ export const ModuleField = z.object({ key: text, label: text, kind: ModuleFieldK
 export const ModuleValue = z.union([text, z.number(), flag, text.array()]);
 /** `settings` holds null for a setting with no saved value and no default. */
 export const ModuleInfo = z.object({
-  name: text, title: text, enabled: flag, error: text.nullable(), fields: ModuleField.array(),
+  name: text, title: text, custom: flag.optional(), enabled: flag, error: text.nullable(), fields: ModuleField.array(),
   settings: z.record(text, ModuleValue.nullable()),
 });
 export const ModuleChange = z.object({ enabled: flag.optional(), settings: z.record(text, ModuleValue).optional() });

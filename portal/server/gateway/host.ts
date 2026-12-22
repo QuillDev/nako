@@ -4,7 +4,7 @@ import { isOwnerChat } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
 import { stopDriveCycles } from "./docs/drive-cycle.ts";
 import type { GatewayState } from "./handover.ts";
-import type { RequestAudience } from "./modules/api.ts";
+import type { NakoModule, RequestAudience } from "./modules/api.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
 import { MODULES } from "./modules/index.ts";
 import type { PortalOptions } from "./facade.ts";
@@ -98,10 +98,10 @@ function makeTransports(runtime: NakoRuntime, options: TransportOptions) {
   return { portal };
 }
 
-function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage, off: string[]): ModuleHost {
+function makeModules(runtime: NakoRuntime, noDocSync: boolean, portalDir: string, sendMessage: SendMessage, off: string[], custom: readonly NakoModule[]): ModuleHost {
   return new ModuleHost({
     runtime,
-    modules: MODULES,
+    modules: [...MODULES, ...custom],
     noDocSync,
     off,
     portal: makePortalCaller(portalDir),
@@ -129,6 +129,7 @@ export type PortalHostOptions = {
   env: Record<string, string | undefined>;
   portalDir: string;
   gateway: HostGateway;
+  customModules: readonly NakoModule[];
 };
 
 /** Builds the Portal application host for one gateway process; nothing connects or ticks until `takeIngress`. */
@@ -139,7 +140,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
   const liveDeliverers = (): Record<string, Deliverer> => ({ ...deliverers, ...Object.fromEntries(modules.platforms().map((name): [string, Deliverer] =>
     [name, async (to, text) => { await modules.deliver(name, to, text); }])) });
   const sendMessage = messageSender(liveDeliverers, () => portal, () => modules);
-  const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage, [...(values["no-discord"] ? ["discord"] : []), ...(values["no-slack"] ? ["slack"] : [])]);
+  const modules = makeModules(runtime, Boolean(values["no-doc-sync"]), portalDir, sendMessage, [...(values["no-discord"] ? ["discord"] : []), ...(values["no-slack"] ? ["slack"] : [])], options.customModules);
 
   const skills = new SkillsStore(runtime.rootHome);
   const scheduler = new CronScheduler({

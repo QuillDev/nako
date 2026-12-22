@@ -26,7 +26,15 @@ pub fn modules_page(s: &AppState, k: &Kit) -> El {
     };
 
     let mut list = col().w_full().gap(2.0);
+    let mut custom = false;
     for module in modules {
+        if module.custom == Some(true) && !custom {
+            custom = true;
+            list = list.child(
+                el().pt(18.0).pb(4.0).px(6.0)
+                    .child(text("Custom").font(k.ty.text_small).color(k.c.text_muted)),
+            );
+        }
         let open = module.name.clone();
         let toggle = module.name.clone();
         let next = !module.enabled;

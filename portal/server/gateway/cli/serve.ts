@@ -11,7 +11,9 @@ import { ensureRootDirs, getRootHome, loadEnv } from "../../../../agent/src/conf
 import { openDatabase } from "../../../../agent/src/db/database.ts";
 import { callEndpoint, lockSupervisor, serveControl } from "../control.ts";
 import { Handover } from "../handover.ts";
+import { loadCustomModules } from "../modules/custom.ts";
 import type { HandedOver } from "../modules/host.ts";
+import { MODULES } from "../modules/index.ts";
 import { startRouter } from "../router.ts";
 import { createPortalHost } from "../host.ts";
 import { type AgentRuntimeFacade, NakoRuntime } from "../runtime.ts";
@@ -145,6 +147,7 @@ async function serve(argv: string[], agentDir: string) {
 
   const host = createPortalHost(runtime, {
     values, env, portalDir,
+    customModules: await loadCustomModules(root, MODULES),
     gateway: {
       retired: () => handover.retired,
       state: () => handover.state(),

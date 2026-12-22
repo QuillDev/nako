@@ -21,6 +21,7 @@ import { MachineDive } from "../machine-dive.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
 import { activeHold, grantDesktopAccess, hasDesktopGrant, privateAccess, registerHold } from "../desktops/privacy.ts";
 import { erp } from "../modules/erp/index.ts";
+import { loadCustomModules } from "../modules/custom.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createImage } from "../modules/image/index.ts";
 import { createReview } from "../modules/review/index.ts";
@@ -2340,4 +2341,50 @@ console.log(JSON.stringify({ event: "result", result: { response: reference ? "S
   const none = await home({ codex: false, agy: false });
   expect(await none.offered()).toEqual([]);
   expect((await none.run()).error).toContain("No image provider is set up");
+});
+
+test("a custom module from the owner's folder works like a built-in one, and broken ones are listed but stay off", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nako-custom-modules-"));
+  const write = (name: string, code: string) => {
+    mkdirSync(join(home, "modules", name), { recursive: true });
+    writeFileSync(join(home, "modules", name, "index.ts"), code);
+  };
+  write("notes", `
+    export const sdk = 1;
+    export default ({ z, defineModule, defineTool }) => defineModule({
+      title: "Notes",
+      settings: z.object({ word: z.string().default("hello").meta({ label: "Word" }) }),
+      tools: (ctx) => [defineTool({ name: "notes_say", description: "say", parameters: z.object({}), execute: async () => ({ said: ctx.settings.word }) })],
+    });`);
+  write("misnamed", `
+    export const sdk = 1;
+    export default ({ z, defineModule, defineTool }) => defineModule({
+      title: "Misnamed", settings: z.object({}),
+      tools: () => [defineTool({ name: "other_tool", description: "x", parameters: z.object({}), execute: async () => null })],
+    });`);
+  write("future", "export const sdk = 2; export default () => { throw new Error('ran anyway'); };");
+  write("crashes", "throw new Error('bad file');");
+  write("echo", "export const sdk = 1; export default () => ({});");
+
+  const builtIn = [echo().module];
+  const w = await world([...builtIn, ...await loadCustomModules(home, builtIn)]);
+  try {
+    const views = new Map((await w.host.view()).map((view) => [view.title, view]));
+    expect(views.get("Echo")?.custom).toBeUndefined();
+    expect(views.get("Notes")).toMatchObject({ custom: true, enabled: false, error: null, settings: { word: "hello" } });
+    expect(views.get("future")?.error).toContain("newer version of Nako");
+    expect(views.get("crashes")?.error).toContain("bad file");
+    expect(views.get("echo")?.error).toContain("already has a module");
+    expect(w.host.set("crashes", { enabled: true })).rejects.toThrow("bad file");
+
+    await w.host.set("misnamed", { enabled: true });
+    await w.host.set("notes", { enabled: true, settings: { word: "howdy" } });
+    const tools = await w.tools();
+    expect(tools.map((tool) => tool.name)).toEqual(["notes_say"]);
+    expect(await tools[0]!.execute({}, { sessionId: "s", accountId: "default", rootHome: home, cwd: home })).toEqual({ said: "howdy" });
+    expect((await w.host.view()).find((view) => view.name === "misnamed")?.error).toContain("must start with misnamed_");
+  } finally {
+    w.host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
 });

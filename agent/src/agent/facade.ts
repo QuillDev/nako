@@ -624,7 +624,7 @@ export class CoreAgent implements CoreFacade {
     const tools = new ToolRegistry();
     // Replace only the services that switched. The normal host tools and other logins stay in place.
     const replaced = policy.teamWorkspace && policy.work?.sources;
-    tools.registerAll(base.list().filter(tool => !replaced || !tool.source || !replaced.has(tool.source)));
+    tools.registerAll(base.list().filter(tool => !(policy.teamWorkspace && tool.ownerOnly) && (!replaced || !tool.source || !replaced.has(tool.source))));
     for (const tool of policy.turnTools ?? []) if (!policy.teamWorkspace || !tools.has(tool.name)) tools.register(tool);
     for (const name of policy.disabledTools ?? []) tools.unregister(name);
     return { tools };

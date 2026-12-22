@@ -227,6 +227,10 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   name: string;
   title: string;
   settings: T;
+  /** Loaded from the owner's modules folder instead of this repository. */
+  custom?: true;
+  /** Why a custom module couldn't load. It stays listed and can't be turned on. */
+  broken?: string;
   /** A log source that is not a chat connector. */
   logSource?: { id: string; label: string };
   /** Resolve a personal account without connecting or granting access. */

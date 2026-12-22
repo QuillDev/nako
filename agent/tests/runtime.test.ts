@@ -112,6 +112,43 @@ test("workspace turns and follow-up replies require explicit coworker access bef
   }
 });
 
+test("a coworker can neither see nor call an owner-only tool that the owner can use", async () => {
+  writeFileSync(join(rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key\n");
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: { default_profile: { team: "T1", permissions: "Help" }, coworker_access: true } });
+  let coworker = true;
+  let used = 0;
+  const requests: string[] = [];
+  runtime.facade = new CoreAgent(runtime, {
+    connectMcp: false,
+    policy: async () => coworker
+      ? { teamWorkspace: true, instructions: "Help with work", checkAccess: async () => {}, turnTools: [] }
+      : { guest: false },
+    moduleTools: () => [{ name: "paid_draw", description: "draw", parameters: z.object({}), deferred: true, ownerOnly: true, source: "module:paid", execute: async () => { used++; return "drawn"; } }],
+    fetch: async (_, init) => {
+      requests.push(String(init?.body));
+      const step = [
+        { name: "tool_search", args: { queries: ["paid draw"] } },
+        { name: "tool_call", args: { calls: [{ name: "paid_draw", arguments: {} }] } },
+      ][(requests.length - 1) % 3];
+      const block = step ? { type: "tool_use", id: `call${requests.length}`, name: step.name } : { type: "text" };
+      const delta = step ? { type: "input_json_delta", partial_json: JSON.stringify(step.args) } : { type: "text_delta", text: "done" };
+      const events = [
+        { type: "content_block_start", index: 0, content_block: block },
+        { type: "content_block_delta", index: 0, delta },
+        { type: "content_block_stop", index: 0 },
+      ];
+      return new Response(events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""));
+    },
+  });
+  expect((await runtime.handleInbound(chat)).text).toBe("done");
+  expect(used).toBe(0);
+  expect(requests[1]).not.toContain("module:paid");
+  expect(requests[2]).toContain("Unknown tool");
+  coworker = false;
+  expect((await runtime.handleInbound({ ...chat, chatId: "owner-chat" })).text).toBe("done");
+  expect(used).toBe(1);
+});
+
 test("a guest can use the delegated tool until revocation without seeing owner instructions or exception details", async () => {
   writeFileSync(join(rootHome, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key\n");
   writeFileSync(join(rootHome, "SOUL.md"), "Private owner instructions");

@@ -7,3 +7,9 @@ export function searchedSkill(command: string): string | undefined {
   }
   return undefined;
 }
+
+/** A find over the whole disk or home folder with no depth limit. These nearly always run into the timeout. */
+export function searchesWholeDisk(command: string): boolean {
+  const pattern = /(?:^|[;&|(\n]\s*)(?:timeout\s+\S+\s+)?find\s+(?:\/|(?:~|\$HOME|"\$HOME"|\/home\/[\w.-]+)\/?)(?=\s|$)([^;|\n]*)/g;
+  return [...command.matchAll(pattern)].some((match) => !/\s-maxdepth\s/.test(match[1] ?? ""));
+}

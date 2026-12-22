@@ -5,7 +5,7 @@ import { z } from "zod";
 import type { ToolContext } from "../providers/types.ts";
 import type { SecretsVault } from "../vault/vault.ts";
 import type { SkillsStore } from "../skills/store.ts";
-import { searchedSkill } from "./skill-search.ts";
+import { searchedSkill, searchesWholeDisk } from "./skill-search.ts";
 import { standaloneWatch, waitingOn } from "./waiting.ts";
 import { defineTool, type RegisteredTool } from "./registry.ts";
 import { bashPath, expandPath, headTail, scratchDir, spill, watchJob, which } from "./shared.ts";
@@ -333,6 +333,16 @@ function describe(entry: BackgroundProcess): Record<string, unknown> {
   };
 }
 
+function refusedSearch(command: string, background: boolean, skills?: SkillsStore): string | undefined {
+  const skillName = searchedSkill(command);
+  const skill = skillName && skills?.find(skillName);
+  if (skill) return `Search not started. ${skillName} is in ${skill.dir}. Use that folder or skill_view instead of scanning the disk.`;
+  if (!background && searchesWholeDisk(command)) {
+    return "Command not started. A find over the whole disk or home folder usually times out. Search the likely folders, add -maxdepth, or run it with background=true.";
+  }
+  return undefined;
+}
+
 export function createTerminalTools(manager: TerminalManager, skills?: SkillsStore): RegisteredTool[] {
   const terminal = defineTool({
     name: "terminal",
@@ -347,9 +357,8 @@ export function createTerminalTools(manager: TerminalManager, skills?: SkillsSto
       pty: z.boolean().default(false),
     }),
     execute: async ({ command, background, notify, timeout, workdir, pty }, ctx) => {
-      const skillName = searchedSkill(command);
-      const skill = skillName && skills?.find(skillName);
-      if (skill) return { error: `Search not started. ${skillName} is in ${skill.dir}. Use that folder or skill_view instead of scanning the disk.` };
+      const refused = refusedSearch(command, background, skills);
+      if (refused) return { error: refused };
       const chat = manager.canResume(ctx);
       const polling = /^(while|until|for)\s/.test(command.trim()) &&
         ["poll: ci or review", "poll: process", "poll: systemd unit"].includes(waitingOn("terminal", { command }) ?? "");

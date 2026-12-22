@@ -18,10 +18,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const SIZE: (f32, f32) = (560.0, 340.0);
+const SIZE: (f32, f32) = (560.0, 360.0);
 const DOT: f32 = 40.0;
-/// Corners of the cards. One line of text makes a full pill.
-const ROUND: f32 = 24.0;
+/// Where the first card starts, 8 points under the dot.
+const TOP: f32 = 57.0;
+/// Text inset of the cards, and the height of the round stop button.
+const INSET: f32 = 16.0;
+const STOP: f32 = 22.0;
+/// Middle of the first line and the step between lines. The stop button centers on the
+/// first line and on the corner, so the corner's radius is that same distance.
+const LINE: f32 = 22.0;
+/// The need card's controls, their distance to its edge and the inset of their text.
+const CONTROL: f32 = 32.0;
+const EDGE: f32 = 12.0;
+const LABEL: f32 = 14.0;
 const PILL: f32 = 240.0;
 /// Waveform bars on each side of Nako.
 const BARS: usize = 12;
@@ -594,7 +604,7 @@ pub fn overlay(
                 let need = need.clone();
                 dive.update_if(move |s, tx| {
                     let changed = s.follow(shown, tx);
-                    let top = 54.0 + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
+                    let top = TOP + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
                     need.update_if(move |s, _| std::mem::replace(&mut s.top, top) != top);
                     changed
                 });
@@ -631,7 +641,7 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
         root = root.child(
             row()
                 .key(label.clone())
-                .absolute(center - w / 2.0, 54.0)
+                .absolute(center - w / 2.0, TOP)
                 .size(w, 26.0)
                 .center()
                 .radius(13.0)
@@ -710,7 +720,8 @@ fn task_chip(s: &LocalDive) -> El {
         .label("Nako's tasks")
         .absolute(left, 16.0)
         .h(26.0)
-        .px(8.0)
+        .pl(6.0)
+        .pr(9.0)
         .gap(5.0)
         .center_y()
         .radius(13.0)
@@ -747,7 +758,7 @@ pub struct NeedCard {
 
 impl Default for NeedCard {
     fn default() -> Self {
-        Self { need: None, task: String::new(), more: 0, top: 54.0, since: 0.0, draft: TextEdit::default(), kit: nako_kit(true) }
+        Self { need: None, task: String::new(), more: 0, top: TOP, since: 0.0, draft: TextEdit::default(), kit: nako_kit(true) }
     }
 }
 
@@ -806,7 +817,7 @@ fn need_scene(s: &mut NeedCard, kind: SkydiveNeedKind, task: &str, text: &str, d
 }
 
 pub fn need_spec() -> OverlaySpec<NeedCard> {
-    OverlaySpec::new("local-dive-need", (560.0, 440.0), need_card)
+    OverlaySpec::new("local-dive-need", (560.0, 460.0), need_card)
         .options(OverlayOptions {
             display: DisplayTarget::UnderPointer,
             follow_pointer: true,
@@ -840,16 +851,18 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
             .key(label)
             .hit()
             .label(label)
-            .h(30.0)
-            .px(14.0)
+            .h(CONTROL)
+            .px(LABEL)
             .center()
-            .radius(15.0)
+            .radius(CONTROL / 2.0)
             .fill(if main { rgb(0xdb2777) } else { Color::WHITE.alpha(0.08) })
             .hover_scale(1.03)
             .press_scale(0.96)
             .child(text(label).font(TextStyle::new(13.0, 500.0)).color(if main { Color::WHITE } else { fg }).nowrap())
     };
-    let mut head = row().w_full().center_y().gap(8.0).child(state_mark(TaskState::Waiting)).child(
+    // The mark is drawn in the middle of its box, so pull the box out to line its stroke up with the text.
+    let mark = el().size(3.0, 14.0).child(el().absolute(-5.5, 0.0).child(state_mark(TaskState::Waiting)));
+    let mut head = row().w_full().px(LABEL).center_y().gap(8.0).child(mark).child(
         text(s.task.clone()).font(small).color(muted).truncate().grow(1.0).min_w(0.0),
     );
     if s.more > 0 {
@@ -858,18 +871,19 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
     let mut card = col()
         .key("need")
         .hit()
-        .w(380.0)
-        .padding(18.0)
+        .w(396.0)
+        .padding(EDGE)
+        .pt(EDGE + 4.0)
         .gap(10.0)
-        .radius(ROUND)
+        .radius(CONTROL / 2.0 + EDGE)
         .fill(rgb(0x111114))
         .border(1.0, amber.alpha(0.55))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
         .child(head)
-        .child(text(short(&need.text, 160)).font(TextStyle::new(14.0, 500.0)).color(fg).w_full().wrap());
+        .child(el().w_full().px(LABEL).child(text(short(&need.text, 160)).font(TextStyle::new(14.0, 500.0)).color(fg).w_full().wrap()));
     let detail = need.detail.as_deref().unwrap_or_default();
     if !detail.is_empty() {
-        card = card.child(el().w_full().px(14.0).py(10.0).radius(16.0).fill(Color::WHITE.alpha(0.06)).child(
+        card = card.child(el().w_full().px(LABEL).py(10.0).radius(CONTROL / 2.0).fill(Color::WHITE.alpha(0.06)).child(
             text(short(detail, DETAIL)).font(small).color(rgb(0xc9c9d1)).w_full().wrap_anywhere(),
         ));
     }
@@ -883,7 +897,7 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
             .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
         SkydiveNeedKind::Question => actions
             .child(
-                row().h(32.0).grow(1.0).min_w(0.0).center_y().px(6.0).radius(16.0).fill(Color::WHITE.alpha(0.08)).child(
+                row().h(CONTROL).grow(1.0).min_w(0.0).center_y().radius(CONTROL / 2.0).fill(Color::WHITE.alpha(0.08)).child(
                     TextInput::new(&s.draft)
                         .plain()
                         .width(None)
@@ -905,7 +919,7 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
             actions = actions.child(el().grow(1.0));
         }
         actions = actions.child(
-            row().key("open").hit().label("Open chat").h(30.0).center_y()
+            row().key("open").hit().label("Open chat").h(CONTROL).pr(LABEL).center_y()
                 .child(text("Open chat").font(small).color(muted).nowrap())
                 .on_press(NeedCard::open_chat),
         );
@@ -927,12 +941,14 @@ fn task_list(s: &LocalDive) -> El {
         TaskState::Done => "Done",
         TaskState::Running => "",
     };
-    let top = 54.0 + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
+    let top = TOP + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
+    const GAP: f32 = 6.0;
+    let height = recent(s).len() as f32 * ROW + 2.0 * GAP;
     let list = el()
         .key("task-list")
         .w(340.0)
-        .h(recent(s).len() as f32 * ROW + 10.0)
-        .radius(ROUND.min((recent(s).len() as f32 * ROW + 10.0) / 2.0))
+        .h(height)
+        .radius(ROW / 2.0 + GAP)
         .fill(rgb(0x111114))
         .border(1.0, Color::WHITE.alpha(0.14))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
@@ -942,8 +958,8 @@ fn task_list(s: &LocalDive) -> El {
                 .key(task.session.clone())
                 .hit()
                 .label(format!("Open {}", task.label))
-                .absolute(5.0, 5.0 + i as f32 * ROW)
-                .size(330.0, ROW)
+                .absolute(GAP, GAP + i as f32 * ROW)
+                .size(340.0 - 2.0 * GAP, ROW)
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
@@ -1000,16 +1016,16 @@ static FACE: std::sync::LazyLock<rune::Image> = std::sync::LazyLock::new(|| {
     face
 });
 
-/// The small mark on Nako's corner. A muted mic wins, so the owner can always tell.
+/// The small mark on Nako's rim, centered on the diagonal. A muted mic wins, so the owner can always tell.
 fn badge(s: &LocalDive) -> Option<El> {
     let mark = |key: &'static str, outline: &str, inner: &str, fill: Color, ink: Color| {
-        let w = 2.6 * 11.0 / 24.0;
+        let w = 2.6 * 12.0 / 24.0;
         row()
             .key(key)
-            .absolute(SIZE.0 / 2.0 + 6.0, 24.0)
-            .size(19.0, 19.0)
+            .absolute(SIZE.0 / 2.0 + 4.0, 24.0)
+            .size(20.0, 20.0)
             .center()
-            .radius(9.5)
+            .radius(10.0)
             .fill(fill)
             .border(1.5, rgb(0x111114))
             .child(
@@ -1019,7 +1035,7 @@ fn badge(s: &LocalDive) -> Option<El> {
                         .stroke_svg(inner, w, LineCap::Round, ink)
                         .view_box(24.0, 24.0),
                 )
-                .size(11.0, 11.0),
+                .size(12.0, 12.0),
             )
             .transition(Transition::scale(0.6).combined(Transition::opacity()))
             .transition_motion(fade(0.2), fade(0.15))
@@ -1121,10 +1137,10 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
     let points: Vec<[f32; 2]> = (0..=96)
         .map(|i| {
             let a = i as f32 / 96.0 * std::f32::consts::TAU;
-            [20.0 + 18.25 * a.cos(), 20.0 + 18.25 * a.sin()]
+            [20.0 + 19.0 * a.cos(), 20.0 + 19.0 * a.sin()]
         })
         .collect();
-    canvas(Shape::new().stroke_with(points, false, 1.75, LineCap::Round, color))
+    canvas(Shape::new().stroke_with(points, false, 2.0, LineCap::Round, color))
         .key(key)
         .absolute(0.0, 0.0)
         .size(40.0, 40.0)
@@ -1133,10 +1149,11 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
         .opacity_motion(Curve::ease_in_out(0.4))
 }
 
-fn words(key: &str, line: &str, top: f32, color: Color) -> El {
+/// One line of words around `middle`.
+fn words(key: &str, line: &str, middle: f32, color: Color) -> El {
     row()
         .key(key.to_owned())
-        .absolute(15.0, top + 1.0)
+        .absolute(INSET, middle - 18.0)
         .h(36.0)
         .center_y()
         .gap(WORD_GAP)
@@ -1153,21 +1170,32 @@ fn words(key: &str, line: &str, top: f32, color: Color) -> El {
         .transition_motion(fade(0.16).delay(0.09), fade(0.12))
 }
 
+/// The card's size. One line makes a pill.
 fn card_size(s: &LocalDive) -> Option<(f32, f32)> {
     let asked = || words_width(&s.question[0]).max(words_width(&s.question[1]));
+    let both = || words_width(&s.request).max(width(&s.step));
+    let plain = |w: f32| w + 2.0 * INSET;
+    // The stop button keeps the same distance to the top and the side.
+    let stop = |w: f32, h: f32| w + INSET + 10.0 + STOP + corner(h) - STOP / 2.0;
+    let (one, two, three) = (36.0, 3.0 * LINE, 4.0 * LINE);
     Some(match s.phase {
         Phase::Listening => return None,
         Phase::Speaking if s.request.is_empty() => return None,
-        Phase::Speaking => (28.0 + words_width(&s.request), 36.0),
-        Phase::Unheard => (28.0 + words_width(&s.step), 36.0),
-        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => (60.0 + words_width(&s.step), 36.0),
-        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => (28.0 + words_width(&s.request), 36.0),
-        Phase::Working | Phase::Checking | Phase::Skipped => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
-        Phase::Blocked | Phase::Unanswered => (30.0 + words_width(&s.request).max(width(&s.step)), 66.0),
-        Phase::Asking => (60.0 + asked(), 58.0),
-        Phase::Answering => (60.0 + asked(), 82.0),
-        Phase::Done => (28.0 + words_width(&s.result), 36.0),
+        Phase::Speaking => (plain(words_width(&s.request)), one),
+        Phase::Unheard => (plain(words_width(&s.step)), one),
+        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => (stop(words_width(&s.step), one), one),
+        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => (plain(words_width(&s.request)), one),
+        Phase::Working | Phase::Checking | Phase::Skipped => (stop(both(), two), two),
+        Phase::Blocked | Phase::Unanswered => (plain(both()), two),
+        Phase::Asking => (stop(asked(), two), two),
+        Phase::Answering => (stop(asked(), three), three),
+        Phase::Done => (plain(words_width(&s.result)), one),
     })
+}
+
+/// The corner radius of a card, which is also how far its first line sits from the top.
+fn corner(h: f32) -> f32 {
+    LINE.min(h / 2.0)
 }
 
 fn card(s: &LocalDive) -> Option<El> {
@@ -1175,7 +1203,7 @@ fn card(s: &LocalDive) -> Option<El> {
     let (w, h) = card_size(s)?;
     let card = el()
         .key("card")
-        .radius(ROUND.min(h / 2.0))
+        .radius(corner(h))
         .fill(rgb(0x111114))
         .border(1.0, Color::WHITE.alpha(0.14))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
@@ -1191,24 +1219,24 @@ fn card(s: &LocalDive) -> Option<El> {
                 .combined(Transition::opacity()),
         )
         .transition_motion(fade(0.25), Curve::ease_in_out(0.35));
-    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(ROUND.min(h / 2.0));
+    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(corner(h));
     face = match s.phase {
-        Phase::Speaking => face.child(words("request", &s.request, 0.0, fg)),
-        Phase::Unheard => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => face.child(words("request", &s.request, 0.0, fg)),
+        Phase::Speaking => face.child(words("request", &s.request, corner(h), fg)),
+        Phase::Unheard => face.child(words("notice", &s.step, corner(h), fg)),
+        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, corner(h), fg)),
+        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => face.child(words("request", &s.request, corner(h), fg)),
         Phase::Working | Phase::Checking | Phase::Skipped | Phase::Blocked | Phase::Unanswered => face.child(
-            words("request", &s.request, 0.0, if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { fg } else { muted })
+            words("request", &s.request, corner(h), if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { fg } else { muted })
                 .transition_motion(fade(0.14).delay(0.2), fade(0.12)),
         ).child(
             el().key("steps")
-                .absolute(0.0, 33.0)
+                .absolute(0.0, 2.0 * LINE - 13.0)
                 .size(w, 26.0)
                 .clip_soft(0.0)
                 .child(
                     row()
                         .key(s.step.clone())
-                        .absolute(15.0, 0.0)
+                        .absolute(INSET, 0.0)
                         .h(26.0)
                         .center_y()
                         .child(text(s.step.clone()).font(body()).color(if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { muted } else { fg }).nowrap())
@@ -1221,15 +1249,15 @@ fn card(s: &LocalDive) -> Option<El> {
         Phase::Asking | Phase::Answering => {
             let color = if s.phase == Phase::Asking { fg } else { muted };
             let face = face
-                .child(words("question-0", &s.question[0], 1.0, color))
-                .child(words("question-1", &s.question[1], 20.0, color));
+                .child(words("question-0", &s.question[0], LINE, color))
+                .child(words("question-1", &s.question[1], 2.0 * LINE, color));
             if s.phase == Phase::Answering {
-                face.child(words("answer", &s.answer, 43.0, fg))
+                face.child(words("answer", &s.answer, 3.0 * LINE, fg))
             } else {
                 face
             }
         }
-        Phase::Done => face.child(words("result", &s.result, 0.0, fg)),
+        Phase::Done => face.child(words("result", &s.result, corner(h), fg)),
         Phase::Listening => face,
     };
     if matches!(
@@ -1241,16 +1269,16 @@ fn card(s: &LocalDive) -> Option<El> {
                 .key("stop")
                 .hit()
                 .label("Stop")
-                .pin(None, Some(8.0), Some(9.0), None)
-                .size(22.0, 22.0)
+                .absolute(w - corner(h) - STOP / 2.0, corner(h) - STOP / 2.0)
+                .size(STOP, STOP)
                 .center()
-                .radius(11.0)
+                .radius(STOP / 2.0)
                 .fill(Color::WHITE.alpha(0.06))
-                .child(el().size(7.0, 7.0).radius(1.5).fill(fg))
+                .child(el().size(8.0, 8.0).radius(1.5).fill(fg))
                 .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
                 .transition(Transition::opacity())
                 .transition_motion(fade(0.25).delay(0.4), fade(0.15)),
         );
     }
-    Some(row().key("card-row").absolute(0.0, 54.0).w(SIZE.0).justify_center().child(card.child(face)))
+    Some(row().key("card-row").absolute(0.0, TOP).w(SIZE.0).justify_center().child(card.child(face)))
 }

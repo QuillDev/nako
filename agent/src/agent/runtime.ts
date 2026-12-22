@@ -268,17 +268,23 @@ export function platformChat(source: string): source is "slack" | "discord" {
   return source === "slack" || source === "discord";
 }
 
+/** A Slack thread everyone in it shares. The session has no user; each message carries its own sender. */
+export function sharedChat(source: string, chatId: string | null): boolean {
+  return source === "slack" && /^[CG][A-Z0-9]+:\d+\.\d+:shared$/.test(chatId ?? "");
+}
+
 // Portal owner chats may be opened before anyone types, and get internal process notices.
-function sameRequester(source: string, stored: string | null, userId?: string | null): boolean {
+function sameRequester(source: string, chatId: string | null, stored: string | null, userId?: string | null): boolean {
   if (source === "portal") return (stored ?? "owner") === (userId ?? "owner");
   if (platformChat(source) && (typeof userId !== "string" || !userId.trim())) return false;
+  if (sharedChat(source, chatId)) return stored === null;
   return stored === (userId ?? null);
 }
 
 function checkSession(session: SessionRow, accountId: string, settings: TurnSettings): void {
   if (session.account_id !== accountId || session.source !== settings.platform || session.chat_id !== settings.chatId) throw new Error("Chat account mismatch");
   checkSender(accountId, session.source, session.user_id);
-  if (!sameRequester(session.source, session.user_id, settings.userId)) throw new Error("Chat sender mismatch");
+  if (!sameRequester(session.source, session.chat_id, session.user_id, settings.userId)) throw new Error("Chat sender mismatch");
 }
 
 function checkMessage(message: InboundMessage): void {
@@ -506,11 +512,12 @@ export class CoreRuntime {
 
   async #inboundSession(message: InboundMessage, accountId: string): Promise<SessionRow> {
     checkMessage(message);
+    const shared = sharedChat(message.platform, message.chatId);
     const session = await this.ensureChat(message.platform, message.chatId, {
       accountId,
       title: message.title,
-      userId: message.userId,
-      displayName: message.displayName,
+      userId: shared ? null : message.userId,
+      displayName: shared ? null : message.displayName,
       chatType: message.chatType,
     });
     // Even concurrent first messages share an open. Check each caller, not just the creator.
@@ -545,7 +552,7 @@ export class CoreRuntime {
   #workspaceFollowup(session: SessionRow, message: InboundMessage, sink: TurnSink) {
     const { chatId, slackEvent } = message;
     const workspace = slackEvent?.workspace;
-    if (!workspace || message.sender || message.text.trim() === "/stop") return;
+    if (!workspace || message.sender || message.text.trim() === "/stop" || sharedChat(message.platform, chatId)) return;
     const pending = this.#followups.get(chatId);
     if (slackEvent.correction && this.#turns.has(session.id) && pending?.count === 1) return;
     const group = pending ?? { session: session.id, controller: new AbortController(), count: 0 };
@@ -649,7 +656,7 @@ export class CoreRuntime {
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
   #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     const active = this.#turns.get(sessionId);
-    if (active && !sameRequester(active.platform, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
+    if (active && !sharedChat(active.platform, active.chatId) && !sameRequester(active.platform, active.chatId, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
     if (!message.literal && message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
       this.#followups.get(message.chatId)?.controller.abort();
@@ -1035,7 +1042,7 @@ export class CoreRuntime {
       if (!session.chat_id || session.ended_at !== null || saved.platform !== session.source ||
           (saved.accountId !== undefined && (saved.accountId !== accountId || saved.chatId !== session.chat_id))) continue;
       if ((platformChat(session.source) || accountId !== "default") && saved.accountId === undefined) continue;
-      if (!sameRequester(session.source, session.user_id, saved.userId)) continue;
+      if (!sameRequester(session.source, session.chat_id, session.user_id, saved.userId)) continue;
       saved.chatId = session.chat_id;
       resumed.push(sessionId);
       void this.#enqueue(sessionId, async () => {

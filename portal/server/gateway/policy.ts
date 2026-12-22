@@ -13,7 +13,7 @@ import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, priva
 import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { ModuleChat } from "./modules/api.ts";
-import { platformChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
+import { platformChat, sharedChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
 
 /** How to find what isn't in context; search_context's own description holds the row shape. */
 const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
@@ -156,6 +156,11 @@ async function resolveRequest(runtime: NakoRuntime, request: TurnRequest) {
   if (request.continuation && isMachine(request)) throw new Error("Chat unavailable");
   const resolved = await continuationRequest(runtime, request);
   if (resolved.session.account_id !== resolved.accountId) throw new Error("Chat account mismatch");
+  // A shared thread has no user of its own. Its policy follows whoever sent the current message.
+  if (sharedChat(resolved.session.source, resolved.session.chat_id)) {
+    if (!resolved.requesterId) throw new Error("Missing chat identity");
+    return { ...resolved, session: { ...resolved.session, user_id: resolved.requesterId } };
+  }
   return resolved;
 }
 

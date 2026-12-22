@@ -11,7 +11,7 @@ import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import { type AppConfig, DEFAULT_SOUL, loadSoulPrompt, OWNER_ONLY_MARK } from "../../../../agent/src/config/index.ts";
 import type { TurnPolicy } from "../../../../agent/src/agent/agent-context.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
-import { platformChat } from "../../../../agent/src/agent/runtime.ts";
+import { platformChat, sharedChat } from "../../../../agent/src/agent/runtime.ts";
 import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { RequestAudience } from "../modules/api.ts";
 import type { ModulePolicy } from "../policy.ts";
@@ -45,7 +45,10 @@ function chatMatcher(source: "slack" | "discord", type: string | null, sender: s
 export async function audience(store: SessionStore, config: AppConfig, source: string, chat: string | null,
   type: string | null, sender: string | null, event?: TurnRequest["slackEvent"] | RequestAudience): Promise<"owner" | ChatAudience | null> {
   if (!platformChat(source) || !sender || !chat || !config.modules?.[source]?.enabled) return null;
-  const matches = chatMatcher(source, type, sender, chat);
+  const shared = sharedChat(source, chat);
+  if (shared && (type !== "thread" || !config.slack?.shared_threads?.includes(chat.split(":")[0]!))) return null;
+  // A shared thread has no sender in its key. Admission, blocks and the verified audience still apply to each sender.
+  const matches = shared ? (scope: string) => /^[UW][A-Z0-9]+$/.test(sender) && scope !== "draft:team" : chatMatcher(source, type, sender, chat);
   if (!matches) return null;
   const access = new AccessStore(store);
   const allowed = z.array(z.string()).parse(await access.get(`${source}-users`));
@@ -113,8 +116,9 @@ export async function isOwnerChat(store: SessionStore, row: SessionRow) {
 
 /** Read through a fresh ConfigStore: a parse failure must not fall back to yesterday's permissions. */
 export async function chatScope(runtime: NakoRuntime, request: TurnRequest) {
-  const { source, chat_id, chat_type, user_id } = request.session;
+  const { source, chat_id, chat_type } = request.session;
   if (!platformChat(source)) return null;
+  const user_id = sharedChat(source, chat_id) ? request.requesterId : request.session.user_id;
   if (!user_id || user_id !== request.requesterId) throw new Error("Missing chat identity");
   const scope = await audience(runtime.store, await new ConfigStore(runtime.store).get(), source, chat_id, chat_type, user_id, request.slackEvent);
   if (!scope || (scope === "owner" && request.continuation)) throw new Error("Chat unavailable");
@@ -276,7 +280,7 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
   const expected = settings(config);
   const check = async () => {
     const row = request.continuation ? await store.liveSession(sessionId) : await store.getSession(sessionId);
-    if (!row || row.account_id !== account_id || row.user_id !== user_id || row.source !== source || row.chat_id !== chat_id ||
+    if (!row || row.account_id !== account_id || (row.user_id !== user_id && !(sharedChat(source, chat_id) && row.user_id === null)) || row.source !== source || row.chat_id !== chat_id ||
         row.hidden || row.ended_at !== null || request.signal.aborted) throw new Error("Chat unavailable");
     const live = await new ConfigStore(store).get();
     if (expected !== settings(live)) throw new Error("Settings changed");

@@ -7,7 +7,7 @@ use nako_client_audio::skydive_audio::Call;
 use nako_client_backend_types::BackendCmd;
 use nako_client_contracts::{
     DesktopReply, DesktopRequest as Request, HistoryMessage, MachineState, SkydiveAnnotations,
-    SkydiveState,
+    SkydiveNotice, SkydiveState,
 };
 use rune::{Pixels, Tx};
 use std::sync::Arc;
@@ -26,6 +26,8 @@ pub struct Shown {
     /// What Dive has drawn on the screen.
     pub drawings: Option<SkydiveAnnotations>,
     pub answer: Option<String>,
+    /// Why Dive is waiting or skipped an action.
+    pub notice: Option<SkydiveNotice>,
     pub ended: Option<String>,
 }
 
@@ -121,16 +123,21 @@ impl AppState {
         }
     }
 
-    /// Ends the dive and leaves the reason on screen for a moment.
     fn end_local_dive(&mut self, reason: String, tx: &mut Tx) {
+        self.end_local_dive_with(reason, None, tx);
+    }
+
+    /// Ends the dive and leaves the reason on screen for a moment.
+    fn end_local_dive_with(&mut self, reason: String, notice: Option<SkydiveNotice>, tx: &mut Tx) {
         let Some(run) = self.local_dive.run.take() else {
             return;
         };
         self.release_local_dive(run);
-        let until = tx.clock() + 4.0;
+        let until = tx.clock() + if notice.is_some() { 8.0 } else { 4.0 };
         tx.wake_at(until);
         self.local_dive.show(Some(Shown {
             ended: Some(reason.clone()),
+            notice,
             ..Shown::default()
         }));
         self.local_dive.run = Some(Run {
@@ -290,9 +297,12 @@ impl AppState {
             let started = v.skydive.call.as_ref().is_some_and(|call| call.started);
             v.skydive.receive(reply.skydive);
             if started && v.skydive.call.is_none() {
-                let message = v.skydive.status.as_ref().map(|s| s.message.clone());
-                self.end_local_dive(
+                let status = v.skydive.status.as_ref();
+                let notice = status.and_then(|s| s.notice.clone());
+                let message = status.map(|s| s.message.clone());
+                self.end_local_dive_with(
                     message.filter(|m| !m.is_empty()).unwrap_or_else(|| "Dive stopped.".into()),
+                    notice,
                     tx,
                 );
                 return;
@@ -396,6 +406,7 @@ impl AppState {
             answer: status
                 .and_then(|s| s.message.strip_prefix("Nako: "))
                 .map(str::to_owned),
+            notice: status.and_then(|s| s.notice.clone()),
             ended: None,
         }));
     }

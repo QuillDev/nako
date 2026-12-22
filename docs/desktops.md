@@ -44,6 +44,8 @@ In the desktop app on macOS or Windows, press the Dive button at the bottom of t
 
 Click the dot to mute or unmute. The card under it shows your request, the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
 
+The dot shows an orange shield while OpenAI checks an action, an orange skip icon when one action didn't run, and an orange ear when Dive acted before hearing a request. The call continues in all three. A red shield means a safety check blocked the action, which ends the call. The card gives the reason.
+
 ### Voice calls
 
 Call shares your mic with OpenAI. Wait for Mic live, then speak, interrupt or type. With local dictation enabled in Settings → Models, the host also transcribes speech. Ask questions and follow up naturally, without naming Nako. Dive handles desktop actions and Nako answers in the viewer. The comment judge (or chat model) checks for finished thoughts and distinguishes questions from actions. Starting with “ask Nako” still skips that check. Without dictation, type requests for Nako. Mute discards pending speech but keeps replies audible.

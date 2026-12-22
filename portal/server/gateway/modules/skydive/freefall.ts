@@ -9,7 +9,7 @@ import { openMachineRtc } from "./local.ts";
 import { DiveActions } from "./activity.ts";
 import { DiveAnnotations, FreefallTrace, isControlLabel } from "./annotations.ts";
 import { voicePipes } from "./audio.ts";
-import { captureCommand, waylandEnv, type DesktopLease, type DiveLease, type SkydiveCursor } from "../api.ts";
+import { captureCommand, waylandEnv, type DesktopLease, type DiveLease, type SkydiveCursor, type SkydiveNotice } from "../api.ts";
 
 // Main publishes its display directly; Waydesk publishes a link into its own
 // runtime directory. Never fall back to the host if a Waydesk link is missing.
@@ -127,11 +127,13 @@ export type DriverEvents = {
   ready(): void;
   reply(text: string): void;
   label(text?: string): void;
+  /** Why Dive is waiting or skipped an action. A brief one clears itself. */
+  notice?(notice?: SkydiveNotice, brief?: boolean): void;
   pointer?(x: number, y: number): void;
-  ended(message: string): void;
+  ended(message: string, notice?: SkydiveNotice): void;
 };
 
-export function freefall(lease: DiveLease, prefix: string, ended: (message: string) => void, voice = false,
+export function freefall(lease: DiveLease, prefix: string, ended: DriverEvents["ended"], voice = false,
   handoff?: Handoff, onReply?: (text: string) => void, onReady?: () => void) {
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
   let pipes: ReturnType<typeof voicePipes> | undefined;
@@ -141,6 +143,8 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
     let ready = false;
     let message = "Connecting to Dive…";
     let lastPointer: SkydiveCursor | undefined;
+    let notice: SkydiveNotice | undefined;
+    let noticeUntil = 0;
     const actions = new DiveActions();
     const annotations = new DiveAnnotations(
       lease.desk ? 1280 : lease.display.width,
@@ -175,6 +179,10 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
         };
       },
       label: text => route(text, handoff, help),
+      notice(next, brief) {
+        notice = next;
+        noticeUntil = brief ? performance.now() + 4000 : Infinity;
+      },
     };
     const driver = lease.desk ? hosted(lease, prefix, events, home, voice) : openMachineRtc(lease, events, voice ? home : undefined);
     return {
@@ -191,6 +199,7 @@ export function freefall(lease: DiveLease, prefix: string, ended: (message: stri
         if ("poll" in driver) driver.poll();
         return message;
       },
+      notice: () => performance.now() < noticeUntil ? notice : undefined,
       activity: () => {
         if ("poll" in driver) driver.poll();
         return actions.rows();

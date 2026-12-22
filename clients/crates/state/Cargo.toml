@@ -26,7 +26,7 @@ serde_json.workspace = true
 tokio = { workspace = true, features = ["sync"] }
 url.workspace = true
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 rune = { workspace = true, features = ["native-file-dialog"] }
 rune-notify.workspace = true
 

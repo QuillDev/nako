@@ -18,7 +18,7 @@ nako-client-state = { path = "../state" }
 base64.workspace = true
 rune.workspace = true
 
-[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android")))'.dependencies]
+[target.'cfg(all(not(target_arch = "wasm32"), not(target_os = "android"), not(target_os = "ios")))'.dependencies]
 rune-notify.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

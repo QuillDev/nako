@@ -10,7 +10,7 @@ pub use nako_client_contracts as contracts;
 pub use nako_client_audio::dictation;
 pub use nako_client_ui_common::icons;
 pub use nako_client_links as links;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use nako_client_ui_desktops::local_dive;
 pub use nako_client_state::machines;
 pub use nako_client_model as model;
@@ -24,7 +24,7 @@ pub use nako_client_auth::web_auth;
 pub use nako_client_auth::web_push;
 #[cfg(not(target_arch = "wasm32"))]
 pub use nako_client_updater as updater;
-#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android"))))]
+#[cfg(all(test, not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))))]
 mod tests;
 
 use crate::state::runtime::app_handle;
@@ -34,9 +34,9 @@ use nako_client_events::apply_event;
 use rune::{AppSpec, TextEdit};
 use std::sync::Arc;
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use crate::state::NAKO_AVATAR_PNG;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 use rune::{AppHandle, Titlebar, Tray, TrayEvent, TrayIcon, TraySpec};
 
 pub use nako_client_model::{app_version, set_app_version};
@@ -61,13 +61,8 @@ fn init_state() -> AppState {
     AppState::new(img_waker)
 }
 
-pub fn start_with_version(version: &'static str) {
-    set_app_version(version);
-    start();
-}
-
-pub fn start() {
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+fn build_app(headless: bool) -> (rune::App<AppState>, rune::AppHandle<AppState>) {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     let _ = rune_notify::register(&rune_notify::Identity::new("bot.nako.desktop.rune", "Nako"));
     // The window, taskbar and Alt+Tab icon. macOS takes it from the app bundle instead.
     #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -162,18 +157,13 @@ pub fn start() {
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-normal.ttf")[..]);
     rune::text::add_font(&include_bytes!("../assets/fonts/InstrumentSerif-italic.ttf")[..]);
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
-    #[cfg(target_os = "android")]
-    let headless = false;
-
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if !headless {
         rune::fast_exit(updater::finish_pending_relaunch);
     }
 
     let app = nako_rune_ui::input_app(spec).on_key_capture(ui::handle_global_keys);
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     let app = {
         let mut app = app
             .titlebar(Titlebar::new(46.0).controls(cfg!(target_os = "macos")))
@@ -202,6 +192,12 @@ pub fn start() {
 
     #[cfg(target_os = "android")]
     let app = app.on_open_url(|s, url, tx| s.open_notification(url, tx));
+    #[cfg(target_os = "ios")]
+    let app = app.on_open_url(|s, url, tx| {
+        if !crate::auth::deliver_callback_url(url) {
+            s.open_notification(url, tx);
+        }
+    });
     let app = app.on_visibility(|s, visible, tx| {
         if visible {
             s.machines.refresh_at = 0.0;
@@ -218,7 +214,7 @@ pub fn start() {
             s.hide_video();
             s.store_drafts();
         }
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", target_os = "ios"))]
         s.set_on_screen(visible);
     });
 
@@ -245,7 +241,7 @@ pub fn start() {
     }
 
     // Wire native notification click -> focus app and open that chat.
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     {
         let click_handle = handle.clone();
         rune_notify::on_click(move |click| {
@@ -268,24 +264,42 @@ pub fn start() {
     let attach_bridge = bridge.clone();
     attach_handle.update(move |s, _| s.attach_backend(attach_bridge));
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios")))]
     if !headless {
         bridge.send(crate::backend::BackendCmd::StartAutoUpdater);
     }
+    #[cfg(any(target_arch = "wasm32", target_os = "ios"))]
+    let _ = headless;
+
+    (app, handle)
+}
+
+pub fn start_with_version(version: &'static str) {
+    set_app_version(version);
+    start();
+}
+
+pub fn start() {
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    let headless = std::env::args().any(|a| a == "--scene" || a == "--snap");
+    #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+    let headless = false;
+
+    let (app, _handle) = build_app(headless);
 
     // Native system tray (Linux SNI, macOS NSStatusItem, Windows Shell_NotifyIcon).
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
-    if let Some(tray) = setup_tray(handle.clone()) {
-        handle.update(move |s, _| s.machines.tray = Some(tray));
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+    if let Some(tray) = setup_tray(_handle.clone()) {
+        _handle.update(move |s, _| s.machines.tray = Some(tray));
     }
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     let app = {
         let mut app = app;
         let overlay = app.overlay(local_dive::spec(), local_dive::LocalDive::default());
         let pointer = app.overlay(local_dive::pointer_spec(), local_dive::Pointer::default());
         let drawings = app.overlay(local_dive::drawings_spec(), local_dive::Drawings::default());
-        handle.update(move |s, _| {
+        _handle.update(move |s, _| {
             s.local_dive.overlay = Some(local_dive::overlay(overlay, pointer, drawings));
         });
         app
@@ -293,13 +307,21 @@ pub fn start() {
 
     app.run();
 
-    #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+    #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
     if !headless {
         updater::finish_pending_relaunch();
     }
 }
 
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+/// Builds the iOS app and returns a +1 retained `RuneView *` (`UIView *`) owned by the caller.
+#[cfg(target_os = "ios")]
+pub fn ios_view(version: &'static str) -> *mut std::ffi::c_void {
+    set_app_version(version);
+    let (app, _) = build_app(false);
+    rune::ios::view_app(app)
+}
+
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 fn setup_tray(handle: AppHandle<AppState>) -> Option<Tray> {
     let icon = TrayIcon::from_png(NAKO_AVATAR_PNG).ok()?;
     let spec = TraySpec::new("bot.nako.desktop.rune", "Nako", icon)

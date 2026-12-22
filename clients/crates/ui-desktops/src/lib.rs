@@ -2,5 +2,5 @@
 
 pub mod desktop_viewer;
 pub mod desktops;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
 pub mod local_dive;

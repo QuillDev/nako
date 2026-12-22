@@ -90,7 +90,7 @@ pub enum AuthLink {
     Desktop(Option<DesktopLink>),
 }
 
-pub use nako_client_auth::DesktopLink;
+pub use nako_client_auth::{DesktopLink, MOBILE_CALLBACK_SCHEME};
 
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn parse_auth_hash(hash: &str) -> Option<AuthLink> {
@@ -115,10 +115,19 @@ pub fn parse_auth_hash(hash: &str) -> Option<AuthLink> {
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn parse_desktop_link(query: &str) -> Option<DesktopLink> {
     let token = |v: &str| v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    let (mut port, mut state, mut challenge) = (None, None, None);
+    let (mut port, mut scheme, mut state, mut challenge) = (None, None, None, None);
     for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
         match &*k {
-            "port" => port = v.parse::<u16>().ok().filter(|p| *p >= 1024),
+            "port" => {
+                let parsed = v.parse::<u16>().ok().filter(|p| *p >= 1024)?;
+                port = Some(parsed);
+            }
+            "scheme" => {
+                if v != MOBILE_CALLBACK_SCHEME {
+                    return None;
+                }
+                scheme = Some(v.into_owned());
+            }
             "state" => {
                 state = Some(v.into_owned()).filter(|v| (16..=128).contains(&v.len()) && token(v))
             }
@@ -126,8 +135,12 @@ fn parse_desktop_link(query: &str) -> Option<DesktopLink> {
             _ => {}
         }
     }
+    if port.is_none() && scheme.is_none() {
+        return None;
+    }
     Some(DesktopLink {
-        port: port?,
+        port,
+        scheme,
         state: state?,
         challenge: challenge?,
     })
@@ -999,5 +1012,77 @@ mod tests {
         );
         // Must not match inside words/emails/paths.
         assert!(find_tag_links("foo@session:abc path/@group:grp-rune", &refs).is_empty());
+    }
+
+    #[test]
+    fn parses_desktop_and_mobile_scheme_auth_links() {
+        let state = "state_token_12345678";
+        let challenge = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG";
+
+        let loopback = parse_auth_hash(&format!(
+            "#/desktop?port=45123&state={state}&challenge={challenge}"
+        ));
+        assert_eq!(
+            loopback,
+            Some(AuthLink::Desktop(Some(DesktopLink {
+                port: Some(45123),
+                scheme: None,
+                state: state.to_owned(),
+                challenge: challenge.to_owned(),
+            })))
+        );
+        if let Some(AuthLink::Desktop(Some(link))) = loopback {
+            assert_eq!(
+                link.callback_url("abc").as_deref(),
+                Some("http://127.0.0.1:45123/callback?code=abc&state=state_token_12345678")
+            );
+        }
+
+        let scheme_only = parse_auth_hash(&format!(
+            "#/desktop?scheme=nako&state={state}&challenge={challenge}"
+        ));
+        assert_eq!(
+            scheme_only,
+            Some(AuthLink::Desktop(Some(DesktopLink {
+                port: None,
+                scheme: Some("nako".to_owned()),
+                state: state.to_owned(),
+                challenge: challenge.to_owned(),
+            })))
+        );
+        if let Some(AuthLink::Desktop(Some(link))) = scheme_only {
+            assert_eq!(
+                link.callback_url("abc").as_deref(),
+                Some("nako://callback?code=abc&state=state_token_12345678")
+            );
+        }
+
+        let hybrid = parse_auth_hash(&format!(
+            "#/desktop?port=45123&scheme=nako&state={state}&challenge={challenge}"
+        ));
+        if let Some(AuthLink::Desktop(Some(link))) = hybrid {
+            assert_eq!(link.port, Some(45123));
+            assert_eq!(link.scheme.as_deref(), Some("nako"));
+            assert_eq!(
+                link.callback_url("abc").as_deref(),
+                Some("nako://callback?code=abc&state=state_token_12345678")
+            );
+        } else {
+            panic!("expected valid hybrid desktop link");
+        }
+
+        // Strict scheme allowlist: reject unknown schemes even when port is present.
+        assert_eq!(
+            parse_auth_hash(&format!(
+                "#/desktop?scheme=javascript&state={state}&challenge={challenge}"
+            )),
+            Some(AuthLink::Desktop(None))
+        );
+        assert_eq!(
+            parse_auth_hash(&format!(
+                "#/desktop?port=45123&scheme=evil&state={state}&challenge={challenge}"
+            )),
+            Some(AuthLink::Desktop(None))
+        );
     }
 }

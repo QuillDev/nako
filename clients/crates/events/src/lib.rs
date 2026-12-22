@@ -437,7 +437,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 title,
                 body,
             } => {
-                #[cfg(not(any(target_arch = "wasm32", target_os = "android")))]
+                #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
                 if s.config.notifications && !rune_notify::app_focused() {
                     let mut note = rune_notify::Notification::new(
                         session.as_deref().unwrap_or("nako-alert"),
@@ -450,7 +450,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     }
                     let _ = rune_notify::post(&note);
                 }
-                #[cfg(any(target_arch = "wasm32", target_os = "android"))]
+                #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
                 let _ = (session, title, body);
             }
             BackendEvent::SessionMoved { from, to } => {

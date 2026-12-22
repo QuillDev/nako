@@ -33,6 +33,13 @@ pub static CIRCLE_HELP: Icon = Icon {
     body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="10"/><path d="M9 9a3 3 0 1 1 4.5 2.6Q12 12.4 12 14M12 17h.01"/></g>"#,
 };
 
+#[cfg(target_os = "ios")]
+pub static PHOTO_LIBRARY: Icon = Icon {
+    name: "photo-library",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/></g>"#,
+};
+
 /// Muted, optically sized chat icon for inline `@session:` pills.
 pub static CHAT_PILL: Icon = Icon {
     name: "nako-chat-pill",

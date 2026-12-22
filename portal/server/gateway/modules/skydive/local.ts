@@ -78,14 +78,21 @@ function annotate(step: Step, driver: DriverEvents) {
   return !invalid;
 }
 
+/** Why an action received at this time can't run now. */
+function refusal(at: number, input: false | { requested: boolean; checking: boolean; frameAt: number }) {
+  const now = performance.now();
+  if (now - at > maxAge) return "action too old";
+  if (!input) return;
+  if (!input.requested) return "no speech or request from the owner yet";
+  if (input.checking) return "safety check running";
+  if (now - input.frameAt > maxAge) return "screen frame too old";
+}
+
 /** Returns false if the computer refused the input. */
 async function perform(step: Step, lease: MachineLease, driver: DriverEvents, check: () => void, signal: AbortSignal) {
   if (step.delay !== undefined) await wait(step.delay, undefined, { signal });
   else if (step.events.length) {
-    try { await lease.input(step.events, check); } catch {
-      check();
-      return false;
-    }
+    try { await lease.input(step.events, check); } catch { return false; }
     reportMotion(step.events, lease.display, driver);
   }
   return true;
@@ -199,15 +206,12 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   }
 
   function commands(raw: unknown) {
-    try { enqueue(raw); } catch (error) {
-      close(error === staleInput ? stale : "Dive received an unsupported desktop action.");
+    try { enqueue(raw); } catch {
+      close("Dive received an unsupported desktop action.");
     }
   }
 
-  function checkFresh(at: number, input: boolean) {
-    const now = performance.now();
-    if (signal.aborted || now - at > maxAge || (input && (!requested || checking || now - frameAt > maxAge))) throw staleInput;
-  }
+  const blocked = (at: number, input: boolean) => refusal(at, input && { requested, checking, frameAt });
 
   function enqueue(raw: unknown) {
     const at = performance.now();
@@ -226,7 +230,6 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       seen.add(id);
       let step: Step = { events: [] };
       try { step = desktopStep(lease.display, update.command, next); } catch { unsupported = true; }
-      checkFresh(at, !!step.events.length);
       steps.push({ ...step, id });
       if (oversized(steps)) return close(limit);
     }
@@ -234,25 +237,31 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     if ((backlog += steps.length) > 64) return close(limit);
     driver.actions.begin(batch);
     // One unsupported action skips its whole batch and lets go of everything. Dive hears about it and can try another way.
-    const letGo = unsupported && (held.keys.size > 0 || held.button !== undefined);
+    let holding = held.keys.size > 0 || held.button !== undefined;
     held = unsupported ? { keys: new Map(), x: held.x, y: held.y } : next;
     const modifiers = Array.from(held.keys.values());
     driving = driving.then(async () => {
+      if (signal.aborted) return;
       const results: object[] = [];
       // Anything sent before Dive heard of a failure may rely on the move that never happened.
       let failed = unsupported || at <= failedAt;
-      if (letGo) await lease.input([{ kind: "release" }], () => checkFresh(at, true));
+      const check = () => { if (signal.aborted || blocked(at, true)) throw staleInput; };
       for (const step of steps) {
         if (!failed) {
-          checkFresh(at, !!step.events.length);
-          failed = !await perform(step, lease, driver, () => checkFresh(at, true), signal);
-          checkFresh(at, !!step.events.length);
+          const input = !!step.events.length;
+          failed = !!blocked(at, input) || !await perform(step, lease, driver, check, signal);
+          if (signal.aborted) return;
+          const reason = failed && blocked(at, input);
+          if (reason) console.warn("local Dive: skipped an action:", reason);
+          // A computer that refuses input lets go by itself.
+          holding = failed ? !!reason && holding : holding || input;
         }
         const outcome = failed || !annotate(step, driver) ? { status: "failed", code: "execution_failed" } : { status: "succeeded" };
         results.push({ command_id: step.id, timestamp: Math.round((performance.now() - start) * 1000), ...outcome });
         backlog--;
       }
       if (failed) {
+        if (holding) await lease.input([{ kind: "release" }], () => {});
         failedAt = performance.now();
         held = { keys: new Map(), x: held.x, y: held.y };
       }

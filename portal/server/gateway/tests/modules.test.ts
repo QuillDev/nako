@@ -2207,15 +2207,31 @@ test("local Dive drops queued input and late receipts when a handoff interrupts 
   } finally { dive.stop(); }
 });
 
-test.each(["goal", "frame"] as const)("local Dive blocks input without a %s", async omit => {
+test.each(["goal", "frame"] as const)("local Dive blocks input without a %s and stays connected", async omit => {
   const { dive, event, inputs, packets, ended } = await localDive({ omit });
   try {
     event({ type: "input_audio_buffer.speech_started" });
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
-    expect(ended).toHaveLength(1);
-    expect(packets().some(p => p.kind === "dc_send")).toBe(false);
+    expect(ended).toEqual([]);
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
     expect(inputs).toEqual([]);
+  } finally { dive.stop(); }
+});
+
+test("local Dive skips a click during a safety check and works again once it is allowed", async () => {
+  const { dive, event, inputs, packets, ended } = await localDive();
+  try {
+    event({ type: "computer.safety.started" });
+    event({ type: "computer.commands", updates: [clickMenu] });
+    await Bun.sleep(0);
+    expect(inputs).toEqual([]);
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
+    event({ type: "computer.safety.finished", outcome: "allowed" });
+    event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 799, y: 0 })] });
+    await Bun.sleep(0);
+    expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
+    expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
 

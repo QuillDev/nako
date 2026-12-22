@@ -20,6 +20,8 @@ use std::time::Duration;
 
 const SIZE: (f32, f32) = (560.0, 340.0);
 const DOT: f32 = 40.0;
+/// Corners of the cards. One line of text makes a full pill.
+const ROUND: f32 = 24.0;
 const PILL: f32 = 240.0;
 /// Waveform bars on each side of Nako.
 const BARS: usize = 12;
@@ -857,9 +859,9 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
         .key("need")
         .hit()
         .w(380.0)
-        .padding(14.0)
+        .padding(18.0)
         .gap(10.0)
-        .radius(14.0)
+        .radius(ROUND)
         .fill(rgb(0x111114))
         .border(1.0, amber.alpha(0.55))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
@@ -867,7 +869,7 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
         .child(text(short(&need.text, 160)).font(TextStyle::new(14.0, 500.0)).color(fg).w_full().wrap());
     let detail = need.detail.as_deref().unwrap_or_default();
     if !detail.is_empty() {
-        card = card.child(el().w_full().padding(9.0).radius(8.0).fill(Color::WHITE.alpha(0.06)).child(
+        card = card.child(el().w_full().px(14.0).py(10.0).radius(16.0).fill(Color::WHITE.alpha(0.06)).child(
             text(short(detail, DETAIL)).font(small).color(rgb(0xc9c9d1)).w_full().wrap_anywhere(),
         ));
     }
@@ -881,7 +883,7 @@ fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
             .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
         SkydiveNeedKind::Question => actions
             .child(
-                row().h(32.0).grow(1.0).min_w(0.0).center_y().px(6.0).radius(10.0).fill(Color::WHITE.alpha(0.08)).child(
+                row().h(32.0).grow(1.0).min_w(0.0).center_y().px(6.0).radius(16.0).fill(Color::WHITE.alpha(0.08)).child(
                     TextInput::new(&s.draft)
                         .plain()
                         .width(None)
@@ -930,7 +932,7 @@ fn task_list(s: &LocalDive) -> El {
         .key("task-list")
         .w(340.0)
         .h(recent(s).len() as f32 * ROW + 10.0)
-        .radius(14.0)
+        .radius(ROUND.min((recent(s).len() as f32 * ROW + 10.0) / 2.0))
         .fill(rgb(0x111114))
         .border(1.0, Color::WHITE.alpha(0.14))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
@@ -945,7 +947,7 @@ fn task_list(s: &LocalDive) -> El {
                 .px(10.0)
                 .gap(10.0)
                 .center_y()
-                .radius(9.0)
+                .radius(ROW / 2.0)
                 .hover_fill(Color::WHITE.alpha(0.06))
                 .on_press({
                     let session = task.session.clone();
@@ -1173,7 +1175,7 @@ fn card(s: &LocalDive) -> Option<El> {
     let (w, h) = card_size(s)?;
     let card = el()
         .key("card")
-        .radius(14.0)
+        .radius(ROUND.min(h / 2.0))
         .fill(rgb(0x111114))
         .border(1.0, Color::WHITE.alpha(0.14))
         .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
@@ -1189,7 +1191,7 @@ fn card(s: &LocalDive) -> Option<El> {
                 .combined(Transition::opacity()),
         )
         .transition_motion(fade(0.25), Curve::ease_in_out(0.35));
-    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(14.0);
+    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(ROUND.min(h / 2.0));
     face = match s.phase {
         Phase::Speaking => face.child(words("request", &s.request, 0.0, fg)),
         Phase::Unheard => face.child(words("notice", &s.step, 0.0, fg)),

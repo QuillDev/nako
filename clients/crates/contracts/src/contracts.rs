@@ -2518,6 +2518,8 @@ impl ModuleFieldKind {
 pub struct ModuleInfo {
     pub name: String,
     pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub custom: Option<bool>,
     pub enabled: bool,
     #[serde(deserialize_with = "required")]
     pub error: Option<String>,

@@ -38,7 +38,7 @@ type Account = { id: string; label: string };
 type Destination = { target: string; label: string };
 export type ModuleField = { key: string; label: string; kind: FieldKind; setup_prompt?: string; destinations?: Destination[]; accounts?: Account[]; choices?: FieldChoice[] };
 /** A module as Portal's settings show it. */
-export type ModuleView = { name: string; title: string; enabled: boolean; error: string | null; fields: ModuleField[]; settings: Record<string, unknown> };
+export type ModuleView = { name: string; title: string; custom?: true; enabled: boolean; error: string | null; fields: ModuleField[]; settings: Record<string, unknown> };
 
 export type ModuleHostDeps = {
   runtime: NakoRuntime;
@@ -262,6 +262,7 @@ export class ModuleHost {
 
   /** Settings for a module, or why they can't be used. */
   #check(module: NakoModule, config: AppConfig): { settings: Record<string, unknown>; error: string | null } {
+    if (module.broken) return { settings: {}, error: module.broken };
     const fields = fieldsOf(module);
     const parsed = module.settings.safeParse(config.modules?.[module.name]?.settings ?? {});
     if (!parsed.success) {
@@ -360,7 +361,7 @@ export class ModuleHost {
       const error = this.#running.get(module.name)?.error ?? this.#check(module, config).error;
       const accounts = module.account ? await this.#accounts(module, settings.my_account) : undefined;
       const choices = await module.choices?.(this.#actions(module, settings));
-      return { name: module.name, title: module.title, enabled, error: enabled ? error : null, fields: fieldsOf(module, destinations, accounts, choices), settings };
+      return { name: module.name, title: module.title, ...(module.custom && { custom: true as const }), enabled, error: enabled || module.broken ? error : null, fields: fieldsOf(module, destinations, accounts, choices), settings };
     }));
   }
 
@@ -418,14 +419,27 @@ export class ModuleHost {
       if (!module.tools || !config.modules?.[module.name]?.enabled) return [];
       const { settings, error } = this.#check(module, config);
       if (error) return [];
-      const tools = module.tools(this.#actions(module, settings));
-      for (const tool of tools) {
-        const legacyDesktop = module.name === "desktops" && tool.name === "desktop";
-        if (!legacyDesktop && !tool.name.startsWith(`${module.name}_`)) throw new Error(`Module ${module.name}'s tool ${tool.name} must start with ${module.name}_`);
-        Object.assign(tool, { deferred: true, source: `module:${module.name}` });
+      if (!module.custom) return this.#toolsOf(module, settings);
+      // A mistake in a custom module can't cost the agent its other tools.
+      try {
+        return this.#toolsOf(module, settings);
+      } catch (e) {
+        console.error(`modules: ${module.name}'s tools failed:`, e);
+        const running = this.#running.get(module.name);
+        if (running) running.error = message(e);
+        return [];
       }
-      return tools;
     });
+  }
+
+  #toolsOf(module: NakoModule, settings: Record<string, unknown>): RegisteredTool[] {
+    const tools = module.tools?.(this.#actions(module, settings)) ?? [];
+    for (const tool of tools) {
+      const legacyDesktop = module.name === "desktops" && tool.name === "desktop";
+      if (!legacyDesktop && !tool.name.startsWith(`${module.name}_`)) throw new Error(`Module ${module.name}'s tool ${tool.name} must start with ${module.name}_`);
+      Object.assign(tool, { deferred: true, source: `module:${module.name}` });
+    }
+    return tools;
   }
 
   /** Answers one of Portal's own pages from a module that's on. */

@@ -126,5 +126,7 @@ export type ToolDefinition<TInput extends z.ZodType = z.ZodType> = {
   parameters: TInput;
   deferred?: boolean;
   source?: string;
+  /** Left out of turns a coworker started. */
+  ownerOnly?: boolean;
   execute: (args: z.infer<TInput>, ctx: ToolContext) => Promise<unknown>;
 };

@@ -26,7 +26,8 @@ export function usageWindows(raw: Limits): UsageWindow[] {
 }
 
 type Probe = (account: Credential) => Promise<UsageWindow[]>;
-type Snapshot = { until: number; windows: Promise<UsageWindow[]> };
+/** `last` is the newest known usage. Picking an account can use it until `lastUntil` while a refresh runs. */
+type Snapshot = { until: number; windows: Promise<UsageWindow[]>; last?: UsageWindow[]; lastUntil: number };
 
 export class ClaudePool {
   readonly #cache = new Map<string, Snapshot>();
@@ -40,22 +41,33 @@ export class ClaudePool {
     const cached = this.#cache.get(account.source);
     if (cached && cached.until > this.now()) return cached.windows;
     const until = this.now() + 60_000;
-    const snapshot = { until, windows: this.probe(account).catch(() => []) };
+    const snapshot: Snapshot = { until, windows: this.probe(account).catch(() => []), last: cached?.last, lastUntil: cached?.lastUntil ?? 0 };
     this.#cache.set(account.source, snapshot);
     void snapshot.windows.then(windows => {
+      snapshot.last = windows;
+      snapshot.lastUntil = this.now() + 10 * 60_000;
       for (const window of windows) {
         const reset = Date.parse(window.resets_at ?? "");
-        if (reset > this.now()) snapshot.until = Math.min(snapshot.until, reset);
+        if (reset > this.now()) {
+          snapshot.until = Math.min(snapshot.until, reset);
+          snapshot.lastUntil = Math.min(snapshot.lastUntil, reset);
+        }
       }
       return snapshot.until;
     });
     return snapshot.windows;
   }
 
+  #recentWindows(account: Credential): UsageWindow[] | Promise<UsageWindow[]> {
+    const refreshed = this.windows(account);
+    const snapshot = this.#cache.get(account.source);
+    return snapshot?.last && snapshot.lastUntil > this.now() ? snapshot.last : refreshed;
+  }
+
   async candidates(accounts: Credential[], model: string, reserve = false): Promise<Credential[]> {
     const target = model.toLowerCase().replace(/\[1m\]$/, "");
     const scored = await Promise.all(accounts.map(async account => {
-      const windows = await this.windows(account);
+      const windows = await this.#recentWindows(account);
       const relevant = windows.filter(w => {
         if (!w.scope) return true;
         const name = w.scope.toLowerCase().replace(/[ .]+/g, "-").replace(/^claude-/, "");

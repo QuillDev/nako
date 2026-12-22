@@ -42,13 +42,15 @@ Nako can start independent work in a separate Portal chat with normal tools and 
 
 In the desktop app on macOS or Windows, press the Dive button at the bottom of the sidebar. If this computer isn't shared yet, the app asks first. The main window minimizes and a dot appears at the top center of the screen. The call shares your screen and mic with OpenAI. There is no wake word: while the dot is live, Dive can act on anything it hears.
 
-Click the dot to mute or unmute. The card under it shows your request, the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
+Only Dive hears you. Nothing is transcribed, and Nako stays out of the call until Dive sends it a question or a task with `nako_agent`. Ask for Nako by name, or for something outside the desktop. Nako's answer goes to Dive and is read aloud. Longer work runs in its own Portal chat. Nako can look at the screen but not control it.
 
-The dot shows an orange shield while OpenAI checks an action, an orange skip icon when one action didn't run, and an orange ear when Dive acted before hearing a request. The call continues in all three. A red shield means a safety check blocked the action, which ends the call. The card gives the reason.
+Click the dot to mute or unmute. The card under it shows the current step and Nako's answer. The stop button on the card, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Nako moves the mouse, clicks pass through the dot and card, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
+
+The dot shows an orange shield while OpenAI checks an action, an orange skip icon when an action didn't run, and a red shield when a safety check blocked one. The call continues, and the card gives the reason. Dive can't ask you to confirm an action during a call, so it skips actions that need confirmation.
 
 ### Voice calls
 
-Call shares your mic with OpenAI. Wait for Mic live, then speak, interrupt or type. With local dictation enabled in Settings → Models, the host also transcribes speech. Ask questions and follow up naturally, without naming Nako. Dive handles desktop actions and Nako answers in the viewer. The comment judge (or chat model) checks for finished thoughts and distinguishes questions from actions. Starting with “ask Nako” still skips that check. Without dictation, type requests for Nako. Mute discards pending speech but keeps replies audible.
+This applies to calls on hosted desktops. Call shares your mic with OpenAI. Wait for Mic live, then speak, interrupt or type. With local dictation enabled in Settings → Models, the host also transcribes speech. Ask questions and follow up naturally, without naming Nako. Dive handles desktop actions and Nako answers in the viewer. The comment judge (or chat model) checks for finished thoughts and distinguishes questions from actions. Starting with “ask Nako” still skips that check. Without dictation, type requests for Nako. Mute discards pending speech but keeps replies audible.
 
 The Linux client needs `pacat`; the host uses private audio pipes, not its own microphone or speakers. It needs `/usr/bin/mkfifo`, `/usr/bin/cat`, an executable temporary directory and FFmpeg with the `flite` filter. The host reads short Nako replies aloud locally in English, including sign-in updates. Dive can point and draw, but its text and audio are not shown or played. Use headphones to avoid echo.
 

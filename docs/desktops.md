@@ -48,6 +48,8 @@ Click Nako to mute or unmute. While you're muted she dims and shows a crossed-ou
 
 A counter appears beside Nako when she has threads running for the call. Click it to list up to five, with any that need you always included, and click one to open its chat in Portal. It turns orange when a thread needs you. Finished threads stay listed until the call ends.
 
+When a thread can't go on without you, a card drops down with a soft pop. Approve or deny a command there, or type an answer to a question. A command too long to show in full, or a password, opens the chat instead. Approvals only work by clicking, never by voice, and Dive's own clicks and typing can't reach the card.
+
 A badge on Nako shows an orange shield while OpenAI checks an action, an orange skip icon when an action didn't run, a red shield when a safety check blocked one, and a red speech bubble when Nako couldn't answer. The call continues, and the card gives the reason. While you're muted, the crossed-out mic takes the badge's place. Dive can't ask you to confirm an action during a call, so it skips actions that need confirmation.
 
 ### Voice calls

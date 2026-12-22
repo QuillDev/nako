@@ -106,26 +106,14 @@ pub enum Sound {
 }
 
 impl Sound {
-    /// Soft, low pops at 48 kHz: pitch, start, length and volume of each.
+    /// Mono 16-bit little-endian samples at 48 kHz.
     fn samples(self) -> Vec<i16> {
-        let pops: &[(f32, f32, f32, f32)] = match self {
-            Self::Need => &[(294., 0., 0.24, 0.24)],
-            Self::Yes => &[(294., 0., 0.14, 0.13), (392., 0.07, 0.2, 0.13)],
-            Self::No => &[(294., 0., 0.14, 0.13), (233., 0.07, 0.2, 0.14)],
+        let bytes: &[u8] = match self {
+            Self::Need => include_bytes!("../../../assets/sounds/need.pcm"),
+            Self::Yes => include_bytes!("../../../assets/sounds/yes.pcm"),
+            Self::No => include_bytes!("../../../assets/sounds/no.pcm"),
         };
-        let mut out = vec![0f32; 14_400];
-        for &(pitch, start, length, volume) in pops {
-            let mut phase = 0f32;
-            for (i, sample) in out.iter_mut().skip((start * 48_000.) as usize).take((length * 48_000.) as usize).enumerate() {
-                let t = i as f32 / 48_000.;
-                phase += std::f32::consts::TAU * pitch * (1. - 0.22 * (-t * 30.).exp()) / 48_000.;
-                // Eased at both ends, so it never clicks.
-                let ease = |x: f32| 0.5 - 0.5 * (std::f32::consts::PI * x.clamp(0., 1.)).cos();
-                let shape = ease(t / 0.016) * ease((length - t) / 0.05) * (-t * 4.5 / length).exp();
-                *sample += volume * shape * phase.sin();
-            }
-        }
-        out.into_iter().map(|s| (s * 32_767.) as i16).collect()
+        bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()
     }
 }
 

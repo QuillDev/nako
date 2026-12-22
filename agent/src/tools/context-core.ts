@@ -87,7 +87,10 @@ type DocArgs = { doc_id?: string; log_outcome?: "hit" | "miss"; query?: string; 
 function docAction(deps: CoreContextDeps, args: DocArgs, skipErp: boolean) {
   if (!args.doc_id) return { error: "doc_id is required with log_outcome" };
   if (skipErp && args.doc_id.startsWith("erp:")) return { error: "Use connected ERP tools for ERP context." };
-  if (!args.log_outcome) return readDoc(deps, args.doc_id, args.limit);
+  if (!args.log_outcome) {
+    const read = readDoc(deps, args.doc_id, args.limit);
+    return skipErp && read.doc?.source === "erp_context" ? { error: "Use connected ERP tools for ERP context." } : read;
+  }
   return logDocOutcome(deps, { outcome: args.log_outcome, doc_id: args.doc_id, query: args.query, how_found: args.how_found, notes: args.notes });
 }
 

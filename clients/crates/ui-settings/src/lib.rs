@@ -483,18 +483,6 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .child(section_heading("Server & client", k))
         .child(server_row(s, k))
         .children(s.owner().then(|| build_row(s, k)))
-        .child(
-            row()
-                .w_full()
-                .pt(6.0)
-                .child(
-                    Button::new("Sign out")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press(AppState::sign_out)
-                        .build(k),
-                ),
-        )
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -132,6 +132,12 @@ impl Live {
             if self.passage.is_none() {
                 self.passage = Passage::open().await;
             }
+            if self.passage.is_none() && OVERLAY.get().is_some_and(|o| o.guarded()) {
+                return self.refuse();
+            }
+        }
+        if events.iter().any(|e| matches!(e, Key { .. } | Text { .. })) && OVERLAY.get().is_some_and(|o| o.typing()) {
+            return self.refuse();
         }
         let ok = self.input.apply(events).is_ok();
         // The OS delivers posted events a little later.
@@ -139,6 +145,12 @@ impl Live {
             passage.until = Instant::now() + QUIET;
         }
         ok
+    }
+
+    /// Lets go of everything, as after any refused input.
+    fn refuse(&mut self) -> bool {
+        let _ = self.input.apply(vec![DesktopInput::Release]);
+        false
     }
 
     async fn next(&mut self) -> Result<Event, ()> {

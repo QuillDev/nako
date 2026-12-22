@@ -47,6 +47,12 @@ export type SkydiveNotice = z.infer<typeof SkydiveNotice>;
 export const SkydiveTaskState = z.enum(["running", "waiting", "done", "failed"]);
 export const SkydiveTask = z.object({ session: z.string(), label: z.string(), state: SkydiveTaskState });
 export type SkydiveTask = z.infer<typeof SkydiveTask>;
+/** What a waiting thread needs from the owner. An approval carries its request id and exact command. */
+export const SkydiveNeedKind = z.enum(["approval", "question", "secret"]);
+export const SkydiveNeed = z.object({
+  session: z.string(), kind: SkydiveNeedKind, text: z.string(), request: z.string().optional(), detail: z.string().optional(),
+});
+export type SkydiveNeed = z.infer<typeof SkydiveNeed>;
 /** What Dive asked Nako, until she answers. */
 export const SkydiveQuestion = z.object({ text: z.string(), failed: z.boolean() });
 export type SkydiveQuestion = z.infer<typeof SkydiveQuestion>;
@@ -63,6 +69,7 @@ export const SkydiveStatus = z.object({
   activity: SkydiveActivity.array().optional(),
   tasks: SkydiveTask.array().optional(),
   question: SkydiveQuestion.optional(),
+  needs: SkydiveNeed.array().optional(),
   annotations: SkydiveAnnotations.optional(),
   cursor: SkydiveCursor.optional(),
 });

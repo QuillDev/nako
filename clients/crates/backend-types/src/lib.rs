@@ -230,6 +230,10 @@ pub enum BackendCmd {
         request: std::sync::Arc<()>,
         since: Option<i64>,
     },
+    ReplyToThread {
+        session: String,
+        text: String,
+    },
     SendMiniMessage {
         session: String,
         group: String,

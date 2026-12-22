@@ -1831,6 +1831,33 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
     expect((await messages(job.id))[0]).toContain("Pull last month's numbers");
     await waitFor(() => dive.frame(frame).status.tasks?.[0]?.state === "done" || !runtime.busy);
     expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, label: "Pull last month's numbers" }]);
+    const report = (await tools()).find(t => t.name === "skydive_report")!;
+    const jobTurn = (text: string) => runtime.handleInbound({
+      platform: "portal", accountId: "default", chatId: job.chat_id!, userId: "owner", text, sender: { type: "user", id: "owner" },
+    }, { ask: async () => undefined });
+    const answers: unknown[] = [];
+    runtime.facade.runTurn = async ({ session, text }, { ask }) => {
+      if (text === "clean up") answers.push(await ask({ method: "approval", params: { description: "Run a command", command: "rm old.csv", choices: ["once", "deny"] } }));
+      if (text === "go") {
+        await report.execute({ message: "Which month?", need_input: true },
+          { sessionId: session.id, chatId: session.chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome });
+      }
+      return { outcome: "success", text: "" };
+    };
+    await jobTurn("go");
+    expect(dive.frame(frame).status.needs).toEqual([{ session: job.id, kind: "question", text: "Which month?" }]);
+    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "waiting" }]);
+    await jobTurn("November");
+    expect(dive.frame(frame).status.needs).toEqual([]);
+    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "done" }]);
+    const cleanup = jobTurn("clean up");
+    await waitFor(() => !!dive.frame(frame).status.needs?.length);
+    const [need] = dive.frame(frame).status.needs!;
+    expect(need).toMatchObject({ session: job.id, kind: "approval", text: "Run a command", detail: "rm old.csv" });
+    expect(await runtime.answerAsk(need!.request!, { choice: "once" })).toBe(true);
+    await cleanup;
+    expect(answers).toEqual([{ choice: "once" }]);
+    expect(dive.frame(frame).status.needs).toEqual([]);
     expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
     expect(dive.frame(frame).status.active).toBe(true);
     dive.stop();

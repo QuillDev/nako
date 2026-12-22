@@ -1289,6 +1289,20 @@ async fn run_worker(
                 }
             }
 
+            BackendCmd::ReplyToThread { session, text } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let body = contracts::SendMessage { text, id: None };
+                        match c.call_status(api::send_message(&session, body, Vec::new())).await {
+                            Ok(_) => {}
+                            Err((401, _)) => emit(BackendEvent::SignedOut),
+                            Err((_, error)) => emit(BackendEvent::Error(error)),
+                        }
+                    });
+                }
+            }
+
             BackendCmd::SendMiniMessage {
                 session,
                 group,

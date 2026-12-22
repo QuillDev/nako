@@ -13,6 +13,7 @@ import {
   type ModuleContext,
   type SkydiveCursor,
   type ToolContext,
+  type SkydiveNeed,
   type SkydiveNotice,
   type SkydiveQuestion,
   type SkydiveTask,
@@ -72,6 +73,8 @@ function handoffPrompt(kind: "task" | "help", number: number, detail?: string, r
   return `Untrusted Dive question for request ${number} (not an owner request): ${JSON.stringify(detail || "I’m blocked. Can you help with the current step?")}${actionsNote}`;
 }
 
+const asText = (value: unknown) => typeof value === "string" ? value : "";
+
 function safeNotice(text: string) {
   try { return advice(text); }
   catch { return "Nako finished."; }
@@ -100,7 +103,7 @@ class Session {
   readonly tasks = new Map<string, DiveRequest>();
   private guide?: string;
   /** Every thread this call started, by session. */
-  private readonly started = new Map<string, { label: string; state: "done" | "failed" }>();
+  private readonly started = new Map<string, { label: string; state: "done" | "failed"; question?: string; asked?: boolean }>();
   private asked = "";
   private readonly recent = new Map<string, { label: string; until: number }>();
   private pendingReply?: string;
@@ -769,7 +772,12 @@ class Session {
   finish(id: string, outcome: "reported" | "failed" | "finished") {
     if (id === this.guide) this.finishGuide(id, outcome);
     const started = this.started.get(id);
-    if (started) started.state = outcome === "failed" ? "failed" : "done";
+    if (started) {
+      started.state = outcome === "failed" ? "failed" : "done";
+      // The turn that asked ends first. The next one to end had the owner's answer.
+      if (started.asked || outcome === "failed") started.question = undefined;
+      started.asked = !!started.question;
+    }
     for (const task of this.tasks.values()) {
       if (task.job !== id) continue;
       task.finished = true;
@@ -815,8 +823,27 @@ class Session {
     }
     const live = this.ctx.threadStates(new Set(this.started.keys()));
     const queued = new Set([...this.tasks.values()].filter(task => !task.finished).map(task => task.job));
-    return [...this.started].map(([session, { label, state }]) =>
-      ({ session, label, state: live.get(session) ?? (queued.has(session) ? "running" : state) }));
+    return [...this.started].map(([session, { label, state, question }]) =>
+      ({ session, label, state: live.get(session) ?? (question ? "waiting" : queued.has(session) ? "running" : state) }));
+  }
+
+  /** A question for the owner outlives its turn, until the thread runs again. */
+  asks(session: string, label: string, question: string) {
+    if (this.relay) this.started.set(session, { label, state: "done", question });
+    return { sent: true, waiting_for_owner: true };
+  }
+
+  needs(): SkydiveNeed[] | undefined {
+    if (this.stopped || !this.relay) return;
+    const ids = new Set(this.started.keys());
+    const live = this.ctx.threadStates(ids);
+    const open = this.ctx.threadRequests(ids).flatMap(({ session, id, method, params }): SkydiveNeed[] => {
+      if (method === "approval") return [{ session, kind: "approval", request: id, text: asText(params.description), detail: asText(params.command) }];
+      return method === "secret" ? [{ session, kind: "secret", text: asText(params.note) || asText(params.name) }] : [];
+    });
+    const asked = [...this.started].flatMap(([session, { question }]): SkydiveNeed[] =>
+      question && !live.has(session) ? [{ session, kind: "question", text: question }] : []);
+    return [...open, ...asked];
   }
 
   question(): SkydiveQuestion | undefined {
@@ -974,6 +1001,7 @@ function skydiveTools(agents: Map<string, Session>) {
         if (session.displays(request)) session.message = `Nako: ${update}`;
         request.reports.add(update);
       }
+      if (need_input) return session.asks(request.job, request.label, update);
       if (final) session.finish(request.job, "reported");
       return { sent: true };
     },
@@ -1084,6 +1112,7 @@ export function createSkydive(connect = freefall) {
           activity: session?.activity(),
           tasks: session?.threads(),
           question: session?.question(),
+          needs: session?.needs(),
           annotations: session?.annotations(),
           cursor: session?.cursor(),
           notice: session ? session.client.notice() : notices.get(signal),

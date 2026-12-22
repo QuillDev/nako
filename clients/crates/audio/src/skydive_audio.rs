@@ -18,6 +18,8 @@ pub struct Call {
     /// Loudness of the latest mic samples, 0 to 1.
     pub level: f32,
     voice: Voice,
+    /// What is left of a sound to play.
+    sound: Vec<i16>,
     deadline: f64,
 }
 
@@ -30,6 +32,7 @@ impl Call {
             ready: false,
             level: 0.,
             voice: Voice::default(),
+            sound: Vec::new(),
             deadline: now + 45.,
         })
     }
@@ -37,6 +40,10 @@ impl Call {
     /// The owner is talking, or stopped a moment ago.
     pub fn speaking(&self, now: f64) -> bool {
         !self.muted && now < self.voice.until
+    }
+
+    pub fn play(&mut self, sound: Sound) {
+        self.sound = sound.samples();
     }
 
     pub fn toggle_mute(&mut self) -> Result<(), String> {
@@ -59,6 +66,14 @@ impl Call {
             );
             self.ready = true;
         }
+        if samples.is_empty() {
+            samples = std::mem::take(&mut self.sound);
+        } else {
+            let take = self.sound.len().min(samples.len());
+            for (sample, sound) in samples.iter_mut().zip(self.sound.drain(..take)) {
+                *sample = sample.saturating_add(sound);
+            }
+        }
         let mic = self.device.exchange(&samples, self.muted)?;
         if !self.started && mic.is_empty() {
             // Permission may still be pending. Don't start sharing the screen yet.
@@ -79,6 +94,26 @@ impl Call {
             .flat_map(|s| s.to_le_bytes())
             .collect();
         Ok(Some(STANDARD.encode(bytes)))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Sound {
+    /// Nako needs the owner.
+    Need,
+    Yes,
+    No,
+}
+
+impl Sound {
+    /// Mono 16-bit little-endian samples at 48 kHz.
+    fn samples(self) -> Vec<i16> {
+        let bytes: &[u8] = match self {
+            Self::Need => include_bytes!("../../../assets/sounds/need.pcm"),
+            Self::Yes => include_bytes!("../../../assets/sounds/yes.pcm"),
+            Self::No => include_bytes!("../../../assets/sounds/no.pcm"),
+        };
+        bytes.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect()
     }
 }
 

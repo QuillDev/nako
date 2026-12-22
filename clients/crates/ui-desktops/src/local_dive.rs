@@ -2,7 +2,7 @@
 
 use crate::desktop_viewer::skydive::annotations_overlay;
 use nako_client_backend_types::overlay::{self, OVERLAY};
-use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNoticeKind, SkydivePoint, SkydiveTask as Task, SkydiveTaskState as TaskState};
+use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNeed, SkydiveNeedKind, SkydiveNoticeKind, SkydivePoint, SkydiveTask as Task, SkydiveTaskState as TaskState};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
 use nako_client_ui_common::icons;
@@ -10,23 +10,37 @@ use nako_rune_ui::theme::{nako_kit, rgb};
 use rune::{
     Align, AnimExt, Color, Curve, Cx, DisplayTarget, Easing, El, KeyPolicy, LineCap, Live, LiveShape,
     LoopSpec, OverlayHandle, OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, Pixels,
-    PointerEdgePolicy, ScreenEdge, Shape, Spring, SurfaceFit, TextStyle, Transition, Tx, canvas, canvas_live, el, icon, row,
+    PointerEdgePolicy, ScreenEdge, Shape, Spring, SurfaceFit, TextEdit, TextStyle, Transition, Tx, canvas, canvas_live, col, el, icon, row,
     text,
 };
-use rune_kit::Kit;
+use rune_kit::{Kit, TextInput};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-const SIZE: (f32, f32) = (560.0, 340.0);
+const SIZE: (f32, f32) = (560.0, 460.0);
 const DOT: f32 = 40.0;
+/// The island's top edge, and its corners once it opens. Everything round inside keeps
+/// this radius from the corner: its own radius plus its distance to the edge.
+const TOP: f32 = 9.0;
+const ROUND: f32 = 28.0;
+const STOP: f32 = 24.0;
+/// The top row once it holds two lines or has something under it.
+const TALL: f32 = 56.0;
+/// From Nako's middle to the text beside her, and the step between two lines.
+const BESIDE: f32 = 26.0;
+const LINE: f32 = 19.0;
+/// The need's controls, their distance to the edge and the inset of their text.
+const CONTROL: f32 = 32.0;
+const EDGE: f32 = 12.0;
+const LABEL: f32 = 14.0;
+const NEED: f32 = 404.0;
 const PILL: f32 = 240.0;
 /// Waveform bars on each side of Nako.
 const BARS: usize = 12;
 const WAVE: f32 = 216.0;
 const WAVE_SECONDS: f64 = 1.0 / 60.0;
-const WORD_GAP: f32 = 3.64;
-const MAX_LINE: f32 = 460.0;
+const MAX_LINE: f32 = 340.0;
 const CHIP_SECONDS: f64 = 1.7;
 const RESULT_SECONDS: f64 = 6.0;
 
@@ -479,11 +493,6 @@ fn width(line: &str) -> f32 {
     rune::text::measure(line, &[], body(), None).0
 }
 
-fn words_width(line: &str) -> f32 {
-    let count = line.split_whitespace().count();
-    line.split_whitespace().map(width).sum::<f32>() + count.saturating_sub(1) as f32 * WORD_GAP
-}
-
 /// One line that fits the overlay, cut at a word.
 fn fit(line: &str, size: f32) -> String {
     let line = line.lines().find(|line| !line.trim().is_empty()).unwrap_or_default().trim();
@@ -509,20 +518,37 @@ fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
 
 struct Floating {
     dive: OverlayHandle<LocalDive>,
+    need: OverlayHandle<NeedCard>,
     visible: Arc<AtomicBool>,
+    needed: Arc<AtomicBool>,
 }
 
 impl overlay::Overlay for Floating {
     fn let_go(&self, done: Box<dyn FnOnce() + Send>) {
+        // Also while hidden, so a card that opens meanwhile lets clicks through too.
+        self.need.set_input(OverlayInput::None);
         if !self.visible.load(Ordering::Relaxed) {
             return done();
         }
         self.dive.set_input(OverlayInput::None);
-        self.dive.after_committed(move |_, _, _| done());
+        if !self.needed.load(Ordering::Relaxed) {
+            return self.dive.after_committed(move |_, _, _| done());
+        }
+        let need = self.need.clone();
+        self.dive.after_committed(move |_, _, _| need.after_committed(move |_, _, _| done()));
+    }
+
+    fn guarded(&self) -> bool {
+        self.needed.load(Ordering::Relaxed)
+    }
+
+    fn typing(&self) -> bool {
+        self.needed.load(Ordering::Relaxed) && TYPING.load(Ordering::Relaxed)
     }
 
     fn take_back(&self) {
         self.dive.set_input(OverlayInput::Regions);
+        self.need.set_input(OverlayInput::Regions);
     }
 }
 
@@ -531,11 +557,15 @@ pub fn overlay(
     dive: OverlayHandle<LocalDive>,
     pointer: OverlayHandle<Pointer>,
     drawings: OverlayHandle<Drawings>,
+    need: OverlayHandle<NeedCard>,
 ) -> Overlay {
     let visible = Arc::new(AtomicBool::new(false));
+    let needed = Arc::new(AtomicBool::new(false));
     let _ = OVERLAY.set(Box::new(Floating {
         dive: dive.clone(),
+        need: need.clone(),
         visible: visible.clone(),
+        needed: needed.clone(),
     }));
     let fade = Duration::from_millis(200);
     Box::new(move |mut shown| {
@@ -550,9 +580,40 @@ pub fn overlay(
             s.shown = drawn;
             changed
         });
+        let first = shown.as_ref().and_then(|shown| shown.needs.first().cloned());
+        let more = shown.as_ref().map_or(0, |shown| shown.needs.len().saturating_sub(1));
+        let task = first.as_ref().and_then(|need| shown.as_ref()?.tasks.iter().find(|t| t.session == need.session));
+        let label = task.map(|task| task.label.clone()).unwrap_or_default();
+        let open = first.is_some();
+        if needed.swap(open, Ordering::Relaxed) != open {
+            if open {
+                need.fade_in(fade);
+            } else {
+                TYPING.store(false, Ordering::Relaxed);
+                need.update(|s, tx| s.close(tx));
+                need.fade_out(fade);
+            }
+        }
+        // After it shows, so the content comes in with the island.
+        if let Some(first) = first {
+            need.update_if(move |s, tx| s.follow(first, label, more, tx));
+        }
         match shown {
             Some(shown) => {
-                dive.update_if(move |s, tx| s.follow(shown, tx));
+                let need = need.clone();
+                dive.update_if(move |s, tx| {
+                    let changed = s.follow(shown, tx);
+                    let place = (TOP + below(s), island(s));
+                    need.update_if(move |s, tx| {
+                        let moved = (s.top, s.island) != place;
+                        (s.top, s.island) = place;
+                        if moved {
+                            tx.animated();
+                        }
+                        moved
+                    });
+                    changed
+                });
                 if !visible.swap(true, Ordering::Relaxed) {
                     dive.fade_in(fade);
                     // Up front, so its window never appears in the middle of an input batch.
@@ -575,36 +636,121 @@ fn fade(seconds: f32) -> Curve {
     Curve::tween(seconds, Easing::EASE_OUT)
 }
 
-fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
-    let center = SIZE.0 / 2.0;
-    let mut root = el().w_full().h_full();
-    if let Some(card) = card(s) {
-        root = root.child(card);
+/// Every size and position of the island moves on this one spring. It bounces a little as it
+/// opens and not at all as it closes, so it never gets smaller than Nako.
+fn morph(size: (f32, f32)) -> Curve {
+    Curve::from(Spring::from_omega_zeta(17.0, if size == (DOT, DOT) { 1.0 } else { 0.78 }))
+}
+
+/// Shows `stage`, laid out like the whole window, only inside the island's moving edge.
+fn inside(size: (f32, f32), stage: El) -> El {
+    let anchor = el().size(0.0, 0.0).child(stage.absolute(-SIZE.0 / 2.0, -TOP).size(SIZE.0, SIZE.1));
+    let edge = el()
+        .key("inside")
+        .animated_width(size.0, morph(size))
+        .animated_height(size.1, morph(size))
+        .clip_rounded(ROUND)
+        .child(row().absolute(0.0, 0.0).w_full().h(0.0).justify_center().child(anchor));
+    row().key("inside-row").absolute(0.0, TOP).w(SIZE.0).justify_center().child(edge)
+}
+
+/// Puts `child` at `x`, `y`, and moves it there with the island when they change.
+fn rail(size: (f32, f32), key: &str, x: f32, y: f32, child: El) -> El {
+    col()
+        .key(key.to_owned())
+        .absolute(0.0, 0.0)
+        .child(el().animated_height(y, morph(size)))
+        .child(row().child(el().animated_width(x, morph(size))).child(child))
+}
+
+/// Content comes into focus once the island has room for it, and leaves before it shrinks.
+trait Focus {
+    fn focus(self) -> Self;
+}
+
+impl Focus for El {
+    fn focus(self) -> Self {
+        self.transition(Transition::blur(6.0).combined(Transition::scale(0.94)).combined(Transition::opacity()))
+            .transition_motion(fade(0.24).delay(0.1), fade(0.11))
     }
-    if let Some(label) = &s.chip {
-        let w = rune::text::measure(label, &[], TextStyle::new(12.0, 400.0), None).0 + 20.0;
-        root = root.child(
-            row()
-                .key(label.clone())
-                .absolute(center - w / 2.0, 54.0)
-                .size(w, 26.0)
-                .center()
-                .radius(13.0)
-                .fill(rgb(0x111114))
-                .border(1.0, Color::WHITE.alpha(0.14))
-                .shadow(6.0, 20.0, Color::BLACK.alpha(0.4))
-                .child(text(label.clone()).font(TextStyle::new(12.0, 400.0)).color(rgb(0x8e8e99)))
-                .transition(Transition::offset(0.0, -4.0).combined(Transition::opacity()))
-                .transition_motion(fade(0.25), fade(0.3)),
-        );
-    }
-    if !s.tasks.is_empty() {
-        if s.listing {
-            root = root.child(task_list(s));
+}
+
+fn needed(s: &LocalDive) -> Option<&SkydiveNeed> {
+    s.last.as_ref()?.needs.first()
+}
+
+fn listed(s: &LocalDive) -> bool {
+    s.listing && !s.tasks.is_empty() && needed(s).is_none()
+}
+
+/// The height of the row with Nako in it. The thread list or a need starts under it.
+fn below(s: &LocalDive) -> f32 {
+    let two = matches!(lines(s), Some((_, Some(_))));
+    if two || listed(s) || needed(s).is_some() { TALL } else { DOT }
+}
+
+/// Nako's middle, from the island's left edge. She leads the row, and takes the middle
+/// when there is nothing beside her or the waveform runs both ways.
+fn nako_x(s: &LocalDive, w: f32) -> f32 {
+    if lines(s).is_none() { w / 2.0 } else { below(s) / 2.0 }
+}
+
+/// The one shape everything sits in.
+fn island(s: &LocalDive) -> (f32, f32) {
+    let row = below(s);
+    let w = match lines(s) {
+        None => if s.open() { PILL } else { DOT },
+        Some((first, second)) => {
+            let text = width(&first).max(second.as_deref().map_or(0.0, width));
+            let end = if stoppable(s) { 10.0 + STOP / 2.0 + row / 2.0 } else { 18.0 };
+            row / 2.0 + BESIDE + text + end
         }
-        root = root.child(task_chip(s));
+    };
+    if let Some(need) = needed(s) {
+        (w.max(NEED), row + need_height(need))
+    } else if listed(s) {
+        (w.max(340.0), row + recent(s).len() as f32 * ROW + EDGE)
+    } else {
+        (w, row)
     }
-    root.child(pill(s))
+}
+
+fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
+    let (w, h) = island(s);
+    let shell = el()
+        .key("island")
+        .hit()
+        .animated_width(w, morph((w, h)))
+        .animated_height(h, morph((w, h)))
+        .radius(ROUND)
+        .fill(rgb(0x111114))
+        .border(1.0, Color::WHITE.alpha(0.14))
+        .shadow(10.0, 32.0, Color::BLACK.alpha(0.42));
+    // It stays mounted and only fades, centered on Nako and cut by the island's edge.
+    let wave = el().size(0.0, 0.0).child(canvas_live(&s.wave).absolute(-WAVE / 2.0, -11.5).size(WAVE, 23.0));
+    let wave = row()
+        .key("wave")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .animated_height(below(s), morph((w, h)))
+        .center()
+        .child(wave)
+        .opacity(if s.open() { 1.0 } else { 0.0 })
+        .opacity_motion(fade(if s.open() { 0.2 } else { 0.07 }));
+    let face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(ROUND).child(wave);
+    let mut root = el()
+        .w_full()
+        .h_full()
+        .child(row().key("island-row").absolute(0.0, TOP).w(SIZE.0).justify_center().child(shell.child(face)));
+    let mut stage = card(s, el().key("stage"));
+    if listed(s) {
+        stage = stage.child(task_list(s));
+    }
+    root = root.child(inside((w, h), stage));
+    if !s.tasks.is_empty() {
+        root = root.child(rail((w, h), "chip", SIZE.0 / 2.0 + w / 2.0 + 8.0, TOP + below(s) / 2.0 - 13.0, task_chip(s)));
+    }
+    root.child(rail((w, h), "nako-rail", SIZE.0 / 2.0 - w / 2.0 + nako_x(s, w) - DOT / 2.0, TOP + below(s) / 2.0 - DOT / 2.0, pill(s)))
 }
 
 const ROW: f32 = 32.0;
@@ -657,14 +803,13 @@ fn task_chip(s: &LocalDive) -> El {
         .find(|state| has(*state))
         .unwrap_or(TaskState::Done);
     let count = s.tasks.iter().filter(|t| t.state == state).count();
-    let left = SIZE.0 / 2.0 + if s.open() { PILL } else { DOT } / 2.0 + 8.0;
     row()
         .key("tasks")
         .hit()
         .label("Nako's tasks")
-        .absolute(left, 16.0)
         .h(26.0)
-        .px(8.0)
+        .pl(6.0)
+        .pr(9.0)
         .gap(5.0)
         .center_y()
         .radius(13.0)
@@ -681,6 +826,219 @@ fn task_chip(s: &LocalDive) -> El {
         .transition_motion(fade(0.25), fade(0.2))
 }
 
+static TYPING: AtomicBool = AtomicBool::new(false);
+/// A longer command doesn't fit, so it is reviewed in the chat.
+const DETAIL: usize = 280;
+/// Ignores a click already on its way when the card appears.
+const SETTLE: f64 = 0.5;
+
+/// Drops down when a thread can't go on without the owner. It has its own window, because
+/// one that takes typing also takes the keyboard on any click.
+pub struct NeedCard {
+    need: Option<SkydiveNeed>,
+    task: String,
+    more: usize,
+    /// Where its content starts, and the size of the island in the other window.
+    top: f32,
+    island: (f32, f32),
+    since: f64,
+    draft: TextEdit,
+    kit: Kit,
+}
+
+impl Default for NeedCard {
+    fn default() -> Self {
+        Self { need: None, task: String::new(), more: 0, top: TOP, island: (DOT, DOT), since: 0.0, draft: TextEdit::default(), kit: nako_kit(true) }
+    }
+}
+
+impl NeedCard {
+    fn follow(&mut self, need: SkydiveNeed, task: String, more: usize, tx: &mut Tx) -> bool {
+        let new = self.need.as_ref() != Some(&need);
+        if new {
+            self.draft = TextEdit::default();
+            self.since = tx.clock();
+            tx.animated();
+        }
+        let changed = new || self.more != more || self.task != task;
+        (self.need, self.task, self.more) = (Some(need), task, more);
+        changed
+    }
+
+    /// The need, once the card has been up long enough to be read as one.
+    fn settled(&self, tx: &Tx) -> Option<SkydiveNeed> {
+        self.need.clone().filter(|_| tx.clock() - self.since >= SETTLE)
+    }
+
+    fn approve(&mut self, approve: bool, tx: &mut Tx) {
+        if let Some(need) = self.settled(tx) {
+            app(move |s, tx| s.answer_local_approval(need, approve, tx));
+        }
+    }
+
+    fn reply(&mut self, tx: &mut Tx) {
+        let text = self.draft.text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if let Some(need) = self.settled(tx) {
+            self.draft = TextEdit::default();
+            app(move |s, tx| s.reply_local_need(need, text, tx));
+        }
+    }
+
+    /// Takes the content away first, while the window fades.
+    fn close(&mut self, tx: &mut Tx) {
+        self.need = None;
+        tx.animated();
+    }
+
+    fn open_chat(&mut self) {
+        if let Some(need) = &self.need {
+            open_thread(need.session.clone());
+        }
+    }
+}
+
+fn open_thread(session: String) {
+    app(move |s, tx| {
+        let _ = tx.open_url(&format!("{}/#/c/{session}", s.origin_str()));
+    });
+}
+
+fn need_scene(s: &mut NeedCard, kind: SkydiveNeedKind, task: &str, text: &str, detail: Option<&str>) {
+    let detail = detail.map(str::to_owned);
+    s.need = Some(SkydiveNeed { session: "s".into(), kind, text: text.into(), request: detail.as_ref().map(|_| "r".into()), detail });
+    s.task = task.into();
+}
+
+pub fn need_spec() -> OverlaySpec<NeedCard> {
+    OverlaySpec::new("local-dive-need", (560.0, 460.0), need_card)
+        .options(OverlayOptions {
+            display: DisplayTarget::UnderPointer,
+            follow_pointer: true,
+            placement: Some(OverlayPlacement::Edge {
+                edge: ScreenEdge::Top,
+                margin: 0.0,
+                align: Align::Center,
+                inset: 0.0,
+            }),
+            input: OverlayInput::Regions,
+            exclude_from_capture: true,
+            keys: KeyPolicy::OnDemand,
+            ..Default::default()
+        })
+        .srgb_blend(true)
+        .scenes(&[
+            ("approval", |s| need_scene(s, SkydiveNeedKind::Approval, "Clean up old invoice exports", "Run a terminal command", Some("rm -r ~/exports/invoices-2025"))),
+            ("long", |s| need_scene(s, SkydiveNeedKind::Approval, "Clean up old invoice exports", "Run a terminal command", Some(&"rm -r ~/exports/invoices-2025 ".repeat(12)))),
+            ("question", |s| need_scene(s, SkydiveNeedKind::Question, "Draft the reply to Alex", "Should I send it from your work or personal email?", None)),
+            ("secret", |s| need_scene(s, SkydiveNeedKind::Secret, "Check the shipping dashboard", "Password for the shipping dashboard", None)),
+        ])
+}
+
+const NEED_TEXT: TextStyle = TextStyle::new(14.0, 500.0);
+const NEED_DETAIL: TextStyle = TextStyle::new(12.0, 400.0);
+
+/// The need's height, which the island has to match from its own window.
+fn need_height(need: &SkydiveNeed) -> f32 {
+    let inner = NEED - 2.0 * EDGE - 2.0 * LABEL;
+    let tall = |line: &str, font| rune::text::measure(line, &[], font, Some(inner)).1;
+    let detail = need.detail.as_deref().filter(|d| !d.is_empty());
+    let detail = detail.map_or(0.0, |d| tall(&short(d, DETAIL), NEED_DETAIL) + 20.0 + 10.0);
+    16.0 + 10.0 + tall(&short(&need.text, 160), NEED_TEXT) + 10.0 + detail + CONTROL + EDGE
+}
+
+fn need_card(s: &NeedCard, _: &mut Cx<NeedCard>) -> El {
+    let root = el().w_full().h_full().on_window_focus(|_: &mut NeedCard, focused, _| TYPING.store(focused, Ordering::Relaxed));
+    let Some(need) = &s.need else { return root.child(inside(s.island, el().key("stage"))) };
+    let (fg, muted, amber) = (rgb(0xececef), rgb(0x8e8e99), rgb(0xf59e0b));
+    let small = TextStyle::new(12.0, 400.0);
+    let button = |label: &'static str, main: bool| {
+        row()
+            .key(label)
+            .hit()
+            .label(label)
+            .h(CONTROL)
+            .px(LABEL)
+            .center()
+            .radius(CONTROL / 2.0)
+            .fill(if main { rgb(0xdb2777) } else { Color::WHITE.alpha(0.08) })
+            .hover_scale(1.03)
+            .press_scale(0.96)
+            .child(text(label).font(TextStyle::new(13.0, 500.0)).color(if main { Color::WHITE } else { fg }).nowrap())
+    };
+    // The mark is drawn in the middle of its box, so pull the box out to line its stroke up with the text.
+    let mark = el().size(3.0, 14.0).child(el().absolute(-5.5, 0.0).child(state_mark(TaskState::Waiting)));
+    let mut head = row().w_full().h(16.0).px(LABEL).center_y().gap(8.0).child(mark).child(
+        text(s.task.clone()).font(small).color(muted).truncate().grow(1.0).min_w(0.0),
+    );
+    if s.more > 0 {
+        head = head.child(text(format!("{} more", s.more)).font(small).color(amber).nowrap());
+    }
+    let mut card = col()
+        .key(format!("need-{}", need.text))
+        .hit()
+        .w(NEED)
+        .h(need_height(need))
+        .px(EDGE)
+        .gap(10.0)
+        .child(head)
+        .child(el().w_full().px(LABEL).child(text(short(&need.text, 160)).font(NEED_TEXT).color(fg).w_full().wrap()));
+    let detail = need.detail.as_deref().unwrap_or_default();
+    if !detail.is_empty() {
+        card = card.child(el().w_full().px(LABEL).py(10.0).radius(CONTROL / 2.0).fill(Color::WHITE.alpha(0.06)).child(
+            text(short(detail, DETAIL)).font(NEED_DETAIL).color(rgb(0xc9c9d1)).w_full().wrap_anywhere(),
+        ));
+    }
+    let mut actions = row().w_full().center_y().gap(8.0);
+    actions = match need.kind {
+        SkydiveNeedKind::Approval if detail.chars().count() <= DETAIL => actions
+            .child(button("Approve once", true).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(true, tx)))
+            .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
+        SkydiveNeedKind::Approval => actions
+            .child(button("Review in chat", true).on_press(NeedCard::open_chat))
+            .child(button("Deny", false).on_press(|s: &mut NeedCard, tx: &mut Tx| s.approve(false, tx))),
+        SkydiveNeedKind::Question => actions
+            .child(
+                row().h(CONTROL).grow(1.0).min_w(0.0).center_y().radius(CONTROL / 2.0).fill(Color::WHITE.alpha(0.08)).child(
+                    TextInput::new(&s.draft)
+                        .plain()
+                        .width(None)
+                        .height(30.0)
+                        .label("Your answer")
+                        .placeholder("Your answer")
+                        .on_edit(|s: &mut NeedCard| &mut s.draft)
+                        .on_submit(NeedCard::reply)
+                        .build(&s.kit)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+            )
+            .child(button("Send", true).on_press(NeedCard::reply)),
+        SkydiveNeedKind::Secret => actions.child(button("Enter it in chat", true).on_press(NeedCard::open_chat)),
+    };
+    if need.kind == SkydiveNeedKind::Approval && detail.chars().count() <= DETAIL || need.kind == SkydiveNeedKind::Question {
+        if need.kind == SkydiveNeedKind::Approval {
+            actions = actions.child(el().grow(1.0));
+        }
+        actions = actions.child(
+            row().key("open").hit().label("Open chat").h(CONTROL).pr(LABEL).center_y()
+                .child(text("Open chat").font(small).color(muted).nowrap())
+                .on_press(NeedCard::open_chat),
+        );
+    }
+    let content = row().key("need-row").absolute(0.0, s.top).w_full().justify_center().child(card.child(actions).focus());
+    root.child(inside(s.island, el().key("stage").child(content)))
+}
+
+fn short(line: &str, limit: usize) -> String {
+    if line.chars().count() <= limit {
+        return line.to_owned();
+    }
+    line.chars().take(limit).chain(['…']).collect()
+}
+
 fn task_list(s: &LocalDive) -> El {
     let note = |state| match state {
         TaskState::Waiting => "Needs you",
@@ -688,36 +1046,27 @@ fn task_list(s: &LocalDive) -> El {
         TaskState::Done => "Done",
         TaskState::Running => "",
     };
-    let top = 54.0 + card_size(s).map_or(0.0, |(_, h)| h + 8.0);
     let list = el()
         .key("task-list")
         .w(340.0)
-        .h(recent(s).len() as f32 * ROW + 10.0)
-        .radius(14.0)
-        .fill(rgb(0x111114))
-        .border(1.0, Color::WHITE.alpha(0.14))
-        .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
+        .h(recent(s).len() as f32 * ROW)
         .children(recent(s).iter().enumerate().map(|(i, task)| {
             let quiet = matches!(task.state, TaskState::Done | TaskState::Failed);
             row()
                 .key(task.session.clone())
                 .hit()
                 .label(format!("Open {}", task.label))
-                .absolute(5.0, 5.0 + i as f32 * ROW)
-                .size(330.0, ROW)
-                .px(10.0)
-                .gap(10.0)
+                .absolute(EDGE, i as f32 * ROW)
+                .size(340.0 - 2.0 * EDGE, ROW)
+                .pl(9.0)
+                .pr(12.0)
+                .gap(19.0)
                 .center_y()
-                .radius(9.0)
+                .radius(ROW / 2.0)
                 .hover_fill(Color::WHITE.alpha(0.06))
                 .on_press({
                     let session = task.session.clone();
-                    move |_: &mut LocalDive| {
-                        let session = session.clone();
-                        app(move |s, tx| {
-                            let _ = tx.open_url(&format!("{}/#/c/{session}", s.origin_str()));
-                        });
-                    }
+                    move |_: &mut LocalDive| open_thread(session.clone())
                 })
                 .child(state_mark(task.state))
                 .child(
@@ -735,9 +1084,8 @@ fn task_list(s: &LocalDive) -> El {
                         .nowrap(),
                 )
         }))
-        .transition(Transition::offset(0.0, -6.0).combined(Transition::opacity()))
-        .transition_motion(fade(0.25), fade(0.2));
-    row().key("task-list-row").absolute(0.0, top).w(SIZE.0).justify_center().child(list)
+        .focus();
+    row().key("task-list-row").absolute(0.0, TOP + below(s)).w(SIZE.0).justify_center().child(list)
 }
 
 const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
@@ -766,16 +1114,16 @@ static FACE: std::sync::LazyLock<rune::Image> = std::sync::LazyLock::new(|| {
     face
 });
 
-/// The small mark on Nako's corner. A muted mic wins, so the owner can always tell.
+/// The small mark on Nako's rim, centered on the diagonal. A muted mic wins, so the owner can always tell.
 fn badge(s: &LocalDive) -> Option<El> {
     let mark = |key: &'static str, outline: &str, inner: &str, fill: Color, ink: Color| {
-        let w = 2.6 * 11.0 / 24.0;
+        let w = 2.6 * 12.0 / 24.0;
         row()
             .key(key)
-            .absolute(SIZE.0 / 2.0 + 6.0, 24.0)
-            .size(19.0, 19.0)
+            .absolute(24.0, 24.0)
+            .size(20.0, 20.0)
             .center()
-            .radius(9.5)
+            .radius(10.0)
             .fill(fill)
             .border(1.5, rgb(0x111114))
             .child(
@@ -785,7 +1133,7 @@ fn badge(s: &LocalDive) -> Option<El> {
                         .stroke_svg(inner, w, LineCap::Round, ink)
                         .view_box(24.0, 24.0),
                 )
-                .size(11.0, 11.0),
+                .size(12.0, 12.0),
             )
             .transition(Transition::scale(0.6).combined(Transition::opacity()))
             .transition_motion(fade(0.2), fade(0.15))
@@ -800,26 +1148,18 @@ fn badge(s: &LocalDive) -> Option<El> {
     sign(s).map(|(key, outline, inner, color)| mark(key, outline, inner, color, rgb(0x111114)))
 }
 
+/// Nako with her ring and badge. Press her to mute.
 fn pill(s: &LocalDive) -> El {
-    let open = s.open();
-
-    let shell = el()
-        .key("pill")
+    let nako = el()
+        .key("nako")
         .hit()
         .label(if s.muted { "Unmute" } else { "Mute" })
-        .h(DOT)
-        .radius(DOT / 2.0)
-        .fill(rgb(0x111114))
-        .border(1.0, Color::WHITE.alpha(0.14))
-        .shadow(6.0, 20.0, Color::BLACK.alpha(0.4))
-        .animated_width(
-            if open { PILL } else { DOT },
-            if open {
-                Curve::from(Spring::from_omega_zeta(19.3, 0.75))
-            } else {
-                Curve::ease_in_out(0.38)
-            },
-        )
+        .size(32.0, 32.0)
+        .radius(16.0)
+        .clip_rounded(16.0)
+        .pixels_fit(FACE.pixels(), SurfaceFit::Fit)
+        .opacity(if s.muted { 0.45 } else { 1.0 })
+        .opacity_motion(Curve::ease_in_out(0.25))
         .hover_scale(1.06)
         .press_scale(0.9)
         .on_press(|s: &mut LocalDive, tx: &mut Tx| {
@@ -829,43 +1169,13 @@ fn pill(s: &LocalDive) -> El {
             s.set_muted(!s.muted, tx);
             app(AppState::mute_local_dive);
         });
-
-    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(DOT / 2.0);
-    // Everything is laid out from the middle, so the pill opens evenly around Nako.
-    let middle = |key: &'static str, child: El| {
-        row().key(key).absolute(0.0, 0.0).w_full().h_full().center().child(child)
-    };
-    // An empty anchor keeps the wave centered while the pill is narrower than it. It stays
-    // mounted and only fades, because a leaving element would hold its old place as the pill closes.
-    let wave = el().size(0.0, 0.0).child(canvas_live(&s.wave).absolute(-WAVE / 2.0, -11.5).size(WAVE, 23.0));
-    face = face.child(
-        middle("wave", wave)
-            .opacity(if open { 1.0 } else { 0.0 })
-            .opacity_motion(fade(if open { 0.1 } else { 0.26 })),
-    );
-    face = face.child(middle(
-        "nako",
-        el().size(32.0, 32.0)
-            .shrink()
-            .radius(16.0)
-            .clip_rounded(16.0)
-            .pixels_fit(FACE.pixels(), SurfaceFit::Fit)
-            .opacity(if s.muted { 0.45 } else { 1.0 })
-            .opacity_motion(Curve::ease_in_out(0.25)),
-    ));
-
-    let mut holder = row()
-        .absolute(0.0, 9.0)
-        .size(SIZE.0, DOT)
-        .center()
-        .key("pill-row")
-        .child(shell.child(face));
+    let mut holder = row().size(DOT, DOT).center().key("pill-row").child(nako);
     if let Some(trim) = &s.ring {
         let asking = matches!(s.phase, Phase::Asking | Phase::Checking | Phase::Skipped | Phase::Unheard);
         let blocked = matches!(s.phase, Phase::Blocked | Phase::Unanswered);
         let mut ring = el()
             .key("ring")
-            .absolute(SIZE.0 / 2.0 - 20.0, 0.0)
+            .absolute(0.0, 0.0)
             .size(40.0, 40.0)
             .child(arc("ring-work", rgb(0xdb2777), trim, !asking && !blocked))
             .child(arc("ring-ask", rgb(0xf59e0b), trim, asking))
@@ -877,7 +1187,7 @@ fn pill(s: &LocalDive) -> El {
         }
         holder = holder.child(ring);
     }
-    if let Some(badge) = badge(s).filter(|_| !open) {
+    if let Some(badge) = badge(s).filter(|_| !s.open()) {
         holder = holder.child(badge);
     }
     holder
@@ -887,10 +1197,10 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
     let points: Vec<[f32; 2]> = (0..=96)
         .map(|i| {
             let a = i as f32 / 96.0 * std::f32::consts::TAU;
-            [20.0 + 18.25 * a.cos(), 20.0 + 18.25 * a.sin()]
+            [20.0 + 19.0 * a.cos(), 20.0 + 19.0 * a.sin()]
         })
         .collect();
-    canvas(Shape::new().stroke_with(points, false, 1.75, LineCap::Round, color))
+    canvas(Shape::new().stroke_with(points, false, 2.0, LineCap::Round, color))
         .key(key)
         .absolute(0.0, 0.0)
         .size(40.0, 40.0)
@@ -899,124 +1209,72 @@ fn arc(key: &'static str, color: Color, trim: &Live<[f32; 2]>, on: bool) -> El {
         .opacity_motion(Curve::ease_in_out(0.4))
 }
 
-fn words(key: &str, line: &str, top: f32, color: Color) -> El {
-    row()
-        .key(key.to_owned())
-        .absolute(15.0, top + 1.0)
-        .h(36.0)
-        .center_y()
-        .gap(WORD_GAP)
-        .children(line.split_whitespace().enumerate().map(|(i, word)| {
-            text(word.to_owned())
-                .key(format!("{key}-{i}"))
-                .font(body())
-                .color(color)
-                .nowrap()
-                .transition(Transition::offset(0.0, 4.0).combined(Transition::opacity()))
-                .transition_motion(fade(0.18).delay(0.08), fade(0.12))
-        }))
-        .transition(Transition::opacity())
-        .transition_motion(fade(0.16).delay(0.09), fade(0.12))
+fn stoppable(s: &LocalDive) -> bool {
+    matches!(s.phase, Phase::Working | Phase::Checking | Phase::Skipped)
 }
 
-fn card_size(s: &LocalDive) -> Option<(f32, f32)> {
-    let asked = || words_width(&s.question[0]).max(words_width(&s.question[1]));
+/// What the call shows beside Nako: one line, or a quiet line with the main one below.
+fn lines(s: &LocalDive) -> Option<(String, Option<String>)> {
+    let two = |a: &String, b: &String| match (a.is_empty(), b.is_empty()) {
+        (true, _) => (b.clone(), None),
+        (_, true) => (a.clone(), None),
+        _ => (a.clone(), Some(b.clone())),
+    };
     Some(match s.phase {
-        Phase::Listening => return None,
-        Phase::Speaking if s.request.is_empty() => return None,
-        Phase::Speaking => (28.0 + words_width(&s.request), 36.0),
-        Phase::Unheard => (28.0 + words_width(&s.step), 36.0),
-        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => (60.0 + words_width(&s.step), 36.0),
-        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => (28.0 + words_width(&s.request), 36.0),
-        Phase::Working | Phase::Checking | Phase::Skipped => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
-        Phase::Blocked | Phase::Unanswered => (30.0 + words_width(&s.request).max(width(&s.step)), 66.0),
-        Phase::Asking => (60.0 + asked(), 58.0),
-        Phase::Answering => (60.0 + asked(), 82.0),
-        Phase::Done => (28.0 + words_width(&s.result), 36.0),
+        Phase::Speaking => return None,
+        Phase::Listening => match &s.chip {
+            Some(label) => (label.clone(), None),
+            None if needed(s).is_some() => ("Nako needs you".into(), None),
+            None if listed(s) => ("Nako’s tasks".into(), None),
+            None => return None,
+        },
+        Phase::Unheard => (s.step.clone(), None),
+        Phase::Done => (s.result.clone(), None),
+        _ => two(&s.request, &s.step),
     })
 }
 
-fn card(s: &LocalDive) -> Option<El> {
+fn card(s: &LocalDive, mut root: El) -> El {
     let (fg, muted) = (rgb(0xececef), rgb(0x8e8e99));
-    let (w, h) = card_size(s)?;
-    let card = el()
-        .key("card")
-        .radius(14.0)
-        .fill(rgb(0x111114))
-        .border(1.0, Color::WHITE.alpha(0.14))
-        .shadow(12.0, 36.0, Color::BLACK.alpha(0.45))
-        .origin(0.5, 0.0)
-        .animated_width(
-            w,
-            if s.phase == Phase::Speaking { fade(0.24) } else { Curve::ease_in_out(0.35) },
-        )
-        .animated_height(h, Curve::ease_in_out(0.35))
-        .transition(
-            Transition::offset(0.0, -6.0)
-                .combined(Transition::scale(0.97))
-                .combined(Transition::opacity()),
-        )
-        .transition_motion(fade(0.25), Curve::ease_in_out(0.35));
-    let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(14.0);
-    face = match s.phase {
-        Phase::Speaking => face.child(words("request", &s.request, 0.0, fg)),
-        Phase::Unheard => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Working | Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, 0.0, fg)),
-        Phase::Blocked | Phase::Unanswered if s.step.is_empty() => face.child(words("request", &s.request, 0.0, fg)),
-        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Blocked | Phase::Unanswered => face.child(
-            words("request", &s.request, 0.0, if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { fg } else { muted })
-                .transition_motion(fade(0.14).delay(0.2), fade(0.12)),
-        ).child(
-            el().key("steps")
-                .absolute(0.0, 33.0)
-                .size(w, 26.0)
-                .clip_soft(0.0)
-                .child(
-                    row()
-                        .key(s.step.clone())
-                        .absolute(15.0, 0.0)
-                        .h(26.0)
-                        .center_y()
-                        .child(text(s.step.clone()).font(body()).color(if matches!(s.phase, Phase::Blocked | Phase::Unanswered) { muted } else { fg }).nowrap())
-                        .transition(Transition::roll(rune::Edge::Bottom).combined(Transition::opacity()))
-                        .transition_motion(Curve::ease_in_out(0.36), Curve::ease_in_out(0.36)),
-                )
-                .transition(Transition::opacity())
-                .transition_motion(fade(0.16).delay(0.3), fade(0.12)),
-        ),
-        Phase::Asking | Phase::Answering => {
-            let color = if s.phase == Phase::Asking { fg } else { muted };
-            let face = face
-                .child(words("question-0", &s.question[0], 1.0, color))
-                .child(words("question-1", &s.question[1], 20.0, color));
-            if s.phase == Phase::Answering {
-                face.child(words("answer", &s.answer, 43.0, fg))
-            } else {
-                face
-            }
-        }
-        Phase::Done => face.child(words("result", &s.result, 0.0, fg)),
-        Phase::Listening => face,
+    let size = island(s);
+    let w = size.0;
+    let (first, second) = lines(s).unwrap_or_default();
+    let line = |key: String, value: &str, color: Color| {
+        row().key(key).h(26.0).center_y().child(text(value.to_owned()).font(body()).color(color).nowrap()).focus()
     };
-    if matches!(
-        s.phase,
-        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Asking | Phase::Answering
-    ) {
-        face = face.child(
-            row()
-                .key("stop")
-                .hit()
-                .label("Stop")
-                .pin(None, Some(8.0), Some(9.0), None)
-                .size(22.0, 22.0)
-                .center()
-                .radius(11.0)
-                .fill(Color::WHITE.alpha(0.06))
-                .child(el().size(7.0, 7.0).radius(1.5).fill(fg))
-                .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
-                .transition(Transition::opacity())
-                .transition_motion(fade(0.25).delay(0.4), fade(0.15)),
-        );
+    let start = SIZE.0 / 2.0 - w / 2.0;
+    let left = start + nako_x(s, w) + BESIDE;
+    let middle = TOP + below(s) / 2.0;
+    let warns = matches!(s.phase, Phase::Blocked | Phase::Unanswered);
+    let quiet = if second.is_some() { !warns } else { s.phase == Phase::Listening && s.chip.is_some() };
+    let up = if second.is_some() { LINE / 2.0 } else { 0.0 };
+    // The rails stay mounted, so a line that is leaving still travels with Nako.
+    let mut top = row();
+    if !first.is_empty() {
+        top = top.child(line(format!("1-{first}"), &first, if quiet { muted } else { fg }));
     }
-    Some(row().key("card-row").absolute(0.0, 54.0).w(SIZE.0).justify_center().child(card.child(face)))
+    let mut bottom = row();
+    if let Some(second) = &second {
+        bottom = bottom.child(line(format!("2-{second}"), second, if warns { muted } else { fg }));
+    }
+    root = root
+        .child(rail(size, "first", left, middle - up - 13.0, top))
+        .child(rail(size, "second", left, middle + LINE / 2.0 - 13.0, bottom));
+    if stoppable(s) {
+        let stop = row()
+            .key("stop")
+            .hit()
+            .label("Stop")
+            .size(STOP, STOP)
+            .center()
+            .radius(STOP / 2.0)
+            .fill(Color::WHITE.alpha(0.1))
+            .hover_scale(1.08)
+            .press_scale(0.9)
+            .child(el().size(8.0, 8.0).radius(2.0).fill(fg))
+            .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
+            .focus();
+        root = root.child(rail(size, "stop", start + w - below(s) / 2.0 - STOP / 2.0, middle - STOP / 2.0, stop));
+    }
+    root
 }

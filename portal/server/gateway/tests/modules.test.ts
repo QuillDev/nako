@@ -640,6 +640,7 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
       activity: () => [],
       annotations: () => annotations.snapshot(),
       cursor: () => currentCursor,
+      notice: () => undefined,
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
   });
@@ -1846,10 +1847,12 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
   const annotations = new DiveAnnotations(lease.display.width, lease.display.height);
   const replies: string[] = [];
   const labels: string[] = [];
+  const notices: unknown[] = [];
   let live = false;
   const dive = openMachineRtc(lease, {
     context: "", actions, annotations, ready() { live = true; }, reply: text => replies.push(text),
-    label: text => { if (text) labels.push(text); }, ended: message => ended.push(message),
+    label: text => { if (text) labels.push(text); }, ended: (message, notice) => { ended.push(message); if (notice) notices.push(notice); },
+    notice: next => notices.push(next?.kind),
   }, call ? "/test" : undefined, () => ({ stdin, stdout, kill: () => stdout.destroy() }), async offer => { offers.push(offer); return "answer"; });
   const packet = (value: object) => stdout.write(`${JSON.stringify(value)}\n`);
   const event = (value: object) => packet({ kind: "dc_recv", raw: JSON.stringify(value) });
@@ -1873,7 +1876,7 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
   const beforeReady = packets();
   event({ type: "session.created" });
   await Bun.sleep(0);
-  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout, lease, replies, actions, annotations, labels, live: () => live };
+  return { controller, dive, inputs, ended, offers, packets, beforeReady, jpeg, event, stdout, lease, replies, actions, annotations, labels, notices, live: () => live };
 }
 
 const ready = (command_id: string, command: object) => ({ op: "ready", command_id, command });
@@ -2075,15 +2078,16 @@ test("hosted Freefall trace applies only succeeded drawings and real pointer eve
   expect(annotations.snapshot()).toBeUndefined();
 });
 
-test("local Dive never sends desktop input on an unrecognized safety result", async () => {
-  const { dive, inputs, event, ended } = await localDive();
+test("local Dive never sends desktop input on an unrecognized safety result and passes on its reason", async () => {
+  const { dive, inputs, event, ended, notices } = await localDive();
   try {
     event({ type: "computer.safety.started" });
-    event({ type: "computer.safety.finished", outcome: "unknown" });
+    event({ type: "computer.safety.finished", outcome: "unknown", explanation: "Needs you" });
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(inputs).toEqual([]);
     expect(ended).toHaveLength(1);
+    expect(notices.at(-1)).toEqual({ kind: "blocked", text: "Needs you" });
   } finally { dive.stop(); }
 });
 
@@ -2208,19 +2212,20 @@ test("local Dive drops queued input and late receipts when a handoff interrupts 
 });
 
 test.each(["goal", "frame"] as const)("local Dive blocks input without a %s and stays connected", async omit => {
-  const { dive, event, inputs, packets, ended } = await localDive({ omit });
+  const { dive, event, inputs, packets, ended, notices } = await localDive({ omit });
   try {
     event({ type: "input_audio_buffer.speech_started" });
     event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(ended).toEqual([]);
     expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
+    expect(notices).toEqual(["unheard"]);
     expect(inputs).toEqual([]);
   } finally { dive.stop(); }
 });
 
 test("local Dive skips a click during a safety check and works again once it is allowed", async () => {
-  const { dive, event, inputs, packets, ended } = await localDive();
+  const { dive, event, inputs, packets, ended, notices } = await localDive();
   try {
     event({ type: "computer.safety.started" });
     event({ type: "computer.commands", updates: [clickMenu] });
@@ -2228,6 +2233,7 @@ test("local Dive skips a click during a safety check and works again once it is 
     expect(inputs).toEqual([]);
     expect(packets().at(-1).event.results).toMatchObject([{ command_id: "menu", status: "failed" }]);
     event({ type: "computer.safety.finished", outcome: "allowed" });
+    expect(notices).toEqual(["checking", undefined]);
     event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 799, y: 0 })] });
     await Bun.sleep(0);
     expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });

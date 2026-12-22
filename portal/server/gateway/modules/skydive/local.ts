@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
-import type { MachineLease } from "../api.ts";
+import type { MachineLease, SkydiveNotice } from "../api.ts";
 import type { DriverEvents } from "./freefall.ts";
 import { signalOffer } from "./local-signal.ts";
 import { desktopStep, type Held, type Step } from "./local-input.ts";
@@ -13,10 +13,11 @@ const mediaFailed = "Dive media connection failed.";
 const videoLost = "Dive stopped receiving video.";
 const limit = "Dive reached its action limit.";
 const stale = "Dive couldn’t verify desktop input.";
+const unheard = "Didn’t hear a request from you yet";
 const confirmation = "Dive needs confirmation. Take over manually.";
 const description = z.string().min(1).max(256 * 1024);
 const packet = z.object({ kind: z.string(), raw: z.string().optional(), state: z.string().optional(), sdp: description.optional() });
-const event = z.object({ type: z.string(), outcome: z.string().optional(), updates: z.unknown().optional(), title: z.string().optional(), text: z.string().optional(), label: z.string().optional() });
+const event = z.object({ type: z.string(), outcome: z.string().optional(), updates: z.unknown().optional(), title: z.string().optional(), text: z.string().optional(), label: z.string().optional(), explanation: z.unknown().optional() });
 const updates = z.array(z.object({
   op: z.enum(["begin", "delta", "ready"]), command_id: z.string().min(1).max(128),
   command_type: z.string().optional(), command: z.looseObject({ type: z.string().optional() }).optional(),
@@ -58,6 +59,20 @@ function reportMotion(events: Step["events"], display: MachineLease["display"], 
   }
 }
 
+/** Names what a batch would have done, without any of its content. */
+function skipped(steps: Step[], reason?: string | false): SkydiveNotice {
+  if (reason === unheard) return { kind: "unheard", text: unheard };
+  const kinds = new Set(steps.flatMap(step => step.events.map(e => e.kind)));
+  const what = kinds.has("button") ? "a click" : kinds.has("text") || kinds.has("key") ? "some typing"
+    : kinds.has("scroll") ? "a scroll" : "an action";
+  return { kind: "skipped", text: `Skipped ${what}. ${reason || "Your computer blocked it"}` };
+}
+
+function safetyNotice({ type, outcome, explanation }: z.infer<typeof event>): SkydiveNotice | undefined {
+  if (type === "computer.safety.started") return { kind: "checking", text: "Safety check…" };
+  if (outcome !== "allowed") return { kind: "blocked", text: typeof explanation === "string" ? explanation.trim().slice(0, 200) : "" };
+}
+
 function checkDisplay({ width, height }: MachineLease["display"]) {
   for (const n of [width, height]) {
     if (!Number.isInteger(n) || n < 2 || n > 1600 || n % 2) throw new Error("Invalid Dive display");
@@ -81,11 +96,11 @@ function annotate(step: Step, driver: DriverEvents) {
 /** Why an action received at this time can't run now. */
 function refusal(at: number, input: false | { requested: boolean; checking: boolean; frameAt: number }) {
   const now = performance.now();
-  if (now - at > maxAge) return "action too old";
+  if (now - at > maxAge) return "It came too late";
   if (!input) return;
-  if (!input.requested) return "no speech or request from the owner yet";
-  if (input.checking) return "safety check running";
-  if (now - input.frameAt > maxAge) return "screen frame too old";
+  if (!input.requested) return unheard;
+  if (input.checking) return "Waiting for a safety check";
+  if (now - input.frameAt > maxAge) return "Lost sight of the screen for a moment";
 }
 
 /** Returns false if the computer refused the input. */
@@ -108,14 +123,12 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   const start = performance.now();
   const staleInput = new Error(stale);
   let stage: "offer" | "signaling" | "connecting" | "connected" | "ready" = "offer";
-  let checking = false;
+  let checking = false, requested = false;
   let frameAt = -Infinity;
-  let requested = false;
   const goals: { text: string; advice: boolean }[] = [];
   const seen = new Set<string>();
   let held: Held = { keys: new Map(), x: lease.display.width / 2, y: lease.display.height / 2 };
-  let backlog = 0;
-  let failedAt = -Infinity;
+  let backlog = 0, failedAt = -Infinity;
   let driving = Promise.resolve();
   const rtc = openRtc(receive, () => close(mediaFailed), peer, audioHome);
   let timer = setTimeout(() => close("Dive connection timed out."), 20_000);
@@ -123,7 +136,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   lease.signal.addEventListener("abort", stop, { once: true });
   rtc.write({ mic: !!audioHome, play: false, input: null, output: null });
 
-  function close(reason?: string) {
+  function close(reason?: string, notice?: SkydiveNotice) {
     if (signal.aborted) return;
     lease.frame = undefined;
     clearTimeout(timer);
@@ -137,7 +150,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     if (reason) {
       // Fixed local reasons only. Never log a provider payload, label or transcript.
       console.warn("local Dive:", reason);
-      driver.ended(reason);
+      driver.ended(reason, notice);
     }
   }
 
@@ -187,14 +200,8 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     if (stage !== "ready" && stage !== "connected") return close("Unexpected Dive message during setup.");
     switch (data.type) {
       case "input.accepted": case "computer.confirm.cancel": return;
-      case "annotations.clear": case "computer.annotations.clear":
-        driver.annotations.clear();
-        return;
-      case "computer.safety.started": checking = true; return;
-      case "computer.safety.finished":
-        if (data.outcome !== "allowed") return close("Dive stopped at a safety check.");
-        checking = false;
-        return;
+      case "annotations.clear": case "computer.annotations.clear": return void driver.annotations.clear();
+      case "computer.safety.started": case "computer.safety.finished": return safety(data);
       case "computer.label.updated":
         if ([data.title, data.text, data.label].some(needsHandoff)) return close(confirmation);
         return driver.label(data.title ?? data.text ?? data.label);
@@ -204,6 +211,16 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       default: close("Dive received an unexpected control message.");
     }
   }
+
+  function safety(data: z.infer<typeof event>) {
+    const notice = safetyNotice(data);
+    if (notice?.kind === "blocked") return close("Dive stopped at a safety check.", notice);
+    checking = !!notice;
+    driver.notice?.(notice);
+  }
+
+  // A running safety check stays on screen until it ends.
+  const skip = (steps: Step[], reason?: string | false) => { if (!checking) driver.notice?.(skipped(steps, reason), true); };
 
   function commands(raw: unknown) {
     try { enqueue(raw); } catch {
@@ -236,6 +253,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
     if (!steps.length) return;
     if ((backlog += steps.length) > 64) return close(limit);
     driver.actions.begin(batch);
+    if (unsupported) skip(steps, "Dive can’t do that here");
     // One unsupported action skips its whole batch and lets go of everything. Dive hears about it and can try another way.
     let holding = held.keys.size > 0 || held.button !== undefined;
     held = unsupported ? { keys: new Map(), x: held.x, y: held.y } : next;
@@ -253,6 +271,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
           if (signal.aborted) return;
           const reason = failed && blocked(at, input);
           if (reason) console.warn("local Dive: skipped an action:", reason);
+          if (failed) skip(steps, reason);
           // A computer that refuses input lets go by itself.
           holding = failed ? !!reason && holding : holding || input;
         }

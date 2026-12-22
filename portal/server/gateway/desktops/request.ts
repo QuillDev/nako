@@ -40,6 +40,9 @@ export const SkydiveAnnotations = z.object({
   width: z.uint32(), height: z.uint32(), items: SkydiveAnnotation.array(),
 });
 export type SkydiveAnnotations = z.infer<typeof SkydiveAnnotations>;
+export const SkydiveNoticeKind = z.enum(["checking", "skipped", "unheard", "blocked"]);
+export const SkydiveNotice = z.object({ kind: SkydiveNoticeKind, text: z.string() });
+export type SkydiveNotice = z.infer<typeof SkydiveNotice>;
 export const SkydiveStatus = z.object({
   active: z.boolean(),
   nako: z.boolean().optional(),
@@ -48,6 +51,7 @@ export const SkydiveStatus = z.object({
   session: z.string().optional(),
   chatSeq: z.uint32().optional(),
   message: z.string(),
+  notice: SkydiveNotice.optional(),
   audio: z.string().optional(),
   activity: SkydiveActivity.array().optional(),
   annotations: SkydiveAnnotations.optional(),

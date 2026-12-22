@@ -3694,6 +3694,35 @@ impl SkydiveCursorDriver {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct SkydiveNotice {
+    pub kind: SkydiveNoticeKind,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
+pub enum SkydiveNoticeKind {
+    #[serde(rename = "checking")]
+    Checking,
+    #[serde(rename = "skipped")]
+    Skipped,
+    #[serde(rename = "unheard")]
+    Unheard,
+    #[serde(rename = "blocked")]
+    Blocked,
+}
+
+impl SkydiveNoticeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Checking => "checking",
+            Self::Skipped => "skipped",
+            Self::Unheard => "unheard",
+            Self::Blocked => "blocked",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct SkydivePoint {
     pub x: f64,
     pub y: f64,
@@ -3736,6 +3765,8 @@ pub struct SkydiveStatus {
     #[serde(rename = "chatSeq", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub chat_seq: Option<u32>,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub notice: Option<SkydiveNotice>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub audio: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

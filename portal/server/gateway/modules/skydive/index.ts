@@ -13,6 +13,7 @@ import {
   type ModuleContext,
   type SkydiveCursor,
   type ToolContext,
+  type SkydiveNotice,
 } from "../api.ts";
 import { freefall, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
 import { advice, DiveRequest, guidance, loginRequest, signInHint, takeoverSystemPrompt } from "./codriver.ts";
@@ -953,6 +954,7 @@ export function createSkydive(connect = freefall) {
       const manager = desktopManager(await ctx.config(), ctx.rootHome);
       const sessions = new Map<AbortSignal, Session>();
       const errors = new WeakMap<AbortSignal, string>();
+      const notices = new WeakMap<AbortSignal, SkydiveNotice>();
       // A final divider may finish saving after a failed reconnect removes the session.
       const chats = new WeakMap<AbortSignal, { seq: number }>();
       const knownSessions = new Map<string, string>();
@@ -1011,9 +1013,10 @@ export function createSkydive(connect = freefall) {
         // A native viewer issues a new lease to retry. Never revive a failed peer with in-flight input.
         if (!lease.desk && errors.has(signal)) throw new Error(errors.get(signal));
         if (!lease.desk && text !== undefined && loginRequest(text)) throw new Error("Sign in manually on this computer with Dive off.");
-        const end = (message: string) => {
+        const end = (message: string, notice?: SkydiveNotice) => {
           stop(signal, true);
           errors.set(signal, message);
+          if (notice) notices.set(signal, notice);
         };
         const session: Session = new Session(
           lease,
@@ -1044,6 +1047,7 @@ export function createSkydive(connect = freefall) {
           activity: session?.activity(),
           annotations: session?.annotations(),
           cursor: session?.cursor(),
+          notice: session ? session.client.notice() : notices.get(signal),
           message: errors.get(signal) ?? session?.status() ?? "",
         };
       }

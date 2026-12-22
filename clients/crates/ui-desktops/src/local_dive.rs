@@ -2,7 +2,7 @@
 
 use crate::desktop_viewer::skydive::annotations_overlay;
 use nako_client_backend_types::overlay::{self, OVERLAY};
-use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydivePoint};
+use nako_client_contracts::{SkydiveAnnotation, SkydiveAnnotations, SkydiveNoticeKind, SkydivePoint};
 use nako_client_state::AppState;
 use nako_client_state::local_dive::{Overlay, Shown};
 use nako_client_ui_common::icons;
@@ -35,6 +35,14 @@ pub enum Phase {
     Listening,
     Speaking,
     Working,
+    /// OpenAI is reviewing the next action.
+    Checking,
+    /// One action didn't run. The call goes on.
+    Skipped,
+    /// Dive acted before the owner asked for anything.
+    Unheard,
+    /// A safety check refused the action.
+    Blocked,
     Asking,
     Answering,
     Done,
@@ -82,6 +90,13 @@ impl LocalDive {
         if shown.starting || shown.ended.is_some() {
             self.muted = false;
             self.answer_seen = None;
+            if let Some(notice) = shown.notice.filter(|n| n.kind == SkydiveNoticeKind::Blocked) {
+                self.request = "Safety check blocked this".into();
+                self.step = fit(&notice.text, 13.0);
+                self.chip = None;
+                self.enter(Phase::Blocked);
+                return true;
+            }
             self.enter(Phase::Listening);
             self.chip = Some(shown.ended.map_or("Connecting…".into(), |reason| fit(&reason, 12.0)));
             self.chip_until = f64::INFINITY;
@@ -103,6 +118,14 @@ impl LocalDive {
             // The words on hand are from the request before this one.
             self.request.clear();
             Phase::Speaking
+        } else if let Some(notice) = &shown.notice {
+            self.step = fit(&notice.text, 13.0);
+            match notice.kind {
+                SkydiveNoticeKind::Checking => Phase::Checking,
+                SkydiveNoticeKind::Skipped => Phase::Skipped,
+                SkydiveNoticeKind::Unheard => Phase::Unheard,
+                SkydiveNoticeKind::Blocked => Phase::Blocked,
+            }
         } else if shown.answer.is_some() && tx.clock() < self.result_until {
             Phase::Done
         } else if let Some(step) = &shown.step {
@@ -123,7 +146,7 @@ impl LocalDive {
 
     /// Moves to `phase`, closing or opening the ring from where it is.
     pub fn enter(&mut self, phase: Phase) {
-        let span = [0.0, if phase == Phase::Working { 0.28 } else { 1.0 }];
+        let span = [0.0, if matches!(phase, Phase::Working | Phase::Checking) { 0.28 } else { 1.0 }];
         match (&self.ring, phase) {
             (_, Phase::Listening | Phase::Speaking | Phase::Answering) => self.ring = None,
             (Some(ring), _) => {
@@ -326,6 +349,25 @@ const SCENES: &[(&str, fn(&mut LocalDive))] = &[
         s.request = "Nako, total the Q3 column and paste it into my notes".into();
         s.step = "Finding the Q3 column".into();
     }),
+    ("checking", |s| {
+        s.enter(Phase::Checking);
+        s.request = "Send the invoice to Alex".into();
+        s.step = "Safety check…".into();
+    }),
+    ("skipped", |s| {
+        s.enter(Phase::Skipped);
+        s.request = "Send the invoice to Alex".into();
+        s.step = "Skipped a click. Lost sight of the screen for a moment".into();
+    }),
+    ("unheard", |s| {
+        s.enter(Phase::Unheard);
+        s.step = "Didn’t hear a request from you yet".into();
+    }),
+    ("blocked", |s| {
+        s.enter(Phase::Blocked);
+        s.request = "Safety check blocked this".into();
+        s.step = "Sending a payment needs you to do it yourself".into();
+    }),
     ("question", |s| {
         s.enter(Phase::Asking);
         s.question = [
@@ -483,6 +525,25 @@ fn view(s: &LocalDive, _: &mut Cx<LocalDive>) -> El {
     root.child(pill(s))
 }
 
+const SHIELD: &str = "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z";
+
+/// The icon that stands in for the mic: its key, outline, inner mark and color.
+fn sign(s: &LocalDive) -> Option<(&'static str, &'static str, &'static str, Color)> {
+    let amber = rgb(0xf59e0b);
+    Some(match s.phase {
+        Phase::Checking => ("sign-checking", SHIELD, "M12 8v4M12 16h.01", amber),
+        Phase::Unheard => (
+            "sign-unheard",
+            "M6 8.5a6.5 6.5 0 1 1 13 0c0 6-6 6-6 10a3.5 3.5 0 1 1-7 0",
+            "M15 8.5a2.5 2.5 0 0 0-5 0v1a2 2 0 1 1 0 4",
+            amber,
+        ),
+        Phase::Skipped => ("sign-skipped", "M5 4 15 12 5 20z", "M19 5v14", amber),
+        Phase::Blocked => ("sign-blocked", SHIELD, "M14.5 9.5 9.5 14.5M9.5 9.5 14.5 14.5", rgb(0xf87171)),
+        _ => return None,
+    })
+}
+
 fn pill(s: &LocalDive) -> El {
     let open = s.open();
     let done = s.phase == Phase::Done;
@@ -533,6 +594,13 @@ fn pill(s: &LocalDive) -> El {
                 .transition(Transition::draw())
                 .transition_motion(fade(0.35).delay(0.2), fade(0.25)),
         )
+    } else if let Some((key, outline, mark, color)) = sign(s).filter(|_| !s.muted) {
+        face.child(
+            glyph(stroke(outline, 2.0, color).stroke_svg(mark, 2.0 * 16.0 / 24.0, LineCap::Round, color))
+                .key(key)
+                .transition(Transition::scale(0.7).combined(Transition::opacity()))
+                .transition_motion(fade(0.25), fade(0.15)),
+        )
     } else {
         let mic = "M12 19v3M19 10v2a7 7 0 0 1-14 0v-2M12 2a3 3 0 0 1 3 3v7a3 3 0 0 1-6 0V5a3 3 0 0 1 3-3z";
         face.child(
@@ -573,16 +641,18 @@ fn pill(s: &LocalDive) -> El {
         .key("pill-row")
         .child(shell.child(face));
     if let Some(trim) = &s.ring {
-        let asking = s.phase == Phase::Asking;
+        let asking = matches!(s.phase, Phase::Asking | Phase::Checking | Phase::Skipped | Phase::Unheard);
+        let blocked = s.phase == Phase::Blocked;
         let mut ring = el()
             .key("ring")
             .absolute(SIZE.0 / 2.0 - 20.0, -3.0)
             .size(40.0, 40.0)
-            .child(arc("ring-work", rgb(0xdb2777), trim, !asking))
+            .child(arc("ring-work", rgb(0xdb2777), trim, !asking && !blocked))
             .child(arc("ring-ask", rgb(0xf59e0b), trim, asking))
+            .child(arc("ring-blocked", rgb(0xf87171), trim, blocked))
             .transition(Transition::opacity())
             .transition_motion(fade(0.3).delay(0.3), fade(if s.phase == Phase::Done { 0.35 } else { 0.08 }));
-        if s.phase == Phase::Working {
+        if matches!(s.phase, Phase::Working | Phase::Checking) {
             ring = ring.looping(LoopSpec::rotation(1.2));
         }
         holder = holder.child(ring);
@@ -633,7 +703,11 @@ fn card(s: &LocalDive) -> Option<El> {
         Phase::Listening => return None,
         Phase::Speaking if s.request.is_empty() => return None,
         Phase::Speaking => (28.0 + words_width(&s.request), 36.0),
-        Phase::Working => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
+        Phase::Unheard => (28.0 + words_width(&s.step), 36.0),
+        Phase::Checking | Phase::Skipped if s.request.is_empty() => (60.0 + words_width(&s.step), 36.0),
+        Phase::Blocked if s.step.is_empty() => (28.0 + words_width(&s.request), 36.0),
+        Phase::Working | Phase::Checking | Phase::Skipped => (60.0 + words_width(&s.request).max(width(&s.step)), 66.0),
+        Phase::Blocked => (30.0 + words_width(&s.request).max(width(&s.step)), 66.0),
         Phase::Asking => (60.0 + asked(), 58.0),
         Phase::Answering => (60.0 + asked(), 82.0),
         Phase::Done => (28.0 + words_width(&s.result), 36.0),
@@ -659,8 +733,11 @@ fn card(s: &LocalDive) -> Option<El> {
     let mut face = el().key("face").absolute(0.0, 0.0).w_full().h_full().clip_rounded(14.0);
     face = match s.phase {
         Phase::Speaking => face.child(words("request", &s.request, 0.0, fg)),
-        Phase::Working => face.child(
-            words("request", &s.request, 0.0, muted)
+        Phase::Unheard => face.child(words("notice", &s.step, 0.0, fg)),
+        Phase::Checking | Phase::Skipped if s.request.is_empty() => face.child(words("notice", &s.step, 0.0, fg)),
+        Phase::Blocked if s.step.is_empty() => face.child(words("request", &s.request, 0.0, fg)),
+        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Blocked => face.child(
+            words("request", &s.request, 0.0, if s.phase == Phase::Blocked { fg } else { muted })
                 .transition_motion(fade(0.14).delay(0.2), fade(0.12)),
         ).child(
             el().key("steps")
@@ -673,7 +750,7 @@ fn card(s: &LocalDive) -> Option<El> {
                         .absolute(15.0, 0.0)
                         .h(26.0)
                         .center_y()
-                        .child(text(s.step.clone()).font(body()).color(fg).nowrap())
+                        .child(text(s.step.clone()).font(body()).color(if s.phase == Phase::Blocked { muted } else { fg }).nowrap())
                         .transition(Transition::roll(rune::Edge::Bottom).combined(Transition::opacity()))
                         .transition_motion(Curve::ease_in_out(0.36), Curve::ease_in_out(0.36)),
                 )
@@ -694,7 +771,10 @@ fn card(s: &LocalDive) -> Option<El> {
         Phase::Done => face.child(words("result", &s.result, 0.0, fg)),
         Phase::Listening => face,
     };
-    if matches!(s.phase, Phase::Working | Phase::Asking | Phase::Answering) {
+    if matches!(
+        s.phase,
+        Phase::Working | Phase::Checking | Phase::Skipped | Phase::Asking | Phase::Answering
+    ) {
         face = face.child(
             row()
                 .key("stop")

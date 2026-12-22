@@ -82,7 +82,7 @@ export class CdpBrowser {
     if (this.#dynamic) rmSync(portFile, { force: true });
     mkdirSync(this.#profileDir, { recursive: true });
     this.#launched = Bun.spawn(
-      [chrome, "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${this.#profileDir}`, "--no-first-run", "--no-default-browser-check", "about:blank"],
+      [chrome, "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${this.#profileDir}`, "--no-first-run", "--no-default-browser-check", "--password-store=basic", "about:blank"],
       { stdout: "ignore", stderr: "ignore" },
     );
     for (let i = 0; i < 100; i++) {

@@ -81,6 +81,16 @@ const CliCatalog = z.object({ models: z.array(z.object({
 
 const ACCOUNT_ERRORS: Record<string, number> = { authentication_failed: 401, billing_error: 402, rate_limit: 429 };
 const FIVE_MINUTES_MS = 300_000;
+/** How long an answered Claude Code process may take to leave before it is killed. */
+const EXIT_GRACE_MS = 10_000;
+
+const RESTRICTED_ARGS = ["--restricted", "--settings", JSON.stringify({
+  disableAllHooks: true, claudeMdExcludes: ["/**"],
+  enabledPlugins: {
+    "cc-plugin-agents-md@builtin": false, "cc-plugin-privacy@builtin": false,
+    "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false,
+  },
+})];
 
 function cliArguments(req: CompletionRequest, system: string[], directory: string) {
   const systemFile = join(directory, "system.md");
@@ -164,7 +174,7 @@ function replyError(message?: string) {
 }
 
 async function* readReply(
-  lines: AsyncIterableIterator<string>, exit: Promise<number | null>, toolNames: Map<string, string>, signal?: AbortSignal,
+  lines: AsyncIterableIterator<string>, toolNames: Map<string, string>, signal?: AbortSignal,
 ): AsyncGenerator<StreamEvent> {
   const decoder = new AnthropicStreamDecoder("claude-subscription", toolNames);
   let result: Frame | undefined;
@@ -173,7 +183,11 @@ async function* readReply(
   for await (const line of lines) {
     const frame: Frame = JSON.parse(line);
     checkAccountError(frame);
-    if (frame.type === "result") result = frame;
+    if (frame.type === "result") {
+      // The answer is complete. Claude Code takes a while to exit, and nothing after this line is needed.
+      result = frame;
+      break;
+    }
     if (frame.type !== "stream_event" || !frame.event) continue;
     if (frame.event.type === "message_stop") completed = true;
     for (const event of decoder.handle(JSON.stringify(frame.event))) {
@@ -182,10 +196,9 @@ async function* readReply(
       yield normalized;
     }
   }
-  const code = await exit;
   signal?.throwIfAborted();
   const toolBoundary = toolRequested && result?.subtype === "error_max_turns";
-  if (!completed || !result || (!toolBoundary && (code !== 0 || result.is_error || result.subtype !== "success"))) {
+  if (!completed || !result || (!toolBoundary && (result.is_error || result.subtype !== "success"))) {
     throw replyError(result?.result);
   }
   for (const event of decoder.finish()) yield stripNakoPrefix(event);
@@ -207,6 +220,34 @@ async function* readFirstReply(lines: AsyncIterableIterator<string>, toolNames: 
 function stopProcess(child: ClaudeProcess) {
   if (!child.pid || child.exitCode !== null || child.signalCode !== null) return;
   try { process.kill(-child.pid, "SIGKILL"); } catch { /* Already exited. */ }
+}
+
+function launch(command: string, args: string[], options: { env: NodeJS.ProcessEnv; cwd: string }, account: string) {
+  const endSpawn = startSpan("claude spawn", { account });
+  const endReady = startSpan("claude first output");
+  const child = spawn(command, args, { ...options, detached: true, stdio: ["pipe", "pipe", "ignore"] });
+  child.once("spawn", () => endSpawn());
+  child.stdout.once("data", () => endReady());
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
+  const exit = new Promise<number | null>((resolve) => {
+    child.once("close", resolve);
+    child.once("error", () => resolve(null));
+  });
+  return { child, lines, exit };
+}
+
+/**
+ * An answered process may still be saving a refreshed login, so it leaves by itself while the chat moves on.
+ * A member can remove a login as soon as the reply ends, so `wait` holds the reply until theirs is free.
+ */
+async function letLeave(child: ClaudeProcess, exit: Promise<unknown>, directory: string, wait: boolean) {
+  child.stdout.resume();
+  const timer = setTimeout(() => stopProcess(child), EXIT_GRACE_MS);
+  const gone = exit.finally(() => {
+    clearTimeout(timer);
+    rmSync(directory, { recursive: true, force: true });
+  });
+  if (wait) await gone;
 }
 
 export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "setKv" | "claimClaudeAccount">;
@@ -309,6 +350,14 @@ export class ClaudeCliClient implements ProviderClient {
     throw lastError ?? new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
   }
 
+  private workspace() {
+    // Restricted mode still attaches files under the working directory, so shared chats get an empty read-only one.
+    // Its path stays the same because Claude Code puts it in the prompt, and a new path would miss the cache.
+    const cwd = join(this.auth.rootHome, "cache", this.completionOnly ? "claude-empty" : "claude-workspace");
+    mkdirSync(cwd, { recursive: true, mode: this.completionOnly ? 0o500 : 0o700 });
+    return { cwd, directory: mkdtempSync(join(this.auth.member ? cwd : tmpdir(), "nako-claude-")) };
+  }
+
   private async *streamAccount(req: CompletionRequest, account: Credential, ttl: CacheTtl, firstOnly = false): AsyncIterable<StreamEvent> {
     const history = toAnthropicMessages(await fitAnthropicImages(req.messages));
     if (history.messages.at(-1)?.role !== "user") throw new Error("Claude needs a user message or a tool result");
@@ -319,35 +368,16 @@ export class ClaudeCliClient implements ProviderClient {
     if (cacheTranscript) env.DISABLE_PROMPT_CACHING = "1";
     const cache: CacheControl = ttl === "1h" ? { type: "ephemeral", ttl } : { type: "ephemeral" };
     const toolNames = new Map((req.tools ?? []).map(tool => [`mcp__nako__${tool.name}`, tool.name]));
-    // Restricted mode still attaches files under the working directory, so shared chats get an empty read-only one.
-    // Its path stays the same because Claude Code puts it in the prompt, and a new path would miss the cache.
-    const cwd = join(this.auth.rootHome, "cache", this.completionOnly ? "claude-empty" : "claude-workspace");
-    mkdirSync(cwd, { recursive: true, mode: this.completionOnly ? 0o500 : 0o700 });
-    const directory = mkdtempSync(join(this.auth.member ? cwd : tmpdir(), "nako-claude-"));
+    const { cwd, directory } = this.workspace();
+    let answered = false;
     try {
       const args = cliArguments(req, history.system, directory);
       if (this.completionOnly || (this.auth.member && req.tools?.length)) {
         // Safe mode also suppresses the explicit Nako MCP server. Keep only its supplied tools.
         delete env.CLAUDE_CODE_SAFE_MODE;
-        args.push("--restricted", "--settings", JSON.stringify({
-          disableAllHooks: true, claudeMdExcludes: ["/**"],
-          enabledPlugins: {
-            "cc-plugin-agents-md@builtin": false, "cc-plugin-privacy@builtin": false,
-            "cc-plugin-plugin-authoring@builtin": false, "cc-plugin-verbs@builtin": false,
-          },
-        }));
+        args.push(...RESTRICTED_ARGS);
       }
-      const login = basename(dirname(account.source));
-      const endSpawn = startSpan("claude spawn", { account: login });
-      const endReady = startSpan("claude first output");
-      const child = spawn(this.command, args, { env, cwd, detached: true, stdio: ["pipe", "pipe", "ignore"] });
-      child.once("spawn", () => endSpawn());
-      child.stdout.once("data", () => endReady());
-      const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })[Symbol.asyncIterator]();
-      const exit = new Promise<number | null>((resolve) => {
-        child.once("close", resolve);
-        child.once("error", () => resolve(null));
-      });
+      const { child, lines, exit } = launch(this.command, args, { env, cwd }, basename(dirname(account.source)));
       if (this.auth.member) trackMemberCli(dirname(account.source), exit);
       const stop = () => stopProcess(child);
       child.stdin.on("error", stop);
@@ -356,14 +386,18 @@ export class ClaudeCliClient implements ProviderClient {
         req.signal?.throwIfAborted();
         await span("claude startup and replay", () => replayHistory(history.messages, child.stdin, lines, cacheTranscript ? cache : undefined),
           { messages: history.messages.length, cacheTranscript, cacheTtl: ttl });
-        yield* firstOnly ? readFirstReply(lines, toolNames) : readReply(lines, exit, toolNames, req.signal);
+        yield* firstOnly ? readFirstReply(lines, toolNames) : readReply(lines, toolNames, req.signal);
+        answered = !firstOnly;
       } finally {
         req.signal?.removeEventListener("abort", stop);
-        stop();
-        await span("claude exit", () => exit);
+        if (answered) await letLeave(child, exit, directory, Boolean(this.auth.member));
+        else {
+          stop();
+          await span("claude exit", () => exit);
+        }
       }
     } finally {
-      rmSync(directory, { recursive: true, force: true });
+      if (!answered) rmSync(directory, { recursive: true, force: true });
     }
   }
 }

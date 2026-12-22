@@ -15,10 +15,8 @@ use nako_rune_ui::TextInput;
 use rune::{Color, Cx, El, Icon, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    SegmentedControl, scroll_bar,
+    SegmentedControl, Switch, scroll_bar,
 };
-#[cfg(not(target_arch = "wasm32"))]
-use rune_kit::Switch;
 
 const NAV_GROUPS: &[(&str, &[(SettingsPage, &Icon)])] = &[
     (
@@ -438,6 +436,12 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         })
         .build(k);
 
+    let nest_toggle = Switch::new(s.config.nest_chats)
+        .label("Nest spawned chats")
+        .hide_label()
+        .on_toggle(|s: &mut AppState| s.set_nest_chats(!s.config.nest_chats))
+        .build(k);
+
     let feedback = s.settings.feedback.get(&Setting::Name);
     let name_control = row()
         .center_y()
@@ -465,6 +469,7 @@ fn general_page(s: &AppState, k: &Kit) -> El {
         .w_full()
         .gap(6.0)
         .child(setting_row("Theme", k, theme_seg))
+        .child(setting_row("Nest spawned chats", k, nest_toggle))
         .child(setting_row("Your name", k, name_control))
         .children(action_error(feedback, k))
         .child(section_heading("Server & client", k))

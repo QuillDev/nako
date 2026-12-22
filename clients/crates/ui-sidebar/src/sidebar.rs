@@ -3,8 +3,8 @@ use nako_client_contracts::{ChatStatus, EnvironmentStatus, GroupStatus, UpdateGr
 use nako_client_ui_common::icons;
 use nako_client_model::{
     AgentBuild, AppUpdateState, ChatGroup, GROUP_COLORS, LOAD_CRITICAL_AT, LoadAlertKind,
-    MachineLoad, ReleaseCheckStatus, SessionRow, SidebarEntry, app_version, build_kind,
-    group_target_and_child_count, load_alert, partition_sidebar_buckets, version_label,
+    MachineLoad, ReleaseCheckStatus, SessionRow, SidebarChatNode, SidebarEntry, app_version,
+    build_kind, group_target_and_child_count, load_alert, partition_sidebar_buckets, version_label,
 };
 use nako_client_state::{ActiveModal, ActivePopover, ActiveRoute, AppState, SettingsPage};
 use nako_rune_ui::theme::{group_color, rgb};
@@ -72,7 +72,7 @@ pub fn view(
         _ => None,
     };
 
-    let buckets = partition_sidebar_buckets(&s.sessions);
+    let buckets = partition_sidebar_buckets(&s.sessions, s.config.nest_chats);
     let mut sb = Sidebar::new()
         .label("Chats")
         .inset(8.0)
@@ -137,8 +137,8 @@ pub fn view(
             sb = sb.child(section_label(label, k));
             for entry in entries {
                 match entry {
-                    SidebarEntry::Chat(r) => {
-                        sb = sb.child(chat_row(s, r, open_id == Some(r.id.as_str()), k, layer));
+                    SidebarEntry::Chat(node) => {
+                        sb = sb.child(chat_tree(s, &node, open_id, 0, k, layer));
                     }
                     SidebarEntry::Group(group, rows) => {
                         sb = sb.child(group_block(s, &group, &rows, open_id, k, layer));
@@ -349,10 +349,52 @@ fn group_block(
     .build(k, layer)
 }
 
+const MAX_TREE_INDENT_DEPTH: usize = 3;
+
+fn chat_tree(
+    s: &AppState,
+    node: &SidebarChatNode<'_>,
+    open_id: Option<&str>,
+    depth: usize,
+    k: &Kit,
+    layer: &mut Vec<El>,
+) -> El {
+    let selected = open_id == Some(node.row.id.as_str());
+    let row_el = chat_row(s, node.row, selected, depth > 0, k, layer);
+    if node.children.is_empty() {
+        return row_el;
+    }
+
+    let mut kids = col().grow(1.0).min_w(0.0).gap(2.0);
+    if depth < MAX_TREE_INDENT_DEPTH {
+        kids = kids
+            .pl(6.0)
+            .py(1.0)
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_base);
+    }
+    for child in &node.children {
+        kids = kids.child(chat_tree(s, child, open_id, depth + 1, k, layer));
+    }
+    let kids_wrap = if depth < MAX_TREE_INDENT_DEPTH {
+        row().w_full().min_w(0.0).pl(10.0).child(kids)
+    } else {
+        row().w_full().min_w(0.0).child(kids)
+    };
+
+    col()
+        .key(format!("sb-tree-{}", node.row.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(row_el)
+        .child(kids_wrap)
+}
+
 fn chat_row(
     s: &AppState,
     r: &SessionRow,
     selected: bool,
+    nested: bool,
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
@@ -371,7 +413,7 @@ fn chat_row(
 
     let mut item = SidebarRow::new(title)
         .selected(selected || ctx_point.is_some())
-        .height(32.0)
+        .height(if nested { 28.0 } else { 32.0 })
         .on_select(move |s: &mut AppState, tx| s.open_session(id.clone(), tx));
 
     if r.temporary == Some(true) {

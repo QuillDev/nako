@@ -3582,6 +3582,8 @@ pub struct SessionRow {
     pub group_status: Option<GroupStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub temporary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub spawned_from: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

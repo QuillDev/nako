@@ -85,6 +85,8 @@ pub struct AppConfig {
     pub files_open: bool,
     pub files_width: f32,
     pub notifications: bool,
+    /// Show spawned chats indented under the chat that started them.
+    pub nest_chats: bool,
     pub last_session: Option<String>,
     /// Chat to the desktop run whose preview was dismissed there.
     pub dismissed_desktops: HashMap<String, String>,
@@ -102,6 +104,7 @@ impl Default for AppConfig {
             files_open: true,
             files_width: DEFAULT_FILES_WIDTH,
             notifications: true,
+            nest_chats: true,
             last_session: None,
             dismissed_desktops: HashMap::new(),
             window_placement: None,

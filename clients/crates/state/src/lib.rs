@@ -999,6 +999,13 @@ impl AppState {
         }
     }
 
+    pub fn set_nest_chats(&mut self, enabled: bool) {
+        self.config.nest_chats = enabled;
+        if !self.demo_mode {
+            self.config.save();
+        }
+    }
+
     pub fn sidebar_progress(&self) -> f32 {
         self.sidebar_slide
             .as_ref()

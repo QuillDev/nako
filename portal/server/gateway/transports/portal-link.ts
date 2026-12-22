@@ -485,21 +485,26 @@ export class PortalLink {
   }
 
   async #listRows(rows: readonly SessionRow[]): Promise<Record<string, unknown>[]> {
-    const previews = await this.runtime.store.firstMessages(rows);
-    return rows.map((r) => ({
-      id: r.id,
-      chat_id: r.chat_id,
-      title: r.title || previews.get(r.id) || UNTITLED,
-      preview: previews.get(r.id) ?? "",
-      source: r.source,
-      started_at: Math.max(r.started_at, r.woke_at ?? 0),
-      last_active: r.last_activity_at ?? r.started_at,
-      message_count: r.message_count,
-      pinned: r.pinned !== 0,
-      temporary: r.temporary !== 0,
-      archived: r.archived !== 0,
-      snoozed_until: r.snoozed_until ?? null,
-    }));
+    const openings = await this.runtime.store.firstMessageMeta(rows);
+    return rows.map((r) => {
+      const opening = openings.get(r.id);
+      const preview = opening?.preview ?? "";
+      return {
+        id: r.id,
+        chat_id: r.chat_id,
+        title: r.title || preview || UNTITLED,
+        preview,
+        source: r.source,
+        started_at: Math.max(r.started_at, r.woke_at ?? 0),
+        last_active: r.last_activity_at ?? r.started_at,
+        message_count: r.message_count,
+        pinned: r.pinned !== 0,
+        temporary: r.temporary !== 0,
+        archived: r.archived !== 0,
+        snoozed_until: r.snoozed_until ?? null,
+        ...(opening?.spawnedFrom ? { spawned_from: opening.spawnedFrom } : {}),
+      };
+    });
   }
 
   async #startTurn(source: "portal" | "relay", chat: string, text: string, files: InboundFile[], id?: string, sender?: MessageSender, accountId = "default"): Promise<Record<string, unknown>> {

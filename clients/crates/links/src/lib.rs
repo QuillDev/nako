@@ -8,6 +8,7 @@ use nako_client_model::{TranscriptBlock, chat_filename, previewable_file};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsPage {
     General,
+    Appearance,
     Notifications,
     Account,
     Connections,
@@ -28,6 +29,7 @@ impl SettingsPage {
     pub fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
             Self::Account => "Account",
             Self::Connections => "Connected accounts",
@@ -290,6 +292,7 @@ pub fn route_hash(route: &ActiveRoute) -> String {
 fn settings_slug(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "general",
+        SettingsPage::Appearance => "appearance",
         SettingsPage::Notifications => "notifications",
         SettingsPage::Account => "account",
         SettingsPage::Connections => "connections",
@@ -310,6 +313,7 @@ fn settings_slug(page: SettingsPage) -> &'static str {
 fn settings_page_from_slug(slug: &str) -> Option<SettingsPage> {
     match slug {
         "" | "general" => Some(SettingsPage::General),
+        "appearance" => Some(SettingsPage::Appearance),
         "notifications" => Some(SettingsPage::Notifications),
         "account" => Some(SettingsPage::Account),
         "connections" => Some(SettingsPage::Connections),

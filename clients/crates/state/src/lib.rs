@@ -2488,7 +2488,7 @@ impl AppState {
                     .unwrap_or_default();
                 self.settings.name_input = TextEdit::new(name);
             }
-            SettingsPage::Notifications => {}
+            SettingsPage::Appearance | SettingsPage::Notifications => {}
             SettingsPage::Account => {
                 self.send_cmd(BackendCmd::LoadPasskeys);
                 self.edit_master_password(false);

@@ -112,6 +112,7 @@ pub fn start() {
                 s.start_delete_chat("ses-rune-1".into());
             }),
             ("settings-general", |s| demo::load_demo_settings(s, SettingsPage::General)),
+            ("settings-appearance", |s| demo::load_demo_settings(s, SettingsPage::Appearance)),
             ("settings-models", |s| demo::load_demo_settings(s, SettingsPage::Models)),
             ("settings-providers", |s| demo::load_demo_settings(s, SettingsPage::Providers)),
             ("settings-secrets", |s| demo::load_demo_settings(s, SettingsPage::Secrets)),

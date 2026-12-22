@@ -125,7 +125,7 @@ impl AppState {
 
     pub fn settings_allowed(&self, page: SettingsPage) -> bool {
         match page {
-            SettingsPage::General | SettingsPage::Account => true,
+            SettingsPage::General | SettingsPage::Appearance | SettingsPage::Account => true,
             SettingsPage::Models | SettingsPage::Providers | SettingsPage::Usage => {
                 self.owner() || self.me.as_ref().is_some_and(|m| m.signed_in)
             }

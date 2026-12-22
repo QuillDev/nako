@@ -9,6 +9,12 @@ pub static INBOX: Icon = Icon {
     body: r#"<path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M2 12l4-8h12l4 8v7a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1zM2 12h6l2 3h4l2-3h6"/>"#,
 };
 
+pub static PALETTE: Icon = Icon {
+    name: "palette",
+    view: 24.0,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22a1 1 0 0 1 0-20 10 9 0 0 1 10 9 5 5 0 0 1-5 5h-2.25a1.75 1.75 0 0 0-1.4 2.8l.3.4a1.75 1.75 0 0 1-1.4 2.8z"/><path d="M13.5 6.5h.01M17.5 10.5h.01M6.5 12.5h.01M8.5 7.5h.01"/></g>"#,
+};
+
 pub static USERS: Icon = Icon {
     name: "users",
     view: 24.0,

@@ -218,7 +218,7 @@ pub fn dialog(
             let modal = Modal::new("machine-share", format!("Share {} with Nako?", name(id)))
                 .description(format!("{account}Only your account can watch and control this computer. The live screen goes to {}. Dive shares the screen with OpenAI for control. Call also shares the viewer’s mic. Chats can send screen images and tool output to the AI model.", s.origin_str()))
                 .child(text("Nako gets full control as you. It can open apps, change files and type commands into a terminal even with the terminal tool off.").font(k.ty.body).color(k.c.text_base).wrap())
-                .child(text("Switch to another app to let Nako use it. Closing the window keeps sharing on. To stop, turn sharing off, lock this computer or quit Nako.").font(k.ty.ui).color(k.c.text_muted).wrap())
+                .child(text("Closing the window keeps sharing on. To stop, turn sharing off, lock this computer or quit Nako.").font(k.ty.ui).color(k.c.text_muted).wrap())
                 .child(Checkbox::new(*terminal).label("Also allow the terminal tool").wrap()
                     .on_toggle(|s: &mut AppState| {
                         if let ActiveModal::Machine(MachineDialog::Share { terminal, .. }) = &mut s.modal {

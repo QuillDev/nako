@@ -5,7 +5,7 @@ use nako_local_driver::{self as native, Display, Pointer, Result};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
-pub use native::{ready, see_through, unlocked};
+pub use native::{ready, unlocked};
 
 pub async fn execute(action: MachineAction, terminal: bool) -> Result<MachineOutput> {
     use MachineAction::*;

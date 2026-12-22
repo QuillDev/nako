@@ -8,8 +8,6 @@ pub trait Overlay: Send + Sync {
     fn let_go(&self, done: Box<dyn FnOnce() + Send>);
     /// Takes clicks again.
     fn take_back(&self);
-    /// The native windows that pass clicks through after `let_go`.
-    fn windows(&self) -> Vec<u32>;
 }
 
 pub static OVERLAY: OnceLock<Box<dyn Overlay>> = OnceLock::new();

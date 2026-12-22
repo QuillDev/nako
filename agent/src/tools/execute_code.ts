@@ -60,7 +60,7 @@ def _send(msg):
     _out.write(json.dumps(msg, default=str) + "\n")
     _out.flush()
 
-def call_tool(name, *args, **kwargs):
+def call_tool(name, /, *args, **kwargs):
     payload = {}
     if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
         payload = dict(args[0])

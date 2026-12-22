@@ -47,6 +47,10 @@ const EnvelopeSchema = z.looseObject({
   payload: z.unknown().optional(),
 });
 
+const SlashCommandSchema = z.looseObject({
+  command: z.literal("/model"), text: z.string().default(""), team_id: z.string(), channel_id: z.string(), user_id: z.string(),
+});
+
 const timestamp = z.string().regex(/^\d{1,12}\.\d{1,6}$/);
 
 function permalink(channel: string, id: string, root: string | null) {
@@ -763,11 +767,19 @@ export class SlackTransport {
     const parsed = EnvelopeSchema.safeParse(JSON.parse(data));
     if (!parsed.success) return;
     const envelope = parsed.data;
-    const ack = () => { if (envelope.envelope_id && this.#ws === ws) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id })); };
+    const ack = (text?: string) => {
+      if (envelope.envelope_id && this.#ws === ws) ws.send(JSON.stringify({ envelope_id: envelope.envelope_id, payload: text ? { text } : undefined }));
+    };
     // Slack may send to either socket. Leave staged deliveries unacknowledged for retry on rollback.
-    if (this.#warming && envelope.type === "events_api") {
+    if (this.#warming && (envelope.type === "events_api" || envelope.type === "slash_commands")) {
       if (this.#warming.frames.length >= 1000) ws.close(1000);
       else this.#warming.frames.push(data);
+      return;
+    }
+    if (envelope.type === "slash_commands") {
+      const command = SlashCommandSchema.safeParse(envelope.payload);
+      if (!command.success) return ack();
+      void this.#onSlashCommand(command.data, ack).catch((error: unknown) => console.error("slack: handling a slash command failed", error));
       return;
     }
     ack();
@@ -795,10 +807,24 @@ export class SlackTransport {
     }
     const message = MessageEventSchema.safeParse(event.data.event);
     if (!message.success) return;
-    this.#admissions.set(message.data, Promise.withResolvers<void>());
-    void this.#onMessage(message.data, event.data.team_id)
+    this.#admit(message.data, event.data.team_id);
+  }
+
+  #admit(event: SlackMessage, team?: string) {
+    this.#admissions.set(event, Promise.withResolvers<void>());
+    void this.#onMessage(event, team)
       .catch((error: unknown) => console.error("slack: handling a message failed", error))
-      .finally(() => this.#admittedOrIgnored(message.data));
+      .finally(() => this.#admittedOrIgnored(event));
+  }
+
+  /** Slack doesn't say which thread a slash command came from, so it only runs in the sender's DM with the bot. */
+  async #onSlashCommand({ command, text, team_id, channel_id: channel, user_id: user }: z.infer<typeof SlashCommandSchema>, ack: (text?: string) => void) {
+    if (!channel.startsWith("D") || await this.directMessage(user).catch(() => null) !== channel) {
+      return ack("`/model` only works in a DM with me. In a thread, send `!model` instead.");
+    }
+    ack();
+    const ts = (Date.now() / 1000).toFixed(6);
+    this.#admit(MessageEventSchema.parse({ type: "message", channel, channel_type: "im", user, ts, text: `${command} ${text}`.trim() }), team_id);
   }
 
   #admittedOrIgnored(event: SlackMessage) {

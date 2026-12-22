@@ -3,7 +3,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 use tokio::process::{Child, Command};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HWND, POINT},
+    Foundation::{CloseHandle, POINT},
     Graphics::Gdi::*,
     Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
     System::{JobObjects::*, RemoteDesktop::*, StationsAndDesktops::*, Threading::*},
@@ -199,22 +199,6 @@ fn draw_cursor(dc: HDC, d: Display, w: u32, h: u32) {
     }
 }
 
-/// `WindowFromPoint` already skips windows that pass clicks through.
-pub fn see_through(_: &[u32]) {}
-
-fn external(window: HWND) -> bool {
-    // A WebView can live in another process inside our own top-level window.
-    let mut pid = 0;
-    let mut owner = 0;
-    unsafe {
-        GetWindowThreadProcessId(window, &mut pid);
-        GetWindowThreadProcessId(GetAncestor(window, GA_ROOTOWNER), &mut owner);
-    }
-    [pid, owner]
-        .into_iter()
-        .all(|id| id != 0 && id != std::process::id())
-}
-
 fn send(events: &[INPUT]) -> bool {
     let count = events.len() as u32;
     unsafe { SendInput(count, events.as_ptr(), size_of::<INPUT>() as i32) == count }
@@ -235,11 +219,7 @@ fn mouse(flags: u32, data: i32) -> INPUT {
 
 pub fn pointer(action: Pointer, x: i32, y: i32) -> bool {
     let _dpi = Dpi::physical();
-    let point = POINT { x, y };
-    if !external(unsafe { WindowFromPoint(point) })
-        || !unlocked()
-        || unsafe { SetCursorPos(x, y) } == 0
-    {
+    if !unlocked() || unsafe { SetCursorPos(x, y) } == 0 {
         return false;
     }
     let (down, up) = match action {
@@ -258,7 +238,6 @@ pub fn pointer(action: Pointer, x: i32, y: i32) -> bool {
             GetCursorPos(&mut here) != 0
                 && here.x == x
                 && here.y == y
-                && external(WindowFromPoint(here))
                 && send(&[mouse(down, 0), mouse(up, 0)])
         }
     })
@@ -270,14 +249,13 @@ pub fn cursor() -> Option<super::Point> {
     (unsafe { GetCursorPos(&mut p) } != 0).then_some((p.x, p.y))
 }
 
-fn external_cursor(point: super::Point) -> bool {
+fn cursor_at(point: super::Point) -> bool {
     let (x, y) = point;
     let d = primary();
     let _dpi = Dpi::physical();
     (0..d.width).contains(&x)
         && (0..d.height).contains(&y)
         && cursor() == Some(point)
-        && external(unsafe { WindowFromPoint(POINT { x, y }) })
 }
 
 pub fn motion((x, y): super::Point, _: Option<bool>, _: u8) -> bool {
@@ -291,13 +269,12 @@ pub fn button(point: super::Point, right: bool, down: bool, _: u8, _: u8) -> boo
         (true, true) => MOUSEEVENTF_RIGHTDOWN,
         (true, false) => MOUSEEVENTF_RIGHTUP,
     };
-    unlocked() && (!down || external_cursor(point)) && send(&[mouse(flag, 0)])
+    unlocked() && (!down || cursor_at(point)) && send(&[mouse(flag, 0)])
 }
 
 pub fn scroll(point: Option<super::Point>, dx: i32, dy: i32, _: u8) -> bool {
     unlocked()
-        && point.or_else(cursor).is_some_and(external_cursor)
-        && external(unsafe { GetForegroundWindow() })
+        && point.or_else(cursor).is_some_and(cursor_at)
         && (dy == 0 || send(&[mouse(MOUSEEVENTF_WHEEL, -dy)]))
         && (dx == 0 || send(&[mouse(MOUSEEVENTF_HWHEEL, dx)]))
 }
@@ -317,7 +294,7 @@ fn keyboard(code: u16, scan: u16, flags: u32) -> INPUT {
 }
 
 fn type_events(events: &[INPUT]) -> bool {
-    unlocked() && external(unsafe { GetForegroundWindow() }) && send(events)
+    unlocked() && send(events)
 }
 
 pub fn text(text: &str) -> bool {
@@ -366,9 +343,7 @@ fn key_event(vk: u16, down: bool) -> INPUT {
 }
 
 pub fn key_edge(code: u16, down: bool, _: u8) -> bool {
-    unlocked()
-        && (!down || external(unsafe { GetForegroundWindow() }))
-        && send(&[key_event(code, down)])
+    unlocked() && send(&[key_event(code, down)])
 }
 
 pub fn key_code(key: &str) -> Option<u16> {

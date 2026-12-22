@@ -5,7 +5,6 @@ unsafe extern "C" {
     fn nako_unlocked() -> bool;
     fn nako_supported() -> bool;
     fn nako_step_aside();
-    fn nako_see_through(windows: *const u32, len: usize);
     fn nako_guide_permissions(done: extern "C" fn(bool));
     fn CGPreflightScreenCaptureAccess() -> bool;
     fn CGPreflightPostEventAccess() -> bool;
@@ -34,11 +33,6 @@ pub fn guide_permissions(done: extern "C" fn(bool)) -> bool {
         nako_guide_permissions(done);
         true
     }
-}
-
-/// Our own windows that pass clicks through right now, so input may land under them.
-pub fn see_through(windows: &[u32]) {
-    unsafe { nako_see_through(windows.as_ptr(), windows.len()) }
 }
 
 /// Hands focus to the app behind this one. Call on the main thread.

@@ -113,32 +113,11 @@ bool nako_capture(uint32_t displayID, uint32_t w, uint32_t h, uint8_t *pixels) {
     return false;
 }
 
-// Window Server lists windows that ignore the mouse too.
-static _Atomic uint32_t passing[3];
-
-void nako_see_through(const uint32_t *windows, size_t len) {
-    for (size_t i = 0; i < 3; i++) passing[i] = i < len ? windows[i] : 0;
+static bool onScreen(CGPoint point) {
+    return nako_unlocked() && CGRectContainsPoint(CGDisplayBounds(CGMainDisplayID()), point);
 }
 
-static bool externalPoint(CGPoint point) {
-    @autoreleasepool {
-        if (!nako_unlocked() || !CGRectContainsPoint(CGDisplayBounds(CGMainDisplayID()), point)) return false;
-        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID));
-        for (NSDictionary *window in windows) {
-            CGRect bounds;
-            if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)window[(id)kCGWindowBounds], &bounds)) return false;
-            if (CGRectContainsPoint(bounds, point)) {
-                int pid = [window[(id)kCGWindowOwnerPID] intValue];
-                uint32_t number = [window[(id)kCGWindowNumber] unsignedIntValue];
-                if (pid == getpid() && (number == passing[0] || number == passing[1] || number == passing[2])) continue;
-                return pid > 0 && pid != getpid();
-            }
-        }
-        return false;
-    }
-}
-
-// Minimizing leaves this app frontmost, where keys are refused.
+// Minimizing leaves this app frontmost, so keys would go nowhere.
 void nako_step_aside(void) {
     @autoreleasepool {
         if (!NSThread.isMainThread || !NSApp.isActive) return;
@@ -192,12 +171,12 @@ static bool mouse(CGPoint point, bool right, CGEventType type, int count, uint8_
 bool nako_motion(int32_t x, int32_t y, bool drag, bool right, uint8_t modifiers) {
     CGPoint point = CGPointMake(x, y);
     CGEventType type = !drag ? kCGEventMouseMoved : right ? kCGEventRightMouseDragged : kCGEventLeftMouseDragged;
-    return externalPoint(point) && mouse(point, right, type, 0, modifiers);
+    return onScreen(point) && mouse(point, right, type, 0, modifiers);
 }
 
 bool nako_button(int32_t x, int32_t y, bool right, bool down, uint8_t count, uint8_t modifiers) {
     CGPoint point = CGPointMake(x, y);
-    if (down ? !externalPoint(point) : !nako_unlocked()) return false;
+    if (down ? !onScreen(point) : !nako_unlocked()) return false;
     CGEventType type = right ? (down ? kCGEventRightMouseDown : kCGEventRightMouseUp)
                              : (down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp);
     return mouse(point, right, type, count, modifiers);
@@ -214,7 +193,7 @@ bool nako_pointer(uint8_t action, int32_t x, int32_t y) {
 
 bool nako_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t modifiers) {
     CGPoint point = CGPointMake(x, y);
-    if (!externalPoint(point)) return false;
+    if (!onScreen(point)) return false;
     CGEventRef event = CGEventCreateScrollWheelEvent2(NULL, kCGScrollEventUnitPixel, 2, -dy, -dx, 0);
     if (!event) return false;
     CGEventSetLocation(event, point);
@@ -225,10 +204,6 @@ bool nako_scroll(int32_t x, int32_t y, int32_t dx, int32_t dy, uint8_t modifiers
 bool nako_key(uint8_t modifiers, uint16_t code, const uint16_t *text, size_t len, bool down) {
     @autoreleasepool {
         if (!nako_unlocked()) return false;
-        if (down) {
-            pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-            if (pid <= 0 || pid == getpid()) return false;
-        }
         CGEventRef event = CGEventCreateKeyboardEvent(NULL, code, down);
         if (!event) return false;
         if (text) CGEventKeyboardSetUnicodeString(event, len, text);

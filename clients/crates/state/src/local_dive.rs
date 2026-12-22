@@ -214,7 +214,7 @@ impl AppState {
         self.send_cmd(viewer.open_request());
         self.local_dive.run.as_mut().unwrap().viewer = Some(viewer);
         self.show_local_dive();
-        // The driver refuses input over our own window.
+        // Out of the way of what Dive works on.
         #[cfg(target_os = "macos")]
         nako_local_driver::step_aside();
         tx.minimize();

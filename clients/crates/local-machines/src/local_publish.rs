@@ -77,7 +77,7 @@ impl Passage {
         overlay.let_go(Box::new(move || {
             let _ = done.send(());
         }));
-        // Without an answer the driver keeps refusing input over the overlay.
+        // Without an answer, input may land on the overlay itself.
         timeout(LET_GO, ready).await.ok()?.ok()?;
         Some(passage)
     }
@@ -85,7 +85,6 @@ impl Passage {
 
 impl Drop for Passage {
     fn drop(&mut self) {
-        local_driver::see_through(&[]);
         if let Some(overlay) = OVERLAY.get() {
             overlay.take_back();
         }
@@ -132,11 +131,6 @@ impl Live {
         if events.iter().any(|e| matches!(e, Motion { .. } | Button { .. } | Scroll { .. })) {
             if self.passage.is_none() {
                 self.passage = Passage::open().await;
-            }
-            if self.passage.is_some()
-                && let Some(overlay) = OVERLAY.get()
-            {
-                local_driver::see_through(&overlay.windows());
             }
         }
         let ok = self.input.apply(events).is_ok();

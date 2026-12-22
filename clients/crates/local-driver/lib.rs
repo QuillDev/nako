@@ -10,7 +10,7 @@ mod platform;
 
 #[cfg(target_os = "macos")]
 pub use platform::{guide_permissions, step_aside};
-pub use platform::{ready, see_through, unlocked};
+pub use platform::{ready, unlocked};
 use std::process::Stdio;
 use tokio::process::Child;
 
@@ -80,7 +80,7 @@ impl Display {
     }
 }
 
-const BLOCKED: &str = "Input blocked. Target another app, not Nako or a protected window.";
+const BLOCKED: &str = "Input blocked. The computer may be locked or showing a protected window.";
 
 pub fn scroll(dy: i64) -> Result<()> {
     if !(-10000..=10000).contains(&dy) || dy == 0 {

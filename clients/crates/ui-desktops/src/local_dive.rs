@@ -391,8 +391,6 @@ fn app(f: impl FnOnce(&mut AppState, &mut Tx) + Send + 'static) {
 
 struct Floating {
     dive: OverlayHandle<LocalDive>,
-    pointer: OverlayHandle<Pointer>,
-    drawings: OverlayHandle<Drawings>,
     visible: Arc<AtomicBool>,
 }
 
@@ -408,13 +406,6 @@ impl overlay::Overlay for Floating {
     fn take_back(&self) {
         self.dive.set_input(OverlayInput::Regions);
     }
-
-    fn windows(&self) -> Vec<u32> {
-        [self.dive.window_number(), self.pointer.window_number(), self.drawings.window_number()]
-            .into_iter()
-            .flatten()
-            .collect()
-    }
 }
 
 /// Shows, follows and hides the overlay as the call goes.
@@ -426,8 +417,6 @@ pub fn overlay(
     let visible = Arc::new(AtomicBool::new(false));
     let _ = OVERLAY.set(Box::new(Floating {
         dive: dive.clone(),
-        pointer: pointer.clone(),
-        drawings: drawings.clone(),
         visible: visible.clone(),
     }));
     let fade = Duration::from_millis(200);

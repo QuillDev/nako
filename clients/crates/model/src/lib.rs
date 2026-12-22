@@ -1481,7 +1481,8 @@ fn subtree_max_started_at(node: &SidebarChatNode<'_>) -> f64 {
 /// Pinned chats (with any ungrouped spawned descendants) appear at the top. Each group
 /// takes the age bucket of its first unpinned chat; each ungrouped chat tree takes the
 /// newest `started_at` bucket in its subtree and appears at its first-seen position.
-pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBuckets<'a> {
+/// With `nest` off, every ungrouped chat is its own row.
+pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow], nest: bool) -> SidebarBuckets<'a> {
     let inbox = sessions.iter().find(|s| s.is_notifications());
     let mut sections: Vec<(&'static str, Vec<SidebarEntry<'a>>)> = Vec::new();
 
@@ -1495,7 +1496,7 @@ pub fn partition_sidebar_buckets<'a>(sessions: &'a [SessionRow]) -> SidebarBucke
     let mut parent_of: HashMap<&'a str, &'a str> = HashMap::new();
     for row in sessions
         .iter()
-        .filter(|r| !r.is_notifications() && r.group.is_none())
+        .filter(|r| nest && !r.is_notifications() && r.group.is_none())
     {
         let Some(pid) = row.spawned_from.as_deref() else {
             continue;
@@ -2004,7 +2005,7 @@ mod tests {
             session("p1", yesterday, false, None),
         ];
 
-        let buckets = partition_sidebar_buckets(&sessions);
+        let buckets = partition_sidebar_buckets(&sessions, true);
         assert_eq!(
             describe_buckets(&buckets),
             vec![("today", vec!["p1[c2,c1[gc1]]".into(), "other".into()])]
@@ -2023,7 +2024,7 @@ mod tests {
             session("unpinned_sibling", now - 20.0, false, Some("unpinned_parent")),
         ];
 
-        let buckets = partition_sidebar_buckets(&sessions);
+        let buckets = partition_sidebar_buckets(&sessions, true);
         assert_eq!(
             describe_buckets(&buckets),
             vec![
@@ -2059,7 +2060,7 @@ mod tests {
             session("cyc_b", now - 40.0, false, Some("cyc_a")),
         ];
 
-        let buckets = partition_sidebar_buckets(&sessions);
+        let buckets = partition_sidebar_buckets(&sessions, true);
         assert_eq!(
             describe_buckets(&buckets),
             vec![(

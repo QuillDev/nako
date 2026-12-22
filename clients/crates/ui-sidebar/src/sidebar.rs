@@ -72,7 +72,7 @@ pub fn view(
         _ => None,
     };
 
-    let buckets = partition_sidebar_buckets(&s.sessions);
+    let buckets = partition_sidebar_buckets(&s.sessions, s.config.nest_chats);
     let mut sb = Sidebar::new()
         .label("Chats")
         .inset(8.0)

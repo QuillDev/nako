@@ -215,8 +215,15 @@ export class TurnTracker {
       }
       if (restoredRequest) await this.host.setStatus(session, NEEDS_YOU);
       else if (![...this.requests.values()].some((r) => r.session === session)) await this.host.setStatus(session, WORKING);
-      await this.host.publish({ session, kind: "event", type: "turn.synced", payload: { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] } });
+      await this.host.publish(this.synced(session)!);
     }
+  }
+
+  /** The running reply so far, or null when the chat is idle. */
+  synced(session: string): Published | null {
+    const progress = this.progress.get(session);
+    if (!this.running.has(session) || !progress) return null;
+    return { session, kind: "event", type: "turn.synced", payload: { running: true, live: progressView(progress), queued: [...(this.queued.get(session) ?? [])] } };
   }
 
   forget(session: string) {

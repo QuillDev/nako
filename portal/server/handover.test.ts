@@ -190,11 +190,12 @@ test.each([["by 127.0.0.1", undefined], ["behind a reverse proxy", "portal.examp
   // The browser hears the new release while the old one is still finishing that request.
   let answered = false;
   void inFlight.then(() => (answered = true));
-  // A moved browser misses text sent before its watch is replayed, so send it as a streaming reply does: again and again.
-  expect(await until(() => {
-    agent.call("outgoing", "c1", "m1", "after the update");
-    return client.frames.some((frame) => (frame.payload as { text?: string })?.text === "after the update");
-  })).toBe(true);
+  // Sent once: it can arrive before the new release knows which chat the browser shows, and must still get there.
+  agent.call("outgoing", "c1", "m1", "after the update");
+  expect(await until(() => client.frames.some((frame) => {
+    const payload = frame.payload as { text?: string; live?: { messages: { text: string }[] } } | undefined;
+    return payload?.text === "after the update" || payload?.live?.messages.some((message) => message.text === "after the update");
+  }))).toBe(true);
   expect(answered).toBe(false);
   agent.usage.release.resolve();
 

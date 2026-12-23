@@ -36,7 +36,8 @@ type Block = { type: string; text?: string; content?: unknown };
 /** A fake Anthropic API: "gate X" runs a command that waits for X.release; once it has the result, it answers with it and every steer it saw. */
 function fakeModel(root: string) {
   let calls = 0;
-  return Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+  // A held reply stays quiet through several cutovers, longer than Bun's 10 s idle limit on a busy machine.
+  return Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, async fetch(request) {
     const body = await request.json() as { messages: { content: string | Block[] }[] };
     const blocks = body.messages.flatMap((m) => (typeof m.content === "string" ? [{ type: "text", text: m.content }] : m.content));
     if (blocks.some(b => b.text?.includes("stream-fixture"))) {
@@ -44,7 +45,7 @@ function fakeModel(root: string) {
       return new Response(new ReadableStream({ async start(controller) {
         controller.enqueue(await sse([usage, { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }, delta("before")]).text());
         writeFileSync(join(root, "stream.started"), "");
-        await until(() => existsSync(join(root, "stream.release")));
+        await until(() => existsSync(join(root, "stream.release")), 60_000);
         controller.enqueue(await sse([delta(" and after"), { type: "content_block_stop", index: 0 }, ...end("end_turn")]).text());
         controller.close();
       } }), { headers: { "content-type": "text/event-stream" } });
@@ -362,7 +363,7 @@ test("the portal keeps streaming and accepting messages through failed and succe
   expect(newest()).not.toBe(last);
   expect(portal.connections).toBe(1);
   expect((await hub.openPage(stream)).messages).toEqual(messages);
-}, 30_000);
+}, 60_000);
 
 test("retiring and serving turns both stay working after the portal restarts", async () => {
   const { root, portal, serve, release, handoff } = await setup(() => new TestHub(), true);

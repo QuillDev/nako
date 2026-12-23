@@ -365,6 +365,8 @@ export class SlackTransport {
   readonly #dmScopes = new Map<string, string>();
   /** One requester-scoped turn, including the gap between eyes and the runtime accepting it. */
   readonly #turns = new Map<string, SlackTurn>();
+  /** The ts of the last answer to each requester, by chat and thread. */
+  readonly #answered = new Map<string, string>();
 
   constructor(host: SlackHost, options: SlackOptions) {
     this.#host = host;
@@ -1711,14 +1713,18 @@ export class SlackTransport {
         !/\?|https?:|\b(?:access|shared|retry|try again)\b/i.test(event.text)) message.slackEvent.correction = true;
   }
 
+  /** Direct asks, follow-ups to a running turn and DMs get eyes on arrival; other channel messages wait for the judge. */
+  #acknowledgeNow(channel: boolean, expected: boolean, command: boolean) {
+    return channel ? expected : !command;
+  }
+
   async #settled(event: SlackMessage, message: Inbound, command: boolean, team?: string, feedbackBot?: string): Promise<void> {
     const channel = event.channel_type !== "im";
     const direct = channel && (this.#mentioned(event) || !!message.slackEvent?.draft);
     const action = channel ? await this.#followup(event, message, direct) : "new";
     if (action === "ignore") return;
     const key = message.chatId;
-    const acknowledgeNow = channel ? direct : !command;
-    let clearSeen = acknowledgeNow ? this.#markSeen(event) : null;
+    let clearSeen = this.#acknowledgeNow(channel, direct || action !== "new", command) ? this.#markSeen(event) : null;
     const sheets = /\b(?:spread)?sheets?\b|docs\.google\.com\/spreadsheets\//i.test(event.text);
     const turn: SlackTurn = { sheets, root: event.thread_ts ?? event.ts, threaded: !!event.thread_ts, ready: Promise.withResolvers<void>(), cancelled: false };
     if (direct && action === "new") this.#turns.set(key, turn);
@@ -1795,13 +1801,16 @@ export class SlackTransport {
     const base = chatId.replace(REQUESTER_SUFFIX, "");
     const owner = /:owner(?:-channel)?:/.test(chatId);
     const channel = base.split(":")[0]!;
+    const conversation = `${chatId}\u0000${threadTs ?? ""}`;
     const canReply = async () => (workspace || await this.#current(chatId)) && (!links || await links.canReply());
     const decided = (detail: string, reason: string | null, sessionId: string) =>
       this.#log({ kind: "decision", channel, threadId: threadTs, targetId: sourceTs, sessionId, detail, reason });
     return {
       finished: async (session, result) => {
         const silent = !result.text.trim() || result.text.trim() === SLACK_NO_REPLY;
-        if (this.#staySilent(result, silent, owesReply)) {
+        // An answer posted after this message arrived may already cover it.
+        const answered = !!sourceTs && Number(this.#answered.get(conversation) ?? 0) > Number(sourceTs);
+        if (this.#staySilent(result, silent, owesReply && !answered)) {
           await decided("no reply", null, session.id);
           return;
         }
@@ -1818,6 +1827,7 @@ export class SlackTransport {
           const ids = await this.post(channel, result.text, threadTs, {
             uploads: owner || !!workspace, exports: result.exports, noPreviews, chatId, linkedTurn,
           });
+          if (ids.length) this.#answered.set(conversation, ids.at(-1)!);
           const raw = draftReceipt(message);
           for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });
           if (message) await this.#rememberQuestion(session.id, message, result.text, ids.at(-1));

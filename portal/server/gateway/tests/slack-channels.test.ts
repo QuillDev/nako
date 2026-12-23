@@ -646,6 +646,28 @@ test("a config edit reaches the running gateway: a newly free-response channel a
   } finally { await world.stop(); }
 });
 
+test("follow-ups sent during a turn get eyes on arrival, and a nudge the turn's answer already covers gets no failure post", async () => {
+  const world = await slackWorld();
+  try {
+    const thread = { user: "UALEX", channel: "CWORK", thread_ts: "70.1" };
+    world.send({ ...thread, text: "<@UBOT> HOLD find the budget" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...thread, text: "2 is approved, 3 yes NO_REPLY-BAIT" });
+    await world.decided("100.2");
+    world.send({ ...thread, text: "<@UBOT> see above NO_REPLY-BAIT" });
+    await world.decided("100.3");
+    await until(() => world.eyes.length === 3);
+    expect(world.eyes).toEqual(["100.1", "100.2", "100.3"]);
+    world.answer.resolve();
+    await until(() => world.calls.length === 3 && !world.runtime.busy);
+    expect(world.posts).toEqual([{ channel: "CWORK", thread_ts: "70.1", text: "heard 1" }]);
+
+    world.send({ ...thread, ts: "950.1", text: "<@UBOT> new question NO_REPLY-BAIT" });
+    await until(() => world.posts.length === 2);
+    expect(world.posts[1]!.text).toMatch(/couldn.t/);
+  } finally { await world.stop(); }
+});
+
 test("a link and access retry during a work turn each get the unified toolset and their own thread reply", async () => {
   const world = await slackWorld();
   try {

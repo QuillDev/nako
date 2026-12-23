@@ -43,6 +43,9 @@ const WAVE_SECONDS: f64 = 1.0 / 60.0;
 const MAX_LINE: f32 = 340.0;
 const CHIP_SECONDS: f64 = 1.7;
 const RESULT_SECONDS: f64 = 6.0;
+/// On Windows, shared frames leave these windows out by name (`nako_local_driver`), so the
+/// owner's own screenshots can show them.
+const SKIPPED: bool = cfg!(windows);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -268,7 +271,7 @@ pub fn spec() -> OverlaySpec<LocalDive> {
                 inset: 0.0,
             }),
             input: OverlayInput::Regions,
-            exclude_from_capture: true,
+            exclude_from_capture: !SKIPPED,
             keys: KeyPolicy::None,
             ..Default::default()
         })
@@ -290,7 +293,7 @@ pub fn pointer_spec() -> OverlaySpec<Pointer> {
             follow_pointer: true,
             placement: Some(OverlayPlacement::FollowPointer { offset: (-4.0, -4.0) }),
             input: OverlayInput::None,
-            exclude_from_capture: true,
+            exclude_from_capture: !SKIPPED,
             keys: KeyPolicy::None,
             ..Default::default()
         })
@@ -924,6 +927,7 @@ pub fn need_spec() -> OverlaySpec<NeedCard> {
                 inset: 0.0,
             }),
             input: OverlayInput::Regions,
+            // Commands and typed answers stay out of every capture.
             exclude_from_capture: true,
             keys: KeyPolicy::OnDemand,
             ..Default::default()

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { sharedChat } from "../../../agent/src/agent/runtime.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { MessageSender, SessionStore } from "../../../agent/src/db/sessions.ts";
@@ -14,6 +15,9 @@ export const TaskOriginSchema = z.object({
   rules: z.string().optional(),
 });
 export type TaskOrigin = z.infer<typeof TaskOriginSchema>;
+
+/** Set when the owner's own turn in a shared Slack thread starts work. Teammates' turns never set it. */
+export const OWNER_WORK_KEY = (sessionId: string) => `shared-owner-work:${sessionId}`;
 
 export const TASK_ORIGIN_KEY = (sessionId: string) => `task_origin:${sessionId}`;
 
@@ -54,6 +58,10 @@ export async function assertTrustedOrigin(store: SessionStore, sessionId: string
   for (const id of pending) {
     const row = await store.getSession(id);
     if (!row || row.account_id !== "default") throw new Error("Unknown thread");
+    if (sharedChat(row.source, row.chat_id)) {
+      if (await store.getKv(OWNER_WORK_KEY(id)) === null) throw new Error("Not an owner chat");
+      continue;
+    }
     if (row.source === "portal" || row.source === "cli" || row.source === "cron") {
       if (row.user_id !== null && row.user_id !== "owner") throw new Error("Not an owner thread");
     } else if (!await isOwnerChat(store, row)) throw new Error("Not an owner chat");

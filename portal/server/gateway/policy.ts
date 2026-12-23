@@ -160,7 +160,9 @@ async function resolveRequest(runtime: NakoRuntime, request: TurnRequest) {
   // A shared thread has no user of its own. Its policy follows whoever sent the current message.
   if (sharedChat(resolved.session.source, resolved.session.chat_id)) {
     if (!resolved.requesterId) throw new Error("Missing chat identity");
-    return { ...resolved, session: { ...resolved.session, user_id: resolved.requesterId } };
+    const named = await runtime.store.db.selectFrom("platform_events").select("user_name").where("platform", "=", "slack")
+      .where("user_id", "=", resolved.requesterId).where("user_name", "is not", null).orderBy("id", "desc").limit(1).executeTakeFirst();
+    return { ...resolved, session: { ...resolved.session, user_id: resolved.requesterId, display_name: named?.user_name ?? null } };
   }
   return resolved;
 }

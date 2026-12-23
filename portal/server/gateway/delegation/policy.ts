@@ -41,14 +41,21 @@ function chatMatcher(source: "slack" | "discord", type: string | null, sender: s
   };
 }
 
+/** A shared thread has no sender in its key. Admission, blocks and the verified audience still apply to each sender. */
+function sharedMatcher(config: AppConfig, type: string | null, sender: string, chat: string) {
+  if (type !== "thread" || !/^[UW][A-Z0-9]+$/.test(sender) || !config.slack?.shared_threads?.includes(chat.split(":")[0]!)) return null;
+  return (scope: string) => scope !== "draft:team";
+}
+
+function sameUser(row: SessionRow, session: SessionRow) {
+  return row.user_id === session.user_id || (sharedChat(row.source, row.chat_id) && row.user_id === null);
+}
+
 /** Scope is part of the chat key so an ACL or account change can never upgrade existing history. */
 export async function audience(store: SessionStore, config: AppConfig, source: string, chat: string | null,
   type: string | null, sender: string | null, event?: TurnRequest["slackEvent"] | RequestAudience): Promise<"owner" | ChatAudience | null> {
   if (!platformChat(source) || !sender || !chat || !config.modules?.[source]?.enabled) return null;
-  const shared = sharedChat(source, chat);
-  if (shared && (type !== "thread" || !config.slack?.shared_threads?.includes(chat.split(":")[0]!))) return null;
-  // A shared thread has no sender in its key. Admission, blocks and the verified audience still apply to each sender.
-  const matches = shared ? (scope: string) => /^[UW][A-Z0-9]+$/.test(sender) && scope !== "draft:team" : chatMatcher(source, type, sender, chat);
+  const matches = sharedChat(source, chat) ? sharedMatcher(config, type, sender, chat) : chatMatcher(source, type, sender, chat);
   if (!matches) return null;
   const access = new AccessStore(store);
   const allowed = z.array(z.string()).parse(await access.get(`${source}-users`));
@@ -280,7 +287,7 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
   const expected = settings(config);
   const check = async () => {
     const row = request.continuation ? await store.liveSession(sessionId) : await store.getSession(sessionId);
-    if (!row || row.account_id !== account_id || (row.user_id !== user_id && !(sharedChat(source, chat_id) && row.user_id === null)) || row.source !== source || row.chat_id !== chat_id ||
+    if (!row || row.account_id !== account_id || !sameUser(row, request.session) || row.source !== source || row.chat_id !== chat_id ||
         row.hidden || row.ended_at !== null || request.signal.aborted) throw new Error("Chat unavailable");
     const live = await new ConfigStore(store).get();
     if (expected !== settings(live)) throw new Error("Settings changed");

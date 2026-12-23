@@ -1043,6 +1043,10 @@ export class SlackTransport {
     return !!(await this.#host.config?.())?.slack?.shared_threads?.includes(channel);
   }
 
+  async #sharedEvent(event: SlackMessage, identity: string, eligible: boolean) {
+    return eligible && !!event.thread_ts && event.channel_type !== "im" && identity !== "draft" && await this.#sharedThread(event.channel);
+  }
+
   /** A shared thread's own audience and, when a message is being admitted, its sender. */
   async #sharedScope(base: string, user?: string, internal?: boolean, verified?: Workspace) {
     const channel = base.split(":")[0]!;
@@ -1588,7 +1592,7 @@ export class SlackTransport {
     let workspace = verified ?? (eligible && event.thread_ts ? await this.#workspace(identity, userId, event.channel, internal) : undefined);
     let suffix = await this.#suffix(identity, isDm, userId, channel, internal, workspace);
     if (!suffix) return;
-    const shared = eligible && channel && !!event.thread_ts && identity !== "draft" && await this.#sharedThread(event.channel);
+    const shared = await this.#sharedEvent(event, identity, eligible);
     const route = await this.#chatFor(event, shared ? SHARED : suffix);
     if (verified && "skip" in route) return;
     const displayName = this.#names.get(userId) ?? null;
@@ -1602,7 +1606,11 @@ export class SlackTransport {
       workspace = await this.#workspace(identity, userId, event.channel, internal);
       if (workspace) suffix = await this.#suffix(identity, isDm, userId, channel, internal, workspace);
     }
-    if (suffix) return { base: this.#pendingThread(event, suffix, route.chatId), suffix, scope: shared ? SHARED : suffix, workspace, displayName };
+    return this.#scopedRoute(event, route.chatId, suffix, shared, workspace, displayName);
+  }
+
+  #scopedRoute(event: SlackMessage, chatId: string, suffix: string | undefined, shared: boolean, workspace: Workspace, displayName: string | null) {
+    if (suffix) return { base: this.#pendingThread(event, suffix, chatId), suffix, scope: shared ? SHARED : suffix, workspace, displayName };
   }
 
   #pendingThread(event: SlackMessage, suffix: string, base: string) {

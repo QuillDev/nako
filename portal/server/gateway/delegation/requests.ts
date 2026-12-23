@@ -177,7 +177,7 @@ async function compose(runtime: NakoRuntime, row: Row, origin: Origin, live: Ses
   if (origin.source === "portal" && !await currentProfile(runtime.store, live, origin)) throw new Error("Profile changed");
   const context = await memberContext(runtime.store, row.session_id, origin);
   const request: TurnRequest = {
-    session: live, accountId: origin.account, requesterId: origin.user, rootHome: runtime.rootHome,
+    session: { ...live, user_id: origin.user }, accountId: origin.account, requesterId: origin.user, rootHome: runtime.rootHome,
     channelType: origin.channelType, replyThread: origin.thread, signal: AbortSignal.timeout(60_000),
     attachments: [], history: [], text: JSON.stringify({ context, request: row.ask, findings: result.message, files: result.files?.map(file => file.name) }),
   };

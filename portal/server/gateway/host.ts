@@ -1,4 +1,5 @@
 /** The Portal application host: messaging, transports, modules and scheduling, run by the gateway's newest Nako. */
+import { z } from "zod";
 import { processResult } from "./delegation/continuations.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
 import { type CronJob as SchedulerCronJob, CronScheduler, type Deliverer } from "./cron/scheduler.ts";
@@ -8,7 +9,7 @@ import type { NakoModule, RequestAudience } from "./modules/api.ts";
 import { type HandedOver, ModuleHost } from "./modules/host.ts";
 import { MODULES } from "./modules/index.ts";
 import type { PortalOptions } from "./facade.ts";
-import { platformChat, type ActiveTurnSnapshot, type NakoRuntime, type TurnSink } from "./runtime.ts";
+import { platformChat, sharedChat, type ActiveTurnSnapshot, type NakoRuntime, type TurnSink } from "./runtime.ts";
 import { SkillsStore } from "../../../agent/src/skills/store.ts";
 import type { ProcessExit } from "../../../agent/src/tools/terminal.ts";
 import { makePortalCaller } from "./tools/groups.ts";
@@ -64,8 +65,10 @@ async function tellChat(runtime: NakoRuntime, resumeSink: (platform: string, cha
   if (!chatId || platform !== exit.platform || chatId !== exit.chatId) return;
   const sink = resumeSink(platform, chatId);
   if (!sink) return;
-  if (platformChat(platform) && !await isOwnerChat(runtime.store, session)) return;
-  await runtime.handleInbound({ platform, chatId, chatType: session.chat_type ?? undefined, userId: session.user_id, text: exit.text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink);
+  // Coworker jobs carry their own origin, so an unmarked job in a shared thread came from the owner's turn.
+  const userId = sharedChat(platform, chatId) ? z.string().safeParse((await runtime.config.get()).modules?.slack?.settings?.my_account).data ?? null : session.user_id;
+  if (platformChat(platform) && !await isOwnerChat(runtime.store, { ...session, user_id: userId })) return;
+  await runtime.handleInbound({ platform, chatId, chatType: session.chat_type ?? undefined, userId, text: exit.text, trigger: "process", sender: { type: "process", id: exit.processId } }, sink);
 }
 
 type TransportOptions = {

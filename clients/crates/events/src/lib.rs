@@ -561,68 +561,75 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 session,
                 client_id,
                 delivery,
-            } => match delivery {
-                MessageDelivery::Stopped => {
-                    s.outbox
-                        .retain(|o| !(o.session == session && o.id == client_id));
-                }
-                MessageDelivery::Queued {
-                    id,
-                    text,
-                    timestamp,
-                } => {
-                    // A queued event may already have arrived and been followed by a steer.
-                    let before = s.outbox.len();
-                    s.outbox
-                        .retain(|o| !(o.session == session && (o.id == client_id || o.id == id)));
-                    if let Some(ref mut cur) = s.current
-                        && cur.session == session
-                        && s.outbox.len() < before
-                    {
-                        cur.running = true;
-                        upsert_queued(
-                            &mut cur.queued,
-                            QueuedMessage {
-                                id,
-                                text,
-                                timestamp,
-                                images: None,
-                            },
-                        );
+            } => {
+                // The chat may have moved to a new thread while the send was in flight.
+                let session = s
+                    .outbox
+                    .iter()
+                    .find(|o| o.id == client_id)
+                    .map_or(session, |o| o.session.clone());
+                match delivery {
+                    MessageDelivery::Stopped => {
+                        s.outbox
+                            .retain(|o| !(o.session == session && o.id == client_id));
                     }
-                }
-                MessageDelivery::Started { row_id, timestamp } => {
-                    if let Some(item) = s
-                        .outbox
-                        .iter_mut()
-                        .find(|o| o.session == session && o.id == client_id)
-                    {
-                        item.delivery = OutboxDelivery::Sent;
-                        item.row_id = row_id;
-                        if let Some(ts) = timestamp {
-                            item.timestamp = ts;
+                    MessageDelivery::Queued {
+                        id,
+                        text,
+                        timestamp,
+                    } => {
+                        // A queued event may already have arrived and been followed by a steer.
+                        let before = s.outbox.len();
+                        s.outbox
+                            .retain(|o| !(o.session == session && (o.id == client_id || o.id == id)));
+                        if let Some(ref mut cur) = s.current
+                            && cur.session == session
+                            && s.outbox.len() < before
+                        {
+                            cur.running = true;
+                            upsert_queued(
+                                &mut cur.queued,
+                                QueuedMessage {
+                                    id,
+                                    text,
+                                    timestamp,
+                                    images: None,
+                                },
+                            );
                         }
                     }
-                    if let Some(ref mut cur) = s.current
-                        && cur.session == session
-                    {
-                        cur.running = true;
-                        prune_outbox(
-                            &mut s.outbox,
-                            &cur.session,
-                            &cur.messages,
-                            cur.queued.as_deref().unwrap_or(&[]),
-                        );
+                    MessageDelivery::Started { row_id, timestamp } => {
+                        if let Some(item) = s
+                            .outbox
+                            .iter_mut()
+                            .find(|o| o.session == session && o.id == client_id)
+                        {
+                            item.delivery = OutboxDelivery::Sent;
+                            item.row_id = row_id;
+                            if let Some(ts) = timestamp {
+                                item.timestamp = ts;
+                            }
+                        }
+                        if let Some(ref mut cur) = s.current
+                            && cur.session == session
+                        {
+                            cur.running = true;
+                            prune_outbox(
+                                &mut s.outbox,
+                                &cur.session,
+                                &cur.messages,
+                                cur.queued.as_deref().unwrap_or(&[]),
+                            );
+                        }
                     }
                 }
-            },
+            }
             BackendEvent::MessageSendFailed {
-                session,
                 client_id,
                 error,
+                ..
             } => {
-                s.outbox
-                    .retain(|o| !(o.session == session && o.id == client_id));
+                s.outbox.retain(|o| o.id != client_id);
                 s.banner_error = Some(error);
             }
             BackendEvent::SendNowFinished { session, error } => {

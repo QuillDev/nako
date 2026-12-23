@@ -5,7 +5,7 @@ use nako_client_backend_types::BackendCmd;
 use nako_client_ui_common::icons;
 use nako_client_links::{self as links, RefLookup};
 use nako_client_model::{
-    ChatGroup, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
+    ChatGroup, EarlierMessage, HistoryMessage, Live, LiveTail, LiveTailItem, PortalRequest, ToolStep,
     TranscriptBlock, build_live_tail, build_transcript_blocks, format_time,
     merge_history_with_sent, pending_sending, split_user_media,
 };
@@ -783,11 +783,15 @@ fn block_version(
     let copied = s.copied_code.as_ref().map(|(id, _)| *id);
     let content = match block {
         TranscriptBlock::Day { label, .. } => digest(&("day", label)),
-        TranscriptBlock::User { text, at, images, steered, .. } => {
+        TranscriptBlock::User { key, text, at, images, steered, speaker, earlier, .. } => {
             if !images.is_empty() {
                 return None;
             }
-            digest(&("user", text, time(at), steered, matched(text)))
+            let earlier: Vec<_> = earlier.iter().map(|m| (&m.name, &m.text)).collect();
+            digest(&(
+                "user", text, time(at), steered, matched(text), speaker, earlier,
+                s.expanded_earlier.contains(key), copied,
+            ))
         }
         TranscriptBlock::Assistant {
             key, text, files, secrets, at, reasoning, label, sender_title, ..
@@ -845,6 +849,8 @@ fn render_block(
             at,
             images,
             steered,
+            speaker,
+            earlier,
         } => {
             let matched = find_q.is_some_and(|q| body.to_ascii_lowercase().contains(q));
             let mut bubble = col()
@@ -868,7 +874,8 @@ fn render_block(
                 bubble = bubble.w_full();
             }
             if !body.is_empty() {
-                bubble = bubble.child(render_user_text(&body, refs, k));
+                let slack = s.current.as_ref().is_some_and(|c| c.source.as_deref() == Some("slack"));
+                bubble = bubble.child(render_user_text(&body, slack, refs, k));
             }
 
             if !images.is_empty() {
@@ -891,13 +898,14 @@ fn render_block(
                 );
             }
 
-            col()
-                .key(key)
-                .w_full()
-                .items_end()
-                .gap(4.0)
-                .child(bubble)
-                .child(meta)
+            let mut message = col().key(key.clone()).w_full().items_end().gap(4.0);
+            if !earlier.is_empty() {
+                message = message.child(earlier_messages(s, session_id, &key, &earlier, refs, phone, k));
+            }
+            if let Some(name) = speaker {
+                message = message.child(text(name).font(k.ty.text_small).color(k.c.text_muted));
+            }
+            message.child(bubble).child(meta)
         }
 
         TranscriptBlock::Assistant {
@@ -1123,6 +1131,59 @@ use nako_client_ui_common::markdown::{
 };
 use nako_client_ui_common::tags::user_tag_bg;
 
+/// Slack messages from before this one, folded into a single line.
+fn earlier_messages(
+    s: &AppState,
+    session_id: &str,
+    key: &str,
+    earlier: &[EarlierMessage],
+    refs: &Rc<RefLookup>,
+    phone: bool,
+    k: &Kit,
+) -> El {
+    let open = s.expanded_earlier.contains(key);
+    let title = match earlier.len() {
+        1 => "1 earlier Slack message".to_owned(),
+        n => format!("{n} earlier Slack messages"),
+    };
+    let toggle = key.to_owned();
+    let muted = k.c.text_muted;
+    let label = title.clone();
+    let mut list = col().w_full().gap(12.0).pt(6.0).pb(8.0);
+    if open {
+        for (i, said) in earlier.iter().enumerate() {
+            let md_key = format!("earlier-{key}-{i}");
+            // Slack keeps single line breaks. Markdown would join those lines.
+            let body = said.text.replace('\n', "  \n");
+            list = list.child(
+                col()
+                    .w_full()
+                    .gap(2.0)
+                    .child(text(said.name.clone()).font(TextStyle { weight: 600.0, ..k.ty.text_small }).color(k.c.text_base))
+                    .child(
+                        portal_markdown(&body, false, Some(muted_markdown_style(k)), true, refs, k,
+                            CodeFrames::new(s, phone, (session_id, &md_key)))
+                        .key(md_key),
+                    ),
+            );
+        }
+    }
+    col().w_full().child(
+        Collapsible::new(title, open)
+            .ghost()
+            .control_size(ControlSize::Small)
+            .arrow_always()
+            .title_with(move |font, _| text(label).font(font).color(muted))
+            .on_toggle(move |s: &mut AppState| {
+                if !s.expanded_earlier.remove(&toggle) {
+                    s.expanded_earlier.insert(toggle.clone());
+                }
+            })
+            .child(list)
+            .build(k),
+    )
+}
+
 fn push_user_plain(
     display: &mut String,
     run: &str,
@@ -1144,10 +1205,16 @@ fn push_user_plain(
     }
 }
 
-fn render_user_text(body: &str, refs: &RefLookup, k: &Kit) -> El {
+/// `labelled` also draws `[label](url)` as a link, which is how Slack messages arrive.
+fn render_user_text(body: &str, labelled: bool, refs: &RefLookup, k: &Kit) -> El {
     let normalized = links::normalize_portal_chat_links(body, &refs.origin);
     let src = normalized.as_ref();
-    let matches = links::find_tag_matches(src, refs);
+    let mut matches = links::find_tag_matches(src, refs);
+    if labelled {
+        matches.extend(links::find_labelled_links(src));
+        matches.sort_by_key(|m| (m.range.start, std::cmp::Reverse(m.range.end)));
+        matches.dedup_by(|later, earlier| later.range.start < earlier.range.end);
+    }
     let mut display = String::with_capacity(src.len());
     let mut spans = Vec::with_capacity(matches.len());
     let mut link_entries = Vec::with_capacity(matches.len());
@@ -1465,12 +1532,12 @@ fn render_pending_body(
     k: &Kit,
 ) -> El {
     let Some(images) = s.sent_images.get(id) else {
-        return render_user_text(body, refs, k);
+        return render_user_text(body, false, refs, k);
     };
     let (body, _) = split_user_media(body);
     let mut out = col().gap(8.0);
     if !body.is_empty() {
-        out = out.child(render_user_text(&body, refs, k));
+        out = out.child(render_user_text(&body, false, refs, k));
     }
     out.child(media_strip(s, session_id, None, images, true, k))
 }

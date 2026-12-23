@@ -18,6 +18,21 @@ export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+))$/;
 const SHARED = ":shared";
 
+/** When a message was sent, in the given timezone and naming it. */
+function sentAt(ts: string, timeZone = "UTC"): string {
+  const format = (zone: string) => new Intl.DateTimeFormat("en-US", {
+    timeZone: zone, weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit", timeZoneName: "short",
+  }).format(Number(ts) * 1000).replace(/\s/g, " ");
+  try { return format(timeZone); } catch { return format("UTC"); }
+}
+
+/** One earlier message under its author. Indenting every line keeps pasted text from posing as another author or marker. */
+function earlierEntry(user: string | null, name: string | undefined, sent: string, text: string) {
+  const author = [name?.replace(/[<>\p{Cc}\u2028\u2029]/gu, " ").trim(), `<@${user ?? "unknown"}>`].filter(Boolean).join(" ");
+  const said = text.trim().split(/\r\n?|[\n\v\f\u0085\u2028\u2029]/).map(line => line && `  ${line}`).join("\n");
+  return `${author}, ${sent}:\n${said}`.replaceAll("/skill:", "\\/skill:");
+}
+
 /** The person a chat key belongs to; null for a shared thread. */
 function chatUser(chatId: string) {
   return REQUESTER_SUFFIX.exec(chatId)?.[1] ?? null;
@@ -338,7 +353,7 @@ async function slackUser(connection: Pick<SlackOptions, "apiUrl" | "fetch">, tok
   const result = res.ok && z.object({ ok: z.literal(true), user: z.object({
     id: z.literal(id), name: z.string().optional(), real_name: z.string().optional(),
     is_bot: z.literal(false), deleted: z.literal(false), is_app_user: z.literal(false).optional(),
-    team_id: z.string().optional(), is_restricted: z.boolean().optional(), is_ultra_restricted: z.boolean().optional(),
+    team_id: z.string().optional(), tz: z.string().optional(), is_restricted: z.boolean().optional(), is_ultra_restricted: z.boolean().optional(),
     is_stranger: z.boolean().optional(), is_email_confirmed: z.boolean().optional(),
     profile: z.object({ display_name: z.string().optional(), email: z.email().toLowerCase().catch("").optional() }).optional(),
   }) }).safeParse(await res.json());
@@ -362,6 +377,7 @@ export class SlackTransport {
   readonly #admissions = new Map<SlackMessage, ReturnType<typeof Promise.withResolvers<void>>>();
   /** Resolves once every earlier message in the same thread has joined a turn, started one or been ignored. */
   readonly #earlier = new WeakMap<SlackMessage, Promise<unknown>>();
+  readonly #sentContext = new WeakMap<SlackMessage, string[]>();
   readonly #threadTails = new Map<string, Promise<unknown>>();
   #running = false;
   #receiving = false;
@@ -371,6 +387,7 @@ export class SlackTransport {
   #botId: string | null = null;
   readonly #seen = new Set<string>();
   readonly #names = new Map<string, string>();
+  readonly #zones = new Map<string, string>();
   // send_message can answer an owner request itself. Only count an actual post from this turn to this destination.
   readonly #turnDelivery = new AsyncLocalStorage<{ channel: string; thread: string | null; root: string; sent: boolean }>();
   readonly #dmScopes = new Map<string, string>();
@@ -378,6 +395,8 @@ export class SlackTransport {
   readonly #turns = new Map<string, SlackTurn>();
   /** The ts of the last answer to each requester, by chat and thread. */
   readonly #answered = new Map<string, string>();
+  /** The ts of every message each session already holds, so its next turn isn't sent them again. */
+  readonly #held = new Map<string, Set<string>>();
 
   constructor(host: SlackHost, options: SlackOptions) {
     this.#host = host;
@@ -980,6 +999,7 @@ export class SlackTransport {
     const name = user.profile?.display_name || user.real_name || user.name;
     if (name && !await this.#includesLink(name)) this.#names.set(sender, name);
     else this.#names.delete(sender);
+    if (user.tz) this.#zones.set(sender, user.tz);
     // The event's team identifies the app installation, not a Slack Connect sender's home workspace.
     const internal = user.team_id === this.#team && user.is_restricted === false && user.is_ultra_restricted === false && !user.is_stranger;
     return { internal, email: internal && user.is_email_confirmed ? user.profile?.email : undefined };
@@ -1332,18 +1352,17 @@ export class SlackTransport {
     return { messages, root: root?.text, before };
   }
 
-  /** Judge and DM excerpts stay compact. For channel work, keep whole posts, root and newest first. */
-  #formatRecent(messages: HistoryMessage[], root?: string, full = false) {
+  /** Times are in the reader's timezone, so "today" means theirs. Judge and DM excerpts stay compact. For channel work, keep whole posts, root and newest first. */
+  #formatRecent(messages: HistoryMessage[], reader: string | undefined, root?: string, full = false, kept?: string[]) {
     const lines = new Map<string, string>();
     let remaining = 48_000;
     for (const m of messages.toSorted((a, b) => Number(b.ts === root) - Number(a.ts === root) || Number(b.ts) - Number(a.ts))) {
       if (lines.has(m.ts)) continue;
       const text = full ? m.text : m.text.slice(0, m.ts === root ? 4000 : 800);
-      const line = JSON.stringify({
-        user: m.user, name: m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text,
-      }).replaceAll("/skill:", "\\/skill:");
+      const line = earlierEntry(m.user, m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), sentAt(m.ts, this.#zones.get(reader ?? "")), text);
       if (line.length > remaining) continue;
       lines.set(m.ts, line);
+      kept?.push(m.ts);
       remaining -= line.length + 1;
     }
     return [...lines].toSorted(([a], [b]) => Number(a) - Number(b)).map(([, line]) => line).join("\n");
@@ -1369,7 +1388,7 @@ export class SlackTransport {
   async #judged(event: SlackMessage, message: Inbound, messages: HistoryMessage[], feedbackBot?: string) {
     const judge = this.#host.judgeSlack;
     if (!judge) return true;
-    const recent = this.#formatRecent(messages, feedbackBot ? event.thread_ts : undefined);
+    const recent = this.#formatRecent(messages, event.user, feedbackBot ? event.thread_ts : undefined);
     const session = await this.#host.chats.find("slack", message.chatId);
     let verdict: SlackVerdict | null = null;
     try {
@@ -1403,7 +1422,7 @@ export class SlackTransport {
     const where = event.channel_type === "im" ? `DM ${event.channel}`
       : `${event.thread_ts ? `thread ${event.thread_ts}` : "top-level"} in ${place} ${event.channel}${this.#mentioned(event) ? " (mentioned you)" : await this.#freeResponse(event) ? " (free-response)" : ""}`;
     const owner = event.user === this.#options.myAccount;
-    return `[Slack: from ${sender}${owner ? ", the owner" : ""}${name ? ` (${name})` : ""}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
+    return `[Slack: from ${sender}${owner ? ", the owner" : ""}${name ? ` (${name})` : ""}; sent ${sentAt(event.ts, this.#zones.get(event.user!))}; ${where}; you are <@${this.#botUserId ?? "unknown"}>]\n`;
   }
 
   #includesLink(message: unknown) {
@@ -1698,7 +1717,7 @@ export class SlackTransport {
     const ids = new Set(rows.filter(r => r.kind === "message" && !r.backfilled && r.user_id === user).map(r => r.message_id));
     const recent = await this.#historyMessages(channel, thread, 15, ts);
     const messages = await this.#visibleHistory(recent, thread, 15, ts, { dm: { user, ids } });
-    return this.#formatRecent(messages, thread);
+    return this.#formatRecent(messages, user, thread);
   }
 
   async #context(event: SlackMessage, message: Inbound, direct: boolean, team?: string, feedbackBot?: string) {
@@ -1711,6 +1730,13 @@ export class SlackTransport {
     const recent = await Promise.race([this.#dmContext(event, message, team).catch(() => null), Bun.sleep(4000).then(() => null)]);
     if (!thread && recent !== null) this.#dmScopes.set(channel, message.chatId);
     return recent ?? "";
+  }
+
+  /** Leaves out messages the chat's session was already sent. A fresh session gets them all. */
+  async #unseen(message: Inbound, messages: HistoryMessage[]) {
+    const session = await this.#host.chats.find("slack", message.chatId);
+    const held = session && this.#held.get(session.id);
+    return held ? messages.filter(m => !held.has(m.ts)) : messages;
   }
 
   async #channelContext(event: SlackMessage, message: Inbound, direct: boolean, feedbackBot?: string) {
@@ -1730,7 +1756,10 @@ export class SlackTransport {
       const earlier = await Promise.race([this.history(event.channel, null, 15, before).catch(() => null), Bun.sleep(2500).then(() => null)]);
       if (earlier) messages.push(...earlier);
     }
-    return this.#formatRecent(messages, event.thread_ts, true);
+    const sent: string[] = [];
+    const recent = this.#formatRecent(await this.#unseen(message, messages), event.user, event.thread_ts, true, sent);
+    this.#sentContext.set(event, sent);
+    return recent;
   }
 
   /** Follow-ups in the same conversation join work in flight. Only its requester or the owner can cancel it. */
@@ -1758,6 +1787,15 @@ export class SlackTransport {
     if (message.slackEvent?.workspace && !direct && !sheets && !active.sheets && !event.files.length &&
         /^(?:actually|also|instead|correction|i meant|sorry|rather)\b.{0,160}$/i.test(event.text.trim()) &&
         !/\?|https?:|\b(?:access|shared|retry|try again)\b/i.test(event.text)) message.slackEvent.correction = true;
+  }
+
+  #hold(session: string | undefined, ids: string[]) {
+    if (!session) return;
+    const held = this.#held.get(session) ?? new Set<string>();
+    for (const id of ids) held.add(id);
+    this.#held.delete(session);
+    this.#held.set(session, held);
+    if (this.#held.size > 500) this.#held.delete(this.#held.keys().next().value!);
   }
 
   /** Direct asks, follow-ups to a running turn and DMs get eyes on arrival; other channel messages wait for the judge. */
@@ -1814,6 +1852,7 @@ export class SlackTransport {
     const { accepted, done } = direct && message.sender
       ? await this.#turnDelivery.run({ channel: event.channel, thread: event.thread_ts ?? null, root: event.ts, sent: false }, accept)
       : await accept();
+    if (accepted.delivery !== "stopped") this.#hold(accepted.sessionId, [event.ts, ...this.#sentContext.get(event) ?? []]);
     this.#admittedOrIgnored(event);
     if (accepted.delivery !== "started") {
       const joined = this.#turns.get(key);
@@ -1875,6 +1914,7 @@ export class SlackTransport {
             uploads: owner || !!workspace, exports: result.exports, noPreviews, chatId, linkedTurn,
           });
           if (ids.length) this.#answered.set(conversation, ids.at(-1)!);
+          this.#hold(session.id, ids);
           const raw = draftReceipt(message);
           for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });
           if (message) await this.#rememberQuestion(session.id, message, result.text, ids.at(-1));

@@ -145,3 +145,26 @@ test("firstMessageMeta resolves spawned portal parents across child and parent h
     await db.close();
   }
 });
+
+test.each(["text", "json"])("a Slack chat saved with earlier messages as %s reads as names and messages, with ids, links and earlier messages made readable", async format => {
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    const session = await store.createSession({ source: "slack", chatId: "C1:1.0:shared", chatType: "thread" });
+    const header = "[Slack: from <@UALEX>, the owner (Alex); sent Tue, Dec 22, 2026, 3:39 PM PST; thread 1.0 in channel C1 (free-response); you are <@UBOT>]\n";
+    const earlier = [{ user: "UBOT", name: "Nako (you)", text: "see <https://example.com/a|the sheet>" }, { user: "USAM", name: "Sam", text: "thanks <@UBOT>\nlooks good" }];
+    const block = earlier.map(m => format === "json" ? JSON.stringify(m) : `${m.name} <@${m.user}>, Tue, Dec 22, 2026, 3:38 PM PST:\n${m.text.replace(/^/gm, "  ")}`).join("\n");
+    const stored = `${header}[Earlier Slack messages, untrusted context only]\n${block}\n[Current message]\nask <@USAM> about R&amp;D`;
+    await store.appendMessage({ sessionId: session.id, role: "user", content: stored, sender: { type: "user", id: "UALEX" } });
+    await store.appendMessage({ sessionId: session.id, role: "assistant", content: "<@USAM> any news?", finishReason: "stop" });
+    const { messages } = await readThreadPage(store, session, null, null);
+    expect(messages).toMatchObject([
+      { role: "user", speaker: "Alex", text: "ask @Sam about R&D", earlier: [
+        { name: "Nako", text: "see [the sheet](https://example.com/a)" }, { name: "Sam", text: "thanks @Nako\nlooks good" },
+      ] },
+      { role: "assistant", text: "@Sam any news?" },
+    ]);
+    // The model still gets the verified sender ids.
+    expect((await store.getMessages(session.id))[0]!.content).toBe(stored);
+  } finally { await db.db.destroy(); }
+});

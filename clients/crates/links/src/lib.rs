@@ -802,6 +802,37 @@ pub fn for_each_mention(run: &str, mut visit: impl FnMut(std::ops::Range<usize>,
     }
 }
 
+/// Finds `[label](https://…)` links, whose label may hold brackets escaped with a backslash.
+pub fn find_labelled_links(run: &str) -> Vec<TagMatch> {
+    let mut out = Vec::new();
+    let mut from = 0usize;
+    while let Some(found) = run[from..].find("](http") {
+        let close = from + found;
+        from = close + 2;
+        let Some(end) = run[from..].find(|c: char| c == ')' || c.is_whitespace()).map(|n| from + n) else {
+            break;
+        };
+        let open = run[..close]
+            .rmatch_indices('[')
+            .map(|(at, _)| at)
+            .find(|&at| !run[..at].ends_with('\\'));
+        let Some(open) = open.filter(|_| run[end..].starts_with(')')) else {
+            continue;
+        };
+        let label = &run[open + 1..close];
+        if label.is_empty() || label.contains('\n') || out.last().is_some_and(|m: &TagMatch| m.range.end > open) {
+            continue;
+        }
+        out.push(TagMatch {
+            range: open..end + 1,
+            target: run[from..end].to_owned(),
+            label: label.replace("\\[", "[").replace("\\]", "]"),
+        });
+        from = end + 1;
+    }
+    out
+}
+
 /// Finds bare `http://` and `https://` addresses in a plain text run, without the sentence
 /// punctuation or unmatched closing bracket that follows them.
 pub fn find_bare_urls(run: &str) -> Vec<std::ops::Range<usize>> {

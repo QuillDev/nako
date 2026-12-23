@@ -2,6 +2,7 @@ import type { SessionStore, TranscriptRow } from "../db/sessions.ts";
 import type { SessionRow } from "../db/schemas.ts";
 import { storedToolCalls } from "../db/tool-calls.ts";
 import { HANDOFF_KIND } from "../agent/loop.ts";
+import { readableSlack } from "./slack.ts";
 import { PAGE_MESSAGES, PUBLISHED_KINDS, RESTATED, asNotification, forApp, fromThread, isSilenceMarker, markPosts, openedMessages, page, withoutSteerOrigin } from "./transcript.ts";
 
 const RESULT_CHARS = 2000;
@@ -207,7 +208,8 @@ async function ownPage(store: SessionStore, session: SessionRow, batch: { rows: 
   const first = batch.rows[0]?.id ?? since ?? 0, last = batch.rows.at(-1)?.id;
   const moreBefore = forward ? await store.hasRowsBefore(session.id, first) : batch.more;
   const [from, selected] = forward ? [0, eligible] : page(eligible);
-  const messages = selected as Record<string, unknown>[];
+  const drawn = selected as Record<string, unknown>[];
+  const messages = session.source === "slack" ? await readableSlack(store, drawn) : drawn;
   if (session.account_id === "default") await fillTools(store, session.id, messages);
   return {
     title: await store.displayTitle(session), source: session.source,

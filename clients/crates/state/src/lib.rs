@@ -663,6 +663,7 @@ pub struct AppState {
     pub expanded_reasoning: HashSet<String>,
     pub expanded_system: HashSet<String>,
     pub expanded_handoff: HashSet<String>,
+    pub expanded_earlier: HashSet<String>,
     pub clarify_answers: HashMap<String, HashMap<String, TextEdit>>,
     pub revealed_secrets: HashMap<String, String>,
     pub processes: Vec<BackgroundProcess>,
@@ -842,6 +843,7 @@ impl AppState {
             expanded_reasoning: HashSet::new(),
             expanded_system: HashSet::new(),
             expanded_handoff: HashSet::new(),
+            expanded_earlier: HashSet::new(),
             clarify_answers: HashMap::new(),
             revealed_secrets: HashMap::new(),
             processes: Vec::new(),
@@ -3461,6 +3463,8 @@ impl AppState {
                 steered: Some(entry.running),
                 sender: None,
                 origin: None,
+                speaker: None,
+                earlier: None,
             });
             entry.running = true;
             if !self.demo_mode {
@@ -3537,6 +3541,8 @@ impl AppState {
                             steered: None,
                             sender: None,
                             origin: None,
+                            speaker: None,
+                            earlier: None,
                         }],
                         running: true,
                         ..Default::default()
@@ -3579,6 +3585,8 @@ impl AppState {
                                 steered: None,
                                 sender: None,
                                 origin: None,
+                                speaker: None,
+                                earlier: None,
                             });
                             cur.running = true;
                         }

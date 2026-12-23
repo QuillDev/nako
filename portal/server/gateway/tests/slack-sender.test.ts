@@ -37,7 +37,7 @@ test("every Slack message names its real sender and separates earlier speakers",
       }
       if (url.pathname === "/users.info") {
         const user = new URLSearchParams(await req.text()).get("user")!;
-        return Response.json({ ok: true, user: { id: user, is_bot: false, deleted: false, team_id: "TTEST", is_restricted: false, is_ultra_restricted: false, profile: { display_name: names[user] } } });
+        return Response.json({ ok: true, user: { id: user, is_bot: false, deleted: false, tz: "America/Los_Angeles", team_id: "TTEST", is_restricted: false, is_ultra_restricted: false, profile: { display_name: names[user] } } });
       }
       if (url.pathname === "/conversations.replies") return Response.json({ ok: true, messages: thread });
       return Response.json({ ok: true, ts: `${Date.now()}` });
@@ -49,14 +49,14 @@ test("every Slack message names its real sender and separates earlier speakers",
   const slack = new SlackTransport(slackHost(runtime), { botToken: "test", appToken: "test", apiUrl: `http://127.0.0.1:${server.port}`, freeResponseChannels: ["CFREE"] });
   await teamSlack(runtime, ["UOWNER", "UCOWORKER"]);
   const cases: Array<[Record<string, unknown>, string]> = [
-    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); DM D1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel C1 (mentioned you); you are <@UBOT>]"],
-    [{ user: "UOWNER", channel: "C1", channel_type: "channel", text: "untagged reply", ts: "3.1", thread_ts: "3.0" }, "[Slack: from <@UOWNER> (Alex); thread 3.0 in channel C1; you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "chatter", ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel CFREE (free-response); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> did you see this?", ts: "4.1" }, "[Slack: from <@UCOWORKER> (Jules); top-level in channel CFREE (mentioned you); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> all approved", ts: "4.2", thread_ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); thread 4.0 in channel CFREE (mentioned you); you are <@UBOT>]"],
-    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Jules); thread 50.1 in channel C1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "hi", ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; DM D1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "D1", channel_type: "im", text: "in a dm thread", ts: "1.1", thread_ts: "1.0" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; DM D1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "3.0" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; top-level in channel C1 (mentioned you); you are <@UBOT>]"],
+    [{ user: "UOWNER", channel: "C1", channel_type: "channel", text: "untagged reply", ts: "3.1", thread_ts: "3.0" }, "[Slack: from <@UOWNER> (Alex); sent Wed, Dec 31, 1969, 4:00 PM PST; thread 3.0 in channel C1; you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "chatter", ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; top-level in channel CFREE (free-response); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> did you see this?", ts: "4.1" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; top-level in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "CFREE", channel_type: "channel", text: "<@UBOT> all approved", ts: "4.2", thread_ts: "4.0" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; thread 4.0 in channel CFREE (mentioned you); you are <@UBOT>]"],
+    [{ user: "UCOWORKER", channel: "C1", channel_type: "channel", text: "<@UBOT> did you buy it?", ts: "50.3", thread_ts: "50.1" }, "[Slack: from <@UCOWORKER> (Jules); sent Wed, Dec 31, 1969, 4:00 PM PST; thread 50.1 in channel C1 (mentioned you); you are <@UBOT>]"],
   ];
   try {
     await slack.start(); await until(() => sockets.length === 1);
@@ -67,7 +67,7 @@ test("every Slack message names its real sender and separates earlier speakers",
       await until(() => prompts.length > i);
     }
     expect(prompts.map((p) => p.split("\n")[0])).toEqual(cases.map(([, origin]) => origin));
-    expect(prompts.at(-1)).toMatch(/UOWNER.*Alex.*nice/);
+    expect(prompts.at(-1)).toContain("Alex <@UOWNER>, Wed, Dec 31, 1969, 4:00 PM PST:\n  nice");
   } finally { slack.stop(); await server.stop(true); await runtime.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

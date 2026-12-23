@@ -19,6 +19,7 @@ export const PAGE_MESSAGES = 30;
 export const SHOWN_FIELDS = [
   "role", "text", "row_id", "timestamp", "reasoning", "label", "post", "ended", "steered",
   "sender", "origin", "name", "context", "tool_call_id",
+  "speaker", "earlier",
 ] as const;
 
 export const CRON_DELIVERY = /^\[Cron delivery: ([^\]\n]+)\]?\n?/;

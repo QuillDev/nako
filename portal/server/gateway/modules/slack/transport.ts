@@ -1880,6 +1880,12 @@ export class SlackTransport {
     return result.paused || result.outcome === "cancelled" || (silent && (!owesReply || this.#turnDelivery.getStore()?.sent));
   }
 
+  async #postFailure(result: TurnOutput, channel: string, threadTs: string | null, chat: { chatId: string; linkedTurn?: string }, workspace?: Workspace) {
+    // Changed access also changes the chat key. The notice holds no work, so a verified requester still gets it.
+    const moved = result.notice && await workspace?.verify();
+    await this.post(channel, result.notice ? result.text : TURN_FAILED_NOTE, threadTs, moved ? {} : chat);
+  }
+
   #sink(chatId: string, threadTs: string | null, message?: Inbound, owesReply = false, resumed?: Workspace): TurnSink {
     const sourceTs = message?.platformMessage?.id ?? null;
     const workspace = message?.slackEvent?.workspace ?? resumed;
@@ -1908,8 +1914,8 @@ export class SlackTransport {
           if (!await canReply()) return;
           if (result.outcome !== "success" || silent) {
             await decided("turn failed", result.text, session.id);
-            const note = silent ? "i couldn’t produce an answer for this request." : TURN_FAILED_NOTE;
-            await this.post(channel, note, threadTs, { chatId, linkedTurn });
+            if (silent) await this.post(channel, "i couldn’t produce an answer for this request.", threadTs, { chatId, linkedTurn });
+            else await this.#postFailure(result, channel, threadTs, { chatId, linkedTurn }, workspace);
             return;
           }
           const ids = await this.post(channel, result.text, threadTs, {

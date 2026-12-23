@@ -582,7 +582,7 @@ export class DiscordTransport {
             await this.#log({ kind: "decision", channel: channelId, targetId: replyTo, sessionId: session.id, detail: "turn failed", reason: result.text });
           }
           if (!ownerDm && result.outcome !== "success") {
-            await this.send(chat, TURN_FAILED_NOTE, replyTo ?? undefined);
+            await this.send(chat, result.notice ? result.text : TURN_FAILED_NOTE, replyTo ?? undefined);
             return;
           }
           const ids: string[] = [];

@@ -254,12 +254,26 @@ async function requestActions(ctx: Delegation, request: TurnRequest, config: App
   return { tools, canAsk };
 }
 
-// Model routing, work sources and grants affect access. An unrelated desktop or terminal
-// setting changing mid-turn should not discard a verified teammate's result.
+const WORK_SLACK = ["coworker_access", "profile_instructions", "team_invoice_submissions", "work_tools", "work_channels",
+  "draft_channels", "thread_links", "team_preset", "chat_preset"] as const;
+const WORK_MODULES = {
+  erp: ["api_url", "client_id", "client_secret", "mcp_enabled"],
+  drive_sync: ["erp_server", "erp_api_url"],
+  google: ["client", "workspace_domains"],
+};
+
+// Only what decides a teammate's access or where their work is sent. The other checks
+// already compare the requester's own identity and permissions.
 function workSettings(config: AppConfig) {
   const { slack, model, fallback_model, custom_providers, modules, mcp_servers } = config;
+  const shared = WORK_SLACK.map(key => slack?.[key]);
+  const connections = Object.entries(WORK_MODULES).map(([name, keys]) => {
+    const module = modules?.[name];
+    return [module?.enabled, keys.map(key => module?.settings?.[key])];
+  });
   const sources = Object.keys(slack?.work_tools ?? {}).map(name => mcp_servers?.[name]);
-  return JSON.stringify([slack, model, fallback_model, custom_providers, modules, sources]);
+  const route = { ...model, reasoning_effort: undefined, service_tier: undefined };
+  return JSON.stringify([shared, route, fallback_model, custom_providers, connections, sources]);
 }
 
 async function currentSettings(store: SessionStore, initial: AppConfig) {
@@ -283,14 +297,13 @@ async function checkServices(store: SessionStore, row: SessionRow, accounts?: Wo
 async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: ChatAudience | "member", listed: boolean, config: AppConfig, accounts: WorkAccounts | undefined, teamWorkspace?: boolean, verified: RequestAudience | undefined = request.slackEvent) {
   const { store } = runtime;
   const { id: sessionId, source, chat_id, user_id, account_id } = request.session;
-  const settings = teamWorkspace ? workSettings : JSON.stringify;
-  const expected = settings(config);
+  const expected = workSettings(config);
   const check = async () => {
     const row = request.continuation ? await store.liveSession(sessionId) : await store.getSession(sessionId);
     if (!row || row.account_id !== account_id || !sameUser(row, request.session) || row.source !== source || row.chat_id !== chat_id ||
         row.hidden || row.ended_at !== null || request.signal.aborted) throw new Error("Chat unavailable");
     const live = await new ConfigStore(store).get();
-    if (expected !== settings(live)) throw new Error("Settings changed");
+    if (expected !== workSettings(live)) throw new Error("Settings changed");
     if (scope === "member") {
       const current = await checkServices(store, row, accounts);
       await portalProfile(store, live, account_id, sessionId, !!teamWorkspace, undefined, current);
@@ -305,7 +318,7 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
   // identity itself, not the old session's aborted signal or ended_at.
   const checkJob = async () => {
     if (scope === "member") {
-      if (expected !== settings(await new ConfigStore(store).get())) throw new Error("Settings changed");
+      if (expected !== workSettings(await new ConfigStore(store).get())) throw new Error("Settings changed");
       await checkServices(store, request.session, accounts);
       return;
     } else {
@@ -322,7 +335,9 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
     await check();
   } : undefined;
   await (checkWrite ?? check)();
-  return { check, checkWrite, checkJob };
+  // Preparing the turn again runs these checks on the current settings, so it only continues if they pass.
+  const changed = () => check().then(() => false, () => true);
+  return { check, checkWrite, checkJob, changed };
 }
 
 /** Keep the member's profile and model constraints, without constructing any work tools. */
@@ -415,7 +430,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const links = await threadLinks(runtime, config, request, scope, messageId);
   const listed = [draft, links.length].some(Boolean);
 
-  const { check, checkWrite, checkJob } = await accessChecks(runtime, request, scope, listed, config, accounts, teamWorkspace);
+  const { check, checkWrite, checkJob, changed } = await accessChecks(runtime, request, scope, listed, config, accounts, teamWorkspace);
   const eventId = humanEvent(request, actor, messageId);
   const ctx: Delegation = { runtime, sessionId, requester, grant: {}, check, checkWrite, teamWorkspace, eventId };
   if (teamWorkspace) await rememberSlackContact(store, request.session, teamName(profile, work));
@@ -425,7 +440,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
   const switched = await serviceTools(tools, ctx, config, member ? account_id : scope.accountId, accounts);
   if (teamWorkspace && profile) {
     const { instructions, turnContext } = teamWorkspacePrompt(runtime, request, config, profile, !!draft, actions.canAsk, accounts, switched?.googleAccount);
-    return toolsPolicy(ctx, request, messageId, tools, instructions, preset, checkJob, switched, turnContext);
+    return toolsPolicy(ctx, request, messageId, tools, instructions, preset, checkJob, switched, { turnContext, changed });
   }
   const instructions = restrictedInstructions(runtime, request, config, actor, profile, !!draft, teamWorkspace, actions.canAsk, accounts, switched?.googleAccount);
   return toolsPolicy(ctx, request, messageId, tools, instructions, preset, checkJob, switched);
@@ -436,8 +451,8 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
  * disabled tools. Isolated guests get only delegated tools, each with an access check.
  */
 async function toolsPolicy(ctx: Delegation, request: TurnRequest, messageId: number | undefined, tools: RegisteredTool[],
-  instructions: string, sharedPresetId: string | undefined, checkJob: () => Promise<void>, work: TurnPolicy["work"], turnContext?: TurnPolicy["turnContext"]): Promise<TurnPolicy> {
-  const policy = { instructions, turnContext, sharedPresetId, checkAccess: ctx.check };
+  instructions: string, sharedPresetId: string | undefined, checkJob: () => Promise<void>, work: TurnPolicy["work"], workspace?: Pick<TurnPolicy, "turnContext" | "changed">): Promise<TurnPolicy> {
+  const policy = { ...workspace, instructions, sharedPresetId, checkAccess: ctx.check };
   if (ctx.teamWorkspace) {
     const coworker = await coworkerTools(ctx.runtime, request, messageId);
     return { ...policy, teamWorkspace: true, coworker, checkJob, work, turnTools: tools, disabledTools: COWORKER_DISABLED_TOOLS };

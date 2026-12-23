@@ -212,8 +212,10 @@ export type RunTurnOptions = {
   presetInstructions?: string;
   turnContext?: { stable?: string; ephemeral?: string };
   coworker?: boolean;
-  /** A conversation several people share: who the owner is, and whether a speaker's permissions changed. */
-  shared?: { owner: string | null; changed: () => Promise<boolean> };
+  /** A conversation several people share, and who the owner is. */
+  shared?: { owner: string | null };
+  /** Whether permissions or settings changed since this turn was prepared. The host then prepares it again and continues. */
+  changed?: () => Promise<boolean>;
   privateTools?: boolean;
   /** Revalidate sensitive replies before saving or acting on them. */
   checkReply?: () => Promise<void>;
@@ -452,7 +454,7 @@ class TurnRunner {
       await this.#injectSteering();
       return "paused";
     }
-    if (!this.#opts.signal?.aborted && await this.#opts.shared?.changed()) return "switched";
+    if (!this.#opts.signal?.aborted && await this.#opts.changed?.()) return "switched";
     return this.#streamFailed(error);
   }
 
@@ -518,9 +520,12 @@ class TurnRunner {
 
   /** The next step needs a policy this turn wasn't prepared with. */
   async #switched(): Promise<boolean> {
-    if (!this.#opts.shared) return false;
-    await this.#injectSteering();
-    return !!this.#opts.steering?.speakerWaiting || await this.#opts.shared.changed();
+    const { shared, changed, steering } = this.#opts;
+    if (shared) {
+      await this.#injectSteering();
+      if (steering?.speakerWaiting) return true;
+    }
+    return !!await changed?.();
   }
 
   /** Nako called the handoff tool: the next round writes the note instead of answering. */

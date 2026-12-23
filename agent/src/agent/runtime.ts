@@ -114,7 +114,11 @@ export type TurnCallbacks = {
   ask: (request: AskRequest, signal?: AbortSignal) => Promise<unknown>;
 };
 
+const ACCESS_CHANGED = "your access or the work settings changed, so i stopped before finishing. send it again if you still need it.";
+
 export type TurnOutput = {
+  /** The failure text is written for the requester, so shared chats can show it. */
+  notice?: boolean;
   /** When set, skip the normal final text delivery and keep the reply out of chat naming. */
   google?: { verify: () => Promise<void> };
   /** Optional turn-local attachments keyed by virtual path for Slack and Discord delivery. */
@@ -307,7 +311,10 @@ function senderOf(message: InboundMessage): MessageSender {
 /** What started a turn: a message, a cron job, a background process ending, or a restart continuing one. */
 export type TurnTrigger = "message" | "cron" | "process" | "resume";
 
-type TurnInput = Pick<TurnRequest, "text" | "literal" | "attachments" | "inputs" | "initialImage" | "continuation">;
+type TurnInput = Pick<TurnRequest, "text" | "literal" | "attachments" | "inputs" | "initialImage" | "continuation"> & {
+  /** Continues work whose permissions or settings changed. */
+  changed?: boolean;
+};
 
 /** Turn settings outside the transcript. A pause saves a subset for restart. */
 type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
@@ -701,7 +708,7 @@ export class CoreRuntime {
   /** Continues a stopped turn under the policy of whoever spoke next, or the same person's current one. */
   async #switchSpeaker(session: SessionRow, accountId: string, settings: TurnSettings, sink: TurnSink, entry: ActiveTurn, continuation?: string): Promise<TurnOutput> {
     const next = entry.steering.takeSpeaker();
-    let input: TurnInput = { text: "", attachments: [], continuation };
+    let input: TurnInput = { text: "", attachments: [], continuation, changed: true };
     if (next) {
       const speaker = next.speaker as Speaker;
       await this.store.appendMessage({ sessionId: session.id, role: "user", content: next.content, promptImages: next.promptImages,
@@ -869,8 +876,11 @@ export class CoreRuntime {
     }
   }
 
-  #turnFailure(session: SessionRow, error: unknown): string {
-    return session.account_id === "default" && !platformChat(session.source) ? `The turn failed: ${error instanceof Error ? error.message : String(error)}` : "The chat could not complete this request.";
+  #turnFailure(session: SessionRow, error: unknown, input: TurnInput, stopped: boolean): TurnOutput {
+    if (stopped) return { text: "", outcome: "failure" };
+    if (input.changed) return { text: ACCESS_CHANGED, outcome: "failure", notice: true };
+    const text = session.account_id === "default" && !platformChat(session.source) ? `The turn failed: ${error instanceof Error ? error.message : String(error)}` : "The chat could not complete this request.";
+    return { text, outcome: "failure" };
   }
 
   async #executeTurn(session: SessionRow, history: MessageRow[], accountId: string, settings: TurnSettings,
@@ -946,8 +956,7 @@ export class CoreRuntime {
         },
       );
     } catch (error) {
-      const failed = this.#turnFailure(session, error);
-      output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
+      output = this.#turnFailure(session, error, input, controller.signal.aborted);
     } finally {
       if (!output?.switched && this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }

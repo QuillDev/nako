@@ -47,8 +47,9 @@ export async function sharedPolicy(runtime: NakoRuntime, { session, requesterId 
   if (!handoff) await store.setKv(key, JSON.stringify(current));
   const account = config.modules?.slack?.settings?.my_account;
   const owner = typeof account === "string" ? account : null;
-  const shared = { owner, handoff, instructions: `${workspaceInstructions(runtime, config)}\n\n${RULES}`, changed: () => differs(current) };
-  if (policy.teamWorkspace || user !== owner) return { ...policy, shared };
+  const shared = { owner, handoff, instructions: `${workspaceInstructions(runtime, config)}\n\n${RULES}` };
+  const changed = async () => await differs(current) || !!await policy.changed?.();
+  if (policy.teamWorkspace || user !== owner) return { ...policy, shared, changed };
   const stable = `Verified context for messages from ${user}: this is the owner. The coworker restrictions don't apply to the owner's own requests.`;
-  return { ...policy, shared, turnContext: { ...policy.turnContext, stable: [stable, policy.turnContext?.stable].filter(Boolean).join("\n\n") } };
+  return { ...policy, shared, changed, turnContext: { ...policy.turnContext, stable: [stable, policy.turnContext?.stable].filter(Boolean).join("\n\n") } };
 }

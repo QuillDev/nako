@@ -13,6 +13,7 @@ type Control = NonNullable<ReturnType<typeof skydiveControl>>;
 
 const gapMs = 1000;
 const healthMs = 5000;
+const waitMs = 20_000;
 
 export async function machineControl(runtime: NakoRuntime, account: string) {
   if (account !== "default") return;
@@ -22,15 +23,16 @@ export async function machineControl(runtime: NakoRuntime, account: string) {
   }
 }
 
-// The Portal sends one frame at a time. The response may carry one batch of input;
-// never report success to the model until the native app has applied it.
+// Input travels apart from the video, so a slow picture never holds up a click.
+// Never report success to the model until the native app has applied it.
 export class MachineDive {
   readonly #controller = new AbortController();
   readonly #lease: MachineLease;
   readonly #first = Promise.withResolvers<void>();
   #latest?: { image: string; at: number };
   #health = { since: performance.now(), frames: 0, bytes: 0, longestGapMs: 0 };
-  #pending?: { sentAt?: number; events: Input[]; check: () => void; sent: boolean; resolve: () => void; reject: () => void };
+  #pending?: { sentAt?: number; events: Input[]; check: () => void; state: "queued" | "sent" | "applied"; resolve: () => void; reject: () => void };
+  #wake?: () => void;
 
   constructor(display: Display, readonly control: Control, scope?: { account: string; id: string }) {
     this.#lease = {
@@ -42,7 +44,8 @@ export class MachineDive {
       },
       input: (events, check) => new Promise<void>((resolve, reject) => {
         if (this.#controller.signal.aborted || this.#pending) return reject();
-        this.#pending = { events, check, sent: false, resolve, reject };
+        this.#pending = { events, check, state: "queued", resolve, reject };
+        this.#wake?.();
       }),
     };
   }
@@ -70,35 +73,56 @@ export class MachineDive {
 
   readonly log = (kind: string, data?: unknown) => this.#lease.log?.(kind, data);
 
-  frame(image: string, receipt?: boolean) {
+  frame(image: string) {
     this.#measure(image.length);
-    const pending = this.#pending;
-    if (pending?.sent) {
-      this.log("input", { kinds: pending.events.map(e => e.kind), ok: !!receipt, ms: Math.round(performance.now() - pending.sentAt!) });
-      this.#pending = undefined;
-      if (receipt) pending.resolve();
-      else {
-        // The computer applied nothing more and let go of everything, so the call can go on.
-        console.warn("local Dive: input blocked on the shared computer:", pending.events.map(e => e.kind).join(" "));
-        pending.reject();
-      }
-    } else if (receipt !== undefined && !this.#controller.signal.aborted) throw new ValueError("Unexpected Dive receipt");
     if (!this.#controller.signal.aborted) {
       this.#latest = { image, at: performance.now() };
       this.#first.resolve();
       this.#lease.frame?.(Buffer.from(image, "base64"));
     }
-    const status = this.update();
-    if (!status.active || !this.#pending) return { status };
-    // Safety or the frame age may have changed while this batch waited for the publisher.
-    try { this.#pending.check(); } catch {
-      this.#pending.reject();
-      this.#pending = undefined;
-      return { status };
+    if (this.#pending?.state === "applied") this.#settle(true);
+    return this.update();
+  }
+
+  #settle(ok: boolean) {
+    const pending = this.#pending!;
+    this.#pending = undefined;
+    const kinds = pending.events.map(e => e.kind);
+    this.log("input", { kinds, ok, ms: Math.round(performance.now() - pending.sentAt!) });
+    if (ok) return pending.resolve();
+    // The computer applied nothing more and let go of everything, so the call can go on.
+    console.warn("local Dive: input blocked on the shared computer:", kinds.join(" "));
+    pending.reject();
+  }
+
+  /** Takes the receipt for the last batch and waits for the next one. Returns nothing if none comes. */
+  async input(receipt?: boolean): Promise<Input[]> {
+    const { signal } = this.#controller;
+    if (signal.aborted) return [];
+    const last = this.#pending;
+    if (last?.state === "sent") {
+      last.state = "applied";
+      // The model must see what a click or key did before it acts again. Moving the pointer changes little.
+      if (!receipt || last.events.every(e => e.kind === "motion")) this.#settle(!!receipt);
+    } else if (receipt !== undefined) throw new ValueError("Unexpected Dive receipt");
+    if (this.#pending?.state !== "queued") {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      this.#wake = resolve;
+      const timer = setTimeout(resolve, waitMs);
+      await promise;
+      clearTimeout(timer);
     }
-    this.#pending.sent = true;
-    this.#pending.sentAt = performance.now();
-    return { status, events: this.#pending.events };
+    const next = this.#pending;
+    if (signal.aborted || next?.state !== "queued") return [];
+    // Safety or the frame age may have changed while this batch waited.
+    try { next.check(); } catch {
+      this.#pending = undefined;
+      next.reject();
+      return [];
+    }
+    next.state = "sent";
+    next.sentAt = performance.now();
+    return next.events;
   }
 
   stop(why?: unknown) {
@@ -108,5 +132,6 @@ export class MachineDive {
     this.#controller.abort();
     this.#pending?.reject();
     this.#pending = undefined;
+    this.#wake?.();
   }
 }

@@ -1991,22 +1991,22 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
     signal("help", "What color is this?");
     await waitFor(() => turns.length === 1 && !runtime.busy);
     expect(turns[0]).toMatchObject({ sender: "agent", text: expect.stringContaining("What color is this?") });
-    await waitFor(() => dive.frame(frame).status.question?.failed === true);
+    await waitFor(() => dive.frame(frame).question?.failed === true);
     const ctx = { sessionId: turns[0]!.session, chatId: turns[0]!.chatId, accountId: "default", platform: "portal", rootHome, cwd: rootHome };
     const tool = (await tools()).find(t => t.name === "skydive_control")!;
     expect(await tool.execute({ request: 1 }, ctx)).toMatchObject({ content: [{ type: "image", base64: frame }] });
     await tool.execute({ request: 1, answer: true, instruction: "Coral" }, ctx);
     expect(sent.at(-1)).toBe("[Nako] Coral");
-    expect(dive.frame(frame).status.message).toBe("Nako: Coral");
-    expect(dive.frame(frame).status.question).toBeUndefined();
+    expect(dive.frame(frame).message).toBe("Nako: Coral");
+    expect(dive.frame(frame).question).toBeUndefined();
 
     signal("task", "Pull last month's numbers");
     await waitFor(() => turns.length === 2 && !runtime.busy);
     await tool.execute({ request: 2, delegate: true, mode: "work", task: "Pull last month's numbers" }, ctx);
     const job = (await runtime.store.listSessions({ source: "portal" })).find(s => s.chat_id?.startsWith("dive-work-"))!;
     expect((await messages(job.id))[0]).toContain("Pull last month's numbers");
-    await waitFor(() => dive.frame(frame).status.tasks?.[0]?.state === "done" || !runtime.busy);
-    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, label: "Pull last month's numbers" }]);
+    await waitFor(() => dive.frame(frame).tasks?.[0]?.state === "done" || !runtime.busy);
+    expect(dive.frame(frame).tasks).toMatchObject([{ session: job.id, label: "Pull last month's numbers" }]);
     const report = (await tools()).find(t => t.name === "skydive_report")!;
     const jobTurn = (text: string) => runtime.handleInbound({
       platform: "portal", accountId: "default", chatId: job.chat_id!, userId: "owner", text, sender: { type: "user", id: "owner" },
@@ -2021,21 +2021,21 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
       return { outcome: "success", text: "" };
     };
     await jobTurn("go");
-    expect(dive.frame(frame).status.needs).toEqual([{ session: job.id, kind: "question", text: "Which month?" }]);
-    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "waiting" }]);
+    expect(dive.frame(frame).needs).toEqual([{ session: job.id, kind: "question", text: "Which month?" }]);
+    expect(dive.frame(frame).tasks).toMatchObject([{ session: job.id, state: "waiting" }]);
     await jobTurn("November");
-    expect(dive.frame(frame).status.needs).toEqual([]);
-    expect(dive.frame(frame).status.tasks).toMatchObject([{ session: job.id, state: "done" }]);
+    expect(dive.frame(frame).needs).toEqual([]);
+    expect(dive.frame(frame).tasks).toMatchObject([{ session: job.id, state: "done" }]);
     const cleanup = jobTurn("clean up");
-    await waitFor(() => !!dive.frame(frame).status.needs?.length);
-    const [need] = dive.frame(frame).status.needs!;
+    await waitFor(() => !!dive.frame(frame).needs?.length);
+    const [need] = dive.frame(frame).needs!;
     expect(need).toMatchObject({ session: job.id, kind: "approval", text: "Run a command", detail: "rm old.csv" });
     expect(await runtime.answerAsk(need!.request!, { choice: "once" })).toBe(true);
     await cleanup;
     expect(answers).toEqual([{ choice: "once" }]);
-    expect(dive.frame(frame).status.needs).toEqual([]);
+    expect(dive.frame(frame).needs).toEqual([]);
     expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
-    expect(dive.frame(frame).status.active).toBe(true);
+    expect(dive.frame(frame).active).toBe(true);
 
     runtime.facade.runTurn = async () => ({ outcome: "success", text: "" });
     signal("task", "Make it a chart");
@@ -2076,7 +2076,7 @@ test("saving call logs keeps what the owner said and what Dive asked, in a priva
   } finally { await close(); }
 });
 
-test("a shared call rides out a late check-in, then ends and logs why once the app is really gone", async () => {
+test("a shared call rides out a lost video feed and a late check-in, then ends and logs why once the app is really gone", async () => {
   const { host, manager, rootHome, close } = await skydiveWorld();
   const start = Date.now();
   try {
@@ -2090,12 +2090,13 @@ test("a shared call rides out a late check-in, then ends and logs why once the a
       machine_dive: (...[account, id, nonce, lease, display, command]: Parameters<Machines["dive"]>) =>
         machines.dive(account, id, nonce, lease, display, command, async () => skydiveControl(manager)),
       machine_frame: (...args: Parameters<Machines["frame"]>) => machines.frame(...args),
+      machine_input: (...args: Parameters<Machines["input"]>) => machines.input(...args),
       machine_release: (...args: Parameters<Machines["release"]>) => machines.release(...args),
     };
     const hub = { connected: true, backend: async (name: string, ...args: never[]) => methods[name]!(...args) } as unknown as Hub;
     const store = { hasMachine: () => true, machineLoginActive: () => true } as unknown as Store;
     const viewer = new MachineViewer(store, hub, "default", "pc", "windows", "login", "login", grant, true, () => {});
-    viewer.stream();
+    const feed = viewer.stream();
     const { socket } = viewer.publish();
     const closed: unknown[] = [];
     await socket.open({ readyState: 1, close: code => { closed.push(code); }, terminate() {}, send: text => {
@@ -2106,8 +2107,9 @@ test("a shared call rides out a late check-in, then ends and logs why once the a
     await socket.message(JSON.stringify({ viewer: viewer.viewer, grant, key: "b".repeat(64) }));
     const frame = Buffer.from("ffd8ffc0000b080280032001011100ffd9", "hex");
     await socket.message(frame);
-    const input = (kind: "call" | "audio") => viewer.input({ action: "input", ticket: viewer.ticket, events: [], skydive: { kind } });
+    const input = (kind: "call" | "audio") => viewer.input({ action: "input", ticket: viewer.ticket, events: [], hidden: true, skydive: { kind } });
     expect((await input("call")).skydive.active).toBe(true);
+    await feed.body!.cancel();
     // The screen and voice still arrive. Only the sharing check-in is late.
     for (const at of [3500, 7000]) {
       setSystemTime(start + at);

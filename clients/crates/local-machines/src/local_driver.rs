@@ -20,7 +20,7 @@ pub async fn execute(action: MachineAction, terminal: bool) -> Result<MachineOut
     match action {
         Screenshot => {
             let (w, h) = display.size();
-            output.image = Some(STANDARD.encode(screenshot(display, MAX_FRAME / 4 * 3).await?));
+            output.image = Some(STANDARD.encode(screenshot(display, MAX_FRAME / 4 * 3, 82).await?));
             output.width = Some(w.into());
             output.height = Some(h.into());
         }
@@ -109,13 +109,13 @@ impl Input {
 
 const MAX_FRAME: usize = 3 * 1024 * 1024;
 
-pub async fn frame() -> Result<Vec<u8>> {
-    let jpeg = screenshot(Display::primary()?, MAX_FRAME).await?;
+pub async fn frame(quality: u8) -> Result<Vec<u8>> {
+    let jpeg = screenshot(Display::primary()?, MAX_FRAME, quality).await?;
     ready()?;
     Ok(jpeg)
 }
 
-async fn screenshot(display: Display, limit: usize) -> Result<Vec<u8>> {
+async fn screenshot(display: Display, limit: usize, quality: u8) -> Result<Vec<u8>> {
     // Dropping the job cancels queued capture work. An OS snapshot
     // already in flight can finish, but its pixels are discarded.
     let live = std::sync::Arc::new(());
@@ -127,7 +127,7 @@ async fn screenshot(display: Display, limit: usize) -> Result<Vec<u8>> {
             .chunks_exact(4)
             .flat_map(|p| [p[2], p[1], p[0]])
             .collect();
-        for quality in [82, 60] {
+        for quality in [quality, quality.min(60)] {
             let mut jpeg = Vec::new();
             JpegEncoder::new_with_quality(&mut jpeg, quality)
                 .encode(&rgb, w, h, ExtendedColorType::Rgb8)

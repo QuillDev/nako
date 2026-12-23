@@ -295,6 +295,12 @@ impl AppState {
         let reply = match result {
             Ok(reply) => reply,
             Err(error) => {
+                let v = self.local_dive.viewer_mut().unwrap();
+                // Nothing here shows the video, so losing it mustn't end a running call.
+                if error == "Desktop video disconnected" && v.skydive.call.as_ref().is_some_and(|call| call.started) {
+                    v.stream = None;
+                    return;
+                }
                 self.end_local_dive(error, tx);
                 return;
             }

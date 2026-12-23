@@ -19,10 +19,11 @@ import {
   type SkydiveTask,
 } from "../api.ts";
 import { freefall, ownerMessage, type DiveHandoffKind } from "./freefall.ts";
-import { advice, DiveRequest, guidance, loginRequest, relayGuidance, signInHint, takeoverSystemPrompt } from "./codriver.ts";
+import { advice, type DelegateOptions, DiveRequest, guidance, loginRequest, relayGuidance, signInHint, takeoverSystemPrompt } from "./codriver.ts";
 import { nakoVoice } from "./audio.ts";
 import { recentMs } from "./activity.ts";
 import { GuidedCall } from "./guided.ts";
+import { openCallLog, type CallLog } from "./call-log.ts";
 
 function validateAudio(pcm?: string) {
   if (pcm !== undefined && (pcm.length > 44800 || pcm.length % 4 || !/^[A-Za-z0-9+/]*={0,2}$/.test(pcm) || Buffer.byteLength(pcm, "base64") % 2)) {
@@ -98,6 +99,10 @@ class Session {
   private speech?: GuidedCall;
   private readonly voice?: ReturnType<typeof nakoVoice>;
   request?: DiveRequest;
+  /** What Dive asked on this call, by number. A newer question doesn't cancel an earlier one. */
+  readonly relayed = new Map<number, DiveRequest>();
+  /** Only for the call log. Dive hears the owner itself. */
+  private readonly transcript?: GuidedCall;
   privateTask?: DiveRequest;
   private sequence = 0;
   readonly tasks = new Map<string, DiveRequest>();
@@ -124,6 +129,7 @@ class Session {
     readonly knownSessions: Map<string, string>,
     private readonly connect: (onReply: (text: string) => void, onReady?: () => void) => ReturnType<typeof freefall>,
     private readonly end: (message: string) => void,
+    private readonly log?: CallLog,
   ) {
     this.chatId = desktopChatId(lease, manager);
     this.title = `Dive: ${nameOf(lease)}`;
@@ -141,6 +147,17 @@ class Session {
       },
       onIdle: () => this.flushPendingHandoff(),
     });
+    if (log && this.relay) {
+      log("started", { chat: this.chatId });
+      this.transcript = new GuidedCall({
+        transcribe: async clip => {
+          try { return await ctx.transcribe(clip); } catch (error) {
+            log("owner_unheard", "Couldn’t transcribe. Check dictation in Settings → Models.");
+            throw error;
+          }
+        },
+      }, { submit: text => log("owner", text), onStart() {}, onSpeech() {} });
+    }
     if (!lease.desk) return;
     lease.handoff.working = () => {
       if (this.takeover) return true;
@@ -189,6 +206,7 @@ class Session {
 
   get message() { return this.statusMessage; }
   set message(value: string) {
+    if (value && value !== this.statusMessage) this.log?.("shown", value);
     this.statusMessage = value;
     if (this.voice && this.watching && !this.stopped && value.startsWith("Nako: ")) {
       this.voice.speak(value.slice(6));
@@ -488,7 +506,10 @@ class Session {
     if (this.relay) {
       this.message = asking;
       this.asked = detail || "";
-      return this.request = new DiveRequest(++this.sequence, `Relayed by Dive from the owner's call: ${detail || "Dive asked for help"}`, true);
+      const request = new DiveRequest(++this.sequence, `Relayed by Dive from the owner's call: ${detail || "Dive asked for help"}`, true);
+      this.relayed.set(request.number, request);
+      this.log?.("asked_nako", { request: request.number, kind, detail });
+      return this.request = request;
     }
     if (this.speech?.busy) {
       if (this.pendingHandoff?.kind !== "handoff") this.pendingHandoff = { kind, detail };
@@ -583,6 +604,8 @@ class Session {
     validateAudio(pcm);
     const wasMuted = this.muted;
     this.muted = pcm === undefined;
+    if (pcm) this.transcript?.listen(pcm);
+    else if (this.muted && !wasMuted) this.transcript?.flushMute();
     if (this.muted && text === undefined) {
       if (!wasMuted) this.speech?.flushMute();
       if (!this.speech?.busy) this.flushPendingHandoff();
@@ -602,6 +625,14 @@ class Session {
     return !this.stopped && (allowPrivate || (!this.paused && !this.privateTask)) && !this.lease.signal.aborted && !call.signal?.aborted &&
       call.accountId === "default" && call.platform === "portal" && !call.restricted && !call.coworkerAccess &&
       !call.coworker && !call.work && !call.checkJob;
+  }
+
+  requested(number?: number) {
+    return this.relay && number ? this.relayed.get(number) : this.request;
+  }
+
+  delegate(request: DiveRequest, current: () => boolean, options: DelegateOptions) {
+    return this.relay && request.delegated ? request.update(this, current, options) : request.delegate(this, current, options);
   }
 
   displays(task: DiveRequest) {
@@ -898,6 +929,10 @@ class Session {
 
   stop(failed = false) {
     if (failed && this.nakoHasControl && !this.takeover) this.recordHandoff("Handoff to Dive failed");
+    if (!this.stopped) {
+      this.transcript?.flushMute();
+      this.log?.("ended", { failed });
+    }
     this.stopped = true;
     this.voice?.interrupt();
     if (this.privateTask) {
@@ -948,15 +983,15 @@ function skydiveTools(agents: Map<string, Session>) {
     execute: async (args, call) => {
       const session = call.chatId ? agents.get(call.chatId) : undefined;
       if (!session) return { error: "No Dive connection for this chat." };
-      const request = session.request;
-      if (!request) return { error: "Dive stopped." };
-      const current = () => session.available(call) && session.request === request;
+      const request = session.requested(args.request);
+      if (!request) return { error: "No such request on this call." };
+      const current = () => session.available(call) && (session.relay || session.request === request);
       if (!await active(session, call) || !current()) return { error: "Dive stopped." };
       if (!session.nako && args.request !== request.number) return { error: `Review the latest owner message before retrying. Current request: ${request.number}.` };
       if (args.delegate) {
         const mode = args.private === true ? "private" : args.mode;
         if (!session.nako && (mode === "desktop" || mode === "private")) return { error: "Wait for Dive to hand off the desktop." };
-        return request.delegate(session, current, { mode, task: args.task, context: session.recentContext(), callerSessionId: call.sessionId });
+        return session.delegate(request, current, { mode, task: args.task, context: session.recentContext(), callerSessionId: call.sessionId });
       }
       if (args.instruction && !session.nako) {
         const line = advice(args.instruction, false, true);
@@ -1013,7 +1048,9 @@ export function createSkydive(connect = freefall) {
   return defineModule({
     name: "skydive",
     title: "Dive (experimental)",
-    settings: z.object({}),
+    settings: z.object({
+      save_calls: z.boolean().default(false).meta({ label: "Save logs of calls on your own computer", kind: "switch" }),
+    }),
     validate: (_, config) => config.modules?.desktops?.enabled ? null : "Turn on Desktops first.",
     start: async ctx => {
       const manager = desktopManager(await ctx.config(), ctx.rootHome);
@@ -1078,9 +1115,11 @@ export function createSkydive(connect = freefall) {
         // A native viewer issues a new lease to retry. Never revive a failed peer with in-flight input.
         if (!lease.desk && errors.has(signal)) throw new Error(errors.get(signal));
         if (!lease.desk && text !== undefined && loginRequest(text)) throw new Error("Sign in manually on this computer with Dive off.");
+        const log = ctx.settings.save_calls && mode === "call" && !lease.desk ? openCallLog(ctx.rootHome, new Date().toISOString()) : undefined;
         const end = (message: string, notice?: SkydiveNotice) => {
           stop(signal, true);
           errors.set(signal, message);
+          log?.("end_reason", message);
           if (notice) notices.set(signal, notice);
         };
         const session: Session = new Session(
@@ -1089,8 +1128,9 @@ export function createSkydive(connect = freefall) {
           mode,
           manager,
           knownSessions,
-          (onReply, onReady) => connect(lease, manager.prefix, end, mode === "call", (kind, question) => session.handoff(kind, question), onReply, onReady),
+          (onReply, onReady) => connect(lease, manager.prefix, end, mode === "call", (kind, question) => session.handoff(kind, question), onReply, onReady, log),
           end,
+          log,
         );
         sessions.set(signal, session);
         chats.set(signal, session.chat);

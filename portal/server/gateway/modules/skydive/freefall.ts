@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { execFileSync, spawn } from "node:child_process";
 import { z } from "zod";
+import type { CallLog } from "./call-log.ts";
 import { loginEnv } from "./local-signal.ts";
 import { openMachineRtc } from "./local.ts";
 import { DiveActions } from "./activity.ts";
@@ -136,11 +137,12 @@ export type DriverEvents = {
   /** Why Dive is waiting or skipped an action. A brief one clears itself. */
   notice?(notice?: SkydiveNotice, brief?: boolean): void;
   pointer?(x: number, y: number): void;
+  log?: CallLog;
   ended(message: string, notice?: SkydiveNotice): void;
 };
 
 export function freefall(lease: DiveLease, prefix: string, ended: DriverEvents["ended"], voice = false,
-  handoff?: Handoff, onReply?: (text: string) => void, onReady?: () => void) {
+  handoff?: Handoff, onReply?: (text: string) => void, onReady?: () => void, log?: CallLog) {
   const home = mkdtempSync(join(tmpdir(), "skydive-"));
   let pipes: ReturnType<typeof voicePipes> | undefined;
   try {
@@ -166,7 +168,7 @@ export function freefall(lease: DiveLease, prefix: string, ended: DriverEvents["
       catch { ended("Couldn’t send help to Dive."); }
     };
     const events: DriverEvents = {
-      context: relay ? callContext : context, actions, annotations, ended,
+      context: relay ? callContext : context, actions, annotations, ended, log,
       ready() {
         if (closed || ready) return;
         ready = true;

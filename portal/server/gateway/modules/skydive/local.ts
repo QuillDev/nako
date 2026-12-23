@@ -13,6 +13,10 @@ const mediaFailed = "Dive media connection failed.";
 const videoLost = "Dive stopped receiving video.";
 const limit = "Dive reached its action limit.";
 const stale = "Lost sight of the screen for a moment";
+const blockedAdvice = {
+  pointer: "The computer is blocking the mouse, probably because another app or a system prompt has it. Stop retrying mouse actions. Use the keyboard instead, such as escape, alt+tab or the app's shortcuts, then look at the screen.",
+  keyboard: "The computer is blocking the keyboard. Stop retrying the same keys. Tell the owner what is in the way and wait for them.",
+};
 const description = z.string().min(1).max(256 * 1024);
 const packet = z.object({ kind: z.string(), raw: z.string().optional(), state: z.string().optional(), sdp: description.optional() });
 const event = z.object({ type: z.string(), outcome: z.string().optional(), updates: z.unknown().optional(), title: z.string().optional(), text: z.string().optional(), label: z.string().optional(), explanation: z.unknown().optional() });
@@ -97,6 +101,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   const seen = new Set<string>();
   let held: Held = { keys: new Map(), x: lease.display.width / 2, y: lease.display.height / 2 };
   let backlog = 0;
+  const blocked = new Set<keyof typeof blockedAdvice>();
   let driving = Promise.resolve();
   const rtc = openRtc(receive, () => close(mediaFailed), peer, audioHome);
   let timer = setTimeout(() => close("Dive connection timed out."), 20_000);
@@ -123,6 +128,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   }
 
   function sendEvent(data: object) {
+    driver.log?.("to_dive", data);
     rtc.write({ kind: "dc_send", event: { event_id: eventId(), ...data } });
   }
 
@@ -134,8 +140,23 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       driver.ready();
     }
     if (stage !== "ready") return;
-    for (const text of goals.splice(0)) {
-      sendEvent({ type: "input.text.append", text, source: "typed", submission_id: randomUUID() });
+    for (const text of goals.splice(0)) sendText(text);
+  }
+
+  function sendText(text: string) {
+    sendEvent({ type: "input.text.append", text, source: "typed", submission_id: randomUUID() });
+  }
+
+  /** Dive only hears that an action failed, so say why once until that input works again. */
+  function trackBlocked({ events }: Step, refused: boolean) {
+    for (const kind of ["pointer", "keyboard"] as const) {
+      const used = events.some(e => (e.kind === "text" || e.kind === "key") === (kind === "keyboard") && e.kind !== "release");
+      if (!used) continue;
+      if (!refused) blocked.delete(kind);
+      else if (!blocked.has(kind)) {
+        blocked.add(kind);
+        sendText(`[Nako] ${blockedAdvice[kind]}`);
+      }
     }
   }
 
@@ -149,7 +170,9 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
         return rtc.write({ kind: "answer", sdp: description.parse(answer) });
       }).catch(() => close("Couldn’t connect. Check the Codex login and Skydive access on the host."));
     } else if (msg.kind === "dc_recv" && msg.raw) {
-      channel(event.parse(JSON.parse(msg.raw)));
+      const data: unknown = JSON.parse(msg.raw);
+      driver.log?.("from_dive", data);
+      channel(event.parse(data));
     } else if (msg.kind === "ice_state") {
       if (!["new", "checking", "connected", "completed"].includes(msg.state ?? "")) close("Dive lost its network connection.");
     } else if (msg.kind === "dc_closed") close("Dive’s control channel closed.");
@@ -182,7 +205,7 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
   }
 
   // A running safety check stays on screen until it ends.
-  const skip = (steps: Step[], reason?: string | false) => { if (!checking) driver.notice?.(skipped(steps, reason), true); };
+  const skip = (steps: Step[], reason?: string | false) => { if (!checking) driver.notice?.(skipped(steps, reason), true); driver.log?.("skipped", reason || "The computer blocked it"); };
 
   function commands(raw: unknown) {
     try { enqueue(raw); } catch {
@@ -207,10 +230,14 @@ export function openMachineRtc(lease: MachineLease, driver: DriverEvents, audioH
       const lost = !fresh();
       skip([step], lost && stale);
       // A computer that refuses input lets go by itself.
-      if (!lost) held = { keys: new Map(), x: held.x, y: held.y };
+      if (!lost) {
+        held = { keys: new Map(), x: held.x, y: held.y };
+        trackBlocked(step, true);
+      }
       return false;
     }
     held = next;
+    trackBlocked(step, false);
     return annotate(step, driver);
   }
 

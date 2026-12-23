@@ -56,7 +56,7 @@ export class GuidedCall {
     return this.working || this.voiced >= 4;
   }
 
-  constructor(private ctx: ModuleContext, private call: {
+  constructor(private ctx: Pick<ModuleContext, "transcribe">, private call: {
     submit(text: string): void;
     onStart(): void;
     onSpeech(): void;

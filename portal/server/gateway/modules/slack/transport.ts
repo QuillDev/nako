@@ -360,6 +360,9 @@ export class SlackTransport {
   #ws: WebSocket | null = null;
   #warming?: { hello: ReturnType<typeof Promise.withResolvers<void>>; frames: string[] };
   readonly #admissions = new Map<SlackMessage, ReturnType<typeof Promise.withResolvers<void>>>();
+  /** Resolves once every earlier message in the same thread has joined a turn, started one or been ignored. */
+  readonly #earlier = new WeakMap<SlackMessage, Promise<unknown>>();
+  readonly #threadTails = new Map<string, Promise<unknown>>();
   #running = false;
   #receiving = false;
   #attempt = 0;
@@ -821,7 +824,15 @@ export class SlackTransport {
   }
 
   #admit(event: SlackMessage, team?: string) {
-    this.#admissions.set(event, Promise.withResolvers<void>());
+    const admission = Promise.withResolvers<void>();
+    this.#admissions.set(event, admission);
+    const thread = slackChatId(event);
+    const earlier = this.#threadTails.get(thread) ?? Promise.resolve();
+    this.#earlier.set(event, earlier);
+    const tail = Promise.all([earlier, admission.promise]).finally(() => {
+      if (this.#threadTails.get(thread) === tail) this.#threadTails.delete(thread);
+    });
+    this.#threadTails.set(thread, tail);
     void this.#onMessage(event, team)
       .catch((error: unknown) => console.error("slack: handling a message failed", error))
       .finally(() => this.#admittedOrIgnored(event));
@@ -1724,6 +1735,8 @@ export class SlackTransport {
 
   /** Follow-ups in the same conversation join work in flight. Only its requester or the owner can cancel it. */
   async #followup(event: SlackMessage, message: Inbound, direct: boolean) {
+    // The judge can take longer on one message than the next. Keep a shared conversation in the order it was said.
+    if (message.chatId.endsWith(SHARED)) await this.#earlier.get(event);
     const active = this.#turns.get(message.chatId);
     const said = message.platformMessage!.text;
     const same = active && (event.thread_ts ? event.thread_ts === active.root : !active.threaded && message.chatType === "channel");

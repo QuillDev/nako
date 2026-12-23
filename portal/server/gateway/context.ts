@@ -1,4 +1,5 @@
 /** Portal supplies logged event sources and a reader policy to the agent's local search. */
+import { sharedChat } from "../../../agent/src/agent/runtime.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
 import type { AccessStore } from "../../../agent/src/db/access.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
@@ -38,6 +39,8 @@ async function readerOf(ctx: ToolContext, sessions: SessionStore, access?: Acces
 
 async function integrationReader(ctx: ToolContext, sessions: SessionStore, session: SessionRow | null): Promise<ContextReader> {
   if (!session || session.source !== ctx.platform) return denied;
+  // Teammates' turns returned above, so an unrestricted turn in a shared thread is the owner's.
+  if (sharedChat(session.source, session.chat_id)) return ctx.coworkerAccess || ctx.restricted ? denied : { all: true };
   if (await isOwnerChat(sessions, session)) return { all: true };
   return { all: false, userId: session.user_id };
 }

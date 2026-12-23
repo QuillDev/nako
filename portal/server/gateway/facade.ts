@@ -10,6 +10,7 @@ import type { GitFetch } from "./delegation/git.ts";
 import { audience, portalTeamWorkspace } from "./delegation/policy.ts";
 import { PortalStateStore } from "../../../agent/src/db/portal-state.ts";
 import { streamWithFallback } from "../../../agent/src/providers/registry.ts";
+import { sharedChat } from "./runtime.ts";
 import type { AgentRuntimeFacade, NakoRuntime, SlackJudgeInput, SlackVerdict, TurnCallbacks, TurnOutput, TurnRequest } from "./runtime.ts";
 import { makePortalCaller } from "./tools/groups.ts";
 import { createPortalToolsFactory, type PortalToolDeps } from "./tools.ts";
@@ -141,7 +142,7 @@ class PortalAgent extends CoreAgent {
     if (!input.chatId.startsWith(`${input.channel}:`)) return null;
     const checkAccess = async () => {
       const config = await new ConfigStore(this.runtime.store).get();
-      if (!await audience(this.runtime.store, config, "slack", input.chatId, "channel", input.userId, input.slackEvent)) throw new Error("Chat unavailable");
+      if (!await audience(this.runtime.store, config, "slack", input.chatId, sharedChat("slack", input.chatId) ? "thread" : "channel", input.userId, input.slackEvent)) throw new Error("Chat unavailable");
     };
     for (const route of routes) route.checkAccess = checkAccess;
     return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);

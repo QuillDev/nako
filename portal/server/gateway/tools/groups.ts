@@ -6,7 +6,9 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { assertTrustedOrigin, readTaskOrigin, writeTaskOrigin } from "../task-origin.ts";
+import type { ToolContext } from "../../../../agent/src/providers/types.ts";
+import { sharedChat } from "../../../../agent/src/agent/runtime.ts";
+import { assertTrustedOrigin, OWNER_WORK_KEY, readTaskOrigin, writeTaskOrigin } from "../task-origin.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
 const COLORS = ["blue", "green", "yellow", "orange", "red", "teal", "purple", "grey"] as const;
@@ -64,6 +66,14 @@ async function followUpThread(
   await call("POST", `/sessions/${q(target)}/messages`, { text: opts.brief, from: opts.from });
   if (opts.replyTo) await writeTaskOrigin(sessions, target, { replyTo: opts.replyTo, rules: opts.rules ?? owned?.rules });
   return { session_id: target };
+}
+
+/** Call only on the owner's own turn. Others may share the Slack thread it runs in. */
+async function markOwnerWork(sessions: SessionStore, ctx: ToolContext): Promise<void> {
+  if (!sharedChat(ctx.platform ?? "", ctx.chatId ?? null)) return;
+  if (ctx.coworkerAccess || ctx.restricted) throw new Error("Owner thread required");
+  await ctx.checkAccess?.();
+  await sessions.setKv(OWNER_WORK_KEY(ctx.sessionId), "1");
 }
 
 async function backgroundCaller(sessions: SessionStore, from: string): Promise<boolean> {
@@ -212,6 +222,7 @@ export function createGroupTools(deps: { portalDir: string; call?: PortalApiCall
         }
         const from = ctx.sessionId;
         if (!deps.sessions || !from || ctx.accountId !== "default" || brief.trimStart().startsWith("/")) throw new Error("Owner thread and text brief required");
+        await markOwnerWork(deps.sessions, ctx);
         await assertTrustedOrigin(deps.sessions, from);
         if (to) return followUpThread(call, deps.sessions, { to, brief, from, replyTo: reply_to, rules });
         if (!preset) throw new Error("Choose a preset for the new thread");

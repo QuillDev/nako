@@ -6,6 +6,7 @@ import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { continuationRequest } from "./delegation/continuations.ts";
 import { machineChat } from "./machines.ts";
+import { sharedPolicy } from "./delegation/shared-thread.ts";
 import { chatScope, privateMemberAccess, restrictedPolicy } from "./delegation/policy.ts";
 import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
@@ -13,7 +14,7 @@ import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, priva
 import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { ModuleChat } from "./modules/api.ts";
-import { platformChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
+import { platformChat, sharedChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
 
 /** How to find what isn't in context; search_context's own description holds the row shape. */
 const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
@@ -156,6 +157,13 @@ async function resolveRequest(runtime: NakoRuntime, request: TurnRequest) {
   if (request.continuation && isMachine(request)) throw new Error("Chat unavailable");
   const resolved = await continuationRequest(runtime, request);
   if (resolved.session.account_id !== resolved.accountId) throw new Error("Chat account mismatch");
+  // A shared thread has no user of its own. Its policy follows whoever sent the current message.
+  if (sharedChat(resolved.session.source, resolved.session.chat_id)) {
+    if (!resolved.requesterId) throw new Error("Missing chat identity");
+    const named = await runtime.store.db.selectFrom("platform_events").select("user_name").where("platform", "=", "slack")
+      .where("user_id", "=", resolved.requesterId).where("user_name", "is not", null).orderBy("id", "desc").limit(1).executeTakeFirst();
+    return { ...resolved, session: { ...resolved.session, user_id: resolved.requesterId, display_name: named?.user_name ?? null } };
+  }
   return resolved;
 }
 
@@ -163,7 +171,13 @@ function withWorkInstructions(base: string, work: TurnPolicy): TurnPolicy {
   return "chatOnly" in work && work.chatOnly ? work : { ...work, instructions: [base, LOOKUP_HINT, work.instructions].filter(Boolean).join("\n\n") };
 }
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
+export async function turnPolicy(...args: Parameters<typeof senderPolicy>): Promise<TurnPolicy> {
+  const [runtime, request, config] = args;
+  const policy = await senderPolicy(...args);
+  return sharedChat(request.session.source, request.session.chat_id) ? sharedPolicy(runtime, request, config, policy) : policy;
+}
+
+async function senderPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
   request = await resolveRequest(runtime, request);
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   const member = await memberChat(runtime, request.accountId, source, userId, chatId);

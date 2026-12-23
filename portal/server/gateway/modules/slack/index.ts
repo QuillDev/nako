@@ -6,7 +6,7 @@ import { resolveSlackAccount, type SlackOptions, SlackTransport } from "./transp
 
 const guestChat = (ctx: ModuleActions, chat: ModuleChat) => chat.source === "slack" &&
   (!chat.userId || chat.userId !== ctx.settings.my_account ||
-    !(chat.chatId?.endsWith(`:owner:${chat.userId}`) || chat.chatId?.endsWith(`:owner-channel:${chat.userId}`)));
+    !(chat.chatId?.endsWith(`:owner:${chat.userId}`) || chat.chatId?.endsWith(`:owner-channel:${chat.userId}`) || chat.chatId?.endsWith(":shared")));
 
 /** `connection` points the bot at another Slack, like a test's. */
 export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> = {}) {

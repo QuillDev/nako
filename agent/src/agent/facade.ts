@@ -340,6 +340,7 @@ export class CoreAgent implements CoreFacade {
   async #handoffFor(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy, stale: boolean) {
     if (MACHINE_SOURCES.has(request.session.source) || (policy.teamWorkspace && !policy.coworker)) return false;
     if (stale) return { now: "the system prompt changed", promptUpgrade: true };
+    if (policy.shared?.handoff) return { now: policy.shared.handoff };
     if (!this.#handoffSettings(ctx, request.session.source)) return false;
     if (policy.teamWorkspace) return {};
     const text = request.text.trim();
@@ -368,7 +369,9 @@ export class CoreAgent implements CoreFacade {
   }
 
   #sessionPrompt(request: TurnRequest, ctx: AgentContext, policy: TeamPolicy | OwnerPolicy) {
-    const build = () => policy.teamWorkspace
+    const build = () => policy.shared
+      ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.shared.instructions, skills: ctx.skills })
+      : policy.teamWorkspace
       ? buildSystemPrompt({ rootHome: request.rootHome, soul: policy.instructions, skills: ctx.skills })
       : buildSystemPrompt({ rootHome: request.rootHome, soul: request.systemPrompt, skills: ctx.skills, extra: policy.instructions });
     return this.#runtime.store.sessionPrompt(request.session.id, request.accountId, SYSTEM_PROMPT_VERSION, build);
@@ -651,6 +654,7 @@ export class CoreAgent implements CoreFacade {
         presetInstructions: prepared.presetInstructions,
         turnContext: policy.turnContext,
         coworker: policy.teamWorkspace,
+        shared: policy.shared,
         privateTools,
         checkReply: prepared.checkReply,
         tools: specs,
@@ -711,6 +715,7 @@ export class CoreAgent implements CoreFacade {
       });
 
       if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff, continuation: coworker?.origin };
+      if (result.status === "switched") return { text: "", outcome: "success", persisted: true, switched: true, continuation: coworker?.origin };
       if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") return failedTurn(restricted, result);

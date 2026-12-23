@@ -690,3 +690,155 @@ test("a link and access retry during a work turn each get the unified toolset an
     expect(world.calls[2]!.history).toContain("shared_cells");
   } finally { await world.stop(); }
 });
+
+async function sharedWorld() {
+  const world = await slackWorld({}, { team_preset: "work", shared_threads: ["CWORK"], people: [
+    { slack_id: "UALEX", permissions: "ALEX-GRANT" }, { slack_id: "UOTHER", permissions: "SAM-GRANT" },
+  ] });
+  await world.runtime.access.add("slack-users", ["UOTHER", "UOWNER"]);
+  await world.runtime.access.add("slack-admins", ["UOWNER"]);
+  await linkSlack(world.runtime, "UOTHER");
+  return world;
+}
+const inThread = { channel: "CWORK", thread_ts: "100.1" };
+
+test("several answers sent in a row to a shared thread join the running work and get one reply", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD 1. yes" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "2. yes" });
+    await world.decided("101.2");
+    world.send({ ...inThread, ts: "101.3", user: "UALEX", text: "3. should be no" });
+    await world.decided("101.3");
+    world.answer.resolve();
+    await until(() => !world.runtime.busy);
+    expect(world.posts).toEqual([{ channel: "CWORK", thread_ts: "100.1", text: "heard 2" }]);
+    expect(world.calls[1]!.history).toMatch(/2\. yes.*3\. should be no/s);
+  } finally { await world.stop(); }
+});
+
+test("a second speaker joining running work brings their own permissions", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+    await until(() => world.calls.length === 1);
+    expect(world.calls[0]!.history).not.toContain("SAM-GRANT");
+    world.send({ ...inThread, ts: "101.2", user: "UOTHER", text: "<@UBOT> use december" });
+    await world.decided("101.2");
+    world.answer.resolve();
+    await until(() => !world.runtime.busy);
+    expect(world.posts).toHaveLength(1);
+    expect(world.calls[1]!.history).toMatch(/ALEX-GRANT.*pull november.*SAM-GRANT.*use december/s);
+  } finally { await world.stop(); }
+});
+
+test("the owner and a teammate share one session without the owner's private instructions", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UOWNER", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> what did they ask for" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls[1]!.history).toMatch(/UOWNER.*start the report.*heard 1.*ALEX-GRANT.*what did they ask for/s);
+    for (const call of world.calls) expect(call.instructions + call.history).not.toMatch(/OWNER-ONLY|WORK-OWNER-RULES/);
+  } finally { await world.stop(); }
+});
+
+test("changing a speaker's permissions moves the shared thread to a fresh session; a new speaker doesn't", async () => {
+  const world = await sharedWorld();
+  const sessions = () => world.runtime.store.db.selectFrom("sessions").select(["id", "end_reason"]).where("chat_id", "=", "CWORK:100.1:shared").orderBy("started_at").execute();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...inThread, ts: "101.2", user: "UOTHER", text: "<@UBOT> add totals" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(await sessions()).toHaveLength(1);
+    await world.runtime.config.update(config => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; });
+    world.send({ ...inThread, ts: "101.3", user: "UOTHER", text: "<@UBOT> carry on" });
+    await until(() => world.posts.length === 3 && !world.runtime.busy);
+    expect((await sessions()).map(s => s.end_reason)).toEqual(["handoff", null]);
+    expect(world.calls.at(-1)!.history).toContain("carry on");
+    expect(world.calls.at(-1)!.history).not.toContain("ALEX-GRANT");
+  } finally { await world.stop(); }
+});
+
+test("an untagged reply in a shared free-response thread reaches the judge and joins the thread's session", async () => {
+  const world = await sharedWorld();
+  try {
+    await world.runtime.config.update(config => { config.slack!.shared_threads = ["CFREE"]; });
+    const thread = { channel: "CFREE", thread_ts: "100.1" };
+    world.send({ ...thread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...thread, ts: "101.2", user: "UOTHER", text: "2. yes" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.judged.at(-1)).toContain("2. yes");
+    expect(world.calls[1]!.history).toMatch(/start the report.*2\. yes/s);
+  } finally { await world.stop(); }
+});
+
+test("only the requester or the owner can cancel shared work, and others' waiting messages still get answered", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UOTHER", text: "<@UBOT> cancel that" });
+    await world.decided("101.2");
+    expect(world.runtime.busy).toBe(true);
+    world.send({ ...inThread, ts: "101.3", user: "UALEX", text: "cancel that" });
+    await world.decided("101.3");
+    world.answer.resolve();
+    await until(() => !world.runtime.busy);
+    expect(world.posts).toHaveLength(1);
+    expect(world.calls.at(-1)!.history).toMatch(/SAM-GRANT.*cancel that/s);
+  } finally { await world.stop(); }
+});
+
+test("permissions changed while shared work runs apply before its next step", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+    await until(() => world.calls.length === 1);
+    await world.runtime.config.update(config => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; });
+    world.answer.resolve();
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    const last = world.calls.at(-1)!.history;
+    expect(last).toContain("ALEX-REDUCED");
+    expect(last).not.toContain("ALEX-GRANT");
+    expect(world.posts[0]!.text).toBe(`heard ${world.calls.length}`);
+  } finally { await world.stop(); }
+});
+
+test("a teammate's permission change reaches the owner's running work in a shared thread before its next step", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...inThread, ts: "101.2", user: "UOWNER", text: "<@UBOT> HOLD add totals" });
+    await until(() => world.calls.length === 2);
+    await world.runtime.config.update(config => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; });
+    world.send({ ...inThread, ts: "101.3", user: "UOWNER", text: "<@UBOT> and tax" });
+    await world.decided("101.3");
+    world.answer.resolve();
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls.at(-1)!.history).toContain("and tax");
+    expect(world.calls.at(-1)!.history).not.toContain("ALEX-GRANT");
+  } finally { await world.stop(); }
+});
+
+test("a restart doesn't resume a teammate's waiting message with the owner's access", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UOWNER", text: "<@UBOT> HOLD start the report" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> add totals" });
+    await world.decided("101.2");
+    const drained = world.runtime.drain(5000);
+    world.answer.resolve();
+    await drained;
+    const [paused] = await world.runtime.store.kvWithPrefix("resume_turn:");
+    expect(JSON.parse(paused!.value).userId).toBe("UALEX");
+    const session = (await world.runtime.findChat("slack", "CWORK:100.1:shared"))!;
+    expect((await world.runtime.store.getMessages(session.id)).at(-1)).toMatchObject({ sender_id: "UALEX", content: expect.stringContaining("add totals") });
+  } finally { await world.stop(); }
+});

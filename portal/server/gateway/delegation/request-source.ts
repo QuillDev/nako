@@ -7,6 +7,7 @@ import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
+import { sharedChat } from "../../../../agent/src/agent/runtime.ts";
 import type { TurnRequest } from "../runtime.ts";
 
 const timestamp = /^\d{1,12}(?:\.\d{1,6})?$/;
@@ -30,7 +31,7 @@ const label = (value?: string | null) => clean(value ?? "").replace(/\s+/g, " ")
 
 export function conversationLink({ source, chat, external, thread }: Origin) {
   const channel = chat.split(":")[0];
-  if (source === "slack" && scope.test(chat)) {
+  if (source === "slack" && (scope.test(chat) || sharedChat(source, chat))) {
     const ts = external?.id ?? thread;
     if (!ts || !timestamp.test(ts)) return null;
     const [seconds, fraction = ""] = ts.split(".");
@@ -102,17 +103,24 @@ async function currentIdentity(store: SessionStore, source: string, user: string
   return binding ? token === binding : token === "guest";
 }
 
+/** The binding token in a chat key made for this user; null when a shared thread's key names no one. */
+function keyToken(session: SessionRow, source: "slack" | "discord") {
+  if (sharedChat(source, session.chat_id)) return null;
+  const match = (source === "slack" ? scope : discord).exec(session.chat_id!);
+  if (match?.at(-1) === session.user_id && match?.at(-2) === (session.chat_type === "dm" ? "dm" : "team")) return match.at(-3);
+}
+
 async function platformSource(store: SessionStore, session: SessionRow, actor: string, source: "slack" | "discord") {
   const user = session.user_id!;
-  const match = (source === "slack" ? scope : discord).exec(session.chat_id!);
+  const token = keyToken(session, source);
   const dm = session.chat_type === "dm";
-  if (!match || session.account_id !== "default" || match.at(-1) !== user || match.at(-2) !== (dm ? "dm" : "team")) return;
-  const channel = match[1];
+  if (token === undefined || session.account_id !== "default") return;
+  const channel = session.chat_id!.split(":")[0]!;
   if (source === "slack" && dm !== channel.startsWith("D")) return;
   const binding = await new ChatBindings(store).workIdentity(source, user);
   const expected = binding.accountId ? `portal:${binding.accountId} via ${source}:${user}` : `${source}:${user}`;
   if (actor !== expected) return;
-  if (!await currentIdentity(store, source, user, match.at(-3)!, binding?.token)) return;
+  if (token !== null && !await currentIdentity(store, source, user, token, binding?.token)) return;
   const name = binding.accountId && await store.getKv(`portal:name:${binding.accountId}`);
   const platform = source === "slack" ? "Slack" : "Discord";
   const requester = label(name || session.display_name) || `${platform} member`;

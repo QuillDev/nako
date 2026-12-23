@@ -92,6 +92,8 @@ const SlackSchema = z.object({
   team_invoice_submissions: z.boolean().optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
+  /** Channels where everyone in a thread shares one session. */
+  shared_threads: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
   team_preset: z.string().trim().min(1).optional(),
   /** Overrides team_preset in Slack chats only. */
   chat_preset: z.string().trim().min(1).optional(),

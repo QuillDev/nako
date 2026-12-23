@@ -73,7 +73,7 @@ async function deliver(runtime: NakoRuntime, origin: string, sender: { type: "th
     if (job && !(job.hidden ? await sameWorker(runtime, job, route, live) : (await runtime.store.liveSession(job.id))?.id === live.id)) return;
     const slackEvent = await verifiedEvent(runtime, route, live);
     const sink = runtime.workSink?.(route.source, route.chat, route.thread, route.account, slackEvent?.workspace);
-    if (sink) return { sink, slackEvent, channelType: route.channelType, replyThread: route.thread };
+    if (sink) return { sink, userId: route.user, slackEvent, channelType: route.channelType, replyThread: route.thread };
   });
 }
 

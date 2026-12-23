@@ -125,6 +125,8 @@ export type TurnOutput = {
   paused?: boolean;
   /** Set when the chat moved to a fresh thread; the runtime opens it and carries on there. */
   handoff?: Handoff;
+  /** The turn stopped before its next step because another person spoke or permissions changed. */
+  switched?: boolean;
   continuation?: string;
   usage?: {
     model: string;
@@ -268,17 +270,23 @@ export function platformChat(source: string): source is "slack" | "discord" {
   return source === "slack" || source === "discord";
 }
 
+/** A Slack thread everyone in it shares. The session has no user; each message carries its own sender. */
+export function sharedChat(source: string, chatId: string | null): boolean {
+  return source === "slack" && /^[CG][A-Z0-9]+:\d+\.\d+:shared$/.test(chatId ?? "");
+}
+
 // Portal owner chats may be opened before anyone types, and get internal process notices.
-function sameRequester(source: string, stored: string | null, userId?: string | null): boolean {
+function sameRequester(source: string, chatId: string | null, stored: string | null, userId?: string | null): boolean {
   if (source === "portal") return (stored ?? "owner") === (userId ?? "owner");
   if (platformChat(source) && (typeof userId !== "string" || !userId.trim())) return false;
+  if (sharedChat(source, chatId)) return stored === null;
   return stored === (userId ?? null);
 }
 
 function checkSession(session: SessionRow, accountId: string, settings: TurnSettings): void {
   if (session.account_id !== accountId || session.source !== settings.platform || session.chat_id !== settings.chatId) throw new Error("Chat account mismatch");
   checkSender(accountId, session.source, session.user_id);
-  if (!sameRequester(session.source, session.user_id, settings.userId)) throw new Error("Chat sender mismatch");
+  if (!sameRequester(session.source, session.chat_id, session.user_id, settings.userId)) throw new Error("Chat sender mismatch");
 }
 
 function checkMessage(message: InboundMessage): void {
@@ -348,6 +356,7 @@ function usesTeamUploads(message: InboundMessage) {
 }
 
 type ActiveTurn = {
+  session: SessionRow;
   freshHuman?: boolean;
   [portalGoogle]?: string;
   uploads?: TeamUploads;
@@ -361,6 +370,9 @@ type ActiveTurn = {
   tools: Map<string, ToolEvent>;
   queued: QueuedMessage[];
 };
+
+/** Someone else's message in a shared thread, with everything needed to continue under their policy. */
+type Speaker = { entry: ActiveTurn; message: InboundMessage; input: TurnInput };
 
 type PendingAsk = {
   sessionId: string;
@@ -506,11 +518,12 @@ export class CoreRuntime {
 
   async #inboundSession(message: InboundMessage, accountId: string): Promise<SessionRow> {
     checkMessage(message);
+    const shared = sharedChat(message.platform, message.chatId);
     const session = await this.ensureChat(message.platform, message.chatId, {
       accountId,
       title: message.title,
-      userId: message.userId,
-      displayName: message.displayName,
+      userId: shared ? null : message.userId,
+      displayName: shared ? null : message.displayName,
       chatType: message.chatType,
     });
     // Even concurrent first messages share an open. Check each caller, not just the creator.
@@ -525,6 +538,7 @@ export class CoreRuntime {
 
   #openTurn(session: SessionRow, message: InboundMessage): ActiveTurn {
     return {
+      session,
       uploads: usesTeamUploads(message) ? new TeamUploads(teamUploadRoot(this.rootHome, session)) : undefined,
       accountId: session.account_id,
       requesterId: message.userId ?? null,
@@ -545,7 +559,7 @@ export class CoreRuntime {
   #workspaceFollowup(session: SessionRow, message: InboundMessage, sink: TurnSink) {
     const { chatId, slackEvent } = message;
     const workspace = slackEvent?.workspace;
-    if (!workspace || message.sender || message.text.trim() === "/stop") return;
+    if (!workspace || message.sender || message.text.trim() === "/stop" || sharedChat(message.platform, chatId)) return;
     const pending = this.#followups.get(chatId);
     if (slackEvent.correction && this.#turns.has(session.id) && pending?.count === 1) return;
     const group = pending ?? { session: session.id, controller: new AbortController(), count: 0 };
@@ -649,7 +663,7 @@ export class CoreRuntime {
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
   #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     const active = this.#turns.get(sessionId);
-    if (active && !sameRequester(active.platform, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
+    if (active && !sharedChat(active.platform, active.chatId) && !sameRequester(active.platform, active.chatId, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
     if (!message.literal && message.text.trim() === "/stop") {
       // Stops the running turn; it finishes as cancelled and tells its own sink.
       this.#followups.get(message.chatId)?.controller.abort();
@@ -658,6 +672,7 @@ export class CoreRuntime {
       return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
     }
     if (!active) return null;
+    if (sharedChat(active.platform, active.chatId) && (active.requesterId !== message.userId || active.steering.speakerWaiting)) return this.#joinAsSpeaker(active, message);
     if (message.files?.length && usesTeamUploads(message) !== !!active.uploads) throw new Error("Upload unavailable");
     const steered = this.#attachments(message, active.uploads);
     const id = message.id || randomUUID();
@@ -667,6 +682,33 @@ export class CoreRuntime {
       active.steering.push(steered.content, steered.promptImages, id, timestamp, senderOf(message), message.displayKind);
     }
     return { sessionId, delivery: "queued", id, timestamp, text: steered.content };
+  }
+
+  #joinAsSpeaker(active: ActiveTurn, message: InboundMessage): InboundAccepted {
+    const entry = this.#openTurn(active.session, message);
+    const { attachments, content, promptImages } = this.#attachments(message, entry.uploads);
+    const id = message.id || randomUUID();
+    const timestamp = Date.now() / 1000;
+    const input = { text: message.text, literal: message.literal, attachments, inputs: entry.uploads?.inputs };
+    active.steering.pushSpeaker({ id, content, promptImages, timestamp, sender: senderOf(message), speaker: { entry, message, input } satisfies Speaker });
+    return { sessionId: active.session.id, delivery: "queued", id, timestamp, text: content };
+  }
+
+  /** Continues a stopped turn under the policy of whoever spoke next, or the same person's current one. */
+  async #switchSpeaker(session: SessionRow, accountId: string, settings: TurnSettings, sink: TurnSink, entry: ActiveTurn, continuation?: string): Promise<TurnOutput> {
+    const next = entry.steering.takeSpeaker();
+    let input: TurnInput = { text: "", attachments: [], continuation };
+    if (next) {
+      const speaker = next.speaker as Speaker;
+      await this.store.appendMessage({ sessionId: session.id, role: "user", content: next.content, promptImages: next.promptImages,
+        timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
+      const { requesterId, sender, freshHuman, uploads } = speaker.entry;
+      Object.assign(entry, { requesterId, sender, freshHuman, uploads });
+      settings = speaker.message;
+      input = speaker.input;
+    } else Object.assign(entry, { sender: undefined, freshHuman: false });
+    const history = await this.store.getMessages(session.id, { activeOnly: true });
+    return this.#executeTurn(session, history, accountId, settings, sink, input, entry);
   }
 
   /** A message a newer Nako relayed here, for a turn this one runs; null once that turn is over. */
@@ -794,7 +836,12 @@ export class CoreRuntime {
     return { row, input: { text: message.text, literal: message.literal, attachments, inputs: uploads?.inputs, initialImage } };
   }
 
-  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
+  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings, steering: SteeringQueue): Promise<void> {
+    for (let next = steering.takeSpeaker(); next; next = steering.takeSpeaker()) {
+      await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
+      // Resume as whoever spoke last, never with an earlier speaker's access.
+      settings = (next.speaker as Speaker).message;
+    }
     const { platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
     const record = { accountId, platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
@@ -826,6 +873,7 @@ export class CoreRuntime {
     sink: TurnSink, input: TurnInput, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const entry: ActiveTurn = existing ?? {
+      session,
       accountId,
       requesterId: settings.userId ?? null,
       controller: new AbortController(),
@@ -835,11 +883,12 @@ export class CoreRuntime {
       tools: new Map(),
       queued: [],
     };
+    entry.session = session;
     const { controller, steering } = entry;
     const resumable = this.sourcePolicy(settings.platform).resumable !== false;
     this.#turns.set(sessionId, entry);
     let streamed = "";
-    let output: TurnOutput;
+    let output: TurnOutput | undefined;
     try {
       await span("tell turn started", async () => sink.started?.(session));
       output = await this.facade.runTurn(
@@ -895,13 +944,26 @@ export class CoreRuntime {
       const failed = this.#turnFailure(session, error);
       output = { text: controller.signal.aborted ? "" : failed, outcome: "failure" };
     } finally {
-      if (this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
+      if (!output?.switched && this.#turns.get(sessionId) === entry) this.#turns.delete(sessionId);
     }
-    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation, input.attachments);
+    if (output.switched && !controller.signal.aborted) return this.#switchSpeaker(session, accountId, settings, sink, entry, output.continuation);
+    if (output.switched) this.#turns.delete(sessionId);
+    if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation, input.attachments, sharedChat(settings.platform, settings.chatId) ? entry : undefined);
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
-    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings);
+    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings, steering);
+    await this.#deliverTurn(session, accountId, sink, output, streamed);
+    // Stopping or failing one person's work doesn't drop what someone else asked meanwhile.
+    if (steering.speakerWaiting && !output.paused) {
+      entry.controller = new AbortController();
+      return this.#switchSpeaker(session, accountId, settings, sink, entry);
+    }
+    return output;
+  }
 
+  /** Saves what the agent didn't already persist, then tells the chat the turn ended. */
+  async #deliverTurn(session: SessionRow, accountId: string, sink: TurnSink, output: TurnOutput, streamed: string): Promise<void> {
+    const sessionId = session.id;
     if (output.text && !output.persisted) {
       await this.store.appendMessage({
         sessionId,
@@ -916,7 +978,6 @@ export class CoreRuntime {
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
     this.emitThread({ event: "turn_finished", accountId, session: sessionId, outcome: output.outcome });
-    return output;
   }
 
   /**
@@ -924,7 +985,7 @@ export class CoreRuntime {
    * messages she hadn't answered, then runs the next turn there with the same sink.
    */
   async #continueHandoff(from: SessionRow, accountId: string, settings: TurnSettings, sink: TurnSink, handoff: Handoff,
-    queued: QueuedSteer[], continuation: string | undefined, attachments: string[]): Promise<TurnOutput> {
+    queued: QueuedSteer[], continuation: string | undefined, attachments: string[], entry?: ActiveTurn): Promise<TurnOutput> {
     const next = await span("hand off thread", () => this.store.handOff(from.id));
     if (!next) {
       // Another turn already continued this chat. Messages only this turn held go to that thread.
@@ -957,7 +1018,7 @@ export class CoreRuntime {
     }
     this.emit("sessions_changed");
     this.emitThread({ event: "session_moved", accountId, session: from.id, to: next.id });
-    return this.#enqueue(next.id, () => this.#runTurn(next.id, accountId, settings, sink, { text: "", attachments: handoff.promptUpgrade ? attachments : [], continuation }));
+    return this.#enqueue(next.id, () => this.#runTurn(next.id, accountId, settings, sink, { text: "", attachments: handoff.promptUpgrade ? attachments : [], continuation }, entry));
   }
 
   /** Wait for turns to finish or pause at a safe point. Interrupt remaining turns after `timeoutMs`. */
@@ -994,7 +1055,7 @@ export class CoreRuntime {
 
   /** Machine input stays out of live steering, pending messages and the public transcript. */
   async continueWork(session: SessionRow, continuation: string, content: string, sender: { type: "thread" | "process"; id: string },
-    prepare: (live: SessionRow) => Promise<{ sink: TurnSink; replyThread?: string | null; channelType?: string; slackEvent?: InboundMessage["slackEvent"] } | undefined>): Promise<void> {
+    prepare: (live: SessionRow) => Promise<{ sink: TurnSink; userId?: string; replyThread?: string | null; channelType?: string; slackEvent?: InboundMessage["slackEvent"] } | undefined>): Promise<void> {
     await this.#enqueue(session.id, async () => {
       const live = await this.store.liveSession(session.id);
       if (!live || !live.chat_id || live.ended_at !== null) return;
@@ -1006,7 +1067,7 @@ export class CoreRuntime {
       await this.store.appendMessage({ sessionId, role: "user", content, sender, displayKind: HANDOFF_HIDDEN });
       const trace = new TurnTrace();
       await runTraced(trace, () => this.#tracedTurn(trace, { sessionId, accountId, source, trigger: "process" }, () =>
-        this.#runTurn(sessionId, accountId, { ...settings, platform: source, chatId: live.chat_id!, userId: live.user_id },
+        this.#runTurn(sessionId, accountId, { ...settings, platform: source, chatId: live.chat_id!, userId: settings.userId ?? live.user_id },
           sink, { text: "", attachments: [], continuation })));
     });
   }
@@ -1035,7 +1096,7 @@ export class CoreRuntime {
       if (!session.chat_id || session.ended_at !== null || saved.platform !== session.source ||
           (saved.accountId !== undefined && (saved.accountId !== accountId || saved.chatId !== session.chat_id))) continue;
       if ((platformChat(session.source) || accountId !== "default") && saved.accountId === undefined) continue;
-      if (!sameRequester(session.source, session.user_id, saved.userId)) continue;
+      if (!sameRequester(session.source, session.chat_id, session.user_id, saved.userId)) continue;
       saved.chatId = session.chat_id;
       resumed.push(sessionId);
       void this.#enqueue(sessionId, async () => {

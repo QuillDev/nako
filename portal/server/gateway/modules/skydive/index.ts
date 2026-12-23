@@ -659,15 +659,15 @@ class Session {
     if (request.direct && !this.ctx.threadStates(new Set([this.guide])).has(this.guide)) this.finishDirect(request);
   }
 
-  private showReply(request: DiveRequest | undefined, text: string, success: boolean, reply: string) {
+  private showReply(request: DiveRequest | undefined, success: boolean, reply: string) {
     if (this.stopped || this.paused || this.privateTask || request !== this.request) return;
     if (request?.direct) {
       if (success && reply.trim() && this.message === asking) this.message = `Nako: ${firstLine(reply)}`;
       else this.finishDirect(request);
     } else if (request?.job) return;
     else if (!success) this.message = "Check the Dive chat in Portal.";
-    else if (this.nako && text === this.last) this.message = reply.slice(0, 500);
-    else if (!this.nako && reply.trim()) this.message = `Nako: ${firstLine(reply)}`;
+    else if (this.nako) this.message = reply.slice(0, 500);
+    else if (reply.trim()) this.message = `Nako: ${firstLine(reply)}`;
   }
 
   /** Say a reply while it is being written, if `showReply` would show it. */
@@ -751,7 +751,7 @@ class Session {
         this.settleTakeoverReply(activeTakeover, reply);
         return;
       }
-      this.showReply(this.request?.queued ? this.request : request, text, reply.outcome === "success", reply.text);
+      this.showReply(this.request?.queued ? this.request : request, reply.outcome === "success", reply.text);
     } catch {
       this.handleAskError(request);
     } finally { this.busy--; }

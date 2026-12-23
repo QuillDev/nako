@@ -18,6 +18,11 @@ export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+))$/;
 const SHARED = ":shared";
 
+/** The person a chat key belongs to; null for a shared thread. */
+function chatUser(chatId: string) {
+  return REQUESTER_SUFFIX.exec(chatId)?.[1] ?? null;
+}
+
 function requester(identity: string, dm: boolean, id: string) {
   if (identity === "self") return `:${dm ? "owner" : "owner-channel"}:${id}`;
   return `:${identity}:${dm ? "dm" : "team"}:${id}`;
@@ -1844,7 +1849,7 @@ export class SlackTransport {
           return;
         }
         try {
-          if (session.chat_id !== chatId || session.user_id !== (REQUESTER_SUFFIX.exec(chatId)?.[1] ?? null)) return;
+          if (session.chat_id !== chatId || session.user_id !== chatUser(chatId)) return;
           // Workspace deliveries check the live audience in #call, including every chunk and retry.
           if (!await canReply()) return;
           if (result.outcome !== "success" || silent) {

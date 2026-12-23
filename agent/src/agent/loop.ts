@@ -445,6 +445,15 @@ class TurnRunner {
     }
   }
 
+  async #roundFailed(error: unknown): Promise<TurnStatus> {
+    if (error instanceof ProviderTurnPaused) {
+      await this.#injectSteering();
+      return "paused";
+    }
+    if (!this.#opts.signal?.aborted && await this.#opts.shared?.changed()) return "switched";
+    return this.#streamFailed(error);
+  }
+
   /** One provider call plus its tools. Returns a final status, or null to keep going. */
   async #round(): Promise<TurnStatus | null> {
     const signal = this.#opts.signal;
@@ -456,12 +465,7 @@ class TurnRunner {
       output = await this.#streamWithContextRecovery();
       if (this.#opts.checkReply) await this.#opts.checkReply();
     } catch (error) {
-      if (error instanceof ProviderTurnPaused) {
-        await this.#injectSteering();
-        return "paused";
-      }
-      if (!signal?.aborted && await this.#opts.shared?.changed()) return "switched";
-      return this.#streamFailed(error);
+      return this.#roundFailed(error);
     }
     this.#lastText = output.text;
     if (output.calls.length || output.text) await this.#saveRound(output);

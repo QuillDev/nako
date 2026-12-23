@@ -808,3 +808,37 @@ test("permissions changed while shared work runs apply before its next step", as
     expect(world.posts[0]!.text).toBe(`heard ${world.calls.length}`);
   } finally { await world.stop(); }
 });
+
+test("a teammate's permission change reaches the owner's running work in a shared thread before its next step", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...inThread, ts: "101.2", user: "UOWNER", text: "<@UBOT> HOLD add totals" });
+    await until(() => world.calls.length === 2);
+    await world.runtime.config.update(config => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; });
+    world.send({ ...inThread, ts: "101.3", user: "UOWNER", text: "<@UBOT> and tax" });
+    await world.decided("101.3");
+    world.answer.resolve();
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls.at(-1)!.history).toContain("and tax");
+    expect(world.calls.at(-1)!.history).not.toContain("ALEX-GRANT");
+  } finally { await world.stop(); }
+});
+
+test("a restart doesn't resume a teammate's waiting message with the owner's access", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UOWNER", text: "<@UBOT> HOLD start the report" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> add totals" });
+    await world.decided("101.2");
+    const drained = world.runtime.drain(5000);
+    world.answer.resolve();
+    await drained;
+    const [paused] = await world.runtime.store.kvWithPrefix("resume_turn:");
+    expect(JSON.parse(paused!.value).userId).toBe("UALEX");
+    const session = (await world.runtime.findChat("slack", "CWORK:100.1:shared"))!;
+    expect((await world.runtime.store.getMessages(session.id)).at(-1)).toMatchObject({ sender_id: "UALEX", content: expect.stringContaining("add totals") });
+  } finally { await world.stop(); }
+});

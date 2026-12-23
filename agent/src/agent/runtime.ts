@@ -836,7 +836,12 @@ export class CoreRuntime {
     return { row, input: { text: message.text, literal: message.literal, attachments, inputs: uploads?.inputs, initialImage } };
   }
 
-  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings): Promise<void> {
+  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings, steering: SteeringQueue): Promise<void> {
+    for (let next = steering.takeSpeaker(); next; next = steering.takeSpeaker()) {
+      await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
+      // Resume as whoever spoke last, never with an earlier speaker's access.
+      settings = (next.speaker as Speaker).message;
+    }
     const { platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
     const record = { accountId, platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
@@ -946,13 +951,19 @@ export class CoreRuntime {
     if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation, input.attachments, sharedChat(settings.platform, settings.chatId) ? entry : undefined);
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
-    if (output.paused && resumable) {
-      for (let next = steering.takeSpeaker(); next; next = steering.takeSpeaker()) {
-        await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
-      }
-      await this.#savePaused(sessionId, accountId, settings);
+    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings, steering);
+    await this.#deliverTurn(session, accountId, sink, output, streamed);
+    // Stopping or failing one person's work doesn't drop what someone else asked meanwhile.
+    if (steering.speakerWaiting && !output.paused) {
+      entry.controller = new AbortController();
+      return this.#switchSpeaker(session, accountId, settings, sink, entry);
     }
+    return output;
+  }
 
+  /** Saves what the agent didn't already persist, then tells the chat the turn ended. */
+  async #deliverTurn(session: SessionRow, accountId: string, sink: TurnSink, output: TurnOutput, streamed: string): Promise<void> {
+    const sessionId = session.id;
     if (output.text && !output.persisted) {
       await this.store.appendMessage({
         sessionId,
@@ -967,12 +978,6 @@ export class CoreRuntime {
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
     this.emitThread({ event: "turn_finished", accountId, session: sessionId, outcome: output.outcome });
-    // Stopping or failing one person's work doesn't drop what someone else asked meanwhile.
-    if (steering.speakerWaiting && !output.paused) {
-      entry.controller = new AbortController();
-      return this.#switchSpeaker(session, accountId, settings, sink, entry);
-    }
-    return output;
   }
 
   /**

@@ -48,6 +48,7 @@ export class MachineViewer {
   readonly #timer = setInterval(() => this.live(), 500);
   #expires = Date.now() + 8000;
   #poll = Date.now();
+  #input = Date.now();
   #frame = Date.now();
   #hidden = false;
   #screen?: { width: number; height: number };
@@ -62,6 +63,9 @@ export class MachineViewer {
   #releasing?: Promise<void>;
   #next = 0;
   #closed = false;
+  #why?: object;
+  /** Names this call for the app's report. It outlives the call. */
+  lease?: string;
 
   constructor(readonly store: Store, readonly hub: Hub, readonly account: string, readonly id: string,
     readonly platform: z.infer<typeof MachinePlatform>, readonly login: string, readonly publisher: string,
@@ -72,15 +76,22 @@ export class MachineViewer {
   live() {
     if (this.#closed) return false;
     const now = Date.now();
-    if (now < this.#expires && now - this.#poll < 5000 && now - this.#frame < 8000 && this.hub.connected &&
-        this.store.hasMachine(this.account, this.id) && this.store.machineLoginActive(this.account, this.login) &&
-        this.store.machineLoginActive(this.account, this.publisher)) return true;
-    this.close();
+    const reason = now >= this.#expires ? "The app stopped asking for call updates"
+      : now - this.#poll >= 5000 ? "The app stopped checking in"
+      : now - this.#frame >= 8000 ? "The screen video stopped arriving"
+      : !this.hub.connected ? "Portal lost its connection to Nako"
+      : !this.store.hasMachine(this.account, this.id) ? "The computer was removed"
+      : !this.store.machineLoginActive(this.account, this.login) || !this.store.machineLoginActive(this.account, this.publisher) ? "The app was signed out"
+      : undefined;
+    if (!reason) return true;
+    this.close(reason);
     return false;
   }
 
-  close(code = 1000) {
+  close(reason: string, code = 1000) {
     if (this.#closed) return;
+    const now = Date.now();
+    this.#why = { reason, sinceVideoMs: now - this.#frame, sinceCheckInMs: now - this.#poll, sinceUpdateMs: now - this.#input, waitingForInput: this.#receipts.size };
     this.#closed = true;
     clearInterval(this.#timer);
     this.remove();
@@ -91,7 +102,7 @@ export class MachineViewer {
   }
 
   poll(login: string, grant?: string) {
-    if (this.publisher !== login || this.grant !== grant) this.close();
+    if (this.publisher !== login || this.grant !== grant) this.close(grant ? "Sharing restarted" : "Sharing was turned off");
     if (!this.live()) return;
     this.#poll = Date.now();
     return this.viewer;
@@ -118,22 +129,22 @@ export class MachineViewer {
             if (this.viewer !== viewer || this.grant !== grant || !this.store.hasMachine(this.account, this.id, key)) return peer.close(1008);
             this.#peer = peer;
             clearTimeout(timer);
-            if (!peer.send(JSON.stringify({ sequence: 0, events: [] }))) this.close(1011);
+            if (!peer.send(JSON.stringify({ sequence: 0, events: [] }))) this.close("Couldn't send to the app", 1011);
           } else if (typeof data === "string") {
-            if (data.length > 256) return this.close(1008);
+            if (data.length > 256) return this.close("The app sent an invalid reply", 1008);
             const { sequence, ok } = MachineReceipt.parse(JSON.parse(data));
             const finish = this.#receipts.get(sequence);
-            if (!finish) return this.close(1008);
+            if (!finish) return this.close("The app sent an unexpected reply", 1008);
             finish(ok);
           } else this.#video(data);
         } catch {
-          if (this.#peer === peer) this.close(1008);
+          if (this.#peer === peer) this.close("The app sent something invalid", 1008);
           else peer.close(1008);
         }
       },
       closed: () => {
         clearTimeout(timer);
-        if (this.#peer === peer) this.close();
+        if (this.#peer === peer) this.close("The app's screen connection dropped");
       },
     });
   }
@@ -142,15 +153,15 @@ export class MachineViewer {
     if (this.#stream) throw httpError(409);
     return new Response(new ReadableStream<Uint8Array>({
       start: controller => { this.#stream = controller; },
-      cancel: () => { this.#stream = undefined; this.close(); },
+      cancel: () => { this.#stream = undefined; this.close("The app closed its video feed"); },
     }), { headers: { "Content-Type": "application/octet-stream", "X-Accel-Buffering": "no", "Cache-Control": "no-store" } });
   }
 
   #video(jpeg: Buffer) {
     const size = dimensions(jpeg);
-    if (!size) return this.close(1008);
+    if (!size) return this.close("The app sent an invalid picture", 1008);
     const mode = this.#mode;
-    if (mode && (this.#screen?.width !== size.width || this.#screen.height !== size.height)) return this.close();
+    if (mode && (this.#screen?.width !== size.width || this.#screen.height !== size.height)) return this.close("The screen size changed");
     this.#screen = size;
     this.#frame = Date.now();
     if (!this.#hidden && this.#stream && (this.#stream.desiredSize ?? 0) > 0) {
@@ -176,7 +187,7 @@ export class MachineViewer {
       if (!status.active) await this.#finish(mode);
       else if (events?.length) mode.receipt = await this.#control(events);
     } catch {
-      if (this.#mode === mode || this.#releasing) this.close();
+      if (this.#mode === mode || this.#releasing) this.close("Nako couldn't process the video");
     } finally {
       this.#sending = false;
     }
@@ -189,13 +200,13 @@ export class MachineViewer {
     const packet = JSON.stringify({ sequence, events });
     if (Buffer.byteLength(packet) > 128 * 1024) throw httpError(400);
     return new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => this.close(1011), 4000);
+      const timer = setTimeout(() => this.close("The app didn't confirm an action in time", 1011), 4000);
       this.#receipts.set(sequence, ok => {
         this.#receipts.delete(sequence);
         clearTimeout(timer);
         resolve(ok);
       });
-      if (!this.#peer!.send(packet)) this.close(1011);
+      if (!this.#peer!.send(packet)) this.close("Couldn't send to the app", 1011);
     });
   }
 
@@ -207,14 +218,14 @@ export class MachineViewer {
 
   async #release(mode: Mode) {
     this.#mode = undefined;
-    const stop = this.hub.backend("machine_release", this.account, this.id, mode.lease);
+    const stop = this.hub.backend("machine_release", this.account, this.id, mode.lease, this.#why);
     if (this.#closed) { await stop; return; }
     const [ok] = await Promise.all([this.#control([]), stop]).catch(() => {
-      this.close(1011);
+      this.close("Couldn't release the computer", 1011);
       throw disconnected();
     });
     if (!ok || !this.live()) {
-      this.close(1011);
+      this.close("Couldn't release the computer", 1011);
       throw disconnected();
     }
   }
@@ -230,7 +241,8 @@ export class MachineViewer {
     validate(events);
     this.#hidden = hidden === true;
     this.#busy = true;
-    this.#expires = Date.now() + 8000;
+    this.#input = Date.now();
+    this.#expires = this.#input + 8000;
     try {
       if (this.#releasing) await this.#releasing;
       const manual = events.some(e => e.kind !== "motion" && e.kind !== "release");
@@ -265,6 +277,7 @@ export class MachineViewer {
         if (!this.live()) throw disconnected();
         if (starting && kind !== "nako") this.#sending = true;
         this.#mode = mode;
+        this.lease = mode.lease;
         try {
           if (cmd.kind === "nako") {
             await this.hub.backend("machine_chat", this.account, this.id, this.grant, mode.lease, cmd.text.trim());
@@ -282,7 +295,7 @@ export class MachineViewer {
           }
         } finally {
           if (starting && kind !== "nako") this.#sending = false;
-          if (this.#closed) await this.hub.backend("machine_release", this.account, this.id, mode.lease);
+          if (this.#closed) await this.hub.backend("machine_release", this.account, this.id, mode.lease, this.#why);
         }
       } else if (events.length && !this.#mode && this.#screen && !await this.#control(events)) {
         this.#status = inactive("Input blocked on this computer.");
@@ -293,7 +306,7 @@ export class MachineViewer {
       if (!this.live()) throw disconnected();
       return this.reply(audio);
     } catch (error) {
-      if (this.#mode || this.#releasing) this.close();
+      if (this.#mode || this.#releasing) this.close("A call update failed");
       throw error;
     } finally {
       this.#busy = false;

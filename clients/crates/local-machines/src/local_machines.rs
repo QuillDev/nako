@@ -178,6 +178,7 @@ impl Machines {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod native {
     use super::*;
+    use crate::call_trail::note;
     use crate::{local_driver, local_publish};
     use nako_client_contracts::{
         MachineAction, MachineJob, MachinePlatform, MachinePoll, MachinePublish, MachineReply,
@@ -234,6 +235,7 @@ mod native {
                     let _ = tx.send(Control::Link(true));
                 }
                 BackendEvent::WsLinked(false) | BackendEvent::HubDisconnected => {
+                    note("link: Portal connection dropped");
                     let _ = tx.send(Control::Link(false));
                 }
                 _ => {}
@@ -578,8 +580,10 @@ mod native {
             let mut watch = tokio::time::interval(Duration::from_millis(200));
             loop {
                 if !local_driver::unlocked() {
+                    note("sharing: locked, asleep or on an admin prompt");
                     return Err(0);
                 }
+                let asked = Instant::now();
                 let reply = self.poll(Some(&grant), terminal, next.take());
                 tokio::pin!(reply);
                 let mut received = false;
@@ -587,12 +591,14 @@ mod native {
                 let mut wait = Box::pin(sleep(ACTIVE));
                 loop {
                     if last.elapsed().map_or(true, |t| t > TIMEOUT + ACTIVE) {
+                        note("sharing: check-in timed out");
                         return Err(0);
                     }
                     tokio::select! {
                         biased;
                         _ = watch.tick() => {
                             if !local_driver::unlocked() {
+                                note("sharing: locked, asleep or on an admin prompt");
                                 return Err(0);
                             }
                         }
@@ -610,13 +616,23 @@ mod native {
                                         accepted = false;
                                     }
                                 }
-                                _ => return Err(0),
+                                _ => {
+                                    note("sharing: screen connection failed");
+                                    return Err(0);
+                                }
                             }
                         }
                         response = &mut reply, if !received => {
-                            let response = response?;
+                            let ms = asked.elapsed().as_millis();
+                            if ms >= 1000 {
+                                note(format!("sharing: check-in took {ms} ms"));
+                            }
+                            let response = response.inspect_err(|code| note(format!("sharing: check-in failed, HTTP {code}")))?;
                             if response.removed { return Err(410); }
-                            if !response.sharing { return Ok(()); }
+                            if !response.sharing {
+                                note("sharing: turned off by the server");
+                                return Ok(());
+                            }
                             last = SystemTime::now();
                             if let Some(event) = available.take() {
                                 emit(event);

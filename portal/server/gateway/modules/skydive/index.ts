@@ -1140,6 +1140,7 @@ export function createSkydive(connect = freefall, voiceUrl?: string) {
         if (!lease.desk && errors.has(signal)) throw new Error(errors.get(signal));
         if (!lease.desk && text !== undefined && loginRequest(text)) throw new Error("Sign in manually on this computer with Dive off.");
         const log = ctx.settings.save_calls && mode === "call" && !lease.desk ? openCallLog(ctx.rootHome, new Date().toISOString()) : undefined;
+        if (!lease.desk) lease.log = log;
         const end = (message: string, notice?: SkydiveNotice) => {
           stop(signal, true);
           errors.set(signal, message);

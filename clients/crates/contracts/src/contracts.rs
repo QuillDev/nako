@@ -2060,6 +2060,22 @@ pub struct MachineReply {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+pub struct MachineReport {
+    pub ticket: String,
+    pub version: String,
+    pub reason: String,
+    pub events: Vec<MachineReportEvent>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MachineReportEvent {
+    pub ago: u32,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct MachineResult {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]

@@ -15,6 +15,7 @@ import {
   slackCommand,
   statusCommand,
 } from "./admin.ts";
+import { diveCommand } from "./dive.ts";
 import { fail } from "./helpers.ts";
 import { runRouter, startService } from "./serve.ts";
 import { traceCommand } from "./trace.ts";
@@ -36,6 +37,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   slack post <channel>[:<thread_ts>] [--file <path>]... [--blocks <json file>] [--no-previews] < message   post markdown through the Slack connector; prints the ts
   slack edit <channel> <ts> [--blocks <json file>] < message | delete <channel> <ts> | download <file id or url> [--dir <dir>]
   desktop setup [--install] [--no-test] | list | open <name> | stop <name> | enable-private-sign-in <name> | purge <name>   virtual desktops with a real Chrome
+  dive list [--limit <n>] | show [<call>] [--full]   saved Dive call logs: why each call ended, and its timeline
   access [list] | add <list> <id>... | remove <list> <id>...   who may talk to Nako: ${Object.keys(ACCESS_LISTS).join(", ")}
   config show | get <path> | set <path> [<value>] [--string] | unset <path>   read or edit settings in the database
   slack backfill [--channel <id>]... [--dry-run] [--pace <seconds>]   rebuild the gateway log from Slack history for chats the bot posted in; safe to rerun; one call every 3s unless --pace says otherwise
@@ -96,6 +98,9 @@ export async function runCli(argv: string[], entryPath: string): Promise<number 
         return 0;
       case "trace":
         await traceCommand(rest);
+        return 0;
+      case "dive":
+        diveCommand(rest);
         return 0;
       case "auth":
         authCommand();

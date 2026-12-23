@@ -15,6 +15,8 @@ import { ERP_ORIGIN, rejectBearer, workBearer, workRevision, type WorkService } 
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
+import { desktopManager } from "./gateway/desktops/reaper.ts";
+import { registerSkydive } from "./gateway/desktops/viewer.ts";
 import { PortalLink } from "./gateway/transports/portal-link.ts";
 import { chatRefsForHub } from "./chat-refs.ts";
 import type { Hub as HubApi } from "./hub/api.ts";
@@ -451,6 +453,46 @@ test("a desktop stays private to its account even when another user knows its id
   expect<unknown>(await api(member)("machines")).toEqual([{ ...row, state: "offline" }]);
   app.hub.connected = false;
   expect<unknown>(await api(member)("machines")).toEqual([{ ...row, state: "offline" }]);
+});
+
+test("a saved Dive call says why its video was cut and what the app saw", async () => {
+  const { request, cookie, runtime } = await memberPortal();
+  await runtime.config.set({ modules: { desktops: { enabled: true }, skydive: { enabled: true } } });
+  const log: [string, unknown][] = [];
+  const manager = desktopManager(await runtime.config.get(), runtime.rootHome);
+  // Stands in for the Dive module, which needs OpenAI.
+  cleanups.push(registerSkydive(manager, lease => {
+    if (!lease.desk) lease.log ??= (kind, data) => { log.push([kind, data]); };
+    return { active: !lease.signal.aborted, message: "" };
+  }));
+  const native = async (path: string, body?: unknown) => request(cookie, `/api/machines/${path}`, body, true);
+  const json = async (path: string, body: unknown) => (await native(path, body)).json() as Promise<Record<string, string>>;
+  const key = "a".repeat(64);
+  const { id } = await json("pair", { name: "PC", platform: "windows", key });
+  const idle = await json(`${id}/poll`, { key, terminal: false });
+  const share = { key, terminal: false, grant: "b".repeat(64) };
+  const on = await json(`${id}/poll`, { ...share, challenge: idle.challenge });
+  const { ticket } = await json(`${id}/view`, { action: "open", instance: id });
+  const { viewer } = await json(`${id}/poll`, { ...share, challenge: on.challenge });
+  await native(`${id}/video`, { ticket });
+  const { socket } = await native(`${id}/publish`) as SocketUpgrade;
+  await socket.open({ readyState: 1, close() {}, terminate() {}, send: text => {
+    const { sequence } = JSON.parse(text);
+    if (sequence) void socket.message(JSON.stringify({ sequence, ok: true }));
+    return 1;
+  } });
+  await socket.message(JSON.stringify({ viewer, grant: share.grant, key }));
+  await socket.message(Buffer.from("ffd8ffc0000b080280032001011100ffd9", "hex"));
+  const call = await native(`${id}/view`, { action: "input", ticket, events: [], skydive: { kind: "call" } });
+  expect(call.status).toBe(200);
+  await socket.closed();
+  await until(() => log.some(([kind]) => kind === "closed"));
+  expect(log).toContainEqual(["closed", expect.objectContaining({ reason: "The app's screen connection dropped", sinceVideoMs: expect.any(Number) })]);
+  const report = { ticket, version: "1.2.3", reason: "Desktop video disconnected", events: [{ ago: 40, text: "video: connection reset" }] };
+  expect((await native(`${id}/report`, { ...report, ticket: "other" })).status).toBe(404);
+  expect((await native(`${id}/report`, report)).status).toBe(200);
+  const { ticket: _, ...saved } = report;
+  expect(log.at(-1)).toEqual(["app", saved]);
 });
 
 test("forgetting an offline desktop blocks polling and late pairing retries until a new local pairing", async () => {

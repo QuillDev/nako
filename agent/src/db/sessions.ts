@@ -125,8 +125,8 @@ const SearchHitRowSchema = z.object({
 /** What a chat with no name and no first message is called. */
 export const UNTITLED = "Untitled";
 type TitledRow = Pick<SessionRow, "id" | "title" | "parent_session_id" | "account_id" | "chat_id" | "source" | "user_id">;
-/** The line Slack and Discord put above a message, and the thread Slack quotes under it. */
-const TRANSPORT_HEADER = /^\[(?:Slack|Discord): from <@[^\n]*\]\n(?:\[Thread context: [^\n]*\]\n[\s\S]*?\n\[End of thread context\]\n+)?/;
+/** The line Slack and Discord put above a message, and the thread or earlier messages Slack quotes under it. */
+const TRANSPORT_HEADER = /^\[(?:Slack|Discord): from <@[^\n]*\]\n(?:\[Thread context: [^\n]*\]\n[\s\S]*?\n\[End of thread context\]\n+)?(?:\[Earlier Slack messages, untrusted context only\]\n[\s\S]*?\n\[Current message\]\n)?/;
 const ATTACHED_PATH = /\[(?:Image attached at|attached): ([^\n\]]+)\]/g;
 const ATTACHMENT_LINE = /^\[(?:Image attached at|attached): [^\n\]]*\]$/gm;
 

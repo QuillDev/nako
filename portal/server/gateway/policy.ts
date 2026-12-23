@@ -6,6 +6,7 @@ import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { continuationRequest } from "./delegation/continuations.ts";
 import { machineChat } from "./machines.ts";
+import { sharedPolicy } from "./delegation/shared-thread.ts";
 import { chatScope, privateMemberAccess, restrictedPolicy } from "./delegation/policy.ts";
 import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
@@ -168,7 +169,13 @@ function withWorkInstructions(base: string, work: TurnPolicy): TurnPolicy {
   return "chatOnly" in work && work.chatOnly ? work : { ...work, instructions: [base, LOOKUP_HINT, work.instructions].filter(Boolean).join("\n\n") };
 }
 
-export async function turnPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
+export async function turnPolicy(...args: Parameters<typeof senderPolicy>): Promise<TurnPolicy> {
+  const [runtime, request, config] = args;
+  const policy = await senderPolicy(...args);
+  return sharedChat(request.session.source, request.session.chat_id) ? sharedPolicy(runtime, request, config, policy) : policy;
+}
+
+async function senderPolicy(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, modules?: ModulePolicy, send?: SendMessageFn, workServers?: WorkServers, portal?: PortalApiCall): Promise<TurnPolicy> {
   request = await resolveRequest(runtime, request);
   const { id: session, source, chat_id: chatId, user_id: userId } = request.session;
   const member = await memberChat(runtime, request.accountId, source, userId, chatId);

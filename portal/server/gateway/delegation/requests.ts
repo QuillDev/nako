@@ -1,3 +1,4 @@
+import { sharedChat } from "../../../../agent/src/agent/runtime.ts";
 import { randomUUID } from "node:crypto";
 import { directPayload, directReply, requesterMessage, handback, memberFiles, resultFiles, workerInputs } from "./request-files.ts";
 import { HANDOFF_HIDDEN } from "../../../../agent/src/agent/loop.ts";
@@ -68,7 +69,7 @@ export async function destination(store: SessionStore, sessionId: string, origin
   const { account, user, chat, source } = origin;
   const session = await store.liveSession(sessionId);
   if (!session || session.hidden || session.ended_at !== null || session.source !== source || session.account_id !== account ||
-      session.user_id !== user || session.chat_id !== chat) return;
+      (session.user_id !== user && !(session.user_id === null && sharedChat(source, chat))) || session.chat_id !== chat) return;
   if (source === "portal" && (account === "default" || user !== "member" || !chat || chat === "inbox" ||
       !["admin", "user"].includes(await store.getKv(`portal:role:${account}`) ?? "") ||
       await store.getKv(`portal:credential-generation:${account}`) !== origin.generation)) return;

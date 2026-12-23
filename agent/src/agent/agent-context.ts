@@ -75,6 +75,8 @@ export type TurnPolicy = {
   machineTools?: RegisteredTool[];
   work?: ToolContext["work"]; coworker?: ToolContext["coworker"]; checkJob?: () => Promise<void>; disabledTools?: ReadonlySet<string>;
   instructions?: string; turnContext?: TurnContextUpdate; sharedPresetId?: string; checkAccess?: () => Promise<void>;
+  /** A conversation several people share. Its system prompt is the same whoever speaks. */
+  shared?: NonNullable<RunTurnOptions["shared"]> & { instructions: string; handoff?: string };
 } & (
   | { guest: false; teamWorkspace?: never; turnTools?: RegisteredTool[]; onlyTools?: ReadonlySet<string>; chatOnly?: true; allowSilent?: boolean; checkDelivery?: RunTurnOptions["checkDelivery"] }
   | { teamWorkspace: true; guest?: never; instructions: string; checkAccess: () => Promise<void>; turnTools: RegisteredTool[] }

@@ -18,7 +18,7 @@ export interface ToolExecutor {
   execute(call: ToolCall, ctx: ToolContext): Promise<unknown>;
 }
 
-export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender; displayKind?: string };
+export type QueuedSteer = { id?: string; content: string; promptImages: string | null; timestamp: number; sender?: MessageSender; displayKind?: string; speaker?: unknown };
 
 /** User messages typed while a turn runs; drained between tool rounds. */
 export class SteeringQueue {
@@ -50,10 +50,22 @@ export class SteeringQueue {
     this.#items.push({ id, content: text, promptImages, timestamp, sender, displayKind });
   }
 
+  /** Takes messages up to the next change of speaker, whose permissions must be loaded first. */
   drain(): QueuedSteer[] {
-    const out = this.#items;
-    this.#items = [];
-    return out;
+    const next = this.#items.findIndex(item => item.speaker);
+    return this.#items.splice(0, next < 0 ? this.#items.length : next);
+  }
+
+  pushSpeaker(item: QueuedSteer & { speaker: unknown }): void {
+    this.#items.push(item);
+  }
+
+  get speakerWaiting(): boolean {
+    return this.#items.some(item => item.speaker);
+  }
+
+  takeSpeaker(): QueuedSteer | undefined {
+    return this.#items[0]?.speaker ? this.#items.shift() : undefined;
   }
 
   get size(): number {
@@ -63,7 +75,7 @@ export class SteeringQueue {
 
 export type ToolOutcome = { content: string; isError: boolean; durationMs: number; failure?: Failure; exitCode?: number };
 
-export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error" | "handoff";
+export type TurnStatus = "completed" | "interrupted" | "paused" | "max-turns" | "repeated-errors" | "error" | "handoff" | "switched";
 
 /** The tool Nako calls to hand off on her own, e.g. when the work turns to a new task. */
 export const HANDOFF_TOOL = "thread_handoff";
@@ -109,14 +121,14 @@ function orderTurnContext(conversation: MessageRow[]): MessageRow[] {
   return out;
 }
 
-function labelHistoryRows(summaries: MessageRow[], conversation: MessageRow[], coworker?: boolean): void {
+function labelHistoryRows(summaries: MessageRow[], conversation: MessageRow[], coworker?: boolean, shared?: RunTurnOptions["shared"]): void {
   for (const row of summaries) {
     if (row.content) row.content = row.content.replace(ESCAPE_TURN_CONTEXT, "&lt;");
   }
   for (const row of conversation) {
     if (isTrustedTurnContext(row)) continue;
     if (row.content) row.content = row.content.replace(ESCAPE_TURN_CONTEXT, "&lt;");
-    if (coworker && row.role === "user" && row.sender_type === "user") {
+    if ((shared ? row.sender_id !== shared.owner : coworker) && row.role === "user" && row.sender_type === "user") {
       const text = (row.content ?? "").replace(/<(?=\/?coworker_request\b)/gi, "&lt;");
       row.content = `<coworker_request>\n${text}\n</coworker_request>`;
     }
@@ -198,6 +210,8 @@ export type RunTurnOptions = {
   presetInstructions?: string;
   turnContext?: { stable?: string; ephemeral?: string };
   coworker?: boolean;
+  /** A conversation several people share: who the owner is, and whether a speaker's permissions changed. */
+  shared?: { owner: string | null; changed: () => Promise<boolean> };
   privateTools?: boolean;
   /** Revalidate sensitive replies before saving or acting on them. */
   checkReply?: () => Promise<void>;
@@ -446,6 +460,7 @@ class TurnRunner {
         await this.#injectSteering();
         return "paused";
       }
+      if (!signal?.aborted && await this.#opts.shared?.changed()) return "switched";
       return this.#streamFailed(error);
     }
     this.#lastText = output.text;
@@ -453,7 +468,7 @@ class TurnRunner {
 
     if (output.calls.length === 0) {
       if (signal?.aborted) return "interrupted";
-      if (await this.#injectSteering()) return null;
+      if (await this.#injectSteering() || this.#opts.steering?.speakerWaiting) return null;
       return (await this.#checkDelivery()) ? null : "completed";
     }
     const outcomes = await this.#runTools(output.calls);
@@ -488,10 +503,18 @@ class TurnRunner {
       return "paused";
     }
     if (signal?.aborted) return "interrupted";
+    if (await this.#switched()) return "switched";
     if (await this.#handOffIfNeeded()) return "handoff";
     if (signal?.aborted) return "interrupted";
     await this.#compact();
     return signal?.aborted ? "interrupted" : null;
+  }
+
+  /** The next step needs a policy this turn wasn't prepared with. */
+  async #switched(): Promise<boolean> {
+    if (!this.#opts.shared) return false;
+    await this.#injectSteering();
+    return !!this.#opts.steering?.speakerWaiting || await this.#opts.shared.changed();
   }
 
   /** Nako called the handoff tool: the next round writes the note instead of answering. */
@@ -638,7 +661,7 @@ class TurnRunner {
     }
     // Label only the model input. Keep exact human text for attribution, approvals and the transcript.
     const ordered = orderTurnContext(conversation);
-    labelHistoryRows(summaries, ordered, this.#opts.coworker);
+    labelHistoryRows(summaries, ordered, this.#opts.coworker, this.#opts.shared);
     return { system: this.#opts.systemPrompt, messages: [...summaryMessages(summaries), ...pairToolResults(ordered.map(rowToMessage))] };
   }
 

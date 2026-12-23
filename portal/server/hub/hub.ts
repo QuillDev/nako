@@ -105,7 +105,12 @@ export class Hub {
 
   join(client: HubClient) { this.#clients.join(client); }
   leave(client: HubClient) { this.#clients.leave(client); }
-  watch(client: HubClient, session: string | null) { this.#clients.watch(client, session); }
+  watch(client: HubClient, session: string | null) {
+    this.#clients.watch(client, session);
+    // A client that reconnects mid-reply missed whatever was sent before this.
+    const synced = session === null ? null : this.#turns.synced(session);
+    if (synced) void this.#clients.sendFrames([client], synced);
+  }
   look(client: HubClient, looking: boolean) { this.#clients.look(client, looking); }
   seen(session: string | null | undefined) { return this.#clients.seen(session); }
   sendFrames(clients: Iterable<HubClient>, message: Frame) { return this.#clients.sendFrames(clients, message); }

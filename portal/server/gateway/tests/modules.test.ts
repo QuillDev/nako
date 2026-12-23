@@ -2241,14 +2241,16 @@ test("local Dive sends silent video and typed goals, acknowledges each action on
   } finally { dive.stop(); }
 });
 
-test("local Dive runs what came before a hangup, then ends the call", async () => {
-  const { dive, event, inputs, ended, stdout } = await localDive();
+test("local Dive can't end the call itself, and keeps working after it tries", async () => {
+  const { dive, event, inputs, ended, packets } = await localDive();
   try {
-    event({ type: "computer.commands", updates: [clickMenu, ready("bye", { type: "computer.hangup" })] });
+    event({ type: "computer.commands", updates: [ready("bye", { type: "computer.hangup" }), ready("stop", { type: "computer.stop" })] });
+    await Bun.sleep(0);
+    expect(packets().at(-1).event.results).toMatchObject([{ command_id: "bye", status: "failed" }, { command_id: "stop", status: "failed" }]);
+    event({ type: "computer.commands", updates: [clickMenu] });
     await Bun.sleep(0);
     expect(inputs.flat()).toContainEqual({ kind: "button", right: false, down: true });
-    expect(ended).toHaveLength(1);
-    expect(stdout.destroyed).toBe(true);
+    expect(ended).toEqual([]);
   } finally { dive.stop(); }
 });
 

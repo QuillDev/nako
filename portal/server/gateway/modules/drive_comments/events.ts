@@ -191,6 +191,9 @@ async function loadWatches(client: Client, topic: string, signal: AbortSignal, s
         // A conflict proves neither ownership nor expiry. Give event delivery a chance
         // to identify the watch before trying again.
         await save(target, { retryAt: Date.now() + DAY / 4 });
+      } else if (error instanceof HttpStatusError && path === "subscriptions" && error.body.includes("TARGET_RESOURCE_ACCESS_DENIED")) {
+        // Google refuses files this account can only view. Access can change, so ask again later.
+        await save(target, { retryAt: Date.now() + DAY / 4 });
       } else if (error instanceof HttpStatusError && path !== "subscriptions" && error.status === 404) {
         await save(target);
         more = true;

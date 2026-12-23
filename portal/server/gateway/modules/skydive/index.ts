@@ -1124,13 +1124,14 @@ export function createSkydive(connect = freefall, voiceUrl?: string) {
         return undefined;
       }
 
-      function stop(signal: AbortSignal, failed = false) {
+      function stop(signal: AbortSignal, failed = false, reason?: string) {
         errors.delete(signal);
         const session = sessions.get(signal);
         if (!session) return;
         sessions.delete(signal);
         if (agents.get(session.chatId) === session) agents.delete(session.chatId);
         signal.removeEventListener("abort", release);
+        if (reason && !session.lease.desk) session.lease.log?.("closed", { reason });
         session.stop(failed);
       }
       function release(this: AbortSignal) { stop(this); }
@@ -1190,7 +1191,7 @@ export function createSkydive(connect = freefall, voiceUrl?: string) {
       function dispatch(lease: DiveLease, command: NonNullable<Parameters<Parameters<typeof registerSkydive>[1]>[1]>) {
         const { signal } = lease;
         let session = sessions.get(signal);
-        if (command.kind === "stop") { stop(signal); return status(lease); }
+        if (command.kind === "stop") { stop(signal, false, "Stop command from the app"); return status(lease); }
         if (command.kind === "cancel_task") { session?.cancelTask(); return status(lease); }
         if (command.kind === "audio") {
           if (session?.client.audio || session?.guided) {
@@ -1214,12 +1215,12 @@ export function createSkydive(connect = freefall, voiceUrl?: string) {
         try {
           return dispatch(lease, command);
         } catch (error) {
-          if (starting || command.kind === "audio") stop(signal);
+          if (starting || command.kind === "audio") stop(signal, false, `Couldn’t handle ${command.kind}: ${error instanceof Error ? error.message : "unknown error"}`);
           errors.set(signal, error instanceof Error && !("code" in error) ? error.message : "Check Freefall and the desktop display.");
           return status(lease);
         }
       }, resolveSession);
-      return { stop() { remove(); for (const signal of sessions.keys()) stop(signal); } };
+      return { stop() { remove(); for (const signal of sessions.keys()) stop(signal, false, "The Dive module stopped or reloaded"); } };
     },
     prompt: (_ctx, chat) => {
       if (chat.source !== "portal" || !chat.chatId) return;

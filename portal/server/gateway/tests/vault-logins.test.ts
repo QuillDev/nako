@@ -390,9 +390,17 @@ test("one owner master password unlocks Chrome and Android independently and cha
     { ...narrow, origin: "https://acme.test" }, { ...narrow, origin: "https://mail.acme.test" },
     { ...assertion, origin: `https://evil.${origin.hostname}` },
   ]) expect((await api("nakopass/assert", browser, refused)).status).toBe(400);
-  const broad = { ...parent, origin: "https://accounts.acme.test", credential_id: Buffer.from(randomUUID()).toString("base64") };
-  expect((await api("nakopass/save", browser, { ...save, passkey: broad })).status).toBe(400);
-  expect(pkStore.list()).toHaveLength(3);
+  // Saving accepts the site's own parent domain, never a public suffix or an unrelated host.
+  const newPasskey = (page: { origin: string; rp_id: string }) => ({ ...save, passkey: { ...passkey, ...page, credential_id: Buffer.from(randomUUID()).toString("base64") } });
+  const fromSubdomain = await api("nakopass/save", browser, newPasskey({ origin: "https://accounts.acme.test", rp_id: "acme.test" }));
+  expect(fromSubdomain.status).toBe(200);
+  expect(await fromSubdomain.json()).toMatchObject({ rp_id: "acme.test" });
+  for (const page of [
+    { origin: "https://shop.co.uk", rp_id: "co.uk" }, { origin: "https://alice.github.io", rp_id: "github.io" },
+    { origin: "https://accounts.acme.test", rp_id: "test" }, { origin: "https://evilacme.test", rp_id: "acme.test" },
+    { origin: "https://acme.test", rp_id: "accounts.acme.test" }, { origin: `https://evil.${origin.hostname}`, rp_id: origin.hostname },
+  ]) expect((await api("nakopass/save", browser, newPasskey(page))).status).toBe(400);
+  expect(pkStore.list()).toHaveLength(4);
   const locked = await open(chrome, { password });
   expect((await api("nakopass/lock", locked, {})).status).toBe(200);
   expect((await api("vault-logins", locked)).status).toBe(401);

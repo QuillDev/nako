@@ -1,4 +1,5 @@
 /** Settings > Secrets: list, reveal, set, and remove routes. */
+import { getDomain } from "tldts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import { vaultPassword } from "../auth/vault-password.ts";
 import { vaultVerification } from "../auth/vault-verification.ts";
@@ -85,7 +86,9 @@ export function secretsRoutes(store: Store, origin: Origin, hub: SecretsHub): Re
     "POST /api/nakopass/save": async request => {
       await vault.verify(request);
       const { passkey } = await readBody(request, VaultPasskeySave);
-      requireSite(passkey, (rpId, host) => rpId === host);
+      // A site may use its parent domain, but not a public suffix such as co.uk.
+      requireSite(passkey, (rpId, host) => rpId === host ||
+        (rpIdMatchesHost(rpId, host) && getDomain(rpId, { allowPrivateDomains: true }) !== null));
       await available();
       return json(await privateWrite(() => hub.saveAgentPasskey(passkey), passkey.private_key));
     },

@@ -796,6 +796,49 @@ test("Nako speaks a call reply before it is finished, and nothing plays after th
   }
 });
 
+test("Nako stops when the owner talks over her on a call to their own computer, but not for what they said just before", async () => {
+  const voice = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: (req, server) => server.upgrade(req) ? undefined : new Response("ok"),
+    websocket: { message(socket, data) {
+      if (JSON.parse(String(data)).inputs) socket.send(JSON.stringify({ audio: Buffer.alloc(960_000, 1).toString("base64") }));
+    } },
+  });
+  const { host, runtime, rootHome, manager, signal, tools, close } = await skydiveWorld(undefined, `ws://127.0.0.1:${voice.port}/`);
+  const asked = Promise.withResolvers<{ id: string; chat_id: string | null }>();
+  runtime.facade.runTurn = async ({ session }) => {
+    asked.resolve(session);
+    return { outcome: "success", text: "" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true, settings: { voice_key: "HOOK", voice_id: "abc" } });
+    const dive = new MachineDive({ platform: "windows", width: 800, height: 600 }, skydiveControl(manager)!);
+    dive.update({ kind: "call" });
+    dive.frame("/9j/2Q==");
+    // 60 ms of a buzz at the pitch of a voice, or of silence.
+    const mic = (talking: boolean) => {
+      const pcm = Buffer.alloc(5760);
+      if (talking) for (let i = 0; i < 2880; i++) pcm.writeInt16LE(i % 320 < 40 ? 9000 : -1286, i * 2);
+      return dive.update({ kind: "audio", pcm: pcm.toString("base64") }).audio;
+    };
+    signal("help", "Is it saved?");
+    const { id, chat_id } = await asked.promise;
+    await waitFor(() => !runtime.busy);
+    for (let i = 0; i < 5; i++) mic(true);
+    await (await tools()).find(t => t.name === "skydive_control")!.execute({ request: 1, answer: true, instruction: "Yep, it is." },
+      { sessionId: id, chatId: chat_id!, accountId: "default", platform: "portal", rootHome, cwd: rootHome });
+    mic(true);
+    await waitFor(() => !!mic(false));
+    for (let i = 0; i < 5; i++) mic(true);
+    await Bun.sleep(200);
+    expect(mic(false)).toBe("");
+  } finally {
+    await close();
+    voice.stop(true);
+  }
+});
+
 test("stopping a reconnected takeover revokes desktop access", async () => {
   const { host, runtime, open, manager, tools, rootHome, close } = await skydiveWorld();
   const started = Promise.withResolvers<string>();

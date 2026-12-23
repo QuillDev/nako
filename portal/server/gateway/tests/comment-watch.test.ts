@@ -478,7 +478,7 @@ test("a failed Drive read leaves the event pending; a retry, duplicate and backu
   expect(await w.homeMessages()).toHaveLength(1);
 });
 
-test("Drive watches omitted from the list renew before expiry and removing a file leaves other topics alone", async () => {
+test("Drive watches omitted from the list renew before expiry, a view-only file is asked about once, and removing a file leaves other topics alone", async () => {
   const { ctx, source } = await world();
   const root = ctx.rootHome;
   writeFileSync(join(root, "google_token.json"), JSON.stringify({ token: "test" }));
@@ -492,7 +492,12 @@ test("Drive watches omitted from the list renew before expiry and removing a fil
   const other = { ...legacy, name: "subscriptions/other", targetResource: "//drive.googleapis.com/files/other", notificationEndpoint: { pubsubTopic: topic + "-other" } };
   const subscriptions = new Map<string, typeof legacy & { driveOptions?: { includeDescendants: boolean } }>([[legacy.name, legacy], [other.name, other]]);
   const duplicates: string[] = [];
+  const refused: string[] = [];
   function create(body: typeof legacy) {
+    if (body.targetResource.endsWith("/view-only")) {
+      refused.push(body.targetResource);
+      return Response.json({ error: { status: "PERMISSION_DENIED", details: [{ reason: "TARGET_RESOURCE_ACCESS_DENIED" }] } }, { status: 403 });
+    }
     if ([...subscriptions.values()].some((sub) => sub.targetResource === body.targetResource)) {
       duplicates.push(body.targetResource);
       return Response.json({ error: { status: "ALREADY_EXISTS" } }, { status: 409 });
@@ -508,7 +513,7 @@ test("Drive watches omitted from the list renew before expiry and removing a fil
     }
     return Response.json(searchParams.get("pageToken") === "more"
       ? { files: [{ id: "folder", mimeType: FOLDER_MIME }] }
-      : { files: [{ id: "direct" }, { id: "in-team", driveId: "team" }], nextPageToken: "more" });
+      : { files: [{ id: "direct" }, { id: "view-only" }, { id: "in-team", driveId: "team" }], nextPageToken: "more" });
   }
   const client = new RealGoogleBackend(root, null, { fetch: async (url, init) => {
     const { pathname, searchParams } = new URL(url);
@@ -538,6 +543,7 @@ test("Drive watches omitted from the list renew before expiry and removing a fil
   await sync([FILE]);
   expect(first.expireTime).toBe(createdTime);
   expect(duplicates).toEqual([legacy.targetResource]);
+  expect(refused).toEqual(["//drive.googleapis.com/files/view-only"]);
   expect(legacy.expireTime).toBe(soon);
   await receive(ctx, source, client, "projects/sample/subscriptions/comments", signal);
   await sync([]);

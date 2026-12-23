@@ -1276,7 +1276,7 @@ fn card(s: &LocalDive, mut root: El) -> El {
             .hover_scale(1.08)
             .press_scale(0.9)
             .child(el().size(8.0, 8.0).radius(2.0).fill(fg))
-            .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive()))
+            .on_press(|_: &mut LocalDive| app(|s, _| s.stop_local_dive("The owner pressed stop")))
             .focus();
         root = root.child(rail(size, "stop", start + w - below(s) / 2.0 - STOP / 2.0, middle - STOP / 2.0, stop));
     }

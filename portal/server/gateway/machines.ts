@@ -229,7 +229,7 @@ export class Machines {
     const control = await enabled();
     if (this.#get(account, id)?.grant !== grant || grant.lease !== lease || grant.chat) throw unavailable();
     if (!control || (grant.dive && grant.dive.control !== control)) {
-      this.#release(grant);
+      this.#release(grant, undefined, undefined, { reason: "Dive was turned off or reloaded" });
       throw unavailable();
     }
     if (!grant.dive) {

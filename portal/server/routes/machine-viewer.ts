@@ -77,7 +77,8 @@ export class MachineViewer {
     if (this.#closed) return false;
     const now = Date.now();
     const reason = now >= this.#expires ? "The app stopped asking for call updates"
-      : now - this.#poll >= 5000 ? "The app stopped checking in"
+      // Input needs a fresh frame and its own receipt, so a late check-in alone is safe to ride out.
+      : now - this.#poll >= 8000 ? "The app stopped checking in"
       : now - this.#frame >= 8000 ? "The screen video stopped arriving"
       : !this.hub.connected ? "Portal lost its connection to Nako"
       : !this.store.hasMachine(this.account, this.id) ? "The computer was removed"
@@ -247,6 +248,7 @@ export class MachineViewer {
       if (this.#releasing) await this.#releasing;
       const manual = events.some(e => e.kind !== "motion" && e.kind !== "release");
       if (manual || cmd?.kind === "stop") {
+        this.#why = { reason: manual ? "The owner used the mouse or keyboard in the viewer" : "Stop command from the app" };
         if (this.#mode) await this.#release(this.#mode);
         this.#status = inactive();
       }

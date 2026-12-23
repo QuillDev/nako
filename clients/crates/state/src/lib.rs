@@ -1168,7 +1168,7 @@ impl AppState {
     }
 
     pub fn clear_login(&mut self) {
-        self.stop_local_dive();
+        self.stop_local_dive("Signed out");
         self.config.cookie = None;
         self.config.last_session = None;
         self.config.save();

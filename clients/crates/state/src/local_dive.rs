@@ -105,7 +105,7 @@ impl LocalDive {
 impl AppState {
     pub fn toggle_local_dive(&mut self, tx: &mut Tx) {
         if self.local_dive.active() {
-            self.stop_local_dive();
+            self.stop_local_dive("The owner pressed stop");
             return;
         }
         self.local_dive.run = Some(Run {
@@ -118,12 +118,12 @@ impl AppState {
         tx.request_poll();
     }
 
-    pub fn stop_local_dive(&mut self) {
+    pub fn stop_local_dive(&mut self, reason: &str) {
         let Some(run) = self.local_dive.run.take() else {
             return;
         };
         self.local_dive.show(None);
-        self.release_local_dive(run, "Ended in the app".into());
+        self.release_local_dive(run, reason.to_owned());
     }
 
     fn release_local_dive(&mut self, mut run: Run, reason: String) {
@@ -196,7 +196,7 @@ impl AppState {
             return;
         }
         if self.screen != Screen::Main {
-            self.stop_local_dive();
+            self.stop_local_dive("Signed out");
         } else if run.viewer.is_some() {
             self.poll_local_call(tx);
         } else {
@@ -221,7 +221,7 @@ impl AppState {
         }
         let row = self.machines.local_id.as_deref().and_then(|id| self.machines.find(id)).cloned();
         let Some(row) = row else {
-            self.stop_local_dive();
+            self.stop_local_dive("This computer isn’t paired");
             self.open_desktops(tx);
             return;
         };
@@ -234,7 +234,7 @@ impl AppState {
                 }
             } else if !choosing {
                 // The share dialog was dismissed.
-                self.stop_local_dive();
+                self.stop_local_dive("Sharing wasn’t approved");
             }
             return;
         }

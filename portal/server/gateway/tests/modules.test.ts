@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setSystemTime, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { createHmac } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -18,6 +18,10 @@ import { DiveAnnotations, FreefallTrace } from "../modules/skydive/annotations.t
 import { routeDiveMessage, type DiveHandoffKind } from "../modules/skydive/freefall.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
+import { Machines } from "../machines.ts";
+import { MachineViewer } from "../../routes/machine-viewer.ts";
+import type { Hub } from "../../hub/api.ts";
+import type { Store } from "../../store/store.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
 import { activeHold, grantDesktopAccess, hasDesktopGrant, privateAccess, registerHold } from "../desktops/privacy.ts";
 import { erp } from "../modules/erp/index.ts";
@@ -1949,6 +1953,59 @@ test("saving call logs keeps what the owner said and what Dive asked, in a priva
     expect(entries.at(-1).kind).toBe("ended");
     expect(statSync(join(dir, readdirSync(dir)[0]!)).mode & 0o077).toBe(0);
   } finally { await close(); }
+});
+
+test("a shared call rides out a late check-in, then ends and logs why once the app is really gone", async () => {
+  const { host, manager, rootHome, close } = await skydiveWorld();
+  const start = Date.now();
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true, settings: { save_calls: true } });
+    const machines = new Machines();
+    const grant = "a".repeat(64);
+    const { challenge } = await machines.poll("default", "pc", { terminal: false }, "login");
+    await machines.poll("default", "pc", { terminal: false, grant, challenge }, "login");
+    const methods: Record<string, (...args: never[]) => unknown> = {
+      machine_dive: (...[account, id, nonce, lease, display, command]: Parameters<Machines["dive"]>) =>
+        machines.dive(account, id, nonce, lease, display, command, async () => skydiveControl(manager)),
+      machine_frame: (...args: Parameters<Machines["frame"]>) => machines.frame(...args),
+      machine_release: (...args: Parameters<Machines["release"]>) => machines.release(...args),
+    };
+    const hub = { connected: true, backend: async (name: string, ...args: never[]) => methods[name]!(...args) } as unknown as Hub;
+    const store = { hasMachine: () => true, machineLoginActive: () => true } as unknown as Store;
+    const viewer = new MachineViewer(store, hub, "default", "pc", "windows", "login", "login", grant, true, () => {});
+    viewer.stream();
+    const { socket } = viewer.publish();
+    const closed: unknown[] = [];
+    await socket.open({ readyState: 1, close: code => { closed.push(code); }, terminate() {}, send: text => {
+      const { sequence } = JSON.parse(text);
+      if (sequence) void socket.message(JSON.stringify({ sequence, ok: true }));
+      return 1;
+    } });
+    await socket.message(JSON.stringify({ viewer: viewer.viewer, grant, key: "b".repeat(64) }));
+    const frame = Buffer.from("ffd8ffc0000b080280032001011100ffd9", "hex");
+    await socket.message(frame);
+    const input = (kind: "call" | "audio") => viewer.input({ action: "input", ticket: viewer.ticket, events: [], skydive: { kind } });
+    expect((await input("call")).skydive.active).toBe(true);
+    // The screen and voice still arrive. Only the sharing check-in is late.
+    for (const at of [3500, 7000]) {
+      setSystemTime(start + at);
+      await socket.message(frame);
+      expect((await input("audio")).skydive.active).toBe(true);
+    }
+    expect(viewer.poll("login", grant)).toBe(viewer.viewer);
+    for (const at of [10_500, 14_000]) {
+      setSystemTime(start + at);
+      await socket.message(frame);
+      await input("audio");
+    }
+    setSystemTime(start + 15_500);
+    expect(viewer.live()).toBe(false);
+    expect(closed).toEqual([1000]);
+    const dir = join(rootHome, "dive-calls");
+    const entries = readFileSync(join(dir, readdirSync(dir)[0]!), "utf8").trim().split("\n").map(line => JSON.parse(line));
+    expect(entries.slice(-2)).toMatchObject([{ kind: "closed", data: { reason: "The app stopped checking in" } }, { kind: "ended" }]);
+  } finally { setSystemTime(); await close(); }
 });
 
 // The RTC boundary speaks length-prefixed packets in, one JSON line per event out.

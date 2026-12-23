@@ -553,7 +553,7 @@ export class PortalLink {
       },
       machine_frame: async (account: string, id: string, lease: string, image: string, receipt?: boolean) => {
         if (!await machineControl(rt, account)) {
-          rt.machines.release(account, id, lease);
+          rt.machines.release(account, id, lease, { reason: "Dive was turned off" });
           throw new ValueError("Dive unavailable");
         }
         return rt.machines.frame(account, id, lease, image, receipt ?? undefined);

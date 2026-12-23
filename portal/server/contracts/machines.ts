@@ -27,6 +27,9 @@ export const MachineJob = z.object({ id: text, action: MachineAction });
 export const MachineReply = z.object({ removed: flag, sharing: flag, viewer: text.optional(), challenge: text.optional(), job: MachineJob.optional() });
 export const MachinePublish = z.strictObject({ key: text, grant: text, viewer: text }).meta({ sensitive: true });
 export const MachineControl = z.strictObject({ sequence: z.uint32(), events: DesktopInput.array() });
+export const MachineReportEvent = z.strictObject({ ago: z.uint32(), text });
+/** What the app saw during a Dive call. `ago` is milliseconds before the report was sent. */
+export const MachineReport = z.strictObject({ ticket: text, version: text, reason: text, events: MachineReportEvent.array() });
 export const MachineReceipt = z.strictObject({ sequence: z.uint32(), ok: flag });
 
 export const endpoints = {
@@ -37,5 +40,6 @@ export const endpoints = {
   "POST /api/machines/{id}/forget": { name: "forget_machine", response: Acknowledged },
   "GET /api/machines/{id}/publish": { name: "publish_machine", response: "stream" },
   "POST /api/machines/{id}/view": { name: "view_machine", body: DesktopRequest, response: DesktopReply },
+  "POST /api/machines/{id}/report": { name: "report_machine", body: MachineReport, response: Acknowledged },
   "POST /api/machines/{id}/video": { name: "machine_video", body: DesktopStream, response: "stream" },
 } as const;

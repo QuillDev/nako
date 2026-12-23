@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod call_trail;
 pub mod desktop_video;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod local_driver;

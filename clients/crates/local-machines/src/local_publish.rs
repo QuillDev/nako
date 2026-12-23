@@ -1,3 +1,4 @@
+use crate::call_trail::note;
 use crate::local_driver;
 use nako_client_api as api;
 use nako_client_backend_types::{SessionCreds, overlay::OVERLAY};
@@ -35,7 +36,8 @@ pub fn publish(creds: Arc<SessionCreds>, id: String, auth: MachinePublish) -> Pu
     stream::once(async move {
         let socket = timeout(TIMEOUT, connect(&creds, &id, auth))
             .await
-            .map_err(|_| ())??;
+            .map_err(|_| note("screen: connecting timed out"))??;
+        note("screen: connected");
         Ok(stream::try_unfold(
             Live::new(socket),
             |mut live| async move {
@@ -58,7 +60,7 @@ async fn connect(c: &SessionCreds, id: &str, auth: MachinePublish) -> Result<Soc
         .max_frame_size(Some(MAX_CONTROL));
     let (mut socket, _) = connect_async_with_config(req, Some(config), true)
         .await
-        .map_err(|_| ())?;
+        .map_err(|e| note(format!("screen: couldn't connect: {e}")))?;
     let auth = serde_json::to_string(&auth).map_err(|_| ())?;
     socket.send(Message::text(auth)).await.map_err(|_| ())?;
     Ok(socket)
@@ -91,6 +93,13 @@ impl Drop for Passage {
     }
 }
 
+fn slow(what: &str, start: Instant) {
+    let ms = start.elapsed().as_millis();
+    if ms >= 500 {
+        note(format!("{what} took {ms} ms"));
+    }
+}
+
 struct Live {
     socket: Socket,
     // Before the passage, so a held button is released through it.
@@ -114,10 +123,13 @@ impl Live {
     }
 
     async fn send(&mut self, message: Message) -> Result<(), ()> {
+        let start = Instant::now();
         timeout(TIMEOUT, self.socket.send(message))
             .await
-            .map_err(|_| ())?
-            .map_err(|_| ())
+            .map_err(|_| note("screen: sending timed out"))?
+            .map_err(|e| note(format!("screen: couldn't send: {e}")))?;
+        slow("screen: sending", start);
+        Ok(())
     }
 
     async fn receipt(&mut self, sequence: u32, ok: bool) -> Result<(), ()> {
@@ -164,7 +176,8 @@ impl Live {
             let capture = async move {
                 sleep_until(deadline).await;
                 let start = Instant::now();
-                let frame = local_driver::frame().await.map_err(|_| ())?;
+                let frame = local_driver::frame().await.map_err(|e| note(format!("screen: capture failed: {e}")))?;
+                slow("screen: capture", start);
                 Ok::<_, ()>((start + FRAME, frame))
             };
             tokio::pin!(capture);
@@ -172,8 +185,13 @@ impl Live {
                 let quiet = self.passage.as_ref().map(|p| p.until);
                 let msg = tokio::select! {
                     biased;
-                    incoming = self.socket.next() => incoming.ok_or(())?.map_err(|_| ())?,
-                    _ = sleep_until(deadline + TIMEOUT) => return Err(()),
+                    incoming = self.socket.next() => incoming
+                        .ok_or_else(|| note("screen: connection ended"))?
+                        .map_err(|e| note(format!("screen: connection lost: {e}")))?,
+                    _ = sleep_until(deadline + TIMEOUT) => {
+                        note("screen: no picture in time");
+                        return Err(());
+                    }
                     _ = sleep_until(quiet.unwrap_or(deadline)), if quiet.is_some() => {
                         self.passage = None;
                         continue;
@@ -181,6 +199,7 @@ impl Live {
                     result = &mut capture, if self.sequence.is_some() => {
                         let (next, bytes) = result?;
                         if bytes.is_empty() || bytes.len() > 3 * 1024 * 1024 || !local_driver::unlocked() {
+                            note(format!("screen: picture refused, {} bytes, unlocked: {}", bytes.len(), local_driver::unlocked()));
                             return Err(());
                         }
                         self.send(Message::binary(bytes)).await?;
@@ -189,6 +208,9 @@ impl Live {
                         break;
                     }
                 };
+                if let Message::Close(frame) = &msg {
+                    note(format!("screen: closed by the server: {:?}", frame.as_ref().map(|f| f.code)));
+                }
                 let text = match msg {
                     Message::Close(Some(frame)) if frame.code == CloseCode::Normal => {
                         return Ok(Event::Closed);
@@ -213,7 +235,12 @@ impl Live {
                     self.cancel = Some(sequence);
                     return Ok(Event::Cancel);
                 }
+                let start = Instant::now();
                 let ok = self.apply(events).await;
+                slow("input", start);
+                if !ok {
+                    note("input: refused by this computer");
+                }
                 self.receipt(sequence, ok).await?;
                 tokio::task::yield_now().await;
             }

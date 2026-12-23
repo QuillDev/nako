@@ -11,6 +11,9 @@ export type Display = MachineLease["display"];
 export type Command = Extract<z.infer<typeof SkydiveCommand>, { kind: "direct" | "call" | "audio" | "cancel_task" }>;
 type Control = NonNullable<ReturnType<typeof skydiveControl>>;
 
+const gapMs = 1000;
+const healthMs = 5000;
+
 export async function machineControl(runtime: NakoRuntime, account: string) {
   if (account !== "default") return;
   const config = await runtime.config.get();
@@ -26,7 +29,8 @@ export class MachineDive {
   readonly #lease: MachineLease;
   readonly #first = Promise.withResolvers<void>();
   #latest?: { image: string; at: number };
-  #pending?: { events: Input[]; check: () => void; sent: boolean; resolve: () => void; reject: () => void };
+  #health = { since: performance.now(), frames: 0, bytes: 0, longestGapMs: 0 };
+  #pending?: { sentAt?: number; events: Input[]; check: () => void; sent: boolean; resolve: () => void; reject: () => void };
 
   constructor(display: Display, readonly control: Control, scope?: { account: string; id: string }) {
     this.#lease = {
@@ -49,9 +53,28 @@ export class MachineDive {
     return status ?? { active: false, message: "Dive stopped." };
   }
 
+  /** Every few seconds, and at once when the video pauses. */
+  #measure(bytes: number) {
+    const now = performance.now();
+    const gap = Math.round(now - (this.#latest?.at ?? now));
+    if (gap >= gapMs) this.log("video_gap", { ms: gap });
+    const health = this.#health;
+    health.frames++;
+    health.bytes += bytes;
+    health.longestGapMs = Math.max(health.longestGapMs, gap);
+    if (now - health.since < healthMs) return;
+    const { since, ...sample } = health;
+    this.log("video", { ms: Math.round(now - since), ...sample });
+    this.#health = { since: now, frames: 0, bytes: 0, longestGapMs: 0 };
+  }
+
+  readonly log = (kind: string, data?: unknown) => this.#lease.log?.(kind, data);
+
   frame(image: string, receipt?: boolean) {
+    this.#measure(image.length);
     const pending = this.#pending;
     if (pending?.sent) {
+      this.log("input", { kinds: pending.events.map(e => e.kind), ok: !!receipt, ms: Math.round(performance.now() - pending.sentAt!) });
       this.#pending = undefined;
       if (receipt) pending.resolve();
       else {
@@ -74,10 +97,12 @@ export class MachineDive {
       return { status };
     }
     this.#pending.sent = true;
+    this.#pending.sentAt = performance.now();
     return { status, events: this.#pending.events };
   }
 
-  stop() {
+  stop(why?: unknown) {
+    if (why && !this.#controller.signal.aborted) this.log("closed", why);
     this.#latest = undefined;
     this.#first.resolve();
     this.#controller.abort();

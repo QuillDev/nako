@@ -544,6 +544,7 @@ export class PortalLink {
       machine_stop: (account: string, id: string) => rt.machines.stop(account, id),
       machine_forget: (account: string, id: string) => rt.machines.stop(account, id, true),
       machine_release: (...args: Parameters<Machines["release"]>) => rt.machines.release(...args),
+      machine_report: (...args: Parameters<Machines["report"]>) => rt.machines.report(...args),
       machine_cancel: (account: string, id: string, lease: string) => rt.machines.cancelChat(account, id, lease),
       machine_dive: async (account: string, id: string, nonce: string, lease: string, display: Display, raw: unknown) => {
         const command = SkydiveCommand.parse(raw);

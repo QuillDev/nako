@@ -123,10 +123,15 @@ impl AppState {
             return;
         };
         self.local_dive.show(None);
-        self.release_local_dive(run);
+        self.release_local_dive(run, "Ended in the app".into());
     }
 
-    fn release_local_dive(&mut self, mut run: Run) {
+    fn release_local_dive(&mut self, mut run: Run, reason: String) {
+        if let Some(v) = &run.viewer
+            && let (Some(machine), Some(ticket)) = (v.machine.clone(), v.ticket.clone())
+        {
+            self.send_cmd(BackendCmd::ReportDive { machine, ticket, reason });
+        }
         // Closing the viewer ends the call on the server.
         if let Some(cmd) = run.viewer.as_mut().and_then(Viewer::close_request) {
             self.send_cmd(cmd);
@@ -151,7 +156,7 @@ impl AppState {
         let Some(run) = self.local_dive.run.take() else {
             return;
         };
-        self.release_local_dive(run);
+        self.release_local_dive(run, reason.clone());
         let until = tx.clock() + if notice.is_some() { 8.0 } else { 4.0 };
         tx.wake_at(until);
         self.local_dive.show(Some(Shown {

@@ -24,6 +24,8 @@ export type MachineLease = {
   capture: () => Promise<string>;
   input: (events: z.infer<typeof DesktopInput>[], check: () => void) => Promise<void>;
   frame?: (jpeg: Buffer) => void;
+  /** Set while the owner saves call logs. */
+  log?: (kind: string, data?: unknown) => void;
 };
 export type DiveLease = DesktopLease | MachineLease;
 type Control = (lease: DiveLease, command?: z.infer<typeof SkydiveCommand>) => z.infer<typeof SkydiveStatus> | undefined;

@@ -2,7 +2,7 @@ import { z } from "zod";
 import { MachineViewer } from "./machine-viewer.ts";
 import { DesktopRequest, DesktopStream } from "../contracts/workspace.ts";
 import { handshakeRefusal } from "../hub/link.ts";
-import { MachinePoll, MachineReply, PairMachine } from "../contracts/machines.ts";
+import { MachinePoll, MachineReply, MachineReport, PairMachine } from "../contracts/machines.ts";
 import type { Hub } from "../hub/api.ts";
 import { cookies, httpError, json, readBody, requireLogin, type Handler, type Origin } from "../reply.ts";
 import { sha256, type Store } from "../store/store.ts";
@@ -15,6 +15,7 @@ const token = /^[a-f0-9]{64}$/;
 export function machineRoutes(store: Store, origin: Origin, hub: Hub): Record<string, Handler> {
   const cookie = origin.scheme === "https" ? "__Host-portal" : "portal";
   const viewers = new Map<string, MachineViewer>();
+  const last = new Map<string, MachineViewer>();
   const loginOf = (request: Request) => sha256(cookies(request).get(cookie)!);
   const account = (request: Request) => store.account(requireLogin(store, request, cookie)).account_id;
   function current(request: Request, id: string, ticket: string) {
@@ -75,14 +76,14 @@ export function machineRoutes(store: Store, origin: Origin, hub: Hub): Record<st
     "POST /api/machines/{id}/stop": async (request, { id }) => {
       const profile = account(request);
       if (!store.hasMachine(profile, id)) throw httpError(404);
-      viewers.get(id)?.close();
+      viewers.get(id)?.close("Sharing was turned off");
       await hub.backend("machine_stop", profile, id);
       return json({ ok: true });
     },
     "POST /api/machines/{id}/forget": async (request, { id }) => {
       const profile = account(request);
       if (!store.forgetMachine(profile, id)) throw httpError(404);
-      viewers.get(id)?.close();
+      viewers.get(id)?.close("The computer was removed");
       if (hub.connected) await hub.backend("machine_forget", profile, id);
       return json({ ok: true });
     },
@@ -107,13 +108,25 @@ export function machineRoutes(store: Store, origin: Origin, hub: Hub): Record<st
         const viewer = new MachineViewer(store, hub, profile, id, machine.platform, loginOf(request), state.login,
           state.grant, state.localDive, () => viewers.delete(id));
         viewers.set(id, viewer);
+        last.set(id, viewer);
         return json(viewer.reply());
       }
       const viewer = current(request, id, body.ticket);
       if (body.action === "input") return json(await viewer.input(body));
       if (body.action !== "close") throw httpError(400);
-      viewer.close();
+      viewer.close("The app ended the call");
       return json({ ticket: body.ticket });
+    },
+    "POST /api/machines/{id}/report": async (request, { id }) => {
+      native(request);
+      const { ticket, ...report } = await readBody(request, MachineReport);
+      const viewer = last.get(id);
+      const profile = account(request);
+      if (!viewer || viewer.account !== profile || viewer.login !== loginOf(request) || viewer.ticket !== ticket) throw httpError(404);
+      if (report.events.length > 500 || Buffer.byteLength(JSON.stringify(report)) > 64 * 1024) throw httpError(400);
+      last.delete(id);
+      if (viewer.lease) await hub.backend("machine_report", profile, id, viewer.lease, report);
+      return json({ ok: true });
     },
     "POST /api/machines/{id}/video": async (request, { id }) => {
       const { ticket } = await readBody(request, DesktopStream);

@@ -645,6 +645,11 @@ pub fn poll_machine(id: &str, body: MachinePoll) -> Call<MachineReply> {
     Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
 }
 
+pub fn report_machine(id: &str, body: MachineReport) -> Call<Acknowledged> {
+    let path = format!("/api/machines/{}/report", segment(id));
+    Call::new(Method::POST, path, Body::Json(serde_json::to_vec(&body)))
+}
+
 pub fn stop_machine(id: &str) -> Call<Acknowledged> {
     let path = format!("/api/machines/{}/stop", segment(id));
     Call::new(Method::POST, path, Body::Json(Ok(b"{}".to_vec())))

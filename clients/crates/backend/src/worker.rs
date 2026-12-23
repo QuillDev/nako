@@ -14,7 +14,7 @@ use nako_client_contracts as contracts;
 use nako_client_contracts::{
     ArchiveSession, Delivery, Frame, PinSession, RenameSession, SessionEvent, SnoozeSession, Watch,
 };
-use nako_client_local_machines::{desktop_video, local_machines};
+use nako_client_local_machines::{call_trail, desktop_video, local_machines};
 use nako_client_model::{
     self as model, ChatGroup, McpTestResult, OpenSession, ReleaseCheckStatus, UsageData,
 };
@@ -2314,6 +2314,13 @@ async fn run_worker(
                     });
                 }
             }
+            BackendCmd::ReportDive { machine, ticket, reason } => {
+                if let Ok(c) = machines.creds() {
+                    spawn_task(async move {
+                        call_trail::report(&c, &machine, ticket, nako_client_model::app_version(), reason).await;
+                    });
+                }
+            }
             BackendCmd::ViewDesktop { name, machine, id, request } => {
                 if let Some(c) = creds.clone() {
                     let emit = emit.clone();
@@ -2324,7 +2331,11 @@ async fn run_worker(
                     };
                     spawn_task(async move {
                         let result = match client {
-                            Ok(c) => match c.execute(call, Some(5)).await {
+                            Ok(c) => match c.execute(call, Some(5)).await.inspect_err(|(code, error)| {
+                                if machine.is_some() {
+                                    call_trail::note(format!("call: update failed, HTTP {code}: {error}"));
+                                }
+                            }) {
                                 Err((401, _)) if machine.is_some() => return emit(BackendEvent::SignedOut),
                                 result => result.map_err(|(_, error)| error),
                             },

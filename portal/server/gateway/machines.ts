@@ -53,6 +53,8 @@ function resultOf(result: z.infer<typeof MachineResult>) {
  * or an interrupted exchange always requires another disabled heartbeat before consent. */
 export class Machines {
   readonly #live = new Map<string, Presence>();
+  /** The last Dive call on each computer, so the app can add its side after the call ends. */
+  readonly #calls = new Map<string, { lease: string; dive: MachineDive }>();
   readonly #direct = new WeakSet<InboundMessage>();
 
   #retired = false;
@@ -65,7 +67,7 @@ export class Machines {
   // Stop issuing grants on late heartbeats once the handover has checked for live ones.
   retire() {
     this.#retired = true;
-    this.disconnect();
+    this.disconnect("Nako switched to a new version");
   }
 
   resume() {
@@ -76,7 +78,7 @@ export class Machines {
     const p = this.#live.get(key(account, id));
     if (!p) return;
     if (p.expires > Date.now()) return p;
-    this.stop(account, id, true);
+    this.stop(account, id, true, "The app stopped checking in");
   }
 
   states(account: string, localDive: boolean) {
@@ -89,10 +91,10 @@ export class Machines {
     return rows;
   }
 
-  stop(account: string, id: string, forget = false) {
+  stop(account: string, id: string, forget = false, reason = "Sharing was turned off") {
     const p = this.#live.get(key(account, id));
     if (p) {
-      this.#release(p.grant, account, id);
+      this.#release(p.grant, account, id, { reason });
       p.grant = undefined;
       p.challenge = challenge();
       p.ready = false;
@@ -104,14 +106,14 @@ export class Machines {
     return null;
   }
 
-  disconnect() {
-    for (const { account, id } of this.#live.values()) this.stop(account, id, true);
+  disconnect(reason = "Portal lost its connection to Nako") {
+    for (const { account, id } of this.#live.values()) this.stop(account, id, true, reason);
   }
 
   #heartbeat(account: string, id: string, login: string) {
     let p = this.#get(account, id);
     if (!p) {
-      const timer = setTimeout(() => this.stop(account, id, true), TTL);
+      const timer = setTimeout(() => this.stop(account, id, true, "The app stopped checking in"), TTL);
       timer.unref();
       p = { account, id, login, challenge: challenge(), expires: 0, ready: false, used: new Set(), timer };
       this.#live.set(key(account, id), p);
@@ -138,7 +140,7 @@ export class Machines {
     const grant: Grant | undefined = this.#authorize(p, body, login);
     p.challenge = challenge();
     const reply: z.infer<typeof MachineReply> = { removed: false, sharing: false, challenge: p.challenge };
-    if (!grant) this.#release(p.grant, account, id);
+    if (!grant) this.#release(p.grant, account, id, { reason: body.grant ? "The app's check-in was refused" : "The app turned sharing off" });
     p.grant = grant;
     p.login = login;
     p.ready = !body.grant && !body.result && !body.terminal;
@@ -162,10 +164,10 @@ export class Machines {
     return { ...reply, lease: grant.lease };
   }
 
-  #release(grant?: Grant, account?: string, id?: string) {
+  #release(grant?: Grant, account?: string, id?: string, why?: unknown) {
     if (!grant) return;
     if (account && id) clearMachinePointer(account, id);
-    grant.dive?.stop();
+    grant.dive?.stop(why);
     grant.dive = undefined;
     grant.pending?.finish();
     grant.cancel?.();
@@ -173,9 +175,9 @@ export class Machines {
     grant.chat = grant.session = grant.lease = grant.screen = undefined;
   }
 
-  release(account: string, id: string, lease: string) {
+  release(account: string, id: string, lease: string, why?: unknown) {
     const grant = this.#get(account, id)?.grant;
-    if (grant && grant.lease === lease) this.#release(grant, account, id);
+    if (grant && grant.lease === lease) this.#release(grant, account, id, why);
     return null;
   }
 
@@ -230,7 +232,10 @@ export class Machines {
       this.#release(grant);
       throw unavailable();
     }
-    grant.dive ??= new MachineDive(display, control, { account, id });
+    if (!grant.dive) {
+      grant.dive = new MachineDive(display, control, { account, id });
+      this.#calls.set(key(account, id), { lease, dive: grant.dive });
+    }
     return grant.dive.update(command);
   }
 
@@ -238,6 +243,14 @@ export class Machines {
     const grant = this.#get(account, id)?.grant;
     if (!grant?.dive || grant.lease !== lease) throw unavailable();
     return grant.dive.frame(image, receipt);
+  }
+
+  report(account: string, id: string, lease: string, report: unknown) {
+    const call = this.#calls.get(key(account, id));
+    if (call?.lease !== lease) return null;
+    this.#calls.delete(key(account, id));
+    call.dive.log("app", report);
+    return null;
   }
 
   #bound(account: string, chat: string, session: string) {

@@ -1,3 +1,4 @@
+use crate::call_trail::{cause, note};
 use nako_client_api as api;
 use nako_client_backend_types::SessionCreds;
 use nako_client_contracts::DesktopStream;
@@ -30,7 +31,11 @@ pub async fn play(
         .send()
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|_| LOST)?;
+        .map_err(|e| {
+            note(format!("video: couldn't open: {}", cause(e)));
+            LOST
+        })?;
+    note("video: open");
     let mut stream = response.bytes_stream();
     let mut input = Vec::new();
     let pixels = Pixels::new();
@@ -38,7 +43,10 @@ pub async fn play(
     let mut decoder = machine.is_none().then(Decoder::new);
     let limit = if machine.is_some() { 3 } else { 4 } * 1024 * 1024;
     while let Some(chunk) = stream.next().await {
-        input.extend_from_slice(&chunk.map_err(|_| LOST)?);
+        input.extend_from_slice(&chunk.map_err(|e| {
+            note(format!("video: lost: {}", cause(e)));
+            LOST
+        })?);
         let mut bytes = input.as_slice();
         let mut latest = None;
         let mut jpeg = None;
@@ -91,6 +99,7 @@ pub async fn play(
             resized(pixels.clone());
         }
     }
+    note("video: closed by the server");
     Err(LOST.into())
 }
 

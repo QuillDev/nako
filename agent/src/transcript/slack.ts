@@ -20,12 +20,28 @@ function readable(text: string, names: ReadonlyMap<string, string>): string {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
+const AUTHOR = /^(?:(\S.*) )?<@(\w+)>:$/;
+const shownName = (name: string | undefined, user: string | null | undefined) => name === "Nako (you)" ? "Nako" : name || user || "Someone";
+
 function earlierMessages(block: string): Said[] {
+  if (block.startsWith("{")) return jsonMessages(block);
+  const out: Said[] = [];
+  for (const line of block.split("\n")) {
+    const author = AUTHOR.exec(line);
+    if (author) out.push({ user: author[2]!, name: shownName(author[1], author[2]), text: "" });
+    else if (out.length) out.at(-1)!.text += `${line.replace(/^ {2}/, "")}\n`;
+  }
+  for (const said of out) said.text = said.text.trim().replaceAll("\\/skill:", "/skill:");
+  return out.filter(said => said.text);
+}
+
+/** Chats saved before earlier messages were written as plain text. */
+function jsonMessages(block: string): Said[] {
   return block.split("\n").flatMap(line => {
     try {
       const { user, name, text } = JSON.parse(line) as Partial<Said>;
       if (typeof text !== "string" || !text.trim()) return [];
-      return [{ user: user ?? null, name: name === "Nako (you)" ? "Nako" : name || user || "Someone", text: text.replaceAll("\\/skill:", "/skill:") }];
+      return [{ user: user ?? null, name: shownName(name, user), text: text.replaceAll("\\/skill:", "/skill:") }];
     } catch { return []; }
   });
 }

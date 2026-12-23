@@ -18,6 +18,13 @@ export const SLACK_LIMIT = 3900;
 const REQUESTER_SUFFIX = /:(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+))$/;
 const SHARED = ":shared";
 
+/** One earlier message under its author. Indenting every line keeps pasted text from posing as another author or marker. */
+function earlierEntry(user: string | null, name: string | undefined, text: string) {
+  const author = [name?.replace(/[<>\p{Cc}\u2028\u2029]/gu, " ").trim(), `<@${user ?? "unknown"}>`].filter(Boolean).join(" ");
+  const said = text.trim().split(/\r\n?|[\n\v\f\u0085\u2028\u2029]/).map(line => line && `  ${line}`).join("\n");
+  return `${author}:\n${said}`.replaceAll("/skill:", "\\/skill:");
+}
+
 /** The person a chat key belongs to; null for a shared thread. */
 function chatUser(chatId: string) {
   return REQUESTER_SUFFIX.exec(chatId)?.[1] ?? null;
@@ -1342,9 +1349,7 @@ export class SlackTransport {
     for (const m of messages.toSorted((a, b) => Number(b.ts === root) - Number(a.ts === root) || Number(b.ts) - Number(a.ts))) {
       if (lines.has(m.ts)) continue;
       const text = full ? m.text : m.text.slice(0, m.ts === root ? 4000 : 800);
-      const line = JSON.stringify({
-        user: m.user, name: m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text,
-      }).replaceAll("/skill:", "\\/skill:");
+      const line = earlierEntry(m.user, m.user === this.#botUserId ? "Nako (you)" : this.#names.get(m.user!), text);
       if (line.length > remaining) continue;
       lines.set(m.ts, line);
       kept?.push(m.ts);

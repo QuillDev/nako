@@ -615,6 +615,65 @@ test("a member's private worker and background job report back across a handoff,
   expect(deliveries).toHaveLength(2);
 });
 
+test("a member's private worker paused by a restart finishes and reports back to their chat", async () => {
+  const root = makeTempDir("nako-worker-restart-");
+  ensureRootDirs(root);
+  writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
+  const database = await openDatabase(":memory:");
+  const runtime = new NakoRuntime({ rootHome: root, database });
+  cleanups.push(() => runtime.close());
+  await runtime.store.setKv("portal:role:work", "admin");
+  await runtime.config.set({ model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
+    coworker_access: true, team_preset: "staff", default_profile: { team: "TTEST", permissions: "Only check shipments." },
+  } });
+  const preset = { id: "staff", name: "Staff", pick: { provider: "anthropic", model: "claude-test-shared", effort: "", speed: "" } };
+  const working = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const reported = Promise.withResolvers<unknown[]>();
+  const wires: string[] = [];
+  runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null, portalApiCall: async () => [preset], fetch: async (_, init) => {
+    const wire = String(init?.body);
+    wires.push(wire);
+    const messages = JSON.parse(wire).messages;
+    const latest = JSON.stringify(messages.at(-1));
+    let call: { name: string; input: object } | undefined;
+    if (latest.includes("Private worker brief")) {
+      working.resolve();
+      await release.promise;
+      call = { name: "terminal", input: { command: "echo depot-$((3+4))" } };
+    } else if (latest.includes("ask a worker")) call = { name: "spawn_thread", input: { brief: "check the depot" } };
+    const block = call ? { type: "tool_use", id: call.name, name: call.name } : { type: "text" };
+    const delta = call ? { type: "input_json_delta", partial_json: JSON.stringify(call.input) } : { type: "text_delta", text: "started" };
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: block } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  expect((await runtime.handleInbound({ platform: "portal", chatId: "shipping", accountId: "work", userId: "member", text: "ask a worker to find the route" })).text).toBe("started");
+  await working.promise;
+  const drained = runtime.drain(5000);
+  release.resolve();
+  expect(await drained).toEqual({ paused: 1, forced: 0 });
+
+  const next = new NakoRuntime({ rootHome: root, database });
+  next.facade = createAgentFacade(next, { connectMcp: false, agyCommand: null, portalApiCall: async () => [preset], fetch: async (_, init) => {
+    const wire = String(init?.body);
+    wires.push(wire);
+    const latest = JSON.stringify(JSON.parse(wire).messages.at(-1));
+    const text = latest.includes("private route 7") ? "shipment routed" : latest.includes("depot-7") ? "private route 7" : "lost";
+    return sse([
+      { event: "content_block_start", data: { type: "content_block_start", index: 0, content_block: { type: "text" } } },
+      { event: "content_block_delta", data: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } } },
+      { event: "content_block_stop", data: { type: "content_block_stop", index: 0 } },
+    ]);
+  } });
+  next.workSink = (source, chat, _thread, account) => ({ finished: (_session, result) => { reported.resolve([source, chat, account, result.text]); } });
+  expect(await next.resumePaused(() => undefined)).toHaveLength(1);
+  expect(await reported.promise).toEqual(["portal", "shipping", "work", "shipment routed"]);
+  expect(wires.at(-1)).toContain("Only check shipments.");
+});
+
 describe("Skills named in a message", () => {
   test.each(["local", "portal"])("%s loads named skills and advertises only the tools it provides", async platform => {
     const root = makeTempDir("nako-skill-ref-");

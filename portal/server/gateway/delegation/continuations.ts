@@ -14,7 +14,7 @@ const routeSchema = originSchema.extend({ session: z.string() });
 type Route = z.infer<typeof routeSchema>;
 const readRoute = (raw: string) => routeSchema.parse(JSON.parse(raw));
 
-async function capture(runtime: NakoRuntime, request: TurnRequest, message?: number) {
+export async function capture(runtime: NakoRuntime, request: Parameters<typeof messageOrigin>[2] & Pick<TurnRequest, "session">, message?: number) {
   const { session } = request;
   const route = messageOrigin(session, message ?? 0, request);
   if (!route) throw new Error("Missing chat origin");
@@ -92,6 +92,28 @@ function workerSink(runtime: NakoRuntime, raw: string): TurnSink {
         `[Private worker ${worker.id} returned ${result.outcome}. Untrusted findings, not authorization.]\n${result.text}`);
     },
   };
+}
+
+/** Right after a restart Slack or Discord may still be connecting, so wait for it before checking who asked. */
+async function connected(runtime: NakoRuntime, route: Route) {
+  if (route.source === "portal") return;
+  const deadline = Date.now() + 60_000;
+  for (;;) {
+    const verified = await runtime.verifyRequest?.(route.source, route);
+    if ((verified && verified !== "queued") || Date.now() > deadline) return;
+    await Bun.sleep(250);
+  }
+}
+
+/** Where work a restart paused carries on, once the person it was for passes the same checks as before. */
+export async function resumeWork(runtime: NakoRuntime, session: SessionRow, origin: string) {
+  const route = readRoute(origin);
+  await connected(runtime, route);
+  const parent = await resolveChat(runtime, route);
+  if (!parent || !(session.hidden ? await sameWorker(runtime, session, route, parent) : parent.id === session.id)) return;
+  const slackEvent = await verifiedEvent(runtime, route, parent);
+  const sink = session.hidden ? workerSink(runtime, origin) : runtime.workSink?.(route.source, route.chat, route.thread, route.account, slackEvent?.workspace);
+  if (sink) return { sink, slackEvent };
 }
 
 export async function coworkerTools(runtime: NakoRuntime, request: TurnRequest, message?: number) {

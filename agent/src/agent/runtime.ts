@@ -317,7 +317,7 @@ type TurnInput = Pick<TurnRequest, "text" | "literal" | "attachments" | "inputs"
 };
 
 /** Turn settings outside the transcript. A pause saves a subset for restart. */
-type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
+export type TurnSettings = Pick<InboundMessage, "platform" | "chatId" | "userId" | "channelType" | "replyThread" | "platformMessage" | "slackEvent" | "workdir" | "model" | "provider" | "preset" | "enabledToolsets" | "reasoningEffort">;
 
 const RESUME_PREFIX = "resume_turn:";
 const DELETE_WAIT_MS = 30_000;
@@ -847,14 +847,16 @@ export class CoreRuntime {
     return { row, input: { text: message.text, literal: message.literal, attachments, inputs: uploads?.inputs, initialImage } };
   }
 
-  async #savePaused(sessionId: string, accountId: string, settings: TurnSettings, steering: SteeringQueue): Promise<void> {
+  async #savePaused(session: SessionRow, accountId: string, settings: TurnSettings, steering: SteeringQueue, continuation?: string): Promise<void> {
+    const sessionId = session.id;
     for (let next = steering.takeSpeaker(); next; next = steering.takeSpeaker()) {
-      await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
+      const row = await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
       // Resume as whoever spoke last, never with an earlier speaker's access.
       settings = (next.speaker as Speaker).message;
+      continuation = await this.workOrigin(session, settings, row.id);
     }
     const { platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort } = settings;
-    const record = { accountId, platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort };
+    const record = { accountId, platform, chatId, userId, channelType, replyThread, workdir, model, provider, preset, enabledToolsets, reasoningEffort, continuation };
     await this.store.setKv(`${RESUME_PREFIX}${sessionId}`, JSON.stringify(record));
   }
 
@@ -963,9 +965,9 @@ export class CoreRuntime {
     if (output.switched && !controller.signal.aborted) return this.#switchSpeaker(session, accountId, settings, sink, entry, output.continuation);
     if (output.switched) this.#turns.delete(sessionId);
     if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation, input.attachments, sharedChat(settings.platform, settings.chatId) ? entry : undefined);
-    if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
+    if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true, continuation: output.continuation ?? input.continuation };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
-    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings, steering);
+    if (output.paused && resumable) await this.#savePaused(session, accountId, settings, steering, output.continuation);
     await this.#deliverTurn(session, accountId, sink, output, streamed);
     // Stopping or failing one person's work doesn't drop what someone else asked meanwhile.
     if (steering.speakerWaiting && !output.paused) {
@@ -1095,6 +1097,16 @@ export class CoreRuntime {
         this.#runTurn(sessionId, accountId, { platform: source, chatId: chatId!, userId }, sink, { text: "", attachments }))));
   }
 
+  /** Who a teammate's message was from, saved so a restart can check them again. */
+  protected async workOrigin(_session: SessionRow, _settings: TurnSettings, _message: number): Promise<string | undefined> {
+    return undefined;
+  }
+
+  /** Checks a teammate's access again and finds where their work replies; nothing when it can't continue. */
+  protected async resumeWork(_session: SessionRow, _continuation: string): Promise<{ sink: TurnSink; slackEvent?: InboundMessage["slackEvent"] } | undefined> {
+    return undefined;
+  }
+
   /** Resume paused turns that still match a live session and its requester. */
   async resumePaused(sinkFor: (platform: string, chatId: string, replyThread?: string | null, accountId?: string) => TurnSink | undefined): Promise<string[]> {
     const resumed: string[] = [];
@@ -1105,7 +1117,7 @@ export class CoreRuntime {
       const session = await this.store.getSession(sessionId);
       if (!session) continue;
       // The chat may have been rekeyed during migration. Route only by its durable identity.
-      const saved = JSON.parse(row.value) as TurnSettings & { accountId?: string };
+      const saved = JSON.parse(row.value) as TurnSettings & { accountId?: string; continuation?: string };
       const accountId = session.account_id;
       if (!session.chat_id || session.ended_at !== null || saved.platform !== session.source ||
           (saved.accountId !== undefined && (saved.accountId !== accountId || saved.chatId !== session.chat_id))) continue;
@@ -1115,14 +1127,19 @@ export class CoreRuntime {
       resumed.push(sessionId);
       void this.#enqueue(sessionId, async () => {
         checkSender(accountId, session.source, session.user_id);
+        const { continuation } = saved;
+        const work = continuation ? await this.resumeWork(session, continuation) : undefined;
+        if (continuation && !work) throw new Error("Chat unavailable");
         const history = await this.store.getMessages(sessionId, { activeOnly: true });
         if (history.at(-1)?.role === "assistant") {
           // Stopped while the model was replying: nothing to answer yet, so say what happened.
-          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]", sender: { type: "agent", id: null } });
+          await this.store.appendMessage({ sessionId, role: "user", content: "[Nako restarted while you were replying. Continue where you left off.]", sender: { type: "agent", id: null },
+            displayKind: continuation ? HANDOFF_HIDDEN : null });
         }
         const trace = new TurnTrace();
         return runTraced(trace, () => this.#tracedTurn(trace, { sessionId, accountId, source: saved.platform, trigger: "resume" }, () =>
-          this.#runTurn(sessionId, accountId, saved, sinkFor(saved.platform, saved.chatId, saved.replyThread, accountId) ?? {}, { text: "", attachments: [] })));
+          this.#runTurn(sessionId, accountId, { ...saved, slackEvent: work?.slackEvent },
+            work?.sink ?? sinkFor(saved.platform, saved.chatId, saved.replyThread, accountId) ?? {}, { text: "", attachments: [], continuation })));
       }).catch((error: unknown) => console.error(`resume: the turn in ${sessionId} failed`, error));
     }
     return resumed;

@@ -1396,6 +1396,84 @@ test("Nako calls submit speech without judging, steer a running task, flush on m
   }
 });
 
+test("a Nako call sends a paused sentence once and whole, sends it on mute, and drops it when the owner types", async () => {
+  const { host, runtime, open, manager, close } = await skydiveWorld({
+    lines: ["Open the", "Open the report", "Send it to Sam and", "copy Alex", "Archive it and", "Delete it and"],
+    judge: async () => null,
+  });
+  const heard: string[] = [];
+  runtime.facade.runTurn = async ({ text }) => {
+    heard.push(text);
+    return { outcome: "success", text: "Done" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    const hear = async (...volumes: number[]) => {
+      for (const volume of volumes) await input({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+      await Bun.sleep(20);
+    };
+    await input({ kind: "guided_call" });
+    // A 300 ms gap is not the end of the sentence.
+    await hear(12, 0);
+    await hear(12, 0, 0);
+    await waitFor(() => heard.length === 1 && !runtime.busy);
+    // Neither is a longer pause after "and".
+    await hear(12, 0, 0);
+    await hear(12, 0, 0, 0);
+    await waitFor(() => heard.length === 2 && !runtime.busy);
+    await hear(12, 0, 0);
+    await input({ kind: "audio" });
+    await waitFor(() => heard.length === 3 && !runtime.busy);
+    await hear(12, 0, 0);
+    await input({ kind: "audio", text: "Leave it alone" });
+    await waitFor(() => heard.length === 4 && !runtime.busy);
+    await hear(0, 0, 0, 0, 0, 0);
+    await runtime.drain(1000);
+    expect(heard).toEqual(["Open the report", "Send it to Sam and copy Alex", "Archive it and", "Leave it alone"]);
+  } finally {
+    await close();
+  }
+});
+
+test("a Nako call keeps everything said while an earlier transcription is slow, in order", async () => {
+  const slow = Promise.withResolvers<string>();
+  const { host, runtime, open, manager, close } = await skydiveWorld({
+    lines: [() => slow.promise, "Second", "Third", "Fourth"],
+    judge: async () => null,
+  });
+  const heard: string[] = [];
+  runtime.facade.runTurn = async ({ text, steering }) => {
+    heard.push(text);
+    await Bun.sleep(50);
+    heard.push(...steering!.drain().map(item => item.content));
+    return { outcome: "success", text: "Done" };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true });
+    const { ticket } = await open("studio");
+    const input = (skydive: unknown) => viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive });
+    await input({ kind: "guided_call" });
+    // Four 6 s sentences, more than the 20 s one recording can hold. Short dips keep them from sounding like steady noise.
+    const talk = Buffer.from(pcmChunk(3000), "base64").fill(0, 24960).toString("base64");
+    for (let sentence = 0; sentence < 4; sentence++) {
+      for (let i = 0; i < 24; i++) {
+        const { skydive } = await input({ kind: "audio", pcm: i < 20 ? talk : pcmChunk(0) });
+        expect(skydive?.message).not.toContain("too long");
+      }
+    }
+    slow.resolve("First");
+    await waitFor(() => heard.join(" ").includes("Fourth") && !runtime.busy);
+    expect(heard.join(" ")).toBe("First Second Third Fourth");
+  } finally {
+    slow.resolve("");
+    await close();
+  }
+});
+
 test("Dive shows visible text annotations while hiding nako_agent commands, allows handoff reminders, and bounds new calls in persistent chat", async () => {
   const { host, runtime, open, manager, sent, tools, rootHome, annotations, signal, close } = await skydiveWorld();
   const histories: string[][] = [];

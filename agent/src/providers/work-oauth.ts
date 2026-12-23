@@ -9,7 +9,7 @@ const client = z.string().trim().min(1).max(4096);
 const application = z.object({ clientId: client, clientSecret: client });
 export const GoogleProduct = z.enum(["drive", "gmail", "calendar"]);
 export type GoogleProduct = z.infer<typeof GoogleProduct>;
-const GoogleConsent = z.object({ products: GoogleProduct.array().min(1), disclosure: z.literal(2).optional() });
+const GoogleConsent = z.object({ products: GoogleProduct.array().min(1), write: z.boolean().optional(), disclosure: z.literal(2).optional() });
 export type GoogleConsent = z.infer<typeof GoogleConsent>;
 export const WorkLogin = z.object({
   label: z.string().min(1), id: z.string().min(1), clientId: client.optional(),

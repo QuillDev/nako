@@ -4477,6 +4477,8 @@ pub struct WorkAccount {
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub products: Option<Vec<GoogleProduct>>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub write: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub revision: Option<String>,
     #[serde(rename = "regularChats", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub regular_chats: Option<bool>,

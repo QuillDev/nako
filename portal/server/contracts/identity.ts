@@ -85,7 +85,7 @@ export const GoogleProduct = z.enum(["drive", "gmail", "calendar"]);
 export const WorkStatus = z.enum(["shared", "connected", "reconnect"]);
 export const WorkAccount = z.object({
   service: WorkService, status: WorkStatus, label: text.optional(), application: z.boolean().optional(),
-  products: GoogleProduct.array().optional(), revision: text.optional(), regularChats: z.boolean().optional(),
+  products: GoogleProduct.array().optional(), write: z.boolean().optional(), revision: text.optional(), regularChats: z.boolean().optional(),
 });
 export const WorkServices = z.object({ services: WorkAccount.array() });
 export const SelectService = z.strictObject({ service: WorkService, products: GoogleProduct.array().optional() });

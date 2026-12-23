@@ -1258,7 +1258,7 @@ test("Google consent requires the member browser, selected scopes and verified W
     expect(await visit(attempt.back, attempt.proof)).toBe("/?services=failed");
   }
   expect((await me("me/services")).services).toContainEqual(expect.objectContaining({
-    service: "google", status: "connected", products: ["drive"], regularChats: true, label: "alice@example.test",
+    service: "google", status: "connected", products: ["drive"], write: true, regularChats: true, label: "alice@example.test",
   }));
 });
 
@@ -1313,7 +1313,8 @@ test("connected Google accounts add the member's account to the general toolset 
   expect(seenTools[0]).not.toContain("secret_request");
   expect(wire).toContain("alice@example.test");
   expect(wire).toContain("acct=alice@example.test");
-  expect(wire).toContain("drive.readonly");
+  expect(wire).toContain("drive read and write");
+  expect(wire).not.toContain("drive.readonly");
   expect(wire).toContain("gmail.readonly");
   expect(wire).not.toContain("fixture-gmail-token");
   expect(wire).not.toContain("refresh_token");
@@ -1348,7 +1349,7 @@ async function googlePortal() {
   runtime.vault().put(client, JSON.stringify({ web: { client_id: "web", client_secret: "fixture", redirect_uris: [callback] } }));
   await runtime.config.set({ modules: { google: { enabled: true, settings: { client, workspace_domains: ["example.test"] } } } });
   let challenge: string | null;
-  const drive = "https://www.googleapis.com/auth/drive.readonly";
+  const drive = "https://www.googleapis.com/auth/drive";
   const gmail = "https://www.googleapis.com/auth/gmail.readonly";
   const searches: string[] = [];
   const schedule = { id: "scheduleDoc123", name: "team schedule", mimeType: "application/vnd.google-apps.document", version: "1",

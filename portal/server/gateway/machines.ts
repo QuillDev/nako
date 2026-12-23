@@ -239,10 +239,18 @@ export class Machines {
     return grant.dive.update(command);
   }
 
-  frame(account: string, id: string, lease: string, image: string, receipt?: boolean) {
+  #dive(account: string, id: string, lease: string) {
     const grant = this.#get(account, id)?.grant;
     if (!grant?.dive || grant.lease !== lease) throw unavailable();
-    return grant.dive.frame(image, receipt);
+    return grant.dive;
+  }
+
+  frame(account: string, id: string, lease: string, image: string) {
+    return this.#dive(account, id, lease).frame(image);
+  }
+
+  async input(account: string, id: string, lease: string, receipt?: boolean) {
+    return this.#dive(account, id, lease).input(receipt);
   }
 
   report(account: string, id: string, lease: string, report: unknown) {

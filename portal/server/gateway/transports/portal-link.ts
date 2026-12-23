@@ -551,12 +551,17 @@ export class PortalLink {
         if (command.kind !== "call" && command.kind !== "audio" && command.kind !== "direct" && command.kind !== "cancel_task") throw new ValueError("Invalid Dive command");
         return rt.machines.dive(account, id, nonce, lease, display, command, () => machineControl(rt, account));
       },
-      machine_frame: async (account: string, id: string, lease: string, image: string, receipt?: boolean) => {
+      machine_frame: async (account: string, id: string, lease: string, image: string) => {
         if (!await machineControl(rt, account)) {
           rt.machines.release(account, id, lease, { reason: "Dive was turned off" });
           throw new ValueError("Dive unavailable");
         }
-        return rt.machines.frame(account, id, lease, image, receipt ?? undefined);
+        return rt.machines.frame(account, id, lease, image);
+      },
+      machine_input: async (account: string, id: string, lease: string, receipt?: boolean | null) => {
+        // The same check as a frame, so a receipt can't overtake a picture taken before it.
+        if (!await machineControl(rt, account)) throw new ValueError("Dive unavailable");
+        return rt.machines.input(account, id, lease, receipt ?? undefined);
       },
       machine_chat: async (accountId: string, id: string, nonce: string, lease: string, text: string) => {
         const body = text.trim();

@@ -19,6 +19,7 @@ const TIMEOUT: Duration = Duration::from_secs(4);
 const FRAME: Duration = Duration::from_millis(50);
 const LET_GO: Duration = Duration::from_millis(500);
 const QUIET: Duration = Duration::from_millis(150);
+const CONGESTED: Duration = Duration::from_millis(150);
 const MAX_CONTROL: usize = 128 * 1024;
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
@@ -108,6 +109,7 @@ struct Live {
     sequence: Option<u32>,
     cancel: Option<u32>,
     next_frame: Instant,
+    quality: u8,
 }
 
 impl Live {
@@ -119,6 +121,7 @@ impl Live {
             sequence: None,
             cancel: None,
             next_frame: Instant::now(),
+            quality: 82,
         }
     }
 
@@ -173,10 +176,11 @@ impl Live {
         }
         loop {
             let deadline = self.next_frame;
+            let quality = self.quality;
             let capture = async move {
                 sleep_until(deadline).await;
                 let start = Instant::now();
-                let frame = local_driver::frame().await.map_err(|e| note(format!("screen: capture failed: {e}")))?;
+                let frame = local_driver::frame(quality).await.map_err(|e| note(format!("screen: capture failed: {e}")))?;
                 slow("screen: capture", start);
                 Ok::<_, ()>((start + FRAME, frame))
             };
@@ -202,7 +206,13 @@ impl Live {
                             note(format!("screen: picture refused, {} bytes, unlocked: {}", bytes.len(), local_driver::unlocked()));
                             return Err(());
                         }
+                        let sent = Instant::now();
                         self.send(Message::binary(bytes)).await?;
+                        // Pictures that outpace the connection hold up every action behind them.
+                        if self.quality > 50 && sent.elapsed() >= CONGESTED {
+                            self.quality -= 16;
+                            note(format!("screen: slow connection, picture quality {}", self.quality));
+                        }
                         self.next_frame = next.max(Instant::now());
                         tokio::task::yield_now().await;
                         break;

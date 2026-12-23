@@ -9,8 +9,7 @@ import type { Store } from "../store/store.ts";
 
 type Input = z.infer<typeof DesktopInput>;
 type Request = Extract<z.infer<typeof DesktopRequest>, { action: "input" }>;
-type Mode = { kind: "direct" | "call" | "nako"; lease: string; receipt?: boolean };
-const diveFrame = z.object({ status: SkydiveStatus, events: DesktopInput.array().optional() });
+type Mode = { kind: "direct" | "call" | "nako"; lease: string };
 const inactive = (message = "") => ({ active: false, message });
 const disconnected = () => httpError(409, "Desktop disconnected");
 
@@ -154,7 +153,11 @@ export class MachineViewer {
     if (this.#stream) throw httpError(409);
     return new Response(new ReadableStream<Uint8Array>({
       start: controller => { this.#stream = controller; },
-      cancel: () => { this.#stream = undefined; this.close("The app closed its video feed"); },
+      cancel: () => {
+        this.#stream = undefined;
+        // A hidden viewer shows no video. The call lives on its updates instead.
+        if (!this.#hidden) this.close("The app closed its video feed");
+      },
     }), { headers: { "Content-Type": "application/octet-stream", "X-Accel-Buffering": "no", "Cache-Control": "no-store" } });
   }
 
@@ -180,17 +183,28 @@ export class MachineViewer {
   async #forward(mode: Mode, jpeg: Buffer) {
     this.#sending = true;
     try {
-      const data = await this.hub.backend("machine_frame", this.account, this.id, mode.lease, jpeg.toString("base64"), mode.receipt);
+      const data = await this.hub.backend("machine_frame", this.account, this.id, mode.lease, jpeg.toString("base64"));
       if (this.#mode !== mode || !this.live()) return;
-      const { status, events } = diveFrame.parse(data);
-      mode.receipt = undefined;
-      this.#status = status;
-      if (!status.active) await this.#finish(mode);
-      else if (events?.length) mode.receipt = await this.#control(events);
+      this.#status = SkydiveStatus.parse(data);
+      if (!this.#status.active) await this.#finish(mode);
     } catch {
       if (this.#mode === mode || this.#releasing) this.close("Nako couldn't process the video");
     } finally {
       this.#sending = false;
+    }
+  }
+
+  /** Passes Dive's input on as soon as it comes, whatever the video is doing. */
+  async #drive(mode: Mode) {
+    let receipt: boolean | undefined;
+    try {
+      while (this.#mode === mode && this.live()) {
+        const events = DesktopInput.array().parse(await this.hub.backend("machine_input", this.account, this.id, mode.lease, receipt));
+        if (this.#mode !== mode || !this.live()) return;
+        receipt = events.length ? await this.#control(events) : undefined;
+      }
+    } catch {
+      if (this.#mode === mode) this.close("Nako couldn't control the computer");
     }
   }
 
@@ -268,7 +282,7 @@ export class MachineViewer {
         }
       } else if (cmd && cmd.kind !== "stop" && cmd.kind !== "cancel_task" && !manual) {
         if (cmd.kind === "audio" && this.#mode?.kind !== "call") return this.reply();
-        if (!this.#screen || !this.#peer || !this.#stream) throw httpError(409);
+        if (!this.#screen || !this.#peer || (!this.#stream && !this.#hidden)) throw httpError(409);
         const text = "text" in cmd ? cmd.text?.trim() : undefined;
         if (text !== undefined && (!text || Buffer.byteLength(text) > 32000 || MEMBER_COMMAND.test(text))) throw httpError(400);
         const kind = cmd.kind === "audio" ? "call" : cmd.kind;
@@ -292,7 +306,10 @@ export class MachineViewer {
               const { audio: playback, ...status } = SkydiveStatus.parse(result);
               this.#status = status;
               if (!status.active) await this.#finish(mode);
-              else audio = playback;
+              else {
+                audio = playback;
+                if (starting) void this.#drive(mode);
+              }
             }
           }
         } finally {

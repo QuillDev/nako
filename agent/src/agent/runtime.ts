@@ -356,6 +356,7 @@ function usesTeamUploads(message: InboundMessage) {
 }
 
 type ActiveTurn = {
+  session: SessionRow;
   freshHuman?: boolean;
   [portalGoogle]?: string;
   uploads?: TeamUploads;
@@ -537,6 +538,7 @@ export class CoreRuntime {
 
   #openTurn(session: SessionRow, message: InboundMessage): ActiveTurn {
     return {
+      session,
       uploads: usesTeamUploads(message) ? new TeamUploads(teamUploadRoot(this.rootHome, session)) : undefined,
       accountId: session.account_id,
       requesterId: message.userId ?? null,
@@ -601,7 +603,7 @@ export class CoreRuntime {
     if (relayed) return { accepted: relayed, done: Promise.resolve({ text: "", outcome: "success", persisted: true }) };
     const followup = this.#workspaceFollowup(session, message, sink);
     if (followup) return followup;
-    const joined = this.#joinTurn(session.id, message, session);
+    const joined = this.#joinTurn(session.id, message);
     if (joined?.delivery === "stopped" && message.slackEvent?.workspace) {
       // A late worker return must not revive the request that the human cancelled.
       await this.store.appendMessage({ sessionId: session.id, role: "user", content: "stop", sender: senderOf(message), displayKind: "steer" });
@@ -659,7 +661,7 @@ export class CoreRuntime {
   }
 
   /** A stop, or a message for the turn already running in this chat; null when it starts a turn. */
-  #joinTurn(sessionId: string, message: InboundMessage, session?: SessionRow): InboundAccepted | null {
+  #joinTurn(sessionId: string, message: InboundMessage): InboundAccepted | null {
     const active = this.#turns.get(sessionId);
     if (active && !sharedChat(active.platform, active.chatId) && !sameRequester(active.platform, active.chatId, active.requesterId, message.userId)) throw new Error("Chat sender mismatch");
     if (!message.literal && message.text.trim() === "/stop") {
@@ -670,7 +672,7 @@ export class CoreRuntime {
       return { delivery: "stopped", id: message.id ?? "", timestamp: Date.now() / 1000 };
     }
     if (!active) return null;
-    if (session && sharedChat(active.platform, active.chatId) && (active.requesterId !== message.userId || active.steering.speakerWaiting)) return this.#joinAsSpeaker(session, active, message);
+    if (sharedChat(active.platform, active.chatId) && (active.requesterId !== message.userId || active.steering.speakerWaiting)) return this.#joinAsSpeaker(active, message);
     if (message.files?.length && usesTeamUploads(message) !== !!active.uploads) throw new Error("Upload unavailable");
     const steered = this.#attachments(message, active.uploads);
     const id = message.id || randomUUID();
@@ -682,14 +684,14 @@ export class CoreRuntime {
     return { sessionId, delivery: "queued", id, timestamp, text: steered.content };
   }
 
-  #joinAsSpeaker(session: SessionRow, active: ActiveTurn, message: InboundMessage): InboundAccepted {
-    const entry = this.#openTurn(session, message);
+  #joinAsSpeaker(active: ActiveTurn, message: InboundMessage): InboundAccepted {
+    const entry = this.#openTurn(active.session, message);
     const { attachments, content, promptImages } = this.#attachments(message, entry.uploads);
     const id = message.id || randomUUID();
     const timestamp = Date.now() / 1000;
     const input = { text: message.text, literal: message.literal, attachments, inputs: entry.uploads?.inputs };
     active.steering.pushSpeaker({ id, content, promptImages, timestamp, sender: senderOf(message), speaker: { entry, message, input } satisfies Speaker });
-    return { sessionId: session.id, delivery: "queued", id, timestamp, text: content };
+    return { sessionId: active.session.id, delivery: "queued", id, timestamp, text: content };
   }
 
   /** Continues a stopped turn under the policy of whoever spoke next, or the same person's current one. */
@@ -866,6 +868,7 @@ export class CoreRuntime {
     sink: TurnSink, input: TurnInput, existing?: ActiveTurn): Promise<TurnOutput> {
     const sessionId = session.id;
     const entry: ActiveTurn = existing ?? {
+      session,
       accountId,
       requesterId: settings.userId ?? null,
       controller: new AbortController(),
@@ -875,6 +878,7 @@ export class CoreRuntime {
       tools: new Map(),
       queued: [],
     };
+    entry.session = session;
     const { controller, steering } = entry;
     const resumable = this.sourcePolicy(settings.platform).resumable !== false;
     this.#turns.set(sessionId, entry);
@@ -942,7 +946,12 @@ export class CoreRuntime {
     if (output.handoff && !controller.signal.aborted) return this.#continueHandoff(session, accountId, settings, sink, output.handoff, steering.drain(), output.continuation, input.attachments, sharedChat(settings.platform, settings.chatId) ? entry : undefined);
     if (controller.signal.reason instanceof RestartInterrupt) output = { text: "", outcome: "cancelled", persisted: true, paused: true };
     else if (controller.signal.aborted) output = { ...output, outcome: "cancelled" };
-    if (output.paused && resumable) await this.#savePaused(sessionId, accountId, settings);
+    if (output.paused && resumable) {
+      for (let next = steering.takeSpeaker(); next; next = steering.takeSpeaker()) {
+        await this.store.appendMessage({ sessionId, role: "user", content: next.content, promptImages: next.promptImages, timestamp: next.timestamp, displayKind: "steer", sender: next.sender });
+      }
+      await this.#savePaused(sessionId, accountId, settings);
+    }
 
     if (output.text && !output.persisted) {
       await this.store.appendMessage({
@@ -958,6 +967,11 @@ export class CoreRuntime {
     }
     await span("tell turn finished", async () => sink.finished?.(session, output));
     this.emitThread({ event: "turn_finished", accountId, session: sessionId, outcome: output.outcome });
+    // Stopping or failing one person's work doesn't drop what someone else asked meanwhile.
+    if (steering.speakerWaiting && !output.paused) {
+      entry.controller = new AbortController();
+      return this.#switchSpeaker(session, accountId, settings, sink, entry);
+    }
     return output;
   }
 

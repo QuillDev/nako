@@ -762,3 +762,34 @@ test("changing a speaker's permissions moves the shared thread to a fresh sessio
     expect(world.calls.at(-1)!.history).not.toContain("ALEX-GRANT");
   } finally { await world.stop(); }
 });
+
+test("an untagged reply in a shared free-response thread reaches the judge and joins the thread's session", async () => {
+  const world = await sharedWorld();
+  try {
+    await world.runtime.config.update(config => { config.slack!.shared_threads = ["CFREE"]; });
+    const thread = { channel: "CFREE", thread_ts: "100.1" };
+    world.send({ ...thread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...thread, ts: "101.2", user: "UOTHER", text: "2. yes" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.judged.at(-1)).toContain("2. yes");
+    expect(world.calls[1]!.history).toMatch(/start the report.*2\. yes/s);
+  } finally { await world.stop(); }
+});
+
+test("only the requester or the owner can cancel shared work, and others' waiting messages still get answered", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UOTHER", text: "<@UBOT> cancel that" });
+    await world.decided("101.2");
+    expect(world.runtime.busy).toBe(true);
+    world.send({ ...inThread, ts: "101.3", user: "UALEX", text: "cancel that" });
+    await world.decided("101.3");
+    world.answer.resolve();
+    await until(() => !world.runtime.busy);
+    expect(world.posts).toHaveLength(1);
+    expect(world.calls.at(-1)!.history).toMatch(/SAM-GRANT.*cancel that/s);
+  } finally { await world.stop(); }
+});

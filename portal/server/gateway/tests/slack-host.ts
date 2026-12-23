@@ -31,7 +31,7 @@ export async function slackAudience(req: Request, members: string[], dms: Record
   const path = new URL(req.url).pathname;
   if (path === "/conversations.info") {
     const id = (await req.formData()).get("channel");
-    return Response.json({ ok: true, channel: { id, is_channel: true, is_private: false, is_im: false, is_shared: false, is_ext_shared: false, is_member: true, is_mpim: false } });
+    return Response.json({ ok: true, channel: { id, is_channel: true, is_private: false, is_im: false, is_shared: id === "CEXTERNAL", is_ext_shared: id === "CEXTERNAL", is_member: true, is_mpim: false } });
   }
   if (path === "/conversations.members") return Response.json({ ok: true, members });
   if (path === "/conversations.open") {

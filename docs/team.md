@@ -53,6 +53,8 @@ By default, each person in a Slack thread has a separate conversation with Nako.
 nako config set slack.shared_threads '["CEXAMPLE"]' --profile default
 ```
 
+Set it to `all` to share threads in every internal channel Nako is in. Channels shared with other companies always keep separate conversations.
+
 - Each message carries its verified sender, and that person's permissions apply to what they ask for. They're loaded when the person first speaks in the thread.
 - New messages join the work already running and get one reply. Only the person who started the current work or the owner can cancel it.
 - If the sender isn't allowed to do something, Nako asks someone already in the thread who is, then the owner. Only that person's own reply counts.

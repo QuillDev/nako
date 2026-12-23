@@ -1022,7 +1022,8 @@ describe("native doc sync: health and service", () => {
         const pdfPath = join(dir, "out.pdf");
         const ps = ["%!PS-Adobe-3.0", "/Helvetica findfont 24 scalefont setfont", ...labels.map((l) => `72 500 moveto (${l}) show showpage`)].join("\n");
         writeFileSync(psPath, `${ps}\n`, "utf8");
-        const proc = Bun.spawnSync([gs, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite", `-sOutputFile=${pdfPath}`, psPath]);
+        // Ubuntu only lets Ghostscript create its own temporary files in the system folder.
+        const proc = Bun.spawnSync([gs, "-q", "-dNOPAUSE", "-dBATCH", "-sDEVICE=pdfwrite", `-sOutputFile=${pdfPath}`, psPath], { env: { ...process.env, TMPDIR: "/tmp" } });
         if (proc.exitCode !== 0) throw new Error("Failed to build test PDF");
         return new Uint8Array(readFileSync(pdfPath));
       } finally {

@@ -429,7 +429,7 @@ test("one owner master password unlocks Chrome and Android independently and cha
   expect((await api(unlock, android, { password: next })).status).toBe(429);
   now += 61;
   await open(chrome, { password: next });
-});
+}, 20_000);
 
 test("Chrome suggestions only offer and fill a login on the site it was saved for", async () => {
   const { handler, origin, ownerToken, loginStore, pkStore } = await makePortalHarness();

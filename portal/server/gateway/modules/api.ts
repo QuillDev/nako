@@ -115,8 +115,8 @@ export type ChatConnector = {
 
 /** Chats on a platform, for a module that brings messages in. */
 export type ModuleChats = {
-  /** Starts a turn for the message, or joins the one running in its chat. */
-  accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink, options?: { steer?: boolean }): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
+  /** Starts a turn for the message, or joins the one running in its chat. `listen` follows a new turn without replacing its sink. */
+  accept(message: Omit<InboundMessage, "accountId">, sink?: TurnSink, options?: { steer?: boolean; listen?: Pick<TurnSink, "draft" | "steered"> }): Promise<{ accepted: InboundAccepted; done: Promise<TurnOutput> }>;
   /** Saves the message to its chat without a turn. */
   record(message: Omit<InboundMessage, "accountId">): Promise<{ sessionId: string; rowId: number }>;
   find(platform: string, chatId: string): Promise<{ id: string; hidden: number; archived: number; chat_type: string | null } | null>;

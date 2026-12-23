@@ -107,6 +107,8 @@ export type TurnRequest = {
 export type TurnCallbacks = {
   /** The reply so far (the whole text, not a delta). */
   text: (text: string) => void;
+  /** The current model round's text as it is written. A tool call may still follow it. */
+  draft?: (text: string) => void;
   tool: (event: ToolEvent) => void;
   steer?: (event: SteerEvent) => void;
   ask: (request: AskRequest, signal?: AbortSignal) => Promise<unknown>;
@@ -345,6 +347,8 @@ async function deliverText(sink: TurnSink, output: TurnOutput, streamed: string)
 export type TurnSink = {
   started?: (session: SessionRow) => void | Promise<void>;
   text?: (text: string) => void | Promise<void>;
+  /** The reply as it is written, from the start of the current model round. */
+  draft?: (text: string) => void;
   tool?: (session: SessionRow, event: ToolEvent) => void | Promise<void>;
   steered?: (session: SessionRow, event: SteerEvent) => void | Promise<void>;
   ask?: (session: SessionRow, request: AskRequest & { id: string }) => void | Promise<void>;
@@ -926,6 +930,7 @@ export class CoreRuntime {
             streamed = text;
             void sink.text?.(text);
           },
+          draft: sink.draft,
           tool: (event) => {
             entry.tools.set(event.callId, event);
             void sink.tool?.(session, event);

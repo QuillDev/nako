@@ -624,7 +624,7 @@ test("a module's prompt hint reaches the chats it picks only while it's on", asy
   w.host.stop();
 });
 
-async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
+async function skydiveWorld(speech?: Parameters<typeof world>[1], voiceUrl?: string) {
   const sent: string[] = [];
   const annotations = new DiveAnnotations(1280, 720);
   let ask: ((kind: DiveHandoffKind, detail?: string) => void) | undefined;
@@ -644,7 +644,7 @@ async function skydiveWorld(speech?: Parameters<typeof world>[1]) {
       notice: () => undefined,
       audio: voice ? (pcm?: string) => { if (pcm) sent.push(pcm); return "AQI="; } : undefined,
     };
-  });
+  }, voiceUrl);
   const { host, runtime, rootHome, tools, thread, messages, portal } = await world([desktops, module], speech);
   runtime.facade.runTurn = async () => ({ outcome: "success", text: "" });
   const seat = Bun.serve({
@@ -744,6 +744,53 @@ async function waitFor(pred: () => Promise<boolean> | boolean) {
   }
   throw new Error("Timed out waiting for Dive handoff state");
 }
+
+test("Nako speaks a call reply before it is finished, and nothing plays after the owner types", async () => {
+  const heard: string[] = [];
+  const speech = JSON.stringify({ audio: Buffer.alloc(38400, 1).toString("base64") });
+  let late: (() => void) | undefined;
+  const voice = Bun.serve({
+    hostname: "127.0.0.1", port: 0,
+    fetch: (req, server) => server.upgrade(req) ? undefined : new Response("ok"),
+    websocket: { message(socket, data) {
+      const { inputs } = JSON.parse(String(data));
+      if (!inputs) return;
+      heard.push(inputs[0].text);
+      late = () => { socket.send(speech); };
+      late();
+    } },
+  });
+  const { host, runtime, open, manager, close } = await skydiveWorld(undefined, `ws://127.0.0.1:${voice.port}/`);
+  const rest = Promise.withResolvers<void>();
+  runtime.facade.runTurn = async ({ text }, { draft }) => {
+    if (text !== "Is it saved?") return { outcome: "success", text: "" };
+    draft?.("Yep, it is. And the");
+    await rest.promise;
+    return { outcome: "success", text: "Yep, it is. And the backup too." };
+  };
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true, settings: { voice_key: "HOOK", voice_id: "abc", voice_delivery: "calm" } });
+    const { ticket } = await open("studio");
+    const input = async (skydive: unknown) => (await viewDesktop(manager, "studio", { action: "input", ticket, events: [], skydive })).skydive;
+    const listen = () => input({ kind: "audio", pcm: "" });
+    await input({ kind: "call" });
+    await input({ kind: "audio", pcm: "", text: "Is it saved?" });
+    await waitFor(async () => !!(await listen())?.audio);
+    expect(heard).toEqual(["[calm] Yep, it is. "]);
+    await input({ kind: "audio", pcm: "", text: "Never mind that" });
+    late?.();
+    rest.resolve();
+    await runtime.drain(1000);
+    await Bun.sleep(200);
+    expect((await listen())?.audio).toBe("");
+    expect(heard).toHaveLength(1);
+  } finally {
+    rest.resolve();
+    await close();
+    voice.stop(true);
+  }
+});
 
 test("stopping a reconnected takeover revokes desktop access", async () => {
   const { host, runtime, open, manager, tools, rootHome, close } = await skydiveWorld();

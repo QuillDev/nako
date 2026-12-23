@@ -554,7 +554,12 @@ export class ModuleHost {
         .flatMap(({ session, requests }) => (requests ?? []).map(({ id, method, params }) => ({ session, id, method, params }))),
       chats: {
         accept: async (inbound, sink, options) => {
-          const turn = await runtime.acceptInbound(inbound, sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {});
+          const base = sink ?? (inbound.platform === "portal" ? runtime.portalSink?.(inbound.chatId) : undefined) ?? {};
+          const listen = options?.listen;
+          const turn = await runtime.acceptInbound(inbound, listen ? {
+            ...base, draft: listen.draft,
+            steered: async (session, event) => { await listen.steered?.(session, event); await base.steered?.(session, event); },
+          } : base);
           const { delivery, sessionId, id, timestamp } = turn.accepted;
           if (options?.steer && inbound.platform === "portal" && delivery === "queued" && sessionId) {
             await runtime.sendNow(sessionId, id, timestamp);

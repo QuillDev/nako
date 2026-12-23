@@ -187,6 +187,8 @@ export type TurnResult = {
 
 export type TurnCallbacks = {
   onTextDelta?: (text: string) => void;
+  /** The reply so far, while it may still turn out to lead into a tool call. */
+  onReplyDraft?: (text: string) => void;
   onReasoningDelta?: (text: string) => void;
   onToolStart?: (call: ToolCall) => void;
   onToolEnd?: (call: ToolCall, outcome: ToolOutcome) => void;
@@ -785,6 +787,8 @@ class TurnRunner {
       case "text-delta":
         out.text += event.text;
         this.#shown(this.#callbacks.onTextDelta, event.text);
+        // Text after the delivery check never replaces the reply.
+        if (!this.#deliveryChecked) this.#shown(this.#callbacks.onReplyDraft, out.text);
         break;
       case "reasoning-delta":
         out.reasoning += event.text;

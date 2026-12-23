@@ -68,6 +68,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
       judged.push(said.split("\n").at(-1)!);
       judgePrompts.push(said);
       judgeModels.push(body.model);
+      if (said.split("\n").at(-1)!.includes("SLOW")) await Bun.sleep(200);
       reply = said.includes("lunch") ? "SKIP\nnot for nako" : "RESPOND\na question";
     } else {
       calls.push({
@@ -840,5 +841,21 @@ test("a restart doesn't resume a teammate's waiting message with the owner's acc
     expect(JSON.parse(paused!.value).userId).toBe("UALEX");
     const session = (await world.runtime.findChat("slack", "CWORK:100.1:shared"))!;
     expect((await world.runtime.store.getMessages(session.id)).at(-1)).toMatchObject({ sender_id: "UALEX", content: expect.stringContaining("add totals") });
+  } finally { await world.stop(); }
+});
+
+test("messages sent quickly to a shared thread keep their order when the judge is slower on an earlier one", async () => {
+  const world = await sharedWorld();
+  try {
+    await world.runtime.config.update(config => { config.slack!.shared_threads = ["CFREE"]; });
+    const thread = { channel: "CFREE", thread_ts: "100.1", user: "UALEX" };
+    world.send({ ...thread, ts: "101.1", text: "SLOW first?" });
+    world.send({ ...thread, ts: "101.2", text: "second" });
+    world.send({ ...thread, ts: "101.3", text: "<@UBOT> third" });
+    await world.decided("101.3");
+    await until(() => world.posts.length > 0 && !world.runtime.busy);
+    const session = (await world.runtime.findChat("slack", "CFREE:100.1:shared"))!;
+    const said = (await world.runtime.store.getMessages(session.id)).filter(m => m.sender_id === "UALEX").map(m => m.content!.split("\n").at(-1));
+    expect(said).toEqual(["SLOW first?", "second", "third"]);
   } finally { await world.stop(); }
 });

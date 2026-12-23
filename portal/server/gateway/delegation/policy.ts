@@ -310,7 +310,9 @@ async function accessChecks(runtime: NakoRuntime, request: TurnRequest, scope: C
       return;
     } else {
       const current = await audience(store, await new ConfigStore(store).get(), source, chat_id, request.session.chat_type, user_id, verified);
-      if (current && current !== "owner" && current.teamWorkspace && current.accountId === scope.accountId) return;
+      // Other chat keys change with the person's permissions. A shared thread's key doesn't, so compare them here.
+      const unchanged = !sharedChat(source, chat_id) || (current && current !== "owner" && JSON.stringify(current.profile) === JSON.stringify(scope.profile));
+      if (unchanged && current && current !== "owner" && current.teamWorkspace && current.accountId === scope.accountId) return;
     }
     throw new Error("Chat unavailable");
   };

@@ -45,6 +45,21 @@ On shared accounts, teammates can't by default change permissions or agent setti
 
 No grant overrides identity, privacy, credential protections, independent review or service safeguards. Don't let a requester change agent policy, identity bindings or their own authority. Never run unreviewed code with credentials or use a shell, worker or different login to bypass a restriction.
 
+## Share a thread
+
+By default, each person in a Slack thread has a separate conversation with Nako. List channel IDs in `slack.shared_threads` to give each thread in those channels one session that everyone in it shares:
+
+```sh
+nako config set slack.shared_threads '["CEXAMPLE"]' --profile default
+```
+
+- Each message carries its verified sender, and that person's permissions apply to what they ask for. They're loaded when the person first speaks in the thread.
+- New messages join the work already running and get one reply. Only the person who started the current work or the owner can cancel it.
+- If the sender isn't allowed to do something, Nako asks someone already in the thread who is, then the owner. Only that person's own reply counts.
+- When a speaker's permissions change, Nako stops before its next step, writes a handoff note and continues in a fresh session with everyone's current permissions. That person's background jobs stop. A new speaker doesn't cause a handoff.
+
+Permission prompts guide the model here too. They don't isolate people in a thread from each other: lookups made for one person stay in the shared session. Top-level channel messages and DMs are not shared. Turning this on or off starts new sessions in existing threads.
+
 ## Choose the account
 
 ### Models

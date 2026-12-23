@@ -793,3 +793,18 @@ test("only the requester or the owner can cancel shared work, and others' waitin
     expect(world.calls.at(-1)!.history).toMatch(/SAM-GRANT.*cancel that/s);
   } finally { await world.stop(); }
 });
+
+test("permissions changed while shared work runs apply before its next step", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+    await until(() => world.calls.length === 1);
+    await world.runtime.config.update(config => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; });
+    world.answer.resolve();
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    const last = world.calls.at(-1)!.history;
+    expect(last).toContain("ALEX-REDUCED");
+    expect(last).not.toContain("ALEX-GRANT");
+    expect(world.posts[0]!.text).toBe(`heard ${world.calls.length}`);
+  } finally { await world.stop(); }
+});

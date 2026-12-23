@@ -999,6 +999,8 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
             steered: None,
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         });
         overflow_msgs.push(HistoryMessage::Assistant {
             text: format!("earlier reply {i}\n\nwith a couple of paragraphs so the transcript overflows the 780pt viewport."),
@@ -1075,6 +1077,8 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
             steered: None,
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         });
     }
     rt.update(|s, tx| {
@@ -1135,6 +1139,8 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
                             steered: None,
                             sender: None,
                             origin: None,
+                            speaker: None,
+                            earlier: None,
                         },
                     ],
                     start: 0,
@@ -1166,6 +1172,8 @@ fn session_paging_loads_earlier_pages_when_cursor_is_nonzero_and_preserves_histo
             steered: None,
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         });
         tall_other.push(HistoryMessage::Assistant {
             text: format!("other session reply {i}\n\nanother paragraph of content"),
@@ -1246,6 +1254,8 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
                         steered: None,
                         sender: None,
                         origin: None,
+                        speaker: None,
+                        earlier: None,
                     }],
                     refresh_from: Some(100),
                     ..Default::default()
@@ -1286,6 +1296,8 @@ fn switching_chats_uses_skeletons_for_uncached_and_cache_for_visited() {
                         steered: None,
                         sender: None,
                         origin: None,
+                        speaker: None,
+                        earlier: None,
                     }],
                     refresh_from: Some(200),
                     ..Default::default()
@@ -1334,6 +1346,8 @@ fn turn_completed_keeps_live_reply_until_saved_session_arrives() {
             steered: None,
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         }],
         running: true,
         refresh_from: Some(500),

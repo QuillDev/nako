@@ -1080,6 +1080,12 @@ pub struct DocsSearchResponse {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct EarlierMessage {
+    pub name: String,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct EnvLink {
     pub label: String,
     pub url: String,
@@ -1783,6 +1789,10 @@ pub enum HistoryMessage {
         sender: Option<Sender>,
         #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
         origin: Option<Origin>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        speaker: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+        earlier: Option<Vec<EarlierMessage>>,
     },
     #[serde(rename = "assistant")]
     Assistant {

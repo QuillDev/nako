@@ -145,6 +145,8 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                         steered: None,
                         sender: None,
                         origin: None,
+                        speaker: None,
+                        earlier: None,
                     },
                     HistoryMessage::Assistant {
                         text: "ready for your check on windows toast notifications.".into(),
@@ -838,6 +840,8 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
                     steered: None,
                     sender: None,
                     origin: None,
+                    speaker: None,
+                    earlier: None,
                 },
                 HistoryMessage::Tool {
                     name: "read_file".into(),

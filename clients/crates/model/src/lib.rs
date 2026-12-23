@@ -260,6 +260,8 @@ pub fn promote_steered_message(
             steered: Some(true),
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         });
     }
 }
@@ -371,6 +373,8 @@ pub fn merge_history_with_sent(
             steered: None,
             sender: None,
             origin: None,
+            speaker: None,
+            earlier: None,
         });
     }
     out
@@ -434,7 +438,7 @@ pub fn merge_session_page(
     prefix
 }
 
-pub use nako_client_contracts::SearchHit;
+pub use nako_client_contracts::{EarlierMessage, SearchHit};
 
 // ── Settings data models ─────────────────────────────────────────────────────
 
@@ -599,6 +603,9 @@ pub enum TranscriptBlock {
         at: Option<f64>,
         images: Vec<String>,
         steered: bool,
+        /// Who said it in Slack, unset when the message before it is from the same person.
+        speaker: Option<String>,
+        earlier: Vec<EarlierMessage>,
     },
     Assistant {
         key: String,
@@ -1184,6 +1191,8 @@ pub fn build_transcript_blocks(
                 steered,
                 sender,
                 origin,
+                speaker,
+                earlier,
             } => {
                 flush_tools(&mut out, &mut steps);
                 let key = row_id
@@ -1274,6 +1283,8 @@ pub fn build_transcript_blocks(
                     at: *timestamp,
                     images: all_images,
                     steered: steered.unwrap_or(false),
+                    speaker: speaker.clone().filter(|name| !follows_speaker(&messages[..idx], name)),
+                    earlier: unseen_earlier(&messages[..idx], earlier.as_deref().unwrap_or_default()),
                 });
             }
         }
@@ -1281,6 +1292,31 @@ pub fn build_transcript_blocks(
     push_notes(&mut out, &mut steps, messages.len(), messages.len());
     flush_tools(&mut out, &mut steps);
     out
+}
+
+/// Each Slack message used to carry the recent history again. Keep what isn't already above it.
+fn unseen_earlier(before: &[HistoryMessage], earlier: &[EarlierMessage]) -> Vec<EarlierMessage> {
+    if earlier.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    for message in before {
+        match message {
+            HistoryMessage::User { speaker: Some(name), text, earlier, .. } => {
+                seen.insert((name.as_str(), text.trim()));
+                seen.extend(earlier.iter().flatten().map(|m| (m.name.as_str(), m.text.trim())));
+            }
+            HistoryMessage::Assistant { text, .. } => {
+                seen.insert(("Nako", text.trim()));
+            }
+            _ => {}
+        }
+    }
+    earlier.iter().filter(|m| !seen.contains(&(m.name.as_str(), m.text.trim()))).cloned().collect()
+}
+
+fn follows_speaker(before: &[HistoryMessage], name: &str) -> bool {
+    matches!(before.last(), Some(HistoryMessage::User { speaker: Some(previous), .. }) if previous == name)
 }
 
 /// First rendered content block key that survives prepending older messages (skips `Day` dividers,
@@ -1808,6 +1844,8 @@ mod tests {
                 steered: None,
                 sender: None,
                 origin: None,
+                speaker: None,
+                earlier: None,
             },
             HistoryMessage::Tool {
                 name: "run_command".into(),
@@ -1854,6 +1892,8 @@ mod tests {
                 steered: None,
                 sender: None,
                 origin: None,
+                speaker: None,
+                earlier: None,
             },
             HistoryMessage::Tool {
                 name: "agy_execute".into(),
@@ -1878,6 +1918,8 @@ mod tests {
                 steered: Some(true),
                 sender: None,
                 origin: None,
+                speaker: None,
+                earlier: None,
             },
             HistoryMessage::Tool {
                 name: "agy_execute".into(),
@@ -1893,6 +1935,8 @@ mod tests {
                 steered: Some(true),
                 sender: None,
                 origin: None,
+                speaker: None,
+                earlier: None,
             },
         ];
 

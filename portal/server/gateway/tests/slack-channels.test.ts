@@ -859,3 +859,17 @@ test("messages sent quickly to a shared thread keep their order when the judge i
     expect(said).toEqual(["SLOW first?", "second", "third"]);
   } finally { await world.stop(); }
 });
+
+test("a later message in a shared thread brings only the Slack history the session doesn't have", async () => {
+  const world = await sharedWorld();
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    expect(world.calls[0]!.said).toContain("include totals");
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> carry on" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls[1]!.said).toContain("carry on");
+    expect(world.calls[1]!.said).not.toContain("include totals");
+    expect(world.calls[1]!.history.split("include totals")).toHaveLength(2);
+  } finally { await world.stop(); }
+});

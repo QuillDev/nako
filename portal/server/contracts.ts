@@ -33,10 +33,12 @@ export const SessionRow = ArchivedSession.extend({
 
 export const Sender = z.object({ session: id, title: text });
 export const Origin = z.object({ type: text, id: text.nullable() });
+export const EarlierMessage = z.object({ name: text, text });
 export const HistoryMessage = z.discriminatedUnion("role", [
   z.object({
     role: z.literal("user"), row_id: integer.optional(), text, timestamp: time.optional(), images: text.array().optional(),
     steered: flag.optional(), sender: Sender.optional(), origin: Origin.optional(),
+    speaker: text.optional(), earlier: EarlierMessage.array().optional(),
   }),
   z.object({
     role: z.literal("assistant"), row_id: integer.optional(), text, timestamp: time.optional(),

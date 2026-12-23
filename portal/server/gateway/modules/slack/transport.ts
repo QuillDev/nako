@@ -362,6 +362,7 @@ export class SlackTransport {
   readonly #admissions = new Map<SlackMessage, ReturnType<typeof Promise.withResolvers<void>>>();
   /** Resolves once every earlier message in the same thread has joined a turn, started one or been ignored. */
   readonly #earlier = new WeakMap<SlackMessage, Promise<unknown>>();
+  readonly #sentContext = new WeakMap<SlackMessage, string[]>();
   readonly #threadTails = new Map<string, Promise<unknown>>();
   #running = false;
   #receiving = false;
@@ -378,6 +379,8 @@ export class SlackTransport {
   readonly #turns = new Map<string, SlackTurn>();
   /** The ts of the last answer to each requester, by chat and thread. */
   readonly #answered = new Map<string, string>();
+  /** The ts of every message each session already holds, so its next turn isn't sent them again. */
+  readonly #held = new Map<string, Set<string>>();
 
   constructor(host: SlackHost, options: SlackOptions) {
     this.#host = host;
@@ -1333,7 +1336,7 @@ export class SlackTransport {
   }
 
   /** Judge and DM excerpts stay compact. For channel work, keep whole posts, root and newest first. */
-  #formatRecent(messages: HistoryMessage[], root?: string, full = false) {
+  #formatRecent(messages: HistoryMessage[], root?: string, full = false, kept?: string[]) {
     const lines = new Map<string, string>();
     let remaining = 48_000;
     for (const m of messages.toSorted((a, b) => Number(b.ts === root) - Number(a.ts === root) || Number(b.ts) - Number(a.ts))) {
@@ -1344,6 +1347,7 @@ export class SlackTransport {
       }).replaceAll("/skill:", "\\/skill:");
       if (line.length > remaining) continue;
       lines.set(m.ts, line);
+      kept?.push(m.ts);
       remaining -= line.length + 1;
     }
     return [...lines].toSorted(([a], [b]) => Number(a) - Number(b)).map(([, line]) => line).join("\n");
@@ -1713,6 +1717,13 @@ export class SlackTransport {
     return recent ?? "";
   }
 
+  /** Leaves out messages the chat's session was already sent. A fresh session gets them all. */
+  async #unseen(message: Inbound, messages: HistoryMessage[]) {
+    const session = await this.#host.chats.find("slack", message.chatId);
+    const held = session && this.#held.get(session.id);
+    return held ? messages.filter(m => !held.has(m.ts)) : messages;
+  }
+
   async #channelContext(event: SlackMessage, message: Inbound, direct: boolean, feedbackBot?: string) {
     const draft = message.slackEvent?.draft;
     const context = await Promise.race([this.#recent(event, feedbackBot).catch(() => null), Bun.sleep(4000).then(() => null)]);
@@ -1730,7 +1741,10 @@ export class SlackTransport {
       const earlier = await Promise.race([this.history(event.channel, null, 15, before).catch(() => null), Bun.sleep(2500).then(() => null)]);
       if (earlier) messages.push(...earlier);
     }
-    return this.#formatRecent(messages, event.thread_ts, true);
+    const sent: string[] = [];
+    const recent = this.#formatRecent(await this.#unseen(message, messages), event.thread_ts, true, sent);
+    this.#sentContext.set(event, sent);
+    return recent;
   }
 
   /** Follow-ups in the same conversation join work in flight. Only its requester or the owner can cancel it. */
@@ -1758,6 +1772,15 @@ export class SlackTransport {
     if (message.slackEvent?.workspace && !direct && !sheets && !active.sheets && !event.files.length &&
         /^(?:actually|also|instead|correction|i meant|sorry|rather)\b.{0,160}$/i.test(event.text.trim()) &&
         !/\?|https?:|\b(?:access|shared|retry|try again)\b/i.test(event.text)) message.slackEvent.correction = true;
+  }
+
+  #hold(session: string | undefined, ids: string[]) {
+    if (!session) return;
+    const held = this.#held.get(session) ?? new Set<string>();
+    for (const id of ids) held.add(id);
+    this.#held.delete(session);
+    this.#held.set(session, held);
+    if (this.#held.size > 500) this.#held.delete(this.#held.keys().next().value!);
   }
 
   /** Direct asks, follow-ups to a running turn and DMs get eyes on arrival; other channel messages wait for the judge. */
@@ -1814,6 +1837,7 @@ export class SlackTransport {
     const { accepted, done } = direct && message.sender
       ? await this.#turnDelivery.run({ channel: event.channel, thread: event.thread_ts ?? null, root: event.ts, sent: false }, accept)
       : await accept();
+    if (accepted.delivery !== "stopped") this.#hold(accepted.sessionId, [event.ts, ...this.#sentContext.get(event) ?? []]);
     this.#admittedOrIgnored(event);
     if (accepted.delivery !== "started") {
       const joined = this.#turns.get(key);
@@ -1875,6 +1899,7 @@ export class SlackTransport {
             uploads: owner || !!workspace, exports: result.exports, noPreviews, chatId, linkedTurn,
           });
           if (ids.length) this.#answered.set(conversation, ids.at(-1)!);
+          this.#hold(session.id, ids);
           const raw = draftReceipt(message);
           for (const id of ids) await this.#log({ kind: "decision", channel, messageId: id, threadId: threadTs, targetId: sourceTs, sessionId: session.id, detail: "replied", raw });
           if (message) await this.#rememberQuestion(session.id, message, result.text, ids.at(-1));

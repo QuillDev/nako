@@ -1364,8 +1364,12 @@ test("Nako calls submit speech without judging, steer a running task, flush on m
     expect(heard).toEqual(["Click the coral button", "Mint instead"]);
     const finished = Promise.withResolvers<void>();
     runtime.onThread(({ event }) => { if (event === "turn_finished") finished.resolve(); });
+    const message = async () => (await input({ kind: "audio" })).skydive?.message;
+    expect(await message()).toBe("Nako is working…");
     finish.resolve();
     await finished.promise;
+    await runtime.drain(1000);
+    expect(await message()).toBe("Done");
     // Muting mid-utterance flushes buffered speech instead of discarding it.
     await sendFrame(12);
     await input({ kind: "audio" });

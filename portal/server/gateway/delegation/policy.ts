@@ -8,7 +8,7 @@ import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { type AppConfig, DEFAULT_SOUL, loadSoulPrompt, OWNER_ONLY_MARK } from "../../../../agent/src/config/index.ts";
+import { type AppConfig, DEFAULT_SOUL, loadSoulPrompt, OWNER_ONLY_MARK, sharesThreads } from "../../../../agent/src/config/index.ts";
 import type { TurnPolicy } from "../../../../agent/src/agent/agent-context.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { platformChat, sharedChat } from "../../../../agent/src/agent/runtime.ts";
@@ -43,7 +43,7 @@ function chatMatcher(source: "slack" | "discord", type: string | null, sender: s
 
 /** A shared thread has no sender in its key. Admission, blocks and the verified audience still apply to each sender. */
 function sharedMatcher(config: AppConfig, type: string | null, sender: string, chat: string) {
-  if (type !== "thread" || !/^[UW][A-Z0-9]+$/.test(sender) || !config.slack?.shared_threads?.includes(chat.split(":")[0]!)) return null;
+  if (type !== "thread" || !/^[UW][A-Z0-9]+$/.test(sender) || !sharesThreads(config, chat.split(":")[0]!)) return null;
   return (scope: string) => scope !== "draft:team";
 }
 

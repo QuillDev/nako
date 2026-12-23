@@ -92,8 +92,8 @@ const SlackSchema = z.object({
   team_invoice_submissions: z.boolean().optional(),
   work_tools: z.record(workName, z.array(workName)).optional(),
   work_channels: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
-  /** Channels where everyone in a thread shares one session. */
-  shared_threads: z.array(z.string().regex(/^[CG][A-Z0-9]+$/)).optional(),
+  /** Channels where everyone in a thread shares one session, or "all" for every internal channel. */
+  shared_threads: z.union([z.literal("all"), z.array(z.string().regex(/^[CG][A-Z0-9]+$/))]).optional(),
   team_preset: z.string().trim().min(1).optional(),
   /** Overrides team_preset in Slack chats only. */
   chat_preset: z.string().trim().min(1).optional(),
@@ -373,4 +373,9 @@ export function loadSoulPrompt(rootHome: string): string {
   const soulPath = join(rootHome, "SOUL.md");
   if (!existsSync(soulPath)) return "";
   return readFileSync(soulPath, "utf8").trim();
+}
+
+export function sharesThreads(config: AppConfig | undefined, channel: string): boolean {
+  const shared = config?.slack?.shared_threads;
+  return shared === "all" || !!shared?.includes(channel);
 }

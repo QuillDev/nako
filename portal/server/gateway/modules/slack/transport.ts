@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, sharesThreads, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -1076,11 +1076,13 @@ export class SlackTransport {
   }
 
   async #sharedThread(channel: string) {
-    return !!(await this.#host.config?.())?.slack?.shared_threads?.includes(channel);
+    return sharesThreads(await this.#host.config?.(), channel);
   }
 
-  async #sharedEvent(event: SlackMessage, identity: string, eligible: boolean) {
-    return eligible && !!event.thread_ts && event.channel_type !== "im" && identity !== "draft" && await this.#sharedThread(event.channel);
+  /** Threads the shared audience can't cover, such as Slack Connect channels, keep a chat per sender. */
+  async #sharedEvent(event: SlackMessage, identity: string, eligible: boolean, workspace: Workspace) {
+    return eligible && !!event.thread_ts && event.channel_type !== "im" && (identity === "self" || !!workspace) &&
+      await this.#sharedThread(event.channel) && await this.#verifiedChannel(event.channel).catch(() => false);
   }
 
   /** A shared thread's own audience and, when a message is being admitted, its sender. */
@@ -1627,7 +1629,7 @@ export class SlackTransport {
     let workspace = verified ?? (eligible && event.thread_ts ? await this.#workspace(identity, userId, event.channel, internal) : undefined);
     let suffix = await this.#suffix(identity, isDm, userId, channel, internal, workspace);
     if (!suffix) return;
-    const shared = await this.#sharedEvent(event, identity, eligible);
+    const shared = await this.#sharedEvent(event, identity, eligible, workspace);
     const route = await this.#chatFor(event, shared ? SHARED : suffix);
     if (verified && "skip" in route) return;
     const displayName = this.#names.get(userId) ?? null;

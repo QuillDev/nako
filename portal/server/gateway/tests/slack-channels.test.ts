@@ -765,6 +765,23 @@ test("changing a speaker's permissions moves the shared thread to a fresh sessio
   } finally { await world.stop(); }
 });
 
+test("sharing all threads gives internal channels one session per thread and still answers separately in Slack Connect channels", async () => {
+  const world = await sharedWorld();
+  try {
+    await world.runtime.config.update(config => { config.slack!.shared_threads = "all"; });
+    const internal = { channel: "COTHER", thread_ts: "100.1" };
+    world.send({ ...internal, ts: "101.1", user: "UALEX", text: "<@UBOT> start the report" });
+    await until(() => world.posts.length === 1 && !world.runtime.busy);
+    world.send({ ...internal, ts: "101.2", user: "UOTHER", text: "<@UBOT> add totals" });
+    await until(() => world.posts.length === 2 && !world.runtime.busy);
+    expect(world.calls[1]!.history).toMatch(/start the report.*add totals/s);
+    world.send({ channel: "CEXTERNAL", thread_ts: "100.1", ts: "101.3", user: "UOWNER", text: "<@UBOT> hello" });
+    await until(() => world.posts.length === 3 && !world.runtime.busy);
+    expect(world.posts[2]).toMatchObject({ channel: "CEXTERNAL", thread_ts: "100.1" });
+    expect(await world.runtime.findChat("slack", "CEXTERNAL:100.1:shared")).toBeNull();
+  } finally { await world.stop(); }
+});
+
 test("an untagged reply in a shared free-response thread reaches the judge and joins the thread's session", async () => {
   const world = await sharedWorld();
   try {

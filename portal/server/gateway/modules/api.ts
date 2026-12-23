@@ -43,7 +43,7 @@ export type { InboundAccepted, InboundFile, InboundMessage, SlackJudgeInput, Sla
 export { acceptsOffer, draftStamp, ownerOffer } from "../delegation/slack-followup.ts";
 export { workspaceEnabled } from "../delegation/people.ts";
 export { draftRequester, profileScope, slackProfile } from "../delegation/slack-profiles.ts";
-export { slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
+export { sharesThreads, slackSettings, type AppConfig } from "../../../../agent/src/config/index.ts";
 export { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/text.ts";
 export { saysName, slackNames } from "../transports/slack-names.ts";

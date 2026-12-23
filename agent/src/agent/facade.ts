@@ -691,6 +691,8 @@ export class CoreAgent implements CoreFacade {
         checkDelivery: prepared.checkDelivery,
         callbacks: {
           onTextDelta: (delta) => { if (!coworkerAccess) roundText += delta; },
+          // A reply that must pass a check first is never shown early.
+          onReplyDraft: prepared.checkReply ? undefined : callbacks.draft,
           onToolStart: (call) => {
             if (roundText) callbacks.text(roundText);
             roundText = "";

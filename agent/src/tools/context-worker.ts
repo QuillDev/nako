@@ -143,7 +143,7 @@ function visibleChat(schema: string, portal: ContextJob["portal"], chatId?: stri
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: boolean, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipErp = false, chatId?: string): void {
+function defineViews(db: Database, history: boolean, docs: string | null, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipErp = false, chatId?: string): void {
   const parts: string[] = [];
   if (history) {
     const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
@@ -177,7 +177,7 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
         d.name AS place, d.doc_id AS place_id, c.location AS thread, c.content AS text,
         COALESCE(NULLIF(c.deep_link, ''), d.web_view_link) AS link, 'doc:' || c.id AS id,
         d.doc_type || ' in ' || COALESCE(NULLIF(d.folder_path, ''), d.source) AS detail
-      FROM docs.chunks c JOIN docs.docs d ON d.doc_id = c.doc_id WHERE d.trashed = 0
+      FROM ${docs}.chunks c JOIN ${docs}.docs d ON d.doc_id = c.doc_id WHERE d.trashed = 0
         ${skipErp ? "AND d.source <> 'erp_context' AND d.doc_id NOT LIKE 'erp:%'" : ""}`);
     parts.push(`SELECT ${LIST} FROM context_doc`);
   }
@@ -185,13 +185,25 @@ function defineViews(db: Database, history: boolean, docs: boolean, schema: stri
   db.run(`CREATE TEMP VIEW context AS ${parts.length ? parts.join(" UNION ALL ") : empty}`);
 }
 
+function tableNames(db: Database, schema: string): Set<string> {
+  const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
+  return new Set(rows.map((r) => r.name));
+}
+
+/** Covers tables with empty views, since a bare name would otherwise reach them. */
+function hideTables(db: Database, names: Set<string>): void {
+  for (const name of names) {
+    if (RESERVED_VIEWS.has(name)) continue;
+    db.run(`CREATE TEMP VIEW IF NOT EXISTS "${name.replaceAll('"', '""')}" AS SELECT NULL AS hidden WHERE 0`);
+  }
+}
+
 /**
  * Raw SQL views expose only searchable owner sessions, their messages and configured event sources.
  * Member messages admitted by visibleChat stay in the context views, not the raw history tables.
  */
 function scopeRawTables(db: Database, schema: string, sources: ContextSource[], chatId?: string): void {
-  const rows = db.query(`SELECT name FROM ${schema}.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'`).all() as { name: string }[];
-  const names = new Set(rows.map((r) => r.name));
+  const names = tableNames(db, schema);
   if (names.has("sessions")) {
     db.run(`CREATE TEMP VIEW sessions AS SELECT * FROM ${schema}.sessions s WHERE ${ownerChat(chatId)}`);
   }
@@ -202,16 +214,13 @@ function scopeRawTables(db: Database, schema: string, sources: ContextSource[], 
     const allowed = sources.map(s => sqlString(s.name)).join(", ") || "NULL";
     db.run(`CREATE TEMP VIEW platform_events AS SELECT * FROM ${schema}.platform_events WHERE profile = 'default' AND platform IN (${allowed})`);
   }
-  for (const name of names) {
-    if (RESERVED_VIEWS.has(name)) continue;
-    db.run(`CREATE TEMP VIEW "${name.replaceAll('"', '""')}" AS SELECT NULL AS hidden WHERE 0`);
-  }
+  hideTables(db, names);
 }
 
 type Row = Omit<ContextHit, "rank">;
 
 /** Merge chat, integration event and document results by reciprocal rank. All selected integrations rank together. */
-function search(db: Database, job: ContextJob, history: boolean, docs: boolean, schema: string): ContextHit[] {
+function search(db: Database, job: ContextJob, history: boolean, docs: string | null, schema: string): ContextHit[] {
   const match = escapeDocFtsQuery(job.query ?? "");
   if (!match) return [];
   const per = job.limit;
@@ -233,7 +242,7 @@ function search(db: Database, job: ContextJob, history: boolean, docs: boolean, 
   }
   if (docs && job.channels.includes("doc")) {
     lists.push(db.query(`SELECT v.*, snippet(chunks_fts, 3, '<<', '>>', '...', 24) AS snippet
-      FROM docs.chunks_fts JOIN context_doc v ON v.rid = chunks_fts.rowid
+      FROM ${docs}.chunks_fts JOIN context_doc v ON v.rid = chunks_fts.rowid
       WHERE chunks_fts MATCH ?1 AND ${time} ORDER BY bm25(chunks_fts, 4.0, 2.0, 3.0, 1.0) LIMIT ?4`).all(...bounds) as Row[]);
   }
   const scored = lists.flatMap((list) => list.map((row, i) => ({ row, score: 1 / (60 + i) })));
@@ -248,6 +257,14 @@ function cell(value: unknown, max: number): unknown {
   if (typeof value !== "string" || value.length <= max) return value instanceof Uint8Array ? `[${value.length} bytes]` : value;
   const half = Math.floor(max / 2);
   return `${value.slice(0, half)}\n[... ${value.length - max} chars cut ...]\n${value.slice(-half)}`;
+}
+
+/** SQLite also takes a quoted string as a table name, so hidden docs need a name nobody can write. */
+function attachDocs(db: Database, job: ContextJob): string | null {
+  if (!job.docsPath) return null;
+  const schema = job.skipErp ? `d_${randomBytes(6).toString("hex")}` : "docs";
+  db.query(`ATTACH DATABASE ? AS ${schema}`).run(job.docsPath);
+  return schema;
 }
 
 export function runContextJob(job: ContextJob): ContextReply {
@@ -272,12 +289,13 @@ export function runContextJob(job: ContextJob): ContextReply {
   }
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
-    if (job.docsPath) db.query("ATTACH DATABASE ? AS docs").run(job.docsPath);
-    defineViews(db, history, Boolean(job.docsPath), schema, job.sources, job.portal, job.skipErp, job.chatId);
-    const hits = job.query?.trim() ? search(db, job, history, Boolean(job.docsPath), schema) : [];
+    const docs = attachDocs(db, job);
+    defineViews(db, history, docs, schema, job.sources, job.portal, job.skipErp, job.chatId);
+    const hits = job.query?.trim() ? search(db, job, history, docs, schema) : [];
     if (!job.sql) return { results: hits };
     if (forbiddenSql(job.sql, schema === "main" ? null : schema, job.skipErp)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
     if (schema !== "main") scopeRawTables(db, schema, job.sources, job.chatId);
+    if (docs && job.skipErp) hideTables(db, tableNames(db, docs));
 
     db.run(`CREATE TEMP TABLE hits (rank, ${LIST.replace("text", "snippet")})`);
     const insert = db.prepare(`INSERT INTO hits VALUES (${Array(COLUMNS.length + 1).fill("?").join(", ")})`);

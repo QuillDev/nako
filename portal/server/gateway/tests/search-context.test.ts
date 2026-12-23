@@ -211,6 +211,12 @@ describe("search_context", () => {
     const search = (c: ToolContext) => built.registry.call("search_context", { query: "vintage", sql: "select channel, place from hits order by channel, place" }, c);
     expect(await search(ctx)).toMatchObject({ rows: [["doc", "Close Schedule"], ["doc", "Op Model Logic"], ["github", "example/project"]] });
     expect(await search(member)).toMatchObject({ rows: [["doc", "Op Model Logic"]] });
+    // SQLite reads a quoted string as a table name too.
+    for (const table of ["'docs'.'chunks'", "'chunks'"]) {
+      const read = (c: ToolContext) => built.registry.call("search_context", { sql: `select doc_id from ${table} where doc_id = 'erp:one' limit 1` }, c);
+      expect(await read(ctx)).toMatchObject({ rows: [["erp:one"]] });
+      expect(await read(member)).toMatchObject({ error: expect.any(String) });
+    }
     expect(await built.registry.call("search_context", { doc_id: "erp:one" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
     expect(await built.registry.call("search_context", { doc_id: "sheet1" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
   });

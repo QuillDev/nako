@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { PassThrough } from "node:stream";
 import { createHmac } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -1860,8 +1860,43 @@ test("Nako stays out of a call to the owner's computer until Dive sends a comman
     expect(dive.frame(frame).status.needs).toEqual([]);
     expect(await tool.execute({ request: 2, delegate: true, mode: "private" }, ctx)).toHaveProperty("error");
     expect(dive.frame(frame).status.active).toBe(true);
+
+    runtime.facade.runTurn = async () => ({ outcome: "success", text: "" });
+    signal("task", "Make it a chart");
+    await tool.execute({ request: 2, delegate: true, mode: "work", task: "Pull the numbers as a chart" }, ctx);
+    await waitFor(async () => (await messages(job.id)).some(text => text.includes("as a chart")));
+    expect((await runtime.store.listSessions({ source: "portal" })).filter(s => s.chat_id?.startsWith("dive-work-"))).toHaveLength(1);
+    signal("help", "Which month?");
+    signal("help", "Which year?");
+    await tool.execute({ request: 4, answer: true, instruction: "November" }, ctx);
+    await tool.execute({ request: 5, answer: true, instruction: "This year" }, ctx);
+    expect(sent.slice(-2)).toEqual(["[Nako] November", "[Nako] This year"]);
+    expect(await tool.execute({ request: 9, answer: true, instruction: "No" }, ctx)).toHaveProperty("error");
+    expect(existsSync(join(rootHome, "dive-calls"))).toBe(false);
     dive.stop();
     expect(await tool.execute({ request: 2 }, ctx)).toHaveProperty("error");
+  } finally { await close(); }
+});
+
+test("saving call logs keeps what the owner said and what Dive asked, in a private file", async () => {
+  const { host, manager, rootHome, signal, close } = await skydiveWorld({ lines: ["Open the calendar"], judge: async () => ({ respond: true, reason: "DRIVE" }) });
+  try {
+    await host.set("desktops", { enabled: true });
+    await host.set("skydive", { enabled: true, settings: { save_calls: true } });
+    const dive = new MachineDive({ platform: "macos", width: 800, height: 600 }, skydiveControl(manager)!);
+    dive.update({ kind: "call" });
+    dive.frame("/9j/2Q==");
+    for (const volume of [12, 0, 0]) dive.update({ kind: "audio", pcm: Buffer.alloc(28800, volume).toString("base64") });
+    signal("help", "Which month?");
+    const dir = join(rootHome, "dive-calls");
+    const read = () => readFileSync(join(dir, readdirSync(dir)[0]!), "utf8");
+    await waitFor(() => read().includes("Open the calendar"));
+    dive.stop();
+    const entries = read().trim().split("\n").map(line => JSON.parse(line));
+    expect(entries).toContainEqual(expect.objectContaining({ kind: "owner", data: "Open the calendar" }));
+    expect(entries).toContainEqual(expect.objectContaining({ kind: "asked_nako", data: expect.objectContaining({ detail: "Which month?" }) }));
+    expect(entries.at(-1).kind).toBe("ended");
+    expect(statSync(join(dir, readdirSync(dir)[0]!)).mode & 0o077).toBe(0);
   } finally { await close(); }
 });
 
@@ -2273,6 +2308,8 @@ test("local Dive reports input the computer refused as failed, then keeps workin
     event({ type: "computer.commands", updates: [ready("again", { type: "computer.click", x: 0, y: 0 })] });
     await Bun.sleep(0);
     expect(inputs).toHaveLength(2);
+    const told = packets().filter(p => p.event?.type === "input.text.append" && /blocking the mouse/.test(p.event.text));
+    expect(told).toHaveLength(1);
   } finally { dive.stop(); }
 });
 

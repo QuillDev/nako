@@ -44,8 +44,9 @@ function freePortPair(): number {
   }
 }
 
-/** The agent's end of the link: answers what the portal asks, `usage` slowly; `call` tells the portal something. */
+/** The agent's end of the link: answers what the portal asks, `usage` once released; `call` tells the portal something. */
 function fakeAgent(local: number, token: string) {
+  const usage = { asked: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
   const ws = new WebSocket(`ws://127.0.0.1:${local}/gateway?hermes_version=1.0&hermes_build=test`, { headers: { Authorization: `Bearer ${token}` } });
   const answers: Record<string, unknown> = {
     active_turns: [{ session: "s1", chat: "c1", tools: [], queued: [] }],
@@ -54,12 +55,16 @@ function fakeAgent(local: number, token: string) {
   ws.on("message", async (data) => {
     const frame = JSON.parse(String(data));
     if (!frame.call) return;
-    if (frame.call === "usage") await Bun.sleep(1500);
+    if (frame.call === "usage") {
+      usage.asked.resolve();
+      await usage.release.promise;
+    }
     ws.send(JSON.stringify({ id: frame.id, result: frame.call === "usage" ? [{ provider: "slow", label: "Slow", accounts: [] }] : answers[frame.call] ?? null }));
   });
   let id = 0;
   return {
     ws,
+    usage,
     opened: new Promise((resolve) => ws.once("open", resolve)),
     call: (call: string, ...args: unknown[]) => ws.send(JSON.stringify({ id: `agent-${++id}`, call, args })),
   };
@@ -177,7 +182,7 @@ test.each([["by 127.0.0.1", undefined], ["behind a reverse proxy", "portal.examp
   expect(await until(() => client.frames.some((frame) => (frame.payload as { text?: string })?.text === "before the update"))).toBe(true);
 
   const inFlight = portal.get("/api/usage", { Cookie: portal.cookie });
-  await Bun.sleep(200);
+  await agent.usage.asked.promise;
   const second = release(portal.root, "second");
   const handedOver = await portal.handover(second);
   expect(handedOver.status).toBe(200);
@@ -185,9 +190,13 @@ test.each([["by 127.0.0.1", undefined], ["behind a reverse proxy", "portal.examp
   // The browser hears the new release while the old one is still finishing that request.
   let answered = false;
   void inFlight.then(() => (answered = true));
-  agent.call("outgoing", "c1", "m1", "after the update");
-  expect(await until(() => client.frames.some((frame) => (frame.payload as { text?: string })?.text === "after the update"), 1000)).toBe(true);
+  // A moved browser misses text sent before its watch is replayed, so send it as a streaming reply does: again and again.
+  expect(await until(() => {
+    agent.call("outgoing", "c1", "m1", "after the update");
+    return client.frames.some((frame) => (frame.payload as { text?: string })?.text === "after the update");
+  })).toBe(true);
   expect(answered).toBe(false);
+  agent.usage.release.resolve();
 
   const usage = await inFlight;
   expect(usage.status).toBe(200);

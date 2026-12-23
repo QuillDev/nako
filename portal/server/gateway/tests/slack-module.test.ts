@@ -5,8 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import type { ServerWebSocket } from "bun";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -153,7 +152,8 @@ function fakeSlack() {
 }
 
 async function setup() {
-  const root = mkdtempSync(join(tmpdir(), "nako-slack-module-"));
+  // Files under a hidden folder are never sent, and TMPDIR can be inside one.
+  const root = mkdtempSync(join(realpathSync("/tmp"), "nako-slack-module-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const prompts: string[] = [];
   const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:"), facade: {

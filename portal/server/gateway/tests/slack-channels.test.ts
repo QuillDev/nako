@@ -828,6 +828,33 @@ test("permissions changed while shared work runs apply before its next step", as
   } finally { await world.stop(); }
 });
 
+const STOPPED = "your access or the work settings changed, so i stopped before finishing. send it again if you still need it.";
+
+test("a teammate's running work ignores unrelated settings and continues under changed work settings, but stops once access is off", async () => {
+  for (const [change, reply, model, shared] of [
+    [(config: AppConfig) => { config.modules!.skydive = { enabled: true, settings: { voice_id: "new" } }; }, "heard 1", "gpt-5.4", true],
+    [(config: AppConfig) => { config.slack!.people![1]!.permissions = "SAM-REDUCED"; }, "heard 1", "gpt-5.4", true],
+    [(config: AppConfig) => { config.slack!.work_tools = { stock: ["search"] }; }, "heard 2", "gpt-5.4", true],
+    [(config: AppConfig) => { config.slack!.team_preset = "shared"; }, "heard 2", "gpt-5.5", true],
+    [(config: AppConfig) => { config.slack!.team_preset = "shared"; }, "heard 2", "gpt-5.5", false],
+    [(config: AppConfig) => { config.slack!.work_tools = { stock: ["search"] }; }, STOPPED, "gpt-5.4", false],
+    [(config: AppConfig) => { config.slack!.people![0]!.permissions = "ALEX-REDUCED"; }, STOPPED, "gpt-5.4", false],
+    [(config: AppConfig) => { config.slack!.coworker_access = false; }, STOPPED, "gpt-5.4", true],
+  ] as const) {
+    const world = await sharedWorld();
+    try {
+      if (!shared) await world.runtime.config.update(config => { config.slack!.shared_threads = []; });
+      world.send({ ...inThread, ts: "101.1", user: "UALEX", text: "<@UBOT> HOLD pull november" });
+      await until(() => world.calls.length === 1);
+      await world.runtime.config.update(change);
+      world.answer.resolve();
+      await until(() => !world.runtime.busy);
+      expect(world.posts.map(post => post.text)).toEqual([reply]);
+      expect(world.calls.at(-1)!.model).toBe(model);
+    } finally { await world.stop(); }
+  }
+});
+
 test("a teammate's permission change reaches the owner's running work in a shared thread before its next step", async () => {
   const world = await sharedWorld();
   try {

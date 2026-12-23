@@ -655,6 +655,7 @@ export class CoreAgent implements CoreFacade {
         turnContext: policy.turnContext,
         coworker: policy.teamWorkspace,
         shared: policy.shared,
+        changed: policy.changed,
         privateTools,
         checkReply: prepared.checkReply,
         tools: specs,

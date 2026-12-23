@@ -59,6 +59,7 @@ Set it to `all` to share threads in every internal channel Nako is in. Channels 
 - New messages join the work already running and get one reply. Only the person who started the current work or the owner can cancel it.
 - If the sender isn't allowed to do something, Nako asks someone already in the thread who is, then the owner. Only that person's own reply counts.
 - When a speaker's permissions change, Nako stops before its next step, writes a handoff note and continues in a fresh session with everyone's current permissions. That person's background jobs stop. A new speaker doesn't cause a handoff.
+- When shared work settings change, such as work tools or the team model, Nako reloads them before its next step and continues.
 
 Permission prompts guide the model here too. They don't isolate people in a thread from each other: lookups made for one person stay in the shared session. Top-level channel messages and DMs are not shared. Turning this on or off starts new sessions in existing threads.
 

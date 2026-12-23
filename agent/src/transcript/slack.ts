@@ -20,7 +20,7 @@ function readable(text: string, names: ReadonlyMap<string, string>): string {
     .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&amp;", "&");
 }
 
-const AUTHOR = /^(?:(\S.*) )?<@(\w+)>:$/;
+const AUTHOR = /^(?:(\S.*) )?<@(\w+)>(?:, [^\n]*)?:$/;
 const shownName = (name: string | undefined, user: string | null | undefined) => name === "Nako (you)" ? "Nako" : name || user || "Someone";
 
 function earlierMessages(block: string): Said[] {

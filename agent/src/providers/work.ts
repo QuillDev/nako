@@ -115,9 +115,9 @@ async function activeLogin(root: string, store: Store, account: string, service:
   });
 }
 
-function googleAccess({ products, disclosure }: GoogleConsent) {
+function googleAccess({ products, write, disclosure }: GoogleConsent) {
   // regularChats records the consent disclosure. It does not control which tools a turn receives.
-  return { products, regularChats: disclosure === 2 };
+  return { products, write, regularChats: disclosure === 2 };
 }
 
 export async function workStatus(root: string, store: Store, account: string, service: WorkService) {
@@ -144,7 +144,7 @@ export async function workGithubLogin(root: string, store: Store, account: strin
 export async function workGoogleLogin(root: string, store: Store, account: string, revision: string) {
   const login = await activeLogin(root, store, account, "google", revision);
   if (!login.google) throw new LoginRefused();
-  return { label: login.label, access: login.access, expires: login.expires, products: login.google.products };
+  return { label: login.label, access: login.access, expires: login.expires, products: login.google.products, write: login.google.write };
 }
 
 /** Read non-secret Google account metadata locally without refreshing tokens on unrelated turns. */
@@ -154,7 +154,7 @@ export async function workGoogleInfo(root: string, store: Store, account: string
     if (!await current(root, store, account, "google", home, revision)) return null;
     const login = secret(home, "google", revision);
     if (!login?.google) return null;
-    return { label: login.label, products: login.google.products };
+    return { label: login.label, products: login.google.products, write: login.google.write };
   } catch { return null; }
 }
 

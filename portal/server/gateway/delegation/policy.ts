@@ -2,6 +2,7 @@ import { z } from "zod";
 import { teamUploadRoot } from "../../../../agent/src/agent/team-uploads.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
+import { describeGoogle, type GoogleAccount } from "../../../../agent/src/providers/google-oauth.ts";
 import { ErpReconnect } from "./work-erp.ts";
 import { accountTools } from "./work-accounts.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
@@ -498,7 +499,7 @@ export function workspaceInstructions(runtime: NakoRuntime, config: AppConfig) {
   return runtime.vault().redact(teamWorkspaceBaseInstructions(slackVoice(runtime.rootHome), config.slack?.profile_instructions, TEAM_WORKSPACE_WORKFLOW));
 }
 
-function teamWorkspacePrompt(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, profile: SlackProfile, draft?: boolean, canAsk?: boolean, accounts?: WorkAccounts, googleAccount?: { label: string; products: string[] } | null) {
+function teamWorkspacePrompt(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, profile: SlackProfile, draft?: boolean, canAsk?: boolean, accounts?: WorkAccounts, googleAccount?: GoogleAccount | null) {
   const { source, user_id, chat_id } = request.session;
   const home = runtime.rootHome;
   const vault = runtime.vault();
@@ -523,14 +524,14 @@ function teamWorkspacePrompt(runtime: NakoRuntime, request: TurnRequest, config:
   return { instructions, turnContext: { stable, ephemeral } };
 }
 
-function serviceInstructions(accounts?: WorkAccounts, googleAccount?: { label: string; products: string[] } | null) {
+function serviceInstructions(accounts?: WorkAccounts, googleAccount?: GoogleAccount | null) {
   if (!accounts || !workScope(accounts)) return;
   return [
     "Use the normal networked terminal, git, background jobs and work tools. Use a task worktree for code. Only use the selected login for each replaced service. Never switch machine logins or use a browser session, cached result, alternate key or owner help to bypass a denial. Never print credentials or run unreviewed code with them.",
     accounts.github && "For GitHub use gh or git. GitHub SSH remotes use the selected login over HTTPS for this command only. Do not change remotes, authentication or global git settings. Use background gh for follow-ups, not the owner's review automation.",
     accounts.erp && "Use the connected ERP MCP tools for all ERP operations and context, not shared sign-ins, local caches or direct HTTP.",
     accounts.google && accounts.google !== "blocked" && (googleAccount
-      ? `google: connected account ${googleAccount.label} (${googleAccount.products.join(", ")}) is added to the normal Google Workspace tools alongside the shared workspace accounts (use --account ${googleAccount.label}). If denied or expired, ask them to reconnect in Portal Settings > Connected accounts.`
+      ? `google: connected account ${describeGoogle(googleAccount)} is added to the normal Google Workspace tools alongside the shared workspace accounts (use --account ${googleAccount.label}). If expired, ask them to reconnect in Portal Settings > Connected accounts. If Drive or Calendar is read-only and they want a change, ask them to choose Change access there and sign in again. Gmail is always read-only. If Google says an API is disabled, the owner must enable it; reconnecting won't help.`
       : "google: connected account unavailable or expired. Ask them to reconnect in Portal Settings > Connected accounts."),
     ...(["github", "erp"] as const).map(service => {
       const revision = accounts[service];
@@ -550,7 +551,7 @@ function uploadInstructions(home: string, { session, attachments }: TurnRequest)
   return lines;
 }
 
-function restrictedInstructions(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, actor: string, profile?: SlackProfile, draft?: boolean, teamWorkspace?: boolean, canAsk?: boolean, accounts?: WorkAccounts, googleAccount?: { label: string; products: string[] } | null) {
+function restrictedInstructions(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, actor: string, profile?: SlackProfile, draft?: boolean, teamWorkspace?: boolean, canAsk?: boolean, accounts?: WorkAccounts, googleAccount?: GoogleAccount | null) {
   const { source, user_id, chat_id } = request.session;
   const home = runtime.rootHome;
   const draftInstructions = draftGuidance(request, draft, canAsk);

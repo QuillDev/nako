@@ -152,7 +152,7 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     if (!valid(flow)) return failed();
     const state = randomUUID();
     if (google && !flow.google) return failed();
-    const { url, verifier } = google && flow.google ? googleAuthorization(google, redirectUri, state, flow.google.products)
+    const { url, verifier } = google && flow.google ? googleAuthorization(google, redirectUri, state, flow.google)
       : authorization(clientId, redirectUri, state);
     const nonce = randomUUID();
     flow.browser = { login: browser, nonce, state, clientId, verifier };
@@ -221,7 +221,7 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       try { await configuredGoogle(activeHome(), await db.sessions(), callback("google")); }
       catch { throw httpError(400, "Google isn't configured for this Portal"); }
       const flow = await begin(request, "google");
-      flow.google = { products, disclosure: 2 };
+      flow.google = { products, write: true, disclosure: 2 };
       return launchLink(flow);
     }),
     "GET /api/me/services/callback/erp": async request => {

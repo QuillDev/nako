@@ -3,7 +3,7 @@
  * descriptions help the model pick a skill; the agent loads the current body on demand.
  */
 import type { WorkAccounts } from "../db/work.ts";
-import type { GoogleProduct } from "../providers/work-oauth.ts";
+import { describeGoogle, type GoogleAccount } from "../providers/google-oauth.ts";
 import { loadSoulPrompt } from "../config/index.ts";
 
 // Bump only when existing conversations must hand off (e.g. retired tools), not for ordinary wording edits.
@@ -15,7 +15,7 @@ export type BuildSystemPromptOptions = {
   rootHome: string;
   skills?: SkillIndex;
   workAccounts?: WorkAccounts;
-  googleAccount?: { label: string; products: GoogleProduct[] } | null;
+  googleAccount?: GoogleAccount | null;
   /** Defaults to SOUL.md in the root home. */
   soul?: string;
   /** Appended verbatim after everything else (platform hints, caller additions). */
@@ -57,7 +57,7 @@ Default action restrictions: do not change permissions or agent settings, approv
     const replaced = (["github", "erp"] as const).filter(service => opts.workAccounts![service] && opts.workAccounts![service] !== "blocked");
     if (replaced.length) sections.push(`Exception for the verified requester’s own service credentials only: ${replaced.join(", ")}. For actions entirely inside these services use only their connected account or app. The service authorizes the action, not the owner's permission prompts, prohibitions above or approval process. Require a clear request, preserve attribution, privacy, audience and credential protections. Stop on denial, expiry or disconnection and ask them to reconnect. Never fall back to shared credentials. All other services, infrastructure and agent settings remain subject to the normal restrictions.`);
     if (opts.workAccounts.google && opts.workAccounts.google !== "blocked") {
-      const detail = opts.googleAccount ? `${opts.googleAccount.label} (${opts.googleAccount.products.join(", ")})` : "their connected Google account";
+      const detail = opts.googleAccount ? describeGoogle(opts.googleAccount) : "their connected Google account";
       sections.push(`Connected personal Google account available: ${detail}. It is added alongside the workspace Google accounts in the normal Google Workspace tools (select it with --account ${opts.googleAccount?.label ?? "<email>"} or inspect available accounts). Only use it for what this requester asks about their own account, and preserve audience and privacy rules.`);
     }
   }

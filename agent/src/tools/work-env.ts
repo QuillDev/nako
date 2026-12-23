@@ -2,13 +2,12 @@ import { createHash } from "node:crypto";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { WorkAccounts } from "../db/work.ts";
-import { GOOGLE_SCOPES } from "../providers/google-oauth.ts";
-import type { GoogleProduct } from "../providers/work-oauth.ts";
+import { type GoogleAccount, googleScopes } from "../providers/google-oauth.ts";
 import type { ToolContext } from "../providers/types.ts";
 import { scratchDir } from "./shared.ts";
 
 type GithubLogin = { access: string; id: string; label: string };
-export type GoogleLogin = { label: string; access: string; expires: number | null; products: GoogleProduct[] };
+export type GoogleLogin = GoogleAccount & { access: string; expires: number | null };
 
 export type WorkAccess = {
   accounts: WorkAccounts;
@@ -16,7 +15,7 @@ export type WorkAccess = {
   sources: Set<string>;
   login?: () => Promise<GithubLogin>;
   google?: () => Promise<GoogleLogin>;
-  googleAccount?: { label: string; products: GoogleProduct[] } | null;
+  googleAccount?: GoogleAccount | null;
 };
 
 export function redactLogin(text: string, secrets: readonly string[]) {
@@ -51,7 +50,7 @@ async function applyGoogleAccount(rootHome: string, work: WorkAccess, env: NodeJ
     account: login.label,
     token: login.access,
     ...(login.expires ? { expiry: new Date(login.expires).toISOString() } : {}),
-    scopes: login.products.map(product => GOOGLE_SCOPES[product]),
+    scopes: googleScopes(login),
   };
   writeFileSync(join(dir, `${login.label}.json`), JSON.stringify(payload), { mode: 0o600 });
   env.NAKO_GOOGLE_EXTRA_ACCOUNTS_DIR = dir;

@@ -77,7 +77,13 @@ fn action(label: &str, s: &AppState, phone: bool) -> Button {
 
 fn google_action(label: &str, s: &AppState, account: &WorkAccount, phone: bool, k: &Kit) -> El {
     let dialog = AccessDialog::Google {
-        products: account.products.clone().unwrap_or_default(),
+        products: account.products.clone().unwrap_or_else(|| {
+            vec![
+                GoogleProduct::Drive,
+                GoogleProduct::Gmail,
+                GoogleProduct::Calendar,
+            ]
+        }),
         expanded: false,
     };
     action(label, s, phone)
@@ -194,10 +200,10 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
             k,
         ));
         if account.service == WorkService::Google && account.status == WorkStatus::Connected {
-            let scope = if account.regular_chats == Some(true) {
-                "Read-only in 1:1 Portal chats and linked Slack."
-            } else {
-                "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack."
+            let scope = match (account.regular_chats, account.write) {
+                (Some(true), Some(true)) => "Works in 1:1 Portal chats and linked Slack.",
+                (Some(true), _) => "Read-only. Choose Change access and sign in again to let Nako edit.",
+                _ => "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack.",
             };
             list = list.child(note(scope, k).pl(40.0).pb(6.0)).child(
                 row()
@@ -301,9 +307,9 @@ pub(super) fn google_form(products: &[GoogleProduct], expanded: bool, k: &Kit) -
     }
     let drive = products.contains(&GoogleProduct::Drive);
     let summary = if drive {
-        "Read-only in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers."
+        "Works in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers."
     } else {
-        "Read-only in 1:1 Portal chats and linked Slack DMs."
+        "Works in 1:1 Portal chats and linked Slack DMs."
     };
     let mut help = Collapsible::new("How it works", expanded)
         .key("google-how-it-works")
@@ -321,6 +327,7 @@ pub(super) fn google_form(products: &[GoogleProduct], expanded: bool, k: &Kit) -
         if drive {
             details = details.child(note("Ask in a Slack DM. In internal channels, @mention Nako for Drive files everyone there can access.", k));
         }
+        details = details.child(note("Nako can create, change and delete Drive files and Calendar events when you ask. Gmail is read-only.", k));
         help = help.child(details
             .child(note("The model interprets requests and sees results. Host admins can read saved chats. No automatic sync or forwarding.", k))
             .child(note("Changing access or disconnecting makes existing private Google chats read-only. Past messages stay.", k)));

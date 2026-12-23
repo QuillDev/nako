@@ -1,6 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { closeSync, constants, openSync, writeFileSync, writeSync } from "node:fs";
 import { join } from "node:path";
+import { bargeIn } from "./barge-in.ts";
 import { elevenLabs, type LiveVoice } from "./elevenlabs.ts";
 
 const frame = 960 * 2; // Freefall reads 20 ms of mono 48 kHz s16le at a time.
@@ -44,6 +45,8 @@ export function nakoVoice(failed: () => void, live?: LiveVoice) {
   let playedUntil = 0;
   let polled = performance.now();
   let gap = 60;
+  const ear = bargeIn();
+  let audible = false; // Whether any of the current line has gone out.
 
   function play(chunk: Buffer) { playback = Buffer.concat([playback, chunk]); }
 
@@ -87,6 +90,7 @@ export function nakoVoice(failed: () => void, live?: LiveVoice) {
   }
 
   function begin(line: string, source?: object) {
+    audible = false;
     return now = { source, line, said: 0, started: false, done: false, cut: false, at: performance.now(), local: !stream?.ready };
   }
 
@@ -99,7 +103,18 @@ export function nakoVoice(failed: () => void, live?: LiveVoice) {
     utterance.started = true;
   }
 
+  function interrupt() {
+    if (now) now.cut = true;
+    silence();
+  }
+
   return {
+    interrupt,
+    /** The owner's mic. Goes quiet as soon as they talk over her. The end of what they said before a reply doesn't cancel it. */
+    hear(pcm?: string) {
+      if (pcm === undefined) ear.mute();
+      else if (ear.heard(Buffer.from(pcm, "base64")) && audible) interrupt();
+    },
     /** The first line of a reply so far. Says each sentence once it is complete. */
     draft(line: string, source: object, ended: boolean) {
       if (!line) return;
@@ -123,10 +138,6 @@ export function nakoVoice(failed: () => void, live?: LiveVoice) {
       utterance.at = performance.now();
       say(utterance, line.slice(utterance.said));
     },
-    interrupt() {
-      if (now) now.cut = true;
-      silence();
-    },
     close() {
       silence();
       stream?.close();
@@ -143,6 +154,10 @@ export function nakoVoice(failed: () => void, live?: LiveVoice) {
       const samples = Math.max(0, Math.floor((time + ahead - playedUntil) * 48));
       const end = Math.min(samples * 2, playback.length - playback.length % 2);
       const audio = playback.toString("base64", 0, end);
+      if (end) {
+        audible = true;
+        ear.played(playback.subarray(0, end), playedUntil - time);
+      }
       playback = playback.subarray(end);
       playedUntil += end / 96;
       return audio;

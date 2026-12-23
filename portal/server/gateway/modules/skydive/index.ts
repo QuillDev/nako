@@ -149,7 +149,7 @@ class Session {
         if (!this.paused && !this.privateTask) this.submit(text, "speech");
         else this.replyPrivate(text, true);
       },
-      onStart: () => this.voice?.interrupt(),
+      onStart() {},
       onSpeech: () => {
         if (this.request?.direct) this.message = "";
       },
@@ -612,6 +612,7 @@ class Session {
     validateAudio(pcm);
     const wasMuted = this.muted;
     this.muted = pcm === undefined;
+    this.voice?.hear(pcm);
     if (pcm) this.transcript?.listen(pcm);
     else if (this.muted && !wasMuted) this.transcript?.flushMute();
     if (this.muted && text === undefined) {

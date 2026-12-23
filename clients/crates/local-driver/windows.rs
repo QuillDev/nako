@@ -1,3 +1,6 @@
+#[path = "windows_screen.rs"]
+mod screen;
+
 use super::{Display, Pointer, Result};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
@@ -108,6 +111,7 @@ pub fn capture(
     pending: &std::sync::Weak<()>,
 ) -> bool {
     let _dpi = Dpi::physical();
+    let source = screen::grab(d);
     let mut info = BITMAPINFO::default();
     info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
     info.bmiHeader.biWidth = w as i32;
@@ -130,19 +134,24 @@ pub fn capture(
             SetBrushOrgEx(dc, 0, 0, null_mut());
             if !old.is_null()
                 && pending.strong_count() != 0
-                && StretchBlt(
-                    dc,
-                    0,
-                    0,
-                    w as i32,
-                    h as i32,
-                    screen,
-                    0,
-                    0,
-                    d.width,
-                    d.height,
-                    SRCCOPY | CAPTUREBLT,
-                ) != 0
+                && match &source {
+                    Some(source) => stretch(dc, w, h, d, source),
+                    None => {
+                        StretchBlt(
+                            dc,
+                            0,
+                            0,
+                            w as i32,
+                            h as i32,
+                            screen,
+                            0,
+                            0,
+                            d.width,
+                            d.height,
+                            SRCCOPY | CAPTUREBLT,
+                        ) != 0
+                    }
+                }
             {
                 draw_cursor(dc, d, w, h);
                 // Flush before reading the DIB, which has a DWORD-aligned 4*w stride.
@@ -164,7 +173,33 @@ pub fn capture(
     }
 }
 
-// GDI screen blits omit the pointer. Draw it at the scaled hotspot.
+fn stretch(dc: HDC, w: u32, h: u32, d: Display, source: &[u8]) -> bool {
+    let mut info = BITMAPINFO::default();
+    info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    info.bmiHeader.biWidth = d.width;
+    info.bmiHeader.biHeight = -d.height;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    unsafe {
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            0,
+            0,
+            d.width,
+            d.height,
+            source.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        ) != 0
+    }
+}
+
+// Neither source has the pointer. Draw it at the scaled hotspot.
 fn draw_cursor(dc: HDC, d: Display, w: u32, h: u32) {
     let mut cursor = CURSORINFO {
         cbSize: size_of::<CURSORINFO>() as u32,

@@ -48,6 +48,8 @@ To keep a record for troubleshooting, turn on **Save logs of calls on your own c
 
 Click Nako to mute or unmute. While you're muted she dims and shows a crossed-out mic. While you talk, a waveform follows your mic. It is measured in the app and never holds Dive back. The island around her opens to show the current step, what Dive asked Nako and her answer. Its stop button, or the sidebar button, ends the call. Sharing turns off too if Dive turned it on. While Dive moves the mouse, clicks pass through the overlay, and a pink cursor marks the pointer. Dive's drawings and labels appear on the primary display and never block clicks.
 
+On Windows, your own screenshots and recordings show Nako's island, including her answers and thread names, and the pointer tag. Dive's view leaves them out. The card with a command or your typed answer stays out of every capture. If Windows can't leave the island out for Dive alone, it is hidden from all captures until Nako restarts. On macOS, captures never show the overlay.
+
 A counter appears beside Nako when she has threads running for the call. Click it to list up to five, with any that need you always included, and click one to open its chat in Portal. It turns orange when a thread needs you. Finished threads stay listed until the call ends.
 
 When a thread can't go on without you, the island opens with a soft pop. Approve or deny a command there, or type an answer to a question. A command too long to show in full, or a password, opens the chat instead. Approvals only work by clicking, never by voice, and Dive's own clicks and typing can't reach it.

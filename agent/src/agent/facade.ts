@@ -639,6 +639,7 @@ export class CoreAgent implements CoreFacade {
     const { ctx, request, policy, routes, tools, specs, isolated, cwd, systemPrompt, reasoningEffort, handoff } = prepared;
     const restricted = isolated || Boolean(policy.teamWorkspace);
     const coworker = policy.coworker;
+    const continuation = coworker?.origin;
     const coworkerAccess = Boolean(policy.teamWorkspace);
     let roundText = "";
     const privateTools = hasPrivateTools(policy);
@@ -717,12 +718,12 @@ export class CoreAgent implements CoreFacade {
         },
       });
 
-      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff, continuation: coworker?.origin };
-      if (result.status === "switched") return { text: "", outcome: "success", persisted: true, switched: true, continuation: coworker?.origin };
-      if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true };
+      if (result.status === "handoff") return { text: "", outcome: "success", persisted: true, handoff: result.handoff, continuation };
+      if (result.status === "switched") return { text: "", outcome: "success", persisted: true, switched: true, continuation };
+      if (result.status === "paused") return { text: "", outcome: "cancelled", persisted: true, paused: true, continuation };
       const outcome = result.status === "completed" ? "success" : result.status === "interrupted" ? "cancelled" : "failure";
       if (outcome === "failure") return failedTurn(restricted, result);
-      return { text: result.text, outcome, persisted: true };
+      return { text: result.text, outcome, persisted: true, continuation };
     } finally {
       if (!isolated) {
         this.#activeAsks.delete(request.session.id);

@@ -5,10 +5,11 @@ import { googleGrant } from "../../../agent/src/providers/work.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { prepareTeamUploads } from "../../../agent/src/agent/team-uploads.ts";
 import { audience, portalTeamWorkspace, verifyDiscordEvent } from "./delegation/policy.ts";
+import { capture, resumeWork } from "./delegation/continuations.ts";
 import { MEMBER_COMMAND, TEAM_SKILL } from "../../protocol/rpc.ts";
 import { ValueError } from "../../protocol/portal-peer.ts";
 import { assertTrustedOrigin, privateSlackReply } from "./task-origin.ts";
-import { CoreRuntime, freshSender, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSink } from "../../../agent/src/agent/runtime.ts";
+import { CoreRuntime, freshSender, platformChat, type ActiveTurnSnapshot, type CoreFacade, type CoreRuntimeOptions, type InboundMessage, type TurnSettings, type TurnSink } from "../../../agent/src/agent/runtime.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import { GatewayView } from "../../../agent/src/db/gateway-view.ts";
 import { VoteStore } from "../../../agent/src/db/votes.ts";
@@ -173,6 +174,15 @@ export class NakoRuntime extends CoreRuntime {
   protected override sourcePolicy(platform: string) {
     if (platform === "cron") return { trigger: "cron" as const, resumable: false };
     return { nameChats: platform === "portal" };
+  }
+
+  protected override async workOrigin(session: SessionRow, settings: TurnSettings, message: number) {
+    if (!settings.slackEvent?.workspace) return;
+    return capture(this, { ...settings, session: { ...session, user_id: settings.userId ?? null } }, message);
+  }
+
+  protected override resumeWork(session: SessionRow, continuation: string) {
+    return resumeWork(this, session, continuation);
   }
 
   startRequestChat(session: SessionRow, attachments?: string[]) {

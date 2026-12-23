@@ -154,7 +154,7 @@ async function sourceInfo(store: SessionStore, session: SessionRow, actor: strin
     : platformSource(store, session, actor, route.source);
 }
 
-export function messageOrigin(session: SessionRow, message: number, request?: TurnRequest): Origin | undefined {
+export function messageOrigin(session: SessionRow, message: number, request?: Pick<TurnRequest, "platformMessage" | "slackEvent" | "channelType" | "replyThread">): Origin | undefined {
   const { source, chat_id: chat, user_id: user, account_id: account } = session;
   if (!chat || !user || session.hidden || (session.ended_at !== null && session.end_reason !== "handoff")) return;
   if (source !== "portal" && source !== "slack" && source !== "discord") return;

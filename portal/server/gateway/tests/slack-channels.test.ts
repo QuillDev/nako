@@ -889,6 +889,37 @@ test("a restart doesn't resume a teammate's waiting message with the owner's acc
   } finally { await world.stop(); }
 });
 
+test.each([true, false])("a teammate's paused Slack work continues after a restart only while they still have access (has access: %p)", async allowed => {
+  const world = await sharedWorld();
+  const { runtime } = world;
+  let connecting = true;
+  runtime.verifyRequest = async (_platform, route) => {
+    if (connecting) { connecting = false; return "queued"; }
+    return world.slack.verifyRequest(route);
+  };
+  runtime.workSink = (_platform, chat, thread, _account, workspace) => world.slack.resumeSink(chat, thread, workspace);
+  try {
+    world.send({ ...inThread, ts: "101.1", user: "UOWNER", text: "<@UBOT> HOLD start the report" });
+    await until(() => world.calls.length === 1);
+    world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> add totals" });
+    await world.decided("101.2");
+    const drained = runtime.drain(5000);
+    world.answer.resolve();
+    await drained;
+    if (!allowed) await runtime.access.remove("slack-users", ["UALEX"]);
+
+    const next = new NakoRuntime({ rootHome: world.root, database: runtime.database });
+    next.facade = runtime.facade;
+    next.verifyRequest = runtime.verifyRequest;
+    next.workSink = runtime.workSink;
+    expect(await next.resumePaused(() => undefined)).toHaveLength(1);
+    await until(() => !next.busy);
+    expect(world.posts.map(post => post.text)).toEqual(allowed ? ["heard 2"] : []);
+    expect(world.calls).toHaveLength(allowed ? 2 : 1);
+    if (allowed) expect(world.calls[1]!.history).toMatch(/ALEX-GRANT/);
+  } finally { await world.stop(); }
+});
+
 test("messages sent quickly to a shared thread keep their order when the judge is slower on an earlier one", async () => {
   const world = await sharedWorld();
   try {

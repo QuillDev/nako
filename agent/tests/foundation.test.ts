@@ -122,10 +122,10 @@ for (const [engine, url] of [["SQLite", ":memory:"], ["Postgres", pgTestUrl]] as
       const store = new SessionStore(db);
       const key = `claude_account:${crypto.randomUUID()}`;
       const [a, b] = await Promise.all([
-        store.claimClaudeAccount(key, "A", ["A", "B"]), store.claimClaudeAccount(key, "B", ["B", "A"]),
+        store.claimAccount(key, "A", ["A", "B"]), store.claimAccount(key, "B", ["B", "A"]),
       ]);
       expect(a).toBe(b);
-      expect(await store.claimClaudeAccount(key, "C", ["C"])).toBe("C");
+      expect(await store.claimAccount(key, "C", ["C"])).toBe("C");
     } finally {
       await db.close();
     }

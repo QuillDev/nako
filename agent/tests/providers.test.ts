@@ -6,8 +6,8 @@ import { runAgentTurn } from "../src/agent/loop.ts";
 import { AnthropicClient } from "../src/providers/anthropic.ts";
 import { openDatabase } from "../src/db/database.ts";
 import { SessionStore } from "../src/db/sessions.ts";
-import { ClaudePool, usageWindows } from "../src/providers/claude-pool.ts";
-import { ClaudeCliClient } from "../src/providers/claude-cli.ts";
+import { AccountPool } from "../src/providers/account-pool.ts";
+import { ClaudeCliClient, usageWindows } from "../src/providers/claude-cli.ts";
 import { saveLogin } from "../src/providers/accounts.ts";
 import { memberContext, memberHome, memberProviders, removeMemberAccount } from "../src/providers/member.ts";
 import { memberFetch, validateMemberUrl } from "../src/providers/member-http.ts";
@@ -224,14 +224,14 @@ test("routes by remaining model-specific quota, rotates equal accounts, and retr
   const accounts = ["A", "B", "C", "D"].map(source => ({ kind: "oauth" as const, accessToken: "test", source }));
   let now = 0;
   let probes = 0;
-  const pool = new ClaudePool(async account => {
+  const pool = new AccountPool(async account => {
     probes++;
     if (account.source === "D") throw new Error("probe unavailable");
     return usageWindows({ limits: [
       { kind: "weekly_all", percent: account.source === "C" ? 100 : 79 },
       { kind: "weekly_scoped", percent: account.source === "A" ? 100 : 98, scope: { model: { display_name: "Fable" } } },
     ] });
-  }, () => now);
+  }, undefined, () => now);
   const opus = "claude-opus-5-5[1m]";
   const picks = await Promise.all([pool.candidates(accounts, opus, true), pool.candidates(accounts, opus, true)]);
   expect(picks.map(rows => rows[0]?.source)).toEqual(["A", "B"]);
@@ -302,6 +302,55 @@ if (JSON.parse(input).type === "control_request") {
     expect(readFileSync(join(home, "attempts"), "utf8")).toBe("A");
     rmSync(join(home, "claude-logins", "A"), { recursive: true });
     expect(await send("one")).toBe("B");
+  } finally {
+    await db.close();
+  }
+});
+
+test("ChatGPT chats use the account with room, stay on it, and move when it is refused", async () => {
+  const home = tempDir("nako-codex-routing-");
+  const [a, b] = ["A", "B"].map(name => ({
+    id: name, access_token: fakeJwt({ exp: 4_000_000_000, "https://api.openai.com/auth": { chatgpt_account_id: name } }), refresh_token: `${name}-refresh`,
+  }));
+  writeFileSync(join(home, "auth.json"), JSON.stringify({ providers: { "openai-codex": { tokens: a } }, credential_pool: { "openai-codex": [a, b] } }));
+  const used: Record<string, number> = { A: 80, B: 10 };
+  const refusal: Record<string, Response | undefined> = {};
+  let attempts = "";
+  const api = mockServer(req => {
+    const name = req.headers["chatgpt-account-id"]!;
+    if (req.path.endsWith("/usage")) return Response.json({ rate_limit: { primary_window: { used_percent: used[name] } } });
+    attempts += name;
+    return refusal[name]?.clone() ?? streamResponse(sse([
+      { data: { type: "response.output_text.delta", delta: name } }, { data: { type: "response.completed", response: {} } },
+    ]));
+  });
+  const db = await openDatabase(":memory:");
+  try {
+    const store = new SessionStore(db);
+    // A new registry is a restarted gateway: only the saved account choice carries over.
+    const send = async (sessionId: string) => {
+      attempts = "";
+      const auth = new AuthLoader({ rootHome: home, env: {}, codexTokenUrl: `${api.url}/dead` });
+      const client = new ProviderRegistry({ auth, accountStore: store, baseUrls: { "openai-codex": api.url } }).client("openai-codex");
+      await collect(client.stream({ sessionId, model: "gpt-6-luna", messages: [{ role: "user", content: "hi" }] }));
+      return attempts;
+    };
+    expect(await send("one")).toBe("B");
+    used.A = 0;
+    expect(await send("one")).toBe("B");
+    expect(await send("two")).toBe("A");
+    refusal.B = new Response("limit", { status: 429 });
+    expect(await send("one")).toBe("BA");
+    refusal.B = undefined;
+    expect(await send("one")).toBe("A");
+    refusal.A = Response.json({ error: { code: "model_not_found" } }, { status: 400 });
+    expect(await send("one")).toBe("AB");
+    refusal.A = undefined;
+    Object.assign(used, { A: 100, B: 100 });
+    expect(await send("three")).toBe("A");
+    refusal.A = new Response("bad request", { status: 400 });
+    await expect(send("four")).rejects.toMatchObject({ status: 400 });
+    expect(attempts).toBe("A");
   } finally {
     await db.close();
   }

@@ -137,7 +137,7 @@ export class CoreAgent implements CoreFacade {
     const registry = new ProviderRegistry({
       auth,
       secret: name => this.#runtime.vault().get(name),
-      claudeAccountStore: this.#runtime.store,
+      accountStore: this.#runtime.store,
       config,
       fetch: this.#options.fetch,
       baseUrls: this.#options.baseUrls,
@@ -150,6 +150,7 @@ export class CoreAgent implements CoreFacade {
   #reloadAuth(): void {
     this.#modelContext?.auth.reload();
     this.#modelContext?.registry.claude.pool.invalidate();
+    this.#modelContext?.registry.codexPool.invalidate();
   }
 
   protected get runtime() { return this.#runtime; }

@@ -625,7 +625,7 @@ export class SessionStore {
       const keys = ids.flatMap((id) => [
         ...THREAD_KEYS.map((key) => `${key}:${id}`),
         ...["member_model", "nako_prompt"].map((key) => `${key}:${JSON.stringify([account, id])}`),
-        ...["claude_cache", "claude_account"].map((key) => `${key}:${JSON.stringify([rootHome, id])}`),
+        ...["claude_cache", "claude_account", "codex_account"].map((key) => `${key}:${JSON.stringify([rootHome, id])}`),
       ]);
       if (chat) keys.push(`yolo:${source}:${account}:${chat}`, `worker-origin:${chat}`, googleHistory(account, chat));
       for (let i = 0; i < keys.length; i += 500) await trx.deleteFrom("kv").where("key", "in", keys.slice(i, i + 500)).execute();
@@ -1098,7 +1098,7 @@ export class SessionStore {
     return { systemPrompt: stale && build ? build() : saved.slice(header?.[0].length ?? 0), stale };
   }
 
-  async claimClaudeAccount(key: string, first: string, eligible: string[]): Promise<string> {
+  async claimAccount(key: string, first: string, eligible: string[]): Promise<string> {
     // Another gateway may have claimed this chat since the caller read its binding.
     const row = await this.db.insertInto("kv").values({ key, value: first })
       .onConflict(oc => oc.column("key").doUpdateSet({

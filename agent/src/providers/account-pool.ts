@@ -1,41 +1,35 @@
+import type { SessionStore } from "../db/sessions.ts";
+import { span } from "../trace.ts";
 import type { Credential } from "./auth.ts";
+import { ProviderHttpError } from "./http.ts";
 
 export type UsageWindow = { label: string; used_percent: number; resets_at: string | null; scope?: string };
-type Limit = { kind?: string; percent?: number; resets_at?: string; scope?: { model?: { id?: string; display_name?: string } } };
-type Limits = { limits?: Limit[] } & Record<string, unknown>;
-
-// Account-wide limits get the names the usage page knows; anything else keeps its raw name.
-const LIMIT_LABELS: Record<string, string> = { session: "Current session", weekly_all: "Current week", weekly_scoped: "Current week", five_hour: "Current session",
-  seven_day: "Current week", seven_day_opus: "Current week", seven_day_sonnet: "Current week" };
-
-export function usageWindows(raw: Limits): UsageWindow[] {
-  const windows: UsageWindow[] = [];
-  for (const row of raw.limits ?? []) {
-    if (typeof row.percent !== "number") continue;
-    windows.push({ label: (row.kind && LIMIT_LABELS[row.kind]) || row.kind?.replaceAll("_", " ") || "Plan usage", used_percent: row.percent,
-      resets_at: row.resets_at ?? null, scope: row.scope?.model?.id || row.scope?.model?.display_name });
-  }
-  if (!windows.length) {
-    for (const key of ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]) {
-      const entry = raw[key] as { utilization?: number; resets_at?: string } | null;
-      if (typeof entry?.utilization === "number") windows.push({ label: LIMIT_LABELS[key] ?? key.replaceAll("_", " "), used_percent: entry.utilization,
-        resets_at: entry.resets_at ?? null, scope: key.split("_")[2] });
-    }
-  }
-  return windows;
-}
-
+export type AccountStore = Pick<SessionStore, "getKv" | "claimAccount">;
+type Route = {
+  provider: string;
+  label: string;
+  accounts: Credential[];
+  model: string;
+  /** Where the chat's account is saved, so later turns keep using its prompt cache. */
+  key?: string;
+  signal?: AbortSignal;
+  /** Other errors that rule out one account but not the rest. */
+  accountError?: (error: ProviderHttpError) => boolean;
+  /** Try accounts that look full once nothing else is left. */
+  tryFull?: boolean;
+};
 type Probe = (account: Credential) => Promise<UsageWindow[]>;
 /** `last` is the newest known usage. Picking an account can use it until `lastUntil` while a refresh runs. */
 type Snapshot = { until: number; windows: Promise<UsageWindow[]>; last?: UsageWindow[]; lastUntil: number };
 
-export class ClaudePool {
+/** Spreads one provider's work across its signed-in accounts. */
+export class AccountPool {
   readonly #cache = new Map<string, Snapshot>();
   readonly #cooldowns = new Map<string, number>();
   readonly #lastUsed = new Map<string, number>();
   #sequence = 0;
 
-  constructor(readonly probe: Probe, readonly now = Date.now) {}
+  constructor(readonly probe: Probe, private readonly store?: AccountStore, readonly now = Date.now) {}
 
   windows(account: Credential): Promise<UsageWindow[]> {
     const cached = this.#cache.get(account.source);
@@ -83,6 +77,46 @@ export class ClaudePool {
       ((this.#lastUsed.get(a.account.source) ?? 0) - (this.#lastUsed.get(b.account.source) ?? 0))).map(row => row.account);
     if (reserve && ranked[0]) this.used(ranked[0]);
     return ranked;
+  }
+
+  /** A chat keeps its account while that has room. Otherwise it moves to the least-used one. */
+  async pick(available: Credential[], model: string, key?: string): Promise<Credential | undefined> {
+    const saved = key && this.store ? await this.store.getKv(key) : null;
+    const pinned = available.find(account => account.source === saved);
+    if (pinned && (await this.candidates([pinned], model, true)).length) return pinned;
+
+    const eligible = await this.candidates(available, model, true);
+    const first = eligible[0];
+    if (!first || !key || !this.store) return first;
+    const source = await this.store.claimAccount(key, first.source, eligible.map(account => account.source));
+    return eligible.find(account => account.source === source);
+  }
+
+  /** Runs a request on the picked account, moving to the next one if it is refused before anything was sent back. */
+  async *route<T>({ provider, label, accounts, model, key, signal, accountError, tryFull }: Route, run: (account: Credential) => AsyncIterable<T>): AsyncGenerator<T> {
+    let available = accounts;
+    let lastError: ProviderHttpError | undefined;
+    while (available.length) {
+      const account = await span("pick account", () => this.pick(available, model, key), { candidates: available.length })
+        ?? (tryFull ? available[0] : undefined);
+      if (!account) break;
+      signal?.throwIfAborted();
+      let started = false;
+      try {
+        for await (const event of run(account)) {
+          started = true;
+          yield event;
+        }
+        return;
+      } catch (error) {
+        if (!(error instanceof ProviderHttpError) || !([401, 402, 429].includes(error.status) || accountError?.(error))) throw error;
+        this.failed(account, model, error.status);
+        if (started || signal?.aborted) throw error;
+        lastError = error;
+        available = available.filter(candidate => candidate.source !== account.source);
+      }
+    }
+    throw lastError ?? new ProviderHttpError(provider, 429, `All linked ${label} accounts are at a limit for this model or temporarily unavailable`);
   }
 
   used(account: Credential) { this.#lastUsed.set(account.source, ++this.#sequence); }

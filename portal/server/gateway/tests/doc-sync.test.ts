@@ -25,7 +25,8 @@ import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../../../../agent/src
 import { runDriveCycle } from "../docs/drive-cycle.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { driveProvider, pullDriveFile, syncGoogleAccount } from "../docs/sync-drive.ts";
-import { syncErpContext } from "../docs/sync-erp.ts";
+import { erpSource } from "../docs/sync-erp.ts";
+import { syncSource } from "../docs/sync-source.ts";
 import { scheduleDocuments } from "../modules/documents.ts";
 import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { createContextTools } from "../context.ts";
@@ -746,7 +747,7 @@ describe("native doc sync: ERP context", () => {
     const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
 
-    // Seed a Drive doc linked to erp-linked so syncErpContext skips creating a duplicate erp:erp-linked doc.
+    // Seed a Drive doc linked to erp-linked so syncSource skips creating a duplicate erp:erp-linked doc.
     store.saveDocument({
       docId: "gdrive:work:doc_linked",
       source: "gdrive",
@@ -871,7 +872,7 @@ describe("native doc sync: ERP context", () => {
 
     const built = buildErpBackend(home, { env: {}, fetch: fakeFetch });
     expect(built.backend).toBeInstanceOf(RealErpContextBackend);
-    const first = await syncErpContext(store, built.backend!);
+    const first = await syncSource(store, erpSource(built.backend!));
     expect(first.listed).toBe(3);
     expect(first.pulled).toBe(2);
     expect(first.skipped).toBe(1); // erp-linked skipped because linked to Drive doc
@@ -886,7 +887,7 @@ describe("native doc sync: ERP context", () => {
     // Second run with 401 on current token forces refresh + retries once, and trashes deleted erp-2.
     erpDocs.delete("erp-2");
     activeToken = "refreshed-after-401-tok-3";
-    const second = await syncErpContext(store, built.backend!);
+    const second = await syncSource(store, erpSource(built.backend!));
     expect(second.pulled).toBe(0);
     expect(second.removed).toBe(1);
     expect(second.errors).toEqual([]);
@@ -927,7 +928,7 @@ describe("native doc sync: health and service", () => {
 
     const erp = {
       source: "erp_context", label: "ERP", configured: true,
-      sync: (target: DocStore) => syncErpContext(target, flakyErp),
+      sync: (target: DocStore) => syncSource(target, erpSource(flakyErp)),
     };
     const run = () => runDocSyncCycle(store, erp);
 

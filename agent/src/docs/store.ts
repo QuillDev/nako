@@ -21,9 +21,7 @@ export {
   chunkSheetTabs,
   classifyDocType,
   colToA1,
-  erpDeepLink,
   extractDocsStructure,
-  makeErpDocId,
   makeGdriveDocId,
   sanitizeRefKey,
   sanitizeSegment,
@@ -510,7 +508,7 @@ export class DocStore {
 
   computeRelDir(input: { source: string; account: string; folderPath: string; name: string; remoteId: string }): string {
     const leaf = `${sanitizeSegment(input.name)}__${sanitizeSegment(input.remoteId, 64)}`;
-    if (input.source === "erp_context") return `erp/${leaf}`;
+    if (input.source !== "gdrive") return `${sanitizeSegment(input.account)}/${leaf}`;
     const parts = ["drive", sanitizeSegment(input.account || "default")];
     if (input.folderPath) {
       for (const seg of input.folderPath.split("/")) {
@@ -535,28 +533,28 @@ export class DocStore {
     );
   }
 
-  listActiveErpDocs(): Array<{ doc_id: string; remote_id: string }> {
+  listSourceDocs(source: string): Array<{ doc_id: string; remote_id: string }> {
     return this.#withIndex((db) =>
       db
-        .query<{ doc_id: string; remote_id: string }, []>(
-          "SELECT doc_id, remote_id FROM docs WHERE source = 'erp_context' AND trashed = 0",
+        .query<{ doc_id: string; remote_id: string }, [string]>(
+          "SELECT doc_id, remote_id FROM docs WHERE source = ? AND trashed = 0",
         )
-        .all(),
+        .all(source),
     );
   }
 
-  findDocByErpId(erpId: string): DocRecord | null {
+  findDocByRemote(source: string, remoteId: string): DocRecord | null {
     return this.#withIndex((db) => {
       const viaRef = db
-        .query<DocRecord, [string]>(
+        .query<DocRecord, [string, string]>(
           `SELECT d.* FROM docs d
            JOIN remote_refs r ON r.doc_id = d.doc_id
-           WHERE r.remote_name = 'erp_context' AND r.remote_id = ?
+           WHERE r.remote_name = ? AND r.remote_id = ?
            LIMIT 1`,
         )
-        .get(erpId);
+        .get(source, remoteId);
       if (viaRef) return viaRef;
-      return db.query<DocRecord, [string]>("SELECT * FROM docs WHERE source = 'erp_context' AND remote_id = ? LIMIT 1").get(erpId) ?? null;
+      return db.query<DocRecord, [string, string]>("SELECT * FROM docs WHERE source = ? AND remote_id = ? LIMIT 1").get(source, remoteId) ?? null;
     });
   }
 

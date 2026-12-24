@@ -308,7 +308,7 @@ test("asking someone else about a pending request cannot steer it into silence",
   } finally { await world.stop(); }
 });
 
-test("a requester can correct pending work and gets a blocker if the model then opts out", async () => {
+test("a requester can correct pending work and gets a thumbs up if the model then opts out", async () => {
   const world = await slackWorld();
   try {
     const ask = { user: "UALEX", channel: "CWORK" };
@@ -320,7 +320,8 @@ test("a requester can correct pending work and gets a blocker if the model then 
     await until(() => !world.runtime.busy);
     expect(world.calls).toHaveLength(2);
     expect(world.calls[1]!.said).toContain("use the lunch total");
-    expect(world.posts).toEqual([{ channel: "CWORK", text: expect.stringMatching(/couldn.t|unable|went wrong/i) }]);
+    expect(world.posts).toEqual([]);
+    expect(world.reactions.map(r => r.name)).toEqual(["+1"]);
   } finally { await world.stop(); }
 });
 
@@ -355,8 +356,8 @@ test("an answer posted by the owner’s turn counts only in the requested conver
       world.send({ user: "UOWNER", channel: "CWORK", text: "<@UBOT> calculate this", thread_ts });
       await until(() => sent === i + 1 && !world.runtime.busy);
     }
-    expect(world.posts.map(p => p.thread_ts)).toEqual(["70.1", "70.1", "71.1"]);
-    expect(world.posts[2]!.text).not.toContain("NO_REPLY");
+    expect(world.posts.map(p => p.thread_ts)).toEqual(["70.1", "70.1"]);
+    expect(world.reactions).toEqual([{ name: "+1", timestamp: "100.2" }]);
   } finally { await world.stop(); }
 });
 
@@ -576,8 +577,7 @@ test("the teammate model covers the owner in channels and teammates everywhere, 
     expect(owner).toMatchObject({ model: "gpt-5.5", effort: "high" });
     expect(owner.instructions).not.toContain("PRIVATE-PRESET");
     expect(owner.tools).toEqual(expect.arrayContaining(["terminal", "search_context", "skill_view"]));
-    expect(owner.instructions).toContain("GLOBAL-SLACK-RULES");
-    expect(owner.instructions).toContain("FREE-CHANNEL-RULES");
+    expect(owner.history).toMatch(/NO_REPLY :emoji:.*GLOBAL-SLACK-RULES.*FREE-CHANNEL-RULES/s);
     const linked = await send("UALEX", "CWORK", "channel", "55.1");
     expect(linked.model).toBe("gpt-5.5");
     expect(linked.tools).toContain("request_owner_help");
@@ -680,8 +680,9 @@ test("follow-ups sent during a turn get eyes on arrival, and a nudge the turn's 
     expect(world.posts).toEqual([{ channel: "CWORK", thread_ts: "70.1", text: "heard 1" }]);
 
     world.send({ ...thread, ts: "950.1", text: "<@UBOT> new question NO_REPLY-BAIT" });
-    await until(() => world.posts.length === 2);
-    expect(world.posts[1]!.text).toMatch(/couldn.t/);
+    await until(() => world.reactions.length === 1);
+    expect(world.reactions).toEqual([{ name: "+1", timestamp: "950.1" }]);
+    expect(world.posts).toHaveLength(1);
   } finally { await world.stop(); }
 });
 
@@ -758,7 +759,8 @@ test("the owner and a teammate share one session without the owner's private ins
     world.send({ ...inThread, ts: "101.2", user: "UALEX", text: "<@UBOT> what did they ask for" });
     await until(() => world.posts.length === 2 && !world.runtime.busy);
     expect(world.calls[1]!.history).toMatch(/UOWNER.*start the report.*heard 1.*ALEX-GRANT.*what did they ask for/s);
-    for (const call of world.calls) expect(call.instructions + call.history).not.toMatch(/OWNER-ONLY|WORK-OWNER-RULES/);
+    expect(world.calls[0]!.history).toMatch(/NO_REPLY :emoji:.*WORK-CHANNEL-RULES/s);
+    for (const call of world.calls) expect(call.instructions + call.history).not.toMatch(/OWNER-ONLY|WORK-OWNER-RULES|GLOBAL-SLACK-RULES/);
   } finally { await world.stop(); }
 });
 

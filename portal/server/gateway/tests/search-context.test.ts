@@ -86,12 +86,12 @@ function seedDocStore(rootHome: string) {
     "Op Model Logic",
     "application/vnd.google-apps.document",
     "doc",
-    "Finance x Nako/Operating Model Forecast",
+    "Team Docs/Operating Model Forecast",
     "2026-12-04T12:00:00Z",
     "5",
     "rev_5",
     "https://docs.google.com/document/d/doc1/edit",
-    "drive/work/Finance x Nako/Operating Model Forecast/Op Model Logic__doc1",
+    "drive/work/Team Docs/Operating Model Forecast/Op Model Logic__doc1",
     0,
   );
   const c1 = insertChunk.run(
@@ -104,7 +104,7 @@ function seedDocStore(rootHome: string) {
   insertFts.run(
     Number(c1.lastInsertRowid),
     "Op Model Logic",
-    "Finance x Nako/Operating Model Forecast",
+    "Team Docs/Operating Model Forecast",
     "Heading: Monthly Vintages",
     "Decide whether or not to capitalize monthly vintage scrap-rate curves for credit loss reserves.",
   );
@@ -118,7 +118,7 @@ function seedDocStore(rootHome: string) {
   insertFts.run(
     Number(c1b.lastInsertRowid),
     "Op Model Logic",
-    "Finance x Nako/Operating Model Forecast",
+    "Team Docs/Operating Model Forecast",
     "Heading: Loss Reserves",
     "Revenue not recognized until delivery completes.",
   );
@@ -131,12 +131,12 @@ function seedDocStore(rootHome: string) {
     "Close Schedule",
     "application/vnd.google-apps.spreadsheet",
     "sheet",
-    "Finance x Nako/Month End Close",
+    "Team Docs/Month End Close",
     "2026-11-15T08:00:00Z",
     "2",
     "",
     "https://docs.google.com/spreadsheets/d/sheet1/edit",
-    "drive/work/Finance x Nako/Month End Close/Close Schedule__sheet1",
+    "drive/work/Team Docs/Month End Close/Close Schedule__sheet1",
     0,
   );
   const c2 = insertChunk.run(
@@ -149,7 +149,7 @@ function seedDocStore(rootHome: string) {
   insertFts.run(
     Number(c2.lastInsertRowid),
     "Close Schedule",
-    "Finance x Nako/Month End Close",
+    "Team Docs/Month End Close",
     "Tab: Summary, Rows 1-25",
     "R2: November | vintage cohort | 12500 [=SUM(C2:C10)]",
   );
@@ -162,12 +162,12 @@ function seedDocStore(rootHome: string) {
     "Old Vintage Draft",
     "application/vnd.google-apps.document",
     "doc",
-    "Finance x Nako/Archive",
+    "Team Docs/Archive",
     "2026-12-05T00:00:00Z",
     "1",
     "rev_1",
     "https://docs.google.com/document/d/trashed1/edit",
-    "drive/work/Finance x Nako/Archive/Old Vintage Draft__trashed1",
+    "drive/work/Team Docs/Archive/Old Vintage Draft__trashed1",
     1,
   );
   const c3 = insertChunk.run(
@@ -180,7 +180,7 @@ function seedDocStore(rootHome: string) {
   insertFts.run(
     Number(c3.lastInsertRowid),
     "Old Vintage Draft",
-    "Finance x Nako/Archive",
+    "Team Docs/Archive",
     "Heading: Deleted",
     "Old vintage numbers should not appear in active search.",
   );

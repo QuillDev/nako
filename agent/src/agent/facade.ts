@@ -41,7 +41,10 @@ export type { AgentFacadeOptions };
 type TeamPolicy = TurnPolicy & { teamWorkspace: true };
 type OwnerPolicy = TurnPolicy & { guest: false };
 
-function failedTurn(restricted: boolean, result: { status: string; error?: string }): TurnOutput {
+const PROVIDER_DOWN = "the model provider returned an error while i was working on this. try again in a minute.";
+
+function failedTurn(restricted: boolean, result: { status: string; error?: string; providerDown?: boolean }): TurnOutput {
+  if (result.providerDown) return { text: PROVIDER_DOWN, outcome: "failure", persisted: false, notice: true };
   if (restricted) return { text: "The chat could not complete this request.", outcome: "failure" };
   const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
   return { text: `The turn failed: ${reason}`, outcome: "failure", persisted: false };

@@ -7,7 +7,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { z } from "zod";
-import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, sharesThreads, SLACK_NO_REPLY, slackNames, slackProfile, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
+import { acceptsOffer, chunkText, draftRequester, draftStamp, ownerOffer, extractMediaLines, type AppConfig, includesGoogleAnswer, type InboundFile, type InboundMessage, type LogEvent, type RequestDestination, type RequestReply, type LogRow, type ModuleContext, profileScope, saysName, sharesThreads, slackNames, slackProfile, slackSilence, type SlackVerdict, TURN_FAILED_NOTE, type TurnOutput, type TurnSink, voteOf, workspaceEnabled } from "../api.ts";
 
 const API = "https://slack.com/api";
 const FILES_ORIGIN = "https://files.slack.com";
@@ -686,7 +686,7 @@ export class SlackTransport {
 
   /** Like `deliver`, with optional Block Kit blocks, and returns the ts of each message posted. */
   async send(target: string | null, text: string, threadTs?: string | null, blocks?: Array<Record<string, unknown>>, noPreviews = false): Promise<string[]> {
-    if (text.trim() === SLACK_NO_REPLY && !blocks?.length) return [];
+    if (slackSilence(text) && !blocks?.length) return [];
     const raw = target ?? this.#options.homeChannel;
     if (!raw) throw new Error("Set SLACK_HOME_CHANNEL to deliver there");
     const scoped = REQUESTER_SUFFIX.test(raw);
@@ -1880,6 +1880,18 @@ export class SlackTransport {
     return result.paused || result.outcome === "cancelled" || (silent && (!owesReply || this.#turnDelivery.getStore()?.sent));
   }
 
+  /** Adds the emoji a quiet reply names. True when it named one: a failed reaction is no reason to post an error. */
+  async #react(result: TurnOutput, channel: string, sourceTs: string | null, canReply: () => Promise<boolean>, chat: { chatId: string; linkedTurn?: string }) {
+    const name = result.outcome === "success" && sourceTs ? slackSilence(result.text)?.emoji : undefined;
+    if (!name) return false;
+    try {
+      if (await canReply()) await this.#call("reactions.add", { channel, timestamp: sourceTs, name }, chat);
+    } catch (error) {
+      console.error("slack: reacting to a message failed", error);
+    }
+    return true;
+  }
+
   async #postFailure(result: TurnOutput, channel: string, threadTs: string | null, chat: { chatId: string; linkedTurn?: string }, workspace?: Workspace) {
     // Changed access also changes the chat key. The notice holds no work, so a verified requester still gets it.
     const moved = result.notice && await workspace?.verify();
@@ -1901,10 +1913,11 @@ export class SlackTransport {
       this.#log({ kind: "decision", channel, threadId: threadTs, targetId: sourceTs, sessionId, detail, reason });
     return {
       finished: async (session, result) => {
-        const silent = !result.text.trim() || result.text.trim() === SLACK_NO_REPLY;
+        const silent = !result.text.trim() || !!slackSilence(result.text);
         // An answer posted after this message arrived may already cover it.
         const answered = !!sourceTs && Number(this.#answered.get(conversation) ?? 0) > Number(sourceTs);
-        if (this.#staySilent(result, silent, owesReply && !answered)) {
+        const reacted = await this.#react(result, channel, sourceTs, canReply, { chatId, linkedTurn });
+        if (this.#staySilent(result, silent, owesReply && !answered && !reacted)) {
           await decided("no reply", null, session.id);
           return;
         }

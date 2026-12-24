@@ -9,7 +9,7 @@ import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
 import { type DiscoveredModel, httpModels } from "./catalog.ts";
 import { AntigravityClient, GeminiClient, listAgyModels } from "./gemini.ts";
-import { type FetchLike, isRetryableProviderError } from "./http.ts";
+import { type FetchLike, isProviderServerError, isRetryableProviderError } from "./http.ts";
 import { FIREWORKS_BASE_URL, OPENROUTER_BASE_URL, OpenAIChatClient, OpenAIResponsesClient } from "./openai.ts";
 import type { CompletionRequest, ProviderClient, StreamEvent } from "./types.ts";
 
@@ -423,13 +423,18 @@ export class ProviderRegistry {
 
 export type RoutedEvent = { route: ModelRoute; event: StreamEvent };
 
-/** Waits before each retry of a route whose connection failed. */
-const CONNECTION_RETRY_MS = [1_000, 3_000];
+/** Waits before each retry of a route whose connection or server failed. */
+const RETRY_MS = [1_000, 3_000];
+
+/** How long to wait before trying the same route again, or undefined to give up on it. A server error only waits when no other route can answer now. */
+function retryDelay(error: unknown, attempt: number, last: boolean): number | undefined {
+  return error instanceof TypeError || (last && isProviderServerError(error)) ? RETRY_MS[attempt] : undefined;
+}
 
 /**
  * Streams from the first route that answers. A connection failure before any event arrives is
  * retried on the same route a few times; it and any other retryable failure (429, 5xx) then move
- * to the next route. Once output has started, errors propagate.
+ * to the next route. The last route also retries a 5xx. Once output has started, errors propagate.
  */
 export async function* streamWithFallback(
   routes: ModelRoute[],
@@ -456,13 +461,14 @@ export async function* streamWithFallback(
       } catch (error) {
         lastError = error;
         if (started || req.signal?.aborted || !isRetryableProviderError(error)) throw error;
-        // A dropped connection usually clears in a moment, so the same route gets another try first.
-        if (error instanceof TypeError && attempt < CONNECTION_RETRY_MS.length) {
-          await Bun.sleep(CONNECTION_RETRY_MS[attempt]!);
+        const last = i === routes.length - 1;
+        const delay = retryDelay(error, attempt, last);
+        if (delay !== undefined) {
+          await Bun.sleep(delay);
           req.signal?.throwIfAborted();
           continue;
         }
-        if (i === routes.length - 1) throw error;
+        if (last) throw error;
         await onFallback?.(route, error);
         break;
       }

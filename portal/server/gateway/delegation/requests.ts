@@ -309,7 +309,7 @@ async function instructionPolicy(runtime: NakoRuntime, modules: Dispatcher | und
       "If already handled, take no action. If unclear, ask the owner here. Never repeat work. Reply privately. No automatic notices. Only if explicitly directed by the owner, use send_to_requester once for the authorized content and audience, never another delivery method. Do not send private notes or paths.",
     ].join("\n"),
     turnContext: {
-      stable: `Original destination: ${route.source} ${route.source === "portal" || route.chat.includes(":dm:") ? "private chat" : "shared channel"}. Delivery: ${request.delivery === "private" ? "none" : request.delivery}.`,
+      layers: [{ key: "task", text: `Original destination: ${route.source} ${route.source === "portal" || route.chat.includes(":dm:") ? "private chat" : "shared channel"}. Delivery: ${request.delivery === "private" ? "none" : request.delivery}.` }],
     },
   };
 }

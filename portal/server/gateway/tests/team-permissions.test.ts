@@ -192,6 +192,21 @@ test("the owner can change the team fallback and shared instructions without adm
   expect((await runtime.config.get()).slack?.default_profile?.team).toBe("T1");
 });
 
+test("extras add to the team defaults and follow later changes to them, while full permissions replace them", async () => {
+  const { ask } = await ownerChat();
+  const effective = async () => (await ask({ action: "show", ...slack })).effective;
+  await ask({ action: "create", ...slack, extras: "run payroll reports" });
+  expect(await effective()).toBe("read docs\n\nrun payroll reports");
+  await ask({ action: "set_defaults", permissions: "work files" });
+  expect(await effective()).toBe("work files\n\nrun payroll reports");
+  await ask({ action: "set", ...slack, permissions: "inventory only" });
+  expect(await effective()).toBe("inventory only");
+  await ask({ action: "set", ...slack, extras: "no exports" });
+  expect(await effective()).toBe("work files\n\nno exports");
+  await ask({ action: "clear", ...slack });
+  expect(await effective()).toBe("work files");
+});
+
 test("restoring a grant never reopens the previous Slack or Discord conversation", async () => {
   const { ask, runtime } = await ownerChat();
   const keys = async () => {

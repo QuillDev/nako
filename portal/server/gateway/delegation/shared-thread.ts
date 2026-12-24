@@ -49,7 +49,9 @@ export async function sharedPolicy(runtime: NakoRuntime, { session, requesterId 
   const owner = typeof account === "string" ? account : null;
   const shared = { owner, handoff, instructions: `${workspaceInstructions(runtime, config)}\n\n${RULES}` };
   const changed = async () => await differs(current) || !!await policy.changed?.();
-  if (policy.teamWorkspace || user !== owner) return { ...policy, shared, changed };
-  const stable = `Verified context for messages from ${user}: this is the owner. The coworker restrictions don't apply to the owner's own requests.`;
-  return { ...policy, shared, changed, turnContext: { ...policy.turnContext, stable: [stable, policy.turnContext?.stable].filter(Boolean).join("\n\n") } };
+  // Every speaker gets the same text for a layer, so a new speaker adds only their own.
+  const layers = policy.turnContext?.layers?.map(layer => ({ ...layer, text: runtime.vault().redact(layer.text) })) ?? [];
+  if (policy.teamWorkspace || user !== owner) return { ...policy, shared, changed, turnContext: { ...policy.turnContext, layers } };
+  const text = `Verified context for messages from ${user}: this is the owner. The coworker restrictions don't apply to the owner's own requests.`;
+  return { ...policy, shared, changed, turnContext: { ...policy.turnContext, layers: [...layers, { key: `person:${user}`, text }] } };
 }

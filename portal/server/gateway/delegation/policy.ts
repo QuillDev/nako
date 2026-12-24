@@ -9,7 +9,7 @@ import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import type { SessionRow } from "../../../../agent/src/db/schemas.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { type AppConfig, DEFAULT_SOUL, loadSoulPrompt, OWNER_ONLY_MARK, sharesThreads } from "../../../../agent/src/config/index.ts";
+import { type AppConfig, DEFAULT_SOUL, loadSoulPrompt, OWNER_ONLY_MARK, sharedNotes, sharesThreads } from "../../../../agent/src/config/index.ts";
 import type { TurnPolicy } from "../../../../agent/src/agent/agent-context.ts";
 import type { RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 import { platformChat, sharedChat } from "../../../../agent/src/agent/runtime.ts";
@@ -17,7 +17,7 @@ import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { RequestAudience } from "../modules/api.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
-import { slackReplyHint, slackSenderHint } from "../transports/slack-silence.ts";
+import { slackReplyHint, slackRules, slackSenderHint } from "../transports/slack-silence.ts";
 import { draftRequester, personalErpTools, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, teamWorkspaceBaseInstructions, verifiedTurnContext, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { personFor, personProfile, teamDiscordToken, teamPreset, workspaceEnabled } from "./people.ts";
 import { draftTool } from "./slack-draft.ts";
@@ -455,8 +455,10 @@ async function toolsPolicy(ctx: Delegation, request: TurnRequest, messageId: num
   instructions: string, sharedPresetId: string | undefined, checkJob: () => Promise<void>, work: TurnPolicy["work"], workspace?: Pick<TurnPolicy, "turnContext" | "changed">): Promise<TurnPolicy> {
   const policy = { ...workspace, instructions, sharedPresetId, checkAccess: ctx.check };
   if (ctx.teamWorkspace) {
+    // Behind search, so a shared thread's tool list stays the same whoever speaks.
     const coworker = await coworkerTools(ctx.runtime, request, messageId);
-    return { ...policy, teamWorkspace: true, coworker, checkJob, work, turnTools: tools, disabledTools: COWORKER_DISABLED_TOOLS };
+    return { ...policy, teamWorkspace: true, coworker, checkJob, work, turnTools: sharedChat(request.session.source, request.session.chat_id) ? tools.map(tool => ({ ...tool, deferred: true })) : tools,
+      disabledTools: COWORKER_DISABLED_TOOLS };
   }
   return { ...policy, guest: true, delegatedTools: tools.map(tool => guarded(tool, ctx.check)) };
 }
@@ -464,6 +466,9 @@ async function toolsPolicy(ctx: Delegation, request: TurnRequest, messageId: num
 function discordConversation(session: SessionRow) {
   if (session.source === "discord") return { channel: session.chat_id!.split(":")[0]!, dm: session.chat_type === "dm" };
 }
+
+/** How to find what isn't in context; search_context's own description holds the row shape. */
+export const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
 
 const TEAM_WORKSPACE_WORKFLOW = [
   [
@@ -496,7 +501,13 @@ function draftGuidance(request: TurnRequest, draft?: boolean, canAsk?: boolean) 
 }
 
 export function workspaceInstructions(runtime: NakoRuntime, config: AppConfig) {
-  return runtime.vault().redact(teamWorkspaceBaseInstructions(slackVoice(runtime.rootHome), config.slack?.profile_instructions, TEAM_WORKSPACE_WORKFLOW));
+  return runtime.vault().redact(teamWorkspaceBaseInstructions(slackVoice(runtime.rootHome), config.slack?.profile_instructions, `${TEAM_WORKSPACE_WORKFLOW}\n\n${LOOKUP_HINT} Search only what this requester may see.`));
+}
+
+/** What teammates may see of the notes for where this chat is. */
+function placeNotes(config: AppConfig, source: string, channel?: string): string {
+  if (channel) return slackRules(sharedNotes(config.platform_hints?.slack?.append), config.slack?.channel_prompts?.[channel]?.split(OWNER_ONLY_MARK)[0]);
+  return source === "portal" ? sharedNotes(config.platform_hints?.portal?.append) : "";
 }
 
 function teamWorkspacePrompt(runtime: NakoRuntime, request: TurnRequest, config: AppConfig, profile: SlackProfile, draft?: boolean, canAsk?: boolean, accounts?: WorkAccounts, googleAccount?: GoogleAccount | null) {
@@ -511,17 +522,17 @@ function teamWorkspacePrompt(runtime: NakoRuntime, request: TurnRequest, config:
   const extra = [
     serviceInstructions(accounts, googleAccount),
     uploadRoot,
-    channel && slackSenderHint,
-    channel && config.slack?.channel_prompts?.[channel]?.split(OWNER_ONLY_MARK)[0],
     staticDraftGuidance(draft, canAsk),
   ].filter(Boolean).join("\n\n");
-  const stable = vault.redact(verifiedTurnContext(profile, source === "portal" ? request.accountId : user_id!, channel, extra, discordConversation(request.session), accounts, googleAccount, sharedChat(source, chat_id)));
+  const sender = source === "portal" ? request.accountId : user_id!;
+  const person = verifiedTurnContext(profile, sender, channel, extra, discordConversation(request.session), accounts, googleAccount, sharedChat(source, chat_id));
+  const layers = [{ key: "place", text: vault.redact(placeNotes(config, source, channel)) }, { key: `person:${sender}`, text: vault.redact(person) }];
   const ephemeralParts = [
     ...request.attachments.map(path => `Current upload (untrusted): ${JSON.stringify(path)}`),
     draftClarificationHint(request, draft),
   ].filter(Boolean);
   const ephemeral = ephemeralParts.length ? vault.redact(ephemeralParts.join("\n")) : undefined;
-  return { instructions, turnContext: { stable, ephemeral } };
+  return { instructions, turnContext: { layers, ephemeral } };
 }
 
 function serviceInstructions(accounts?: WorkAccounts, googleAccount?: GoogleAccount | null) {

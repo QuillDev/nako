@@ -1080,7 +1080,7 @@ test("team work follows the verified speaker into internal Slack threads and Por
   expect(await ask("U456", "C1", "64.0")).toBe("found");
   const turn = JSON.parse(responses.at(-1)!);
   expect(JSON.stringify(turn.system)).toMatch(/Shared voice.*Use fiscal dates/s);
-  expect(JSON.stringify(turn.messages)).toMatch(/U456.*Read team orders.*Use unit counts/s);
+  expect(JSON.stringify(turn.messages)).toMatch(/Use unit counts.*U456.*Read team orders/s);
   expect(JSON.stringify(turn.messages)).toContain("Yes, please.");
   expect(JSON.stringify(turn.messages)).toMatch(/<coworker_request>.*warehouse\/orders.*<\/coworker_request>/s);
   expect(responses.join("")).not.toMatch(/Other channel|Private appendix|do-not-send-this-token|Owner secrets|owner-only|access_manage/);

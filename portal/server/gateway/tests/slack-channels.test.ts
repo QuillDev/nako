@@ -764,6 +764,30 @@ test("the owner and a teammate share one session without the owner's private ins
   } finally { await world.stop(); }
 });
 
+test("a shared thread adds each speaker's rules once and keeps its earlier messages and tool list", async () => {
+  const world = await sharedWorld();
+  try {
+    writeFileSync(join(world.root, "OWNER.md"), "OWNER-PREFERENCES");
+    await world.runtime.config.update(config => {
+      config.platform_hints = { slack: { append: "TEAM-SLACK-NOTES\n<!-- owner only below -->\nPRIVATE-SLACK-NOTES" } };
+      config.slack!.default_profile!.permissions = "TEAM-DEFAULTS";
+      config.slack!.people![0] = { slack_id: "UALEX", extras: "ALEX-EXTRAS" };
+    });
+    for (const [i, user] of ["UALEX", "UOWNER", "UALEX", "UOWNER"].entries()) {
+      world.send({ ...inThread, ts: `101.${i + 1}`, user, text: "<@UBOT> next" });
+      await until(() => world.posts.length === i + 1 && !world.runtime.busy);
+    }
+    const { history } = world.calls[3]!;
+    for (const once of ["TEAM-DEFAULTS", "ALEX-EXTRAS", "OWNER-PREFERENCES", "TEAM-SLACK-NOTES", "WORK-CHANNEL-RULES"]) expect(history.split(once)).toHaveLength(2);
+    expect(world.calls[0]!.history).not.toContain("OWNER-PREFERENCES");
+    expect(history).not.toMatch(/PRIVATE-SLACK-NOTES|WORK-OWNER-RULES|OWNER-ONLY/);
+    for (const [i, call] of world.calls.slice(1).entries()) {
+      expect(call.history.startsWith(world.calls[i]!.history.slice(0, -1))).toBe(true);
+      expect(call.tools).toEqual(world.calls[0]!.tools);
+    }
+  } finally { await world.stop(); }
+});
+
 test("changing a speaker's permissions moves the shared thread to a fresh session; a new speaker doesn't", async () => {
   const world = await sharedWorld();
   const sessions = () => world.runtime.store.db.selectFrom("sessions").select(["id", "end_reason"]).where("chat_id", "=", "CWORK:100.1:shared").orderBy("started_at").execute();

@@ -63,9 +63,11 @@ const PersonSchema = z.strictObject({
   discord_id: z.string().regex(/^[1-9]\d{0,19}$/).optional(),
   portal_account: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/).refine(id => id !== "default" && !Object.hasOwn(Object.prototype, id)).optional(),
   name: z.string().trim().min(1).max(100).optional(),
-  permissions: permissions.optional(), context: z.string().trim().max(8000).optional(),
+  /** `permissions` replaces the team defaults. `extras` adds to them. */
+  permissions: permissions.optional(), extras: permissions.optional(), context: z.string().trim().max(8000).optional(),
   google_email: z.email().toLowerCase().optional(),
-}).refine(p => !!(p.slack_id || p.discord_id || p.portal_account), "Provide a chat identity");
+}).refine(p => !!(p.slack_id || p.discord_id || p.portal_account), "Provide a chat identity")
+  .refine(p => !(p.permissions && p.extras), "Use permissions or extras, not both");
 
 const SlackSchema = z.object({
   people: z.array(PersonSchema).refine(people => {
@@ -373,6 +375,17 @@ export function loadSoulPrompt(rootHome: string): string {
   const soulPath = join(rootHome, "SOUL.md");
   if (!existsSync(soulPath)) return "";
   return readFileSync(soulPath, "utf8").trim();
+}
+
+/** What applies only to the owner's own requests. It joins a chat when the owner talks, shared threads included. */
+export function loadOwnerPrompt(rootHome: string): string {
+  const path = join(rootHome, "OWNER.md");
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : "";
+}
+
+/** The part of the owner's notes teammates may see. Notes without the marker stay private. */
+export function sharedNotes(text = ""): string {
+  return text.includes(OWNER_ONLY_MARK) ? text.split(OWNER_ONLY_MARK)[0]!.trim() : "";
 }
 
 export function sharesThreads(config: AppConfig | undefined, channel: string): boolean {

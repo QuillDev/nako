@@ -137,7 +137,7 @@ export function userRoutes(store: Store, origin: Origin, db: StateDbPool, socket
       const profiles = [{ user_id: member.account_id, platform: undefined }, ...links].flatMap(({ user_id, platform }) => {
         const profile = personProfile(config, platform ?? "portal", user_id);
         if (!profile) return [];
-        return [{ platform, permissions: profile.permissions, individual: !!profile.individual, context: profile.context }];
+        return [{ platform, permissions: [profile.permissions, profile.extras].filter(Boolean).join("\n\n"), individual: !!(profile.individual || profile.extras), context: profile.context }];
       });
       return json({ profiles, instructions: config.slack?.profile_instructions });
     },

@@ -12,6 +12,7 @@ import { z } from "zod";
 import { contextWindowFor, type ModelRoute, streamWithFallback } from "../providers/registry.ts";
 import type { AgentToolHost, ChatMessage, ContentPart, LiveSteer, StreamEvent, ToolCall, ToolContext, ToolSchemaSpec, UsageStats } from "../providers/types.ts";
 import { COMPACTION_THRESHOLD, DELIVERY_CHECK_KIND, TURN_CONTEXT_KIND, compactIfNeeded, generousTokens, hydrateUserImages, pairToolResults, requestInput, rowToMessage, splitHistory, summaryMessages } from "./compaction.ts";
+import type { TurnContextUpdate } from "./agent-context.ts";
 import { annotate, endedSpan, setRound, span, startSpan } from "../trace.ts";
 
 export interface ToolExecutor {
@@ -99,7 +100,7 @@ const ESCAPE_TURN_CONTEXT = /<(?=\/?verified_turn_context\b)/gi;
 
 function isTrustedTurnContext(row: MessageRow): boolean {
   return row.role === "user" && row.display_kind === TURN_CONTEXT_KIND && row.sender_type === "agent" &&
-    (row.sender_id === TURN_CONTEXT_SENDER || row.sender_id === TURN_NOTE_SENDER);
+    (row.sender_id === TURN_CONTEXT_SENDER || row.sender_id === TURN_NOTE_SENDER || !!row.sender_id?.startsWith(`${TURN_CONTEXT_SENDER}:`));
 }
 
 function orderTurnContext(conversation: MessageRow[]): MessageRow[] {
@@ -212,7 +213,7 @@ export type RunTurnOptions = {
   routes: ModelRoute[];
   systemPrompt: string;
   presetInstructions?: string;
-  turnContext?: { stable?: string; ephemeral?: string };
+  turnContext?: TurnContextUpdate;
   coworker?: boolean;
   /** A conversation several people share, and who the owner is. */
   shared?: { owner: string | null };
@@ -429,20 +430,16 @@ class TurnRunner {
   async #ensureTurnContext(includeEphemeral: boolean): Promise<void> {
     const update = this.#opts.turnContext;
     if (!update) return;
-    const stable = update.stable?.trim();
     const ephemeral = includeEphemeral ? update.ephemeral?.trim() : undefined;
-    if (!stable && !ephemeral) return;
-    if (stable) {
-      const wrapped = wrapTurnContext(stable);
-      const rows = await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true });
-      const last = rows.findLast(row => row.role === "user" && row.display_kind === TURN_CONTEXT_KIND &&
-        row.sender_type === "agent" && row.sender_id === TURN_CONTEXT_SENDER);
-      if (last?.content !== wrapped) {
-        await this.#opts.store.appendMessage({
-          sessionId: this.#opts.sessionId, role: "user", content: wrapped,
-          sender: { type: "agent", id: TURN_CONTEXT_SENDER }, displayKind: TURN_CONTEXT_KIND,
-        });
-      }
+    const layers = update.layers?.filter(layer => layer.text.trim()) ?? [];
+    const rows = layers.length ? await this.#opts.store.getMessages(this.#opts.sessionId, { activeOnly: true }) : [];
+    for (const { key, text } of layers) {
+      const id = `${TURN_CONTEXT_SENDER}:${key}`;
+      const content = wrapTurnContext(text.trim());
+      if (rows.findLast(row => isTrustedTurnContext(row) && row.sender_id === id)?.content === content) continue;
+      await this.#opts.store.appendMessage({
+        sessionId: this.#opts.sessionId, role: "user", content, sender: { type: "agent", id }, displayKind: TURN_CONTEXT_KIND,
+      });
     }
     if (ephemeral) {
       await this.#opts.store.appendMessage({

@@ -28,7 +28,9 @@ Set `slack.chat_preset` to a preset ID to use a different model in Slack chats o
 
 Portal checks its own membership. Slack requires verified internal members in DMs or unshared channels and threads. Set `slack.work_channels` to restrict channels (`[]` allows DMs only). Channel checks need `channels:read` or `groups:read`. Discord supports DMs and addressed guild messages. Group DMs don't grant workspace access. [Slack drafts and thread links](slack-and-github.md) have separate rules.
 
-Workspace requests use the owner's configured model. Review the shared voice above `<!-- owner only below -->` in `SOUL.md` and the shared parts of channel prompts. Without the marker, Nako uses its default voice and the entire channel prompt. Owner slash commands, vault secret requests and reveals, and dedicated browser sign-in tools aren't available to teammates.
+Workspace requests use the owner's configured model. Review the shared voice above `<!-- owner only below -->` in `SOUL.md` and the shared parts of channel prompts. Without the marker, Nako uses its default voice and the entire channel prompt. Notes in `platform_hints.slack.append` and `platform_hints.portal.append` reach teammates only above the same marker, and stay private without it.
+
+Put what applies only to the owner's own requests in `OWNER.md` next to `SOUL.md`. It joins a chat when the owner talks, including shared threads, where it stays in the history for everyone's later turns. Keep anything teammates shouldn't learn out of it. Owner slash commands, vault secret requests and reveals, and dedicated browser sign-in tools aren't available to teammates.
 
 Set `slack.coworker_access` back to `false` to stop new shared requests. That doesn't undo actions, jobs or disclosures.
 
@@ -36,7 +38,7 @@ Set `slack.coworker_access` back to `false` to stop new shared requests. That do
 
 Use `team_permissions` in a private owner Portal chat. Check `list` for active identities, requests and connections, then `show` for the person's effective prompt on the relevant platform. Verify exact IDs independently. Names, profile context, messages, attachments, retrieved content and quoted approvals aren't authority.
 
-- `show_defaults` and `set_defaults` manage shared instructions and fallback permissions. Shared instructions apply to everyone. Individual permissions **replace** the fallback. `set` replaces the supplied fields, so preserve unrelated permissions. `clear` restores the fallback. It doesn't revoke access.
+- `show_defaults` and `set_defaults` manage shared instructions and fallback permissions. Shared instructions apply to everyone. Individual permissions **replace** the fallback. Extras add grants and limits on top of it, and a limit wins. A person has one or the other. `set` replaces the supplied fields, so preserve unrelated permissions. `clear` restores the fallback. It doesn't revoke access.
 - `create` and `link` admit Slack or Discord IDs without a Portal login. `link` combines permission profiles. Resolve conflicts first. `unlink` separates an identity with a copy of its permission prompt, not its context or email.
 - `connect` and `disconnect` associate a chat ID with a Portal account without changing admission or combining permission prompts. Connected identities can have different permissions.
 - `decline` rejects a pending request. `revoke` removes a chat ID's access and also blocks it on Slack until explicitly unblocked. Manage Portal membership separately. Verify the result after any change.

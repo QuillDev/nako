@@ -24,7 +24,7 @@ export function personProfile(config: AppConfig, source: string, id: string): Sl
   const person = personFor(config, source, id);
   if (!person) return slack.default_profile;
   return { team: slack.default_profile.team, permissions: person.permissions ?? slack.default_profile.permissions,
-    individual: person.permissions !== undefined, context: person.context, portal_account: person.portal_account };
+    individual: person.permissions !== undefined, extras: person.extras, context: person.context, portal_account: person.portal_account };
 }
 
 // Absent versions must leave existing conversation keys unchanged.

@@ -6,12 +6,15 @@ import { ConfigStore } from "../db/config.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { GOOGLE_CHAT, workKey, workRevision, type WorkService } from "../db/work.ts";
 import { SecretsVault } from "../vault/vault.ts";
+import { accountService, provideAccount } from "./account-services.ts";
+import { erpAccount } from "./erp-account.ts";
 import { activeMemberHome, memberHome } from "./member.ts";
 import { configuredGoogle, googleLogin } from "./google-oauth.ts";
-import { type GoogleConsent, type GoogleProduct, applicationLogin, LoginRefused, oauthLogin, WorkLogin } from "./work-oauth.ts";
+import { type GoogleConsent, type GoogleProduct, LoginRefused, WorkLogin } from "./work-oauth.ts";
 
-export { ERP_ORIGIN } from "./work-oauth.ts";
 export { workRevision, type WorkService };
+provideAccount("erp", erpAccount);
+
 type Store = Pick<SessionStore, "getKv" | "setKv">;
 
 // Portal, the gateway and workers can race to spend the same single-use refresh token.
@@ -78,15 +81,21 @@ async function checkGoogle(root: string, store: Store, login: WorkLogin) {
 }
 
 async function renew(service: WorkService, login: WorkLogin) {
-  if (service !== "erp") throw new LoginRefused();
-  if (login.application) return applicationLogin(login.application);
+  const account = accountService(service);
+  if (!account) throw new LoginRefused();
+  if (login.application) {
+    if (!account.application) throw new LoginRefused();
+    return account.application(login.application);
+  }
   if (!login.clientId || !login.refresh) throw new LoginRefused();
-  return oauthLogin(login.clientId, { refresh_token: login.refresh });
+  return account.signIn(login.clientId, { refresh_token: login.refresh });
 }
 
-async function checkErp(store: Store) {
-  const erp = (await new ConfigStore(store).get()).modules?.erp;
-  if (erp?.enabled === false || erp?.settings?.mcp_enabled === false) throw new LoginRefused();
+/** A module's sign-in works only while its module and tools are on. */
+async function checkModule(store: Store, service: WorkService) {
+  if (!accountService(service)) return;
+  const module = (await new ConfigStore(store).get()).modules?.[service];
+  if (module?.enabled === false || module?.settings?.mcp_enabled === false) throw new LoginRefused();
 }
 
 async function activeLogin(root: string, store: Store, account: string, service: WorkService, revision: string) {
@@ -94,11 +103,11 @@ async function activeLogin(root: string, store: Store, account: string, service:
     const home = await activeMemberHome(root, store, account);
     const valid = () => current(root, store, account, service, home, revision);
     if (!revision || !await valid()) throw new LoginRefused();
-    if (service === "erp") await checkErp(store);
+    await checkModule(store, service);
     const login = secret(home, service, revision);
     if (!login) throw new LoginRefused();
     const refreshGoogle = service === "google" ? await checkGoogle(root, store, login) : undefined;
-    // ERP OAuth expires_in marks the earliest rotation time, not the end of the session.
+    // A module's OAuth expires_in marks the earliest rotation time, not the end of the session.
     const margin = login.application || refreshGoogle ? 60_000 : 0;
     if (login.expires === null || login.expires > Date.now() + margin) return login;
     let next: WorkLogin;
@@ -110,7 +119,7 @@ async function activeLogin(root: string, store: Store, account: string, service:
       throw err;
     }
     secret(home, service, revision, next);
-    if (service === "erp") await checkErp(store);
+    await checkModule(store, service);
     return next;
   });
 }
@@ -133,7 +142,7 @@ export async function workStatus(root: string, store: Store, account: string, se
 }
 
 function reconnect(service: WorkService) {
-  return new Error(`Reconnect ${service === "github" ? "GitHub" : service === "google" ? "Google" : "the ERP"} in Portal's connected accounts.`);
+  return new Error(`Reconnect ${service === "github" ? "GitHub" : service === "google" ? "Google" : accountService(service)?.label ?? service} in Portal's connected accounts.`);
 }
 
 export async function workGithubLogin(root: string, store: Store, account: string, revision: string) {

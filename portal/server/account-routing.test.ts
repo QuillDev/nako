@@ -11,7 +11,8 @@ import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import type { FetchLike } from "../../agent/src/providers/http.ts";
-import { ERP_ORIGIN, rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
+import { erpAccount } from "../../agent/src/providers/erp-account.ts";
+import { rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
 import { ProviderInfo } from "./contracts/providers.ts";
@@ -1061,6 +1062,8 @@ test("members can only download exports delivered by the assistant in their own 
   symlinkSync(copy, file);
   expect((await request(member, link)).status).toBe(404);
 });
+
+const ERP_ORIGIN = erpAccount.issuer;
 
 async function workPortal() {
   const { app, api, owner, request, cookie, invite, runtime, store } = await memberPortal();

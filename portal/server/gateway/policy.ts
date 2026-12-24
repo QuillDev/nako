@@ -7,7 +7,7 @@ import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { continuationRequest } from "./delegation/continuations.ts";
 import { machineChat } from "./machines.ts";
 import { sharedPolicy } from "./delegation/shared-thread.ts";
-import { chatScope, privateMemberAccess, restrictedPolicy } from "./delegation/policy.ts";
+import { chatScope, LOOKUP_HINT, privateMemberAccess, restrictedPolicy } from "./delegation/policy.ts";
 import type { PortalApiCall } from "./tools/groups.ts";
 import type { SendMessageFn } from "./tools/messaging.ts";
 import { assertTrustedOrigin, deliveryCheck, describeTaskOrigin, postedTo, privateSlackReply, readTaskOrigin } from "./task-origin.ts";
@@ -15,9 +15,6 @@ import type { TurnPolicy } from "../../../agent/src/agent/agent-context.ts";
 import type { AppConfig } from "../../../agent/src/config/index.ts";
 import type { ModuleChat } from "./modules/api.ts";
 import { platformChat, sharedChat, type NakoRuntime, type TurnRequest } from "./runtime.ts";
-
-/** How to find what isn't in context; search_context's own description holds the row shape. */
-const LOOKUP_HINT = "Finding what isn't in your context: before answering about earlier work, a person, a decision, a doc, or anything Slack or Discord said, look it up instead of guessing. First decide where the answer most likely lives from what's asked (a decision or ask: Slack, Discord and past chats; a spec, plan or number: docs; a meeting: Calendar, then docs; whether something shipped: GitHub; ledger facts: the ERP docs and the data). search_context searches chats, Slack, Discord and cached docs in one call; start there with plain words, narrow with channels, dates or sql, then read the matching thread or doc. Then check the other sources (Gmail, Calendar, GitHub, live data, Drive beyond the cache) before saying it isn't there. If nothing turns up, say where you looked and offer to ask whoever would know.";
 
 export function activeMember(accountId: string, role: string | null) {
   return typeof accountId === "string" && /^[A-Za-z0-9_-]+$/.test(accountId) && accountId !== "default"
@@ -76,6 +73,10 @@ function desktopAuthHint(config: AppConfig) {
   return `For desktop sign-in use Nakopass directly: tool_call({calls:[{name:"browser_sign_in",arguments:{desktop,url,account}}]}). Omit url for the current tab. Use the exact account from owner context, ask if unclear, and never retry a pending challenge. Only use browser_register_passkey when asked to save a passkey.`;
 }
 
+function portalNotes(source: string, config: AppConfig) {
+  return source === "portal" ? config.platform_hints?.portal?.append : undefined;
+}
+
 async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: ModuleChat, modules?: ModulePolicy) {
   const extra = request.session.source === "portal"
     ? "You are chatting in the user's private Nako Portal app. The user tags chats as @session:<id> (read it with session_search session_id) and chat groups as @group:<id> (read it with group_overview)."
@@ -101,7 +102,7 @@ async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: Module
     if (!checkAccess || request.requesterId !== "owner" || (!owner && !continuation)) {
       return {
         guest: false as const, onlyTools: new Set(["skydive_control", "skill_view", "skills_list", "search_context"]), allowSilent,
-        turnContext: { stable: checkAccess ? hints : "Dive is disconnected. Ask the owner to start again from the desktop viewer." },
+        turnContext: { layers: [{ key: "place", text: checkAccess ? hints ?? "" : "Dive is disconnected. Ask the owner to start again from the desktop viewer." }] },
       };
     }
     await checkAccess();
@@ -109,7 +110,7 @@ async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: Module
   // System instructions are saved when a chat starts. Takeover state changes every turn, and Slack rules must reach chats already open.
   const live = dive || chat.source === "slack";
   const instructions = [extra, !dive && desktopAuthHint(config), !live && hints].filter(Boolean).join("\n\n");
-  return { instructions, guidance: live ? hints : undefined, checkAccess, allowSilent };
+  return { instructions, guidance: live ? hints : portalNotes(chat.source, config), checkAccess, allowSilent };
 }
 
 function permissionHint(turnTools: RegisteredTool[]) {
@@ -199,7 +200,6 @@ async function senderPolicy(runtime: NakoRuntime, request: TurnRequest, config: 
   if (prompt.onlyTools) return prompt;
   const { instructions, guidance, allowSilent, checkAccess } = prompt;
   const origin = await readTaskOrigin(runtime.store, session);
-  const stable = [origin && describeTaskOrigin(origin), guidance].filter(Boolean).join("\n\n");
   const work = await acceptedHelpPolicy(runtime, modules, origin, request);
   if (work) return withWorkInstructions(instructions, work);
   const sharedOwner = scope === "owner" && request.session.chat_type !== "dm";
@@ -218,7 +218,7 @@ async function senderPolicy(runtime: NakoRuntime, request: TurnRequest, config: 
       }
     } : checkAccess,
     instructions: [instructions, LOOKUP_HINT, permissionHint(turnTools), request.session.temporary && TEMPORARY_HINT].filter(Boolean).join("\n\n"),
-    turnContext: stable ? { stable } : undefined,
+    turnContext: { layers: [{ key: "place", text: guidance ?? "" }, { key: "task", text: origin ? describeTaskOrigin(origin) : "" }] },
     // A thread can receive its reply target while it is already running.
     checkDelivery: async tools => {
       const current = await readTaskOrigin(runtime.store, request.session.id);

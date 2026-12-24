@@ -11,7 +11,7 @@ export function createSecretTools(deps: {
   onSecretRequest?: (req: SecretRequest, ctx: ToolContext) => void | Promise<void>;
 }): RegisteredTool[] {
   const list = defineTool({
-    name: "secret_list",
+    name: "secret_list", deferred: true,
     description: "The secrets stored on this machine: names, notes and who added them. Never returns values.",
     parameters: z.object({}),
     execute: async () => ({
@@ -20,7 +20,7 @@ export function createSecretTools(deps: {
   });
 
   const request = defineTool({
-    name: "secret_request",
+    name: "secret_request", deferred: true,
     description:
       "Ask the user to store a secret (password, API key, token) in the vault through a secure card, instead of pasting it in chat. Use the stored name afterwards; the value never enters the conversation.",
     parameters: z.object({

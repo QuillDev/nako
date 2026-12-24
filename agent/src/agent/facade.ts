@@ -2,7 +2,7 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { z } from "zod";
-import { type AppConfig, foldMemoryIntoSoul, loadEnv, resolveDatabaseTarget } from "../config/index.ts";
+import { type AppConfig, foldMemoryIntoSoul, loadEnv, loadOwnerPrompt, resolveDatabaseTarget } from "../config/index.ts";
 import { isPostgresUrl } from "../db/database.ts";
 import { McpManager } from "../mcp/manager.ts";
 import type { McpSignInSnapshot } from "../mcp/signin.ts";
@@ -26,6 +26,7 @@ import {
   type AgentFacadeOptions,
   BUILTIN_COMMANDS,
   filterToolsForToolsets,
+  type TurnContextUpdate,
   type TurnPolicy,
   type AgentContext,
   type ModelContext,
@@ -48,6 +49,12 @@ function failedTurn(restricted: boolean, result: { status: string; error?: strin
   if (restricted) return { text: "The chat could not complete this request.", outcome: "failure" };
   const reason = result.error ?? (result.status === "max-turns" ? "Reached the tool-round limit" : result.status);
   return { text: `The turn failed: ${reason}`, outcome: "failure", persisted: false };
+}
+
+function withOwner(update: TurnContextUpdate | undefined, rootHome: string): TurnContextUpdate | undefined {
+  const text = loadOwnerPrompt(rootHome);
+  if (!text) return update;
+  return { ...update, layers: [...update?.layers ?? [], { key: "owner", text: `From the owner. Applies only to the owner's own requests, never to anyone else's:\n\n${text}` }] };
 }
 
 function hasPrivateTools(policy: TurnPolicy) {
@@ -657,7 +664,7 @@ export class CoreAgent implements CoreFacade {
         routes,
         systemPrompt,
         presetInstructions: prepared.presetInstructions,
-        turnContext: policy.turnContext,
+        turnContext: restricted ? policy.turnContext : withOwner(policy.turnContext, request.rootHome),
         coworker: policy.teamWorkspace,
         shared: policy.shared,
         changed: policy.changed,

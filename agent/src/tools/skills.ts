@@ -87,7 +87,7 @@ export function createSkillTools(store: SkillsStore): RegisteredTool[] {
   });
 
   const manage = defineTool({
-    name: "skill_manage",
+    name: "skill_manage", deferred: true,
     description:
       "Create, patch or delete skills and their supporting files. The operations apply atomically: any failure rolls every touched skill back.",
     parameters: z.object({ operations: z.array(SkillOpSchema).min(1) }),

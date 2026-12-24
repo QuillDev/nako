@@ -58,10 +58,13 @@ export type AgentContext = ModelContext & {
   mcp: McpManager;
 };
 
+/** One purpose per layer. The key names what it replaces, like `person:U1`. */
+export type ContextLayer = { key: string; text: string };
+
 /** Dynamic per-turn context appended at the bottom of history instead of editing the system prompt. */
 export type TurnContextUpdate = {
-  /** Session/speaker/permissions/account block; appended once and again only when changed or after compaction. */
-  stable?: string;
+  /** Where the chat is, who is talking and so on. Each is appended once, and again only when its own text changes or after compaction. */
+  layers?: ContextLayer[];
   /** Per-turn additions (uploads, one-turn hints); appended once on this turn. */
   ephemeral?: string;
 };

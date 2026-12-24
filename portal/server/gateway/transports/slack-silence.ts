@@ -7,6 +7,11 @@ export function slackSilence(text: string): { emoji?: string } | null {
 }
 
 const finishWork = "Finish an accepted request with an answer or a concrete blocker, unless the requester cancels or you already delivered the answer. Apply corrections. A later aside or exchange with someone else does not cancel pending work.";
+/** Slack's rules and notes, the same text whoever talks. They replace the copy older chats saved in their system prompt. */
+export function slackRules(...notes: (string | undefined)[]): string {
+  return ["Rules for this Slack chat. They replace any earlier Slack or channel rules in this conversation or its system instructions.", slackReplyHint, slackSenderHint, ...notes].filter(Boolean).join("\n\n");
+}
+
 /** For scheduled posts, which have no message to react to. */
 export const slackSilenceHint = `${finishWork} Only when nothing is owed, return exactly NO_REPLY with no other text, formatting, tool calls or attachments. Decide before streaming a reply. In shared conversations, answer direct mentions and relevant follow-up questions; stay silent on acknowledgments and exchanges addressed to others.`;
 /** For chats, where a message that needs no answer gets a reaction. */

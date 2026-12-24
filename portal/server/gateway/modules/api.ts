@@ -47,7 +47,7 @@ export { sharesThreads, slackSettings, type AppConfig } from "../../../../agent/
 export { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 export { chunkText, extractMediaLines, TURN_FAILED_NOTE } from "../transports/text.ts";
 export { saysName, slackNames } from "../transports/slack-names.ts";
-export { SLACK_NO_REPLY, slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
+export { slackSenderHint, slackSilence, slackSilenceHint } from "../transports/slack-silence.ts";
 
 export const GOOGLE_BLOCK = "nako_google_answer";
 

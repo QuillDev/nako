@@ -76,7 +76,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
         model: body.model, tools: (body.tools ?? []).map((t: { name: string }) => t.name),
       });
       if (said.includes("HOLD")) await answer.promise;
-      reply = said.includes("NO_REPLY-BAIT") ? "NO_REPLY" : `heard ${calls.length}`;
+      reply = said.includes("REACT-BAIT") ? "NO_REPLY :heart:" : said.includes("NO_REPLY-BAIT") ? "NO_REPLY" : `heard ${calls.length}`;
     }
     return new Response([
       `data: ${JSON.stringify({ type: "response.output_text.delta", delta: reply })}`,
@@ -94,6 +94,11 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   ] });
   const posts: Array<{ channel: string; text: string; thread_ts?: string }> = [];
   const eyes: string[] = [];
+  const reactions: Array<{ name: string; timestamp: string }> = [];
+  const react = ({ name, timestamp }: { name: string; timestamp: string }) => {
+    if (name === "eyes") eyes.push(timestamp);
+    else reactions.push({ name, timestamp });
+  };
   const profile = { email: "", confirmed: false };
   let cleared = 0;
   let sockets: ServerWebSocket<undefined>[] = [];
@@ -114,7 +119,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
         posts.push({ channel, text, ...(thread_ts ? { thread_ts } : {}) });
         return Response.json({ ok: true, ts: `900.${posts.length}` }); }
       if (url.pathname === "/reactions.remove") { cleared++; return Response.json({ ok: true }); }
-      if (url.pathname === "/reactions.add") { eyes.push((await req.json()).timestamp); return Response.json({ ok: true }); }
+      if (url.pathname === "/reactions.add") { react(await req.json()); return Response.json({ ok: true }); }
       if (url.pathname === "/conversations.replies") {
         const form = await req.formData();
         if (form.get("channel") === "CWORK" && form.get("ts") === "100.1") return Response.json({ ok: true, messages: [
@@ -156,7 +161,7 @@ async function slackWorld(extra: Record<string, unknown> = {}, slackExtra: Parti
   await slack.start(); await until(() => sockets.length === 1);
   let n = 0;
   return {
-    calls, posts, profile, judge, judged, eyes, judgePrompts, judgeModels, runtime, root, slack,
+    calls, posts, profile, judge, judged, eyes, reactions, judgePrompts, judgeModels, runtime, root, slack,
     history, answer, get holdingHistory() { return holdingHistory; },
     async decided(ts: string) {
       await until(async () => (await runtime.platformLog.query({ kinds: ["decision"] })).some(row => row.target_id === ts));
@@ -389,6 +394,16 @@ test("a side comment that gets past the judge can stay silent without a public f
   try {
     world.send({ user: "UALEX", channel: "CFREE", text: "sounds good NO_REPLY-BAIT" });
     await until(() => world.calls.length === 1 && !world.runtime.busy);
+    expect(world.posts).toEqual([]);
+  } finally { await world.stop(); }
+});
+
+test("praise that tags the bot gets a reaction and no post", async () => {
+  const world = await slackWorld();
+  try {
+    world.send({ user: "UALEX", channel: "CWORK", text: "<@UBOT> good job REACT-BAIT" });
+    await until(() => world.calls.length === 1 && !world.runtime.busy);
+    expect(world.reactions).toEqual([{ name: "heart", timestamp: "100.1" }]);
     expect(world.posts).toEqual([]);
   } finally { await world.stop(); }
 });

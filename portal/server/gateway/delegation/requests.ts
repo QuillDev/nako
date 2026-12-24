@@ -15,7 +15,7 @@ import type { PortalFile } from "../transports/portal-link.ts";
 import type { InboundFile, NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { TurnPolicy } from "../../../../agent/src/agent/agent-context.ts";
 import { writeTaskOrigin, type TaskOrigin } from "../task-origin.ts";
-import { SLACK_NO_REPLY } from "../transports/slack-silence.ts";
+import { slackSilence } from "../transports/slack-silence.ts";
 import { importHelp } from "./approval.ts";
 import { conversation, conversationLink, instructionContext, memberContext, privateContent, readOrigin, type Origin } from "./request-source.ts";
 
@@ -167,7 +167,7 @@ async function deliverExternal(runtime: NakoRuntime, row: Row, origin: Origin, t
 }
 
 function publicText(runtime: NakoRuntime, text: string) {
-  return !!text && text !== SLACK_NO_REPLY && !privateContent.test(text) && !text.includes("\0") &&
+  return !!text && !slackSilence(text) && !privateContent.test(text) && !text.includes("\0") &&
     !text.includes(runtime.rootHome) && !/(?:^|[\s(`])(?:file:\/\/|~\/|\/(?:home|Users|root|tmp|var|etc|work|inputs|team-exports)\/)/i.test(text) &&
     runtime.vault().redact(text) === text;
 }

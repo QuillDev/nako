@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { SLACK_NO_REPLY } from "../transports/slack-silence.ts";
+import { slackSilence } from "../transports/slack-silence.ts";
 import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
 
 export type SendMessageFn = (args: {
@@ -32,7 +32,7 @@ export function createMessagingTools(send: SendMessageFn): RegisteredTool[] {
         const text = [args.message, ...(args.media_files ?? []).map((p) => `MEDIA:${p}`)].filter(Boolean).join("\n");
         const target = args.target.trim();
         const platform = target === "origin" ? ctx.platform : target.split(":")[0];
-        if (platform === "slack" && text.trim() === SLACK_NO_REPLY) return { ok: true, skipped: true };
+        if (platform === "slack" && slackSilence(text)) return { ok: true, skipped: true };
         if (!text.trim() && !args.blocks?.length) return { error: "Message and media_files are both empty" };
         if (args.blocks?.length && platform !== "slack") return { error: "blocks only work for Slack targets" };
         return send({

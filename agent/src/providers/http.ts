@@ -30,6 +30,10 @@ export function isContextOverflow(error: unknown): boolean {
     && /context_length_exceeded|exceeds (?:the |this model.s )?context window|maximum context length|prompt is too long/i.test(error.body);
 }
 
+export function isProviderServerError(error: unknown): boolean {
+  return error instanceof ProviderHttpError && error.status >= 500;
+}
+
 /** True for failures worth retrying on another route: rate limits, overload, 5xx, and network errors. */
 export function isRetryableProviderError(error: unknown): boolean {
   if (error instanceof ProviderHttpError) {

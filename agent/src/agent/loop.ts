@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { isContextOverflow, PromptByteLimitError } from "../providers/http.ts";
+import { isContextOverflow, isProviderServerError, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
 import { callDetail, exitCodeOf } from "../tools/call-detail.ts";
@@ -182,6 +182,8 @@ export type TurnResult = {
   usage: UsageStats;
   route?: { provider: string; model: string };
   error?: string;
+  /** The model provider kept failing on its side. */
+  providerDown?: boolean;
   handoff?: Handoff;
 };
 
@@ -379,6 +381,7 @@ class TurnRunner {
   #errorKey = "";
   #errorCount = 0;
   #error: string | undefined;
+  #providerDown = false;
   /** The round being streamed, kept so an abort can persist what arrived. */
   #partial: RoundOutput | null = null;
   #providerRanTool = false;
@@ -843,6 +846,7 @@ class TurnRunner {
   async #streamFailed(error: unknown): Promise<TurnStatus> {
     if (!isAbort(error, this.#opts.signal)) {
       this.#error = error instanceof Error ? error.message : String(error);
+      this.#providerDown = isProviderServerError(error);
       return "error";
     }
     const partial = this.#partial;
@@ -959,6 +963,7 @@ class TurnRunner {
     });
     if (this.#lastRoute) result.route = { provider: this.#lastRoute.provider, model: this.#lastRoute.model };
     if (this.#error) result.error = this.#error;
+    if (this.#providerDown) result.providerDown = true;
     if (status === "handoff") result.handoff = this.#handoff;
     this.#callbacks.onTurnComplete?.(result);
     return result;

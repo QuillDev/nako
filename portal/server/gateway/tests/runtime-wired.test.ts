@@ -416,7 +416,7 @@ test("switches a member's existing chat and linked Slack to personal service log
   cleanups.push(() => runtime.close());
   const { store } = runtime;
   await store.setKv("portal:role:work", "user");
-  await runtime.config.set({ modules: { slack: { enabled: true }, discord: { enabled: true } },
+  await runtime.config.set({ modules: { slack: { enabled: true }, discord: { enabled: true }, erp: { enabled: true } },
     model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
       coworker_access: true, team_preset: "staff", default_profile: { team: "TTEST", permissions: "Only check shipments." },
     } });

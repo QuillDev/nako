@@ -2674,3 +2674,29 @@ test("a custom module from the owner's folder works like a built-in one, and bro
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test("a custom module connects its server only while it is on", async () => {
+  const home = mkdtempSync(join(tmpdir(), "nako-custom-service-"));
+  mkdirSync(join(home, "modules", "wiki"), { recursive: true });
+  writeFileSync(join(home, "modules", "wiki", "index.ts"), `
+    export const sdk = 1;
+    export default ({ z, defineModule, services }) => defineModule({
+      title: "Wiki",
+      settings: z.object({ url: z.string().default("https://wiki.example.test/mcp"), ...services.documentSettings.shape }),
+      validate: ctx => ctx.settings.url.startsWith("https://") ? null : "Use HTTPS",
+      mcp: (ctx, config, enabled) => enabled ? { name: "wiki", config: { url: ctx.settings.url } } : { name: "wiki" },
+    });`);
+  const w = await world(await loadCustomModules(home, []));
+  try {
+    const servers = async () => w.host.mcp(await w.runtime.config.get());
+    expect(await servers()).toEqual([]);
+    await expect(w.host.set("wiki", { enabled: true, settings: { url: "http://wiki.example.test" } })).rejects.toThrow("Use HTTPS");
+    await w.host.set("wiki", { enabled: true, settings: { url: "https://wiki.example.test/mcp" } });
+    expect(await servers()).toEqual([{ name: "wiki", config: { url: "https://wiki.example.test/mcp" } }]);
+    await w.host.set("wiki", { enabled: false });
+    expect(await servers()).toEqual([{ name: "wiki" }]);
+  } finally {
+    w.host.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

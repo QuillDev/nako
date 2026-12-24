@@ -95,7 +95,7 @@ async function renew(service: WorkService, login: WorkLogin) {
 async function checkModule(store: Store, service: WorkService) {
   if (!accountService(service)) return;
   const module = (await new ConfigStore(store).get()).modules?.[service];
-  if (module?.enabled === false || module?.settings?.mcp_enabled === false) throw new LoginRefused();
+  if (!module?.enabled || module?.settings?.mcp_enabled === false) throw new LoginRefused();
 }
 
 async function activeLogin(root: string, store: Store, account: string, service: WorkService, revision: string) {

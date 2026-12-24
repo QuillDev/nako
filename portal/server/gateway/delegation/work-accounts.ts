@@ -39,7 +39,7 @@ export async function accountTools(ctx: Delegation, accountId: string | null, ac
   const googleAccount = accountId && googleRevision && googleRevision !== "blocked"
     ? await workGoogleInfo(rootHome, store, accountId, googleRevision)
     : null;
-  const service = accounts.erp && accounts.erp !== "blocked" ? memberService("erp") : undefined;
+  const service = accounts.erp && accounts.erp !== "blocked" && config.modules?.erp?.enabled ? memberService("erp") : undefined;
   const tools = service ? service.tools(ctx, credentials("erp"), config) : [];
   return { tools, work: { accounts, scope, login, google, googleAccount, sources: replacedSources(config, accounts) } };
 }

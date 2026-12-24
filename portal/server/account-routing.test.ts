@@ -1067,6 +1067,7 @@ const ERP_ORIGIN = erpAccount.issuer;
 
 async function workPortal() {
   const { app, api, owner, request, cookie, invite, runtime, store } = await memberPortal();
+  await runtime.config.set({ modules: { erp: { enabled: true } } });
   const alice = await invite("Alice");
   const bob = await invite("Bob");
   const me = api(alice);
@@ -1210,12 +1211,14 @@ test("ERP application replaces personal access; disconnect and re-invite never r
   const personal = (await revision("erp"))!;
   expect(await workBearer(...args, "erp", personal)).toBe("personal");
   const config = new ConfigStore(args[1]);
-  for (const erp of [{ enabled: false }, { settings: { mcp_enabled: false } }]) {
+  for (const erp of [{ enabled: false }, { enabled: true, settings: { mcp_enabled: false } }]) {
     await config.set({ modules: { erp } });
     expect(await me("me/services")).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
     await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
   }
   await config.set({});
+  await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
+  await config.set({ modules: { erp: { enabled: true } } });
   expect(await workBearer(...args, "erp", personal)).toBe("personal");
   const refused = await request(alice, "/api/me/services/application", { client_id: "example", client_secret: "sensitive refusal" });
   expect(refused.status).toBe(400);

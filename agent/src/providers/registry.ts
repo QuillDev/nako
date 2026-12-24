@@ -2,7 +2,9 @@
 import { listMemberAgyModels, memberAgyClient } from "./member-agy.ts";
 import { memberFetch } from "./member-http.ts";
 import { type ClaudeAccountStore, ClaudeCliClient } from "./claude-cli.ts";
-import type { ClaudePool } from "./claude-pool.ts";
+import { AccountPool } from "./account-pool.ts";
+import { CodexClient } from "./codex.ts";
+import { codexUsage } from "./usage.ts";
 import { type CustomProvider, customSlug, providerSecret } from "./custom.ts";
 import type { AppConfig } from "../config/index.ts";
 import { AnthropicClient, type CredentialSource } from "./anthropic.ts";
@@ -152,7 +154,7 @@ export type ModelRoute = { provider: string; model: string; client: ProviderClie
 
 /** These clients only return completions and tool requests. Other local agent CLIs can act on the host. */
 export function isCompletionOnly({ client }: ModelRoute): boolean {
-  return (client instanceof ClaudeCliClient && client.completionOnly) || client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof GeminiClient;
+  return (client instanceof ClaudeCliClient && client.completionOnly) || client instanceof AnthropicClient || client instanceof OpenAIChatClient || client instanceof OpenAIResponsesClient || client instanceof CodexClient || client instanceof GeminiClient;
 }
 
 function subscription(provider: string) {
@@ -166,8 +168,7 @@ export function hasProviderProxy(config: AppConfig, provider: string) {
 export type RegistryOptions = {
   auth: AuthLoader;
   secret?: (name: string) => string | null;
-  claudeAccountStore?: ClaudeAccountStore;
-  claudePool?: ClaudePool;
+  accountStore?: ClaudeAccountStore;
   config?: AppConfig;
   fetch?: FetchLike;
   /** Per-provider base URL overrides (tests, proxies). */
@@ -183,6 +184,7 @@ export class ProviderRegistry {
   readonly #secret: RegistryOptions["secret"];
   readonly claude: ClaudeCliClient;
   readonly #sharedClaude: ClaudeCliClient;
+  readonly codexPool: AccountPool;
   #agy: { command: string; client: AntigravityClient } | undefined;
   #config: AppConfig;
   readonly #fetch: FetchLike | undefined;
@@ -192,8 +194,12 @@ export class ProviderRegistry {
   constructor(options: RegistryOptions) {
     this.#auth = options.auth;
     this.#secret = options.secret;
-    this.claude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, options.claudePool);
-    this.#sharedClaude = new ClaudeCliClient(options.auth, "claude", options.claudeAccountStore, this.claude.pool, true);
+    this.claude = new ClaudeCliClient(options.auth, "claude", options.accountStore);
+    this.#sharedClaude = new ClaudeCliClient(options.auth, "claude", options.accountStore, this.claude.pool, true);
+    this.codexPool = new AccountPool(async account => {
+      const credential = await this.#auth.resolve("openai-codex", account.source);
+      return (await codexUsage(credential, this.#fetch ?? fetch, this.#baseUrls["openai-codex"])).windows;
+    }, options.accountStore);
     this.#config = options.config ?? {};
     this.#fetch = options.fetch;
     this.#customFetch = options.auth.member ? memberFetch : options.fetch ?? fetch;
@@ -314,7 +320,7 @@ export class ProviderRegistry {
       case "openai":
         return new OpenAIResponsesClient({ id, ...shared, credentials: this.#credentials(id) });
       case "openai-codex":
-        return new OpenAIResponsesClient({ id, ...shared, codex: true, credentials: this.#credentials(id) });
+        return new CodexClient(this.#auth, this.codexPool, shared);
       case "openrouter":
         return new OpenAIChatClient({
           id,

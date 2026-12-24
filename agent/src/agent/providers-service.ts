@@ -3,12 +3,13 @@ import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from "
 import { basename, dirname, join } from "node:path";
 import { PROVIDER_META } from "../providers/metadata.ts";
 import { accountSettings, claudeInfo } from "../providers/accounts.ts";
-import type { UsageWindow } from "../providers/claude-pool.ts";
+import type { UsageWindow } from "../providers/account-pool.ts";
 import { claudeResetLogin } from "../providers/claude-resets.ts";
 import { type CustomProvider, prepareCustomProvider, customSlug, providerSecret } from "../providers/custom.ts";
 import type { MemberContext } from "../providers/member.ts";
 import { canonicalProviderId } from "../providers/registry.ts";
 import { agyAccount } from "../providers/signin.ts";
+import { codexInfo } from "../providers/codex-logins.ts";
 import { agyUsage, codexResetAccount, codexUsage, elevenLabsUsage, memberAgyUsage, openRouterUsage, redeemCodexReset } from "../providers/usage.ts";
 import type { ModelCatalog } from "./model-catalog.ts";
 import type { CoreRuntime } from "./runtime.ts";
@@ -83,14 +84,20 @@ export class ProvidersService {
         return Object.assign({ label, windows, note: windows.length ? null : "Usage could not be read from Claude Code" }, resets && { resets });
       })),
     });
-    if (ctx.auth.peek("openai-codex")) sections.push({
+    const codex = ctx.auth.codexCredentials();
+    if (codex.length) sections.push({
       provider: "openai-codex", label: "ChatGPT (Codex)",
-      load: async () => {
-        const credential = await ctx.auth.resolve("openai-codex");
-        const account = await codexUsage(credential, fetchImpl, baseUrls?.["openai-codex"]);
-        const { windows, credits } = account;
-        return [{ label: "", ...(owner ? account : { windows, credits }), note: windows.length || credits ? null : "Usage could not be read from ChatGPT" }];
-      },
+      load: () => Promise.all(codex.map(async login => {
+        const label = codexInfo({ access_token: login.accessToken }).account.email;
+        try {
+          const credential = await ctx.auth.resolve("openai-codex", login.source);
+          const account = await codexUsage(credential, fetchImpl, baseUrls?.["openai-codex"]);
+          const { windows, credits } = account;
+          return Object.assign({ label }, owner ? account : { windows, credits }, { note: windows.length || credits ? null : "Usage could not be read from ChatGPT" });
+        } catch {
+          return { label, windows: [], note: "Usage could not be read from ChatGPT" };
+        }
+      })),
     });
     const agy = ctx.auth.peek("antigravity");
     if (agy?.kind === "cli") sections.push({
@@ -120,9 +127,12 @@ export class ProvidersService {
     try {
       const ctx = await this.#access.getContext();
       if (provider === "openai-codex") {
-        const credential = await ctx.auth.resolve(provider);
-        if (credential.kind !== "oauth" || codexResetAccount(credential) !== account || grant) throw new Error("Refresh usage and select the current ChatGPT account");
-        return await redeemCodexReset(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.[provider], force);
+        const login = ctx.auth.codexCredentials().find(row => codexResetAccount(row) === account);
+        if (!login || grant) throw new Error("Refresh usage and select a linked ChatGPT account");
+        const credential = await ctx.auth.resolve(provider, login.source);
+        const result = await redeemCodexReset(credential, this.#options.fetch ?? fetch, this.#options.baseUrls?.[provider], force);
+        ctx.registry.codexPool.invalidateAccount(login.source);
+        return result;
       }
       if (provider !== "claude-subscription") throw new Error("This provider does not support usage resets");
       const accounts = ctx.auth.claudeCredentials().map(c => ({ source: c.source, login: claudeResetLogin(c, ctx.config, ctx.env) }));

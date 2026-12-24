@@ -6,21 +6,24 @@ import { chmodSync, existsSync, readFileSync, renameSync, statSync, writeFileSyn
 import { join } from "node:path";
 import { memberAgyAccount } from "./member-agy.ts";
 import { claudeDirectories } from "./claude-logins.ts";
+import { type AuthJson, codexInfo, codexRows, decodeJwtPayload } from "./codex-logins.ts";
 import { type AppConfig, loadEnv } from "../config/index.ts";
 import type { FetchLike } from "./http.ts";
 import { ProviderHttpError } from "./http.ts";
 
+type OAuthCredential = {
+  kind: "oauth";
+  accessToken: string;
+  refreshToken?: string;
+  /** Epoch milliseconds; undefined when unknown. */
+  expiresAt?: number;
+  accountId?: string;
+  source: string;
+};
+
 export type Credential =
   | { kind: "api-key"; apiKey: string; source: string }
-  | {
-      kind: "oauth";
-      accessToken: string;
-      refreshToken?: string;
-      /** Epoch milliseconds; undefined when unknown. */
-      expiresAt?: number;
-      accountId?: string;
-      source: string;
-    }
+  | OAuthCredential
   | { kind: "cli"; command: string; source: string };
 
 export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
@@ -53,12 +56,6 @@ type ClaudeLoginFile = {
   [key: string]: unknown;
 };
 
-export type AuthJson = {
-  providers?: Record<string, { tokens?: { access_token?: string; refresh_token?: string }; last_refresh?: string; [k: string]: unknown }>;
-  credential_pool?: Record<string, Array<Record<string, unknown>>>;
-  [key: string]: unknown;
-};
-
 function readJson<T>(path: string): T | null {
   if (!existsSync(path)) return null;
   try {
@@ -73,19 +70,6 @@ export function writePrivateJson(path: string, payload: unknown): void {
   writeFileSync(tmp, `${JSON.stringify(payload, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   chmodSync(tmp, 0o600);
   renameSync(tmp, path);
-}
-
-/** Decodes a JWT payload without verifying it (we only need exp and account claims). */
-export function decodeJwtPayload(token: string): Record<string, unknown> | null {
-  const part = token.split(".")[1];
-  if (!part) return null;
-  try {
-    const json = Buffer.from(part.replaceAll("-", "+").replaceAll("_", "/"), "base64").toString("utf8");
-    const parsed = JSON.parse(json) as unknown;
-    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
 }
 
 function codexAccountId(accessToken: string): string | undefined {
@@ -117,7 +101,7 @@ export class AuthLoader {
   #env: Record<string, string | undefined>;
   readonly #codexTokenUrl: string;
   readonly #agyOverride: string | null | undefined;
-  readonly #inflight = new Map<string, Promise<Credential>>();
+  readonly #inflight = new Map<string, Promise<void>>();
 
   constructor(options: AuthLoaderOptions) {
     this.rootHome = options.rootHome;
@@ -177,7 +161,7 @@ export class AuthLoader {
       case "openai":
         return this.#envKey(["OPENAI_API_KEY"]);
       case "openai-codex":
-        return this.#peekCodex();
+        return this.codexCredentials()[0] ?? null;
       case "openrouter":
         return this.#envKey(["OPENROUTER_API_KEY"]);
       case "fireworks":
@@ -209,49 +193,52 @@ export class AuthLoader {
     });
   }
 
-  #peekCodex(): Credential | null {
+  /** Every ChatGPT login, the active one first. */
+  codexCredentials(): OAuthCredential[] {
     const path = join(this.rootHome, "auth.json");
-    const auth = readJson<AuthJson>(path);
-    const tokens = auth?.providers?.["openai-codex"]?.tokens;
-    const pooled = auth?.credential_pool?.["openai-codex"]?.find((e) => nonEmpty(e.access_token));
-    const selected = nonEmpty(tokens?.access_token) ? tokens : pooled;
-    const accessToken = nonEmpty(selected?.access_token);
-    if (!accessToken) return null;
-    return {
-      kind: "oauth",
-      accessToken,
-      refreshToken: nonEmpty(selected?.refresh_token) ?? (pooled?.access_token === accessToken ? nonEmpty(pooled.refresh_token) : undefined),
-      expiresAt: jwtExpiryMs(accessToken),
-      accountId: codexAccountId(accessToken),
-      source: path,
-    };
+    const auth = readJson<AuthJson>(path) ?? {};
+    const active = auth.providers?.["openai-codex"]?.tokens?.access_token;
+    const rows = codexRows(auth).toSorted((a, b) => Number(b.access_token === active) - Number(a.access_token === active));
+    return rows.flatMap(row => {
+      const accessToken = nonEmpty(row.access_token);
+      return accessToken ? [{
+        kind: "oauth" as const,
+        accessToken,
+        refreshToken: nonEmpty(row.refresh_token),
+        expiresAt: jwtExpiryMs(accessToken),
+        accountId: codexAccountId(accessToken),
+        source: `${path}#${codexInfo(row).account.id}`,
+      }] : [];
+    });
+  }
+
+  /** The active login, or the ChatGPT login with this `source`. */
+  #current(provider: string, source?: string): Credential {
+    const cred = source ? this.codexCredentials().find(login => login.source === source) : this.peek(provider);
+    if (cred) return cred;
+    if (source) throw new ProviderHttpError(provider, 401, "This login was removed");
+    throw new Error(`No credentials configured for provider "${provider}"`);
   }
 
   /** The credential ready to use, refreshing an OAuth token that is expired or about to be. */
-  async resolve(provider: string): Promise<Credential> {
-    const current = this.peek(provider);
-    if (!current) throw new Error(`No credentials configured for provider "${provider}"`);
+  async resolve(provider: string, source?: string): Promise<Credential> {
+    const current = this.#current(provider, source);
     if (current.kind !== "oauth" || !current.refreshToken || current.expiresAt === undefined) return current;
     if (current.expiresAt - REFRESH_SKEW_MS > this.#now()) return current;
-    return this.refresh(provider);
+    return this.refresh(provider, source);
   }
 
-  /** Forces a refresh (also used after a 401). Concurrent callers share one refresh request. */
-  refresh(provider: string): Promise<Credential> {
-    const pending = this.#inflight.get(provider);
-    if (pending) return pending;
-    const run = (async () => {
-      try {
-        if (provider === "openai-codex") return await this.#refreshCodex();
-        const cred = this.peek(provider);
-        if (!cred) throw new Error(`No credentials configured for provider "${provider}"`);
-        return cred;
-      } finally {
-        this.#inflight.delete(provider);
-      }
-    })();
-    this.#inflight.set(provider, run);
-    return run;
+  /** Forces a refresh (also used after a 401). Concurrent callers for a login share one refresh request. */
+  async refresh(provider: string, source?: string): Promise<Credential> {
+    const cred = this.#current(provider, source);
+    if (provider !== "openai-codex") return cred;
+    let pending = this.#inflight.get(cred.source);
+    if (!pending) {
+      pending = this.#refreshCodex(cred).finally(() => this.#inflight.delete(cred.source));
+      this.#inflight.set(cred.source, pending);
+    }
+    await pending;
+    return this.#current(provider, source);
   }
 
   async #postToken(url: string, provider: string, form: Record<string, string>, userAgent: string) {
@@ -263,16 +250,16 @@ export class AuthLoader {
     });
     const text = await res.text();
     // Never echo the response body: on success it holds the new tokens.
-    if (!res.ok) throw new ProviderHttpError(`${provider} token refresh`, res.status, res.status >= 500 ? "" : text);
+    // A dead refresh token is a 400, but to callers it means signed out.
+    if (!res.ok) throw new ProviderHttpError(`${provider} token refresh`, res.status === 400 ? 401 : res.status, res.status >= 500 ? "" : text);
     const json = JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number };
     if (!nonEmpty(json.access_token)) throw new Error(`${provider} token refresh returned no access_token`);
     return json;
   }
 
-  async #refreshCodex(): Promise<Credential> {
-    const cred = this.peek("openai-codex");
-    if (cred?.kind !== "oauth" || !cred.refreshToken) {
-      throw new Error("openai-codex login has no refresh token; sign in again");
+  async #refreshCodex(cred: Credential): Promise<void> {
+    if (cred.kind !== "oauth" || !cred.refreshToken) {
+      throw new ProviderHttpError("openai-codex", 401, "This login has no refresh token; sign in again");
     }
     const json = await this.#postToken(
       this.#codexTokenUrl,
@@ -280,33 +267,21 @@ export class AuthLoader {
       { grant_type: "refresh_token", refresh_token: cred.refreshToken, client_id: CODEX_OAUTH_CLIENT_ID },
       "nako-bun",
     );
-    const accessToken = json.access_token!;
-    const refreshToken = nonEmpty(json.refresh_token) ?? cred.refreshToken;
     const lastRefresh = new Date(this.#now()).toISOString().replace(/\.\d{3}Z$/, "Z");
-    const auth = readJson<AuthJson>(cred.source) ?? {};
-    const selected = this.peek("openai-codex");
-    if (selected?.kind !== "oauth") throw new Error("OpenAI login changed during refresh");
-    const stillSelected = selected.refreshToken === cred.refreshToken;
-    auth.providers ??= {};
-    const entry = auth.providers["openai-codex"] ?? {};
-    if (stillSelected) auth.providers["openai-codex"] = { ...entry, tokens: { ...entry.tokens, access_token: accessToken, refresh_token: refreshToken }, last_refresh: lastRefresh };
-    // Pool entries holding the spent refresh token get the rotated pair too, or they replay a dead grant.
-    for (const pooled of auth.credential_pool?.["openai-codex"] ?? []) {
-      if (pooled.refresh_token === cred.refreshToken) {
-        pooled.access_token = accessToken;
-        pooled.refresh_token = refreshToken;
-        pooled.last_refresh = lastRefresh;
-      }
+    const fresh = { access_token: json.access_token!, refresh_token: nonEmpty(json.refresh_token) ?? cred.refreshToken };
+    const path = join(this.rootHome, "auth.json");
+    const auth = readJson<AuthJson>(path) ?? {};
+    // Every copy of the spent refresh token gets the rotated pair, or it replays a dead grant.
+    const spent = (row: { access_token?: unknown; refresh_token?: unknown }) =>
+      row.refresh_token === cred.refreshToken || row.access_token === cred.accessToken;
+    const active = auth.providers?.["openai-codex"];
+    if (active?.tokens && spent(active.tokens)) {
+      Object.assign(active.tokens, fresh);
+      active.last_refresh = lastRefresh;
     }
-    writePrivateJson(cred.source, auth);
-    if (!stillSelected) return selected;
-    return {
-      kind: "oauth",
-      accessToken,
-      refreshToken,
-      expiresAt: jwtExpiryMs(accessToken),
-      accountId: codexAccountId(accessToken),
-      source: cred.source,
-    };
+    for (const row of auth.credential_pool?.["openai-codex"] ?? []) {
+      if (spent(row)) Object.assign(row, fresh, { last_refresh: lastRefresh });
+    }
+    writePrivateJson(path, auth);
   }
 }

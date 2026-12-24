@@ -22,7 +22,7 @@ export const PHASES = [
 export type Phase = (typeof PHASES)[number];
 
 const SETUP = new Set(["save user message", "load session", "tell turn started", "build prompt", "read chat settings", "check compaction", "load history", "tell turn finished"]);
-const MODEL_START = new Set(["claude pick account", "claude spawn", "claude startup and replay", "agy open session"]);
+const MODEL_START = new Set(["pick account", "claude pick account", "claude spawn", "claude startup and replay", "agy open session"]);
 
 export type Spread = { count: number; p50: number; p90: number; total: number };
 export type ToolFailures = { tool: string; calls: number; failed: number; kinds: Record<string, number>; reasons: Array<{ reason: string; count: number }> };

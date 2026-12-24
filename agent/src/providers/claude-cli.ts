@@ -9,7 +9,7 @@ import type { Readable, Writable } from "node:stream";
 import { createInterface } from "node:readline";
 import { AnthropicStreamDecoder, fitAnthropicImages, toAnthropicMessages } from "./anthropic.ts";
 import { type CacheTtl, ClaudeCacheWarmer, MACHINE_SOURCES } from "./claude-cache-warmer.ts";
-import { ClaudePool, usageWindows } from "./claude-pool.ts";
+import { AccountPool, type AccountStore, type UsageWindow } from "./account-pool.ts";
 import { memberCliEnv, trackMemberCli } from "./member-cli.ts";
 import { ProviderHttpError } from "./http.ts";
 import type { AuthLoader, Credential } from "./auth.ts";
@@ -65,6 +65,30 @@ async function queryCli(command: string, auth: AuthLoader, account: Credential, 
       }
     }
   } finally { clearTimeout(timer); }
+}
+
+type Limit = { kind?: string; percent?: number; resets_at?: string; scope?: { model?: { id?: string; display_name?: string } } };
+type Limits = { limits?: Limit[] } & Record<string, unknown>;
+
+// Account-wide limits get the names the usage page knows; anything else keeps its raw name.
+const LIMIT_LABELS: Record<string, string> = { session: "Current session", weekly_all: "Current week", weekly_scoped: "Current week", five_hour: "Current session",
+  seven_day: "Current week", seven_day_opus: "Current week", seven_day_sonnet: "Current week" };
+
+export function usageWindows(raw: Limits): UsageWindow[] {
+  const windows: UsageWindow[] = [];
+  for (const row of raw.limits ?? []) {
+    if (typeof row.percent !== "number") continue;
+    windows.push({ label: (row.kind && LIMIT_LABELS[row.kind]) || row.kind?.replaceAll("_", " ") || "Plan usage", used_percent: row.percent,
+      resets_at: row.resets_at ?? null, scope: row.scope?.model?.id || row.scope?.model?.display_name });
+  }
+  if (!windows.length) {
+    for (const key of ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]) {
+      const entry = raw[key] as { utilization?: number; resets_at?: string } | null;
+      if (typeof entry?.utilization === "number") windows.push({ label: LIMIT_LABELS[key] ?? key.replaceAll("_", " "), used_percent: entry.utilization,
+        resets_at: entry.resets_at ?? null, scope: key.split("_")[2] });
+    }
+  }
+  return windows;
 }
 
 async function probeUsage(command: string, auth: AuthLoader, account: Credential) {
@@ -250,16 +274,16 @@ async function letLeave(child: ClaudeProcess, exit: Promise<unknown>, directory:
   if (wait) await gone;
 }
 
-export type ClaudeAccountStore = Pick<SessionStore, "getKv" | "setKv" | "claimClaudeAccount">;
+export type ClaudeAccountStore = AccountStore & Pick<SessionStore, "setKv">;
 
 export class ClaudeCliClient implements ProviderClient {
   readonly id = "claude-subscription";
-  readonly pool: ClaudePool;
+  readonly pool: AccountPool;
   readonly warmer = new ClaudeCacheWarmer(req => this.keepAlive(req));
   /** `completionOnly` serves shared chats: message text can't make Claude Code read or attach host files. */
-  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: ClaudePool,
+  constructor(readonly auth: AuthLoader, readonly command = "claude", private readonly accounts?: ClaudeAccountStore, pool?: AccountPool,
     readonly completionOnly = false) {
-    this.pool = pool ?? new ClaudePool(account => probeUsage(command, auth, account));
+    this.pool = pool ?? new AccountPool(account => probeUsage(command, auth, account), accounts);
   }
 
   async listModels() {
@@ -272,18 +296,6 @@ export class ClaudeCliClient implements ProviderClient {
       contextWindow: row.contextWindow,
       efforts: row.supportsEffort === false ? [] : row.supportedEffortLevels,
     }));
-  }
-
-  private async pickAccount(available: Credential[], model: string, key?: string): Promise<Credential | undefined> {
-    const saved = key && this.accounts ? await this.accounts.getKv(key) : null;
-    const pinned = available.find(account => account.source === saved);
-    if (pinned && (await this.pool.candidates([pinned], model, true)).length) return pinned;
-
-    const eligible = await this.pool.candidates(available, model, true);
-    const first = eligible[0];
-    if (!first || !key || !this.accounts) return first;
-    const source = await this.accounts.claimClaudeAccount(key, first.source, eligible.map(account => account.source));
-    return eligible.find(account => account.source === source);
   }
 
   /**
@@ -306,7 +318,7 @@ export class ClaudeCliClient implements ProviderClient {
   /** Replay the last request for one token, preferring the chat's pinned login, and return usage. */
   private async keepAlive(req: CompletionRequest): Promise<UsageStats | undefined> {
     const key = `claude_account:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
-    const account = await this.pickAccount(this.auth.claudeCredentials(), req.model, key);
+    const account = await this.pool.pick(this.auth.claudeCredentials(), req.model, key);
     if (!account) return undefined;
     let usage: UsageStats | undefined;
     for await (const event of this.streamAccount(req, account, await this.cacheTtl(req), true)) {
@@ -318,36 +330,19 @@ export class ClaudeCliClient implements ProviderClient {
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     req.signal?.throwIfAborted();
     this.warmer.cancel(req.sessionId);
-    let available = this.auth.claudeCredentials();
-    if (!available.length) throw new Error("Sign in to a Claude subscription in Providers");
+    const accounts = this.auth.claudeCredentials();
+    if (!accounts.length) throw new Error("Sign in to a Claude subscription in Providers");
     const key = req.sessionId && `claude_account:${JSON.stringify([this.auth.rootHome, req.sessionId])}`;
     const ttl = await this.cacheTtl(req);
-    let lastError: ProviderHttpError | undefined;
-    while (available.length) {
-      const account = await span("claude pick account", () => this.pickAccount(available, req.model, key), { candidates: available.length });
-      if (!account) break;
-      req.signal?.throwIfAborted();
-      let started = false;
-      let usage: UsageStats | undefined;
-      let toolCalled = false;
-      try {
-        for await (const event of this.streamAccount(req, account, ttl)) {
-          started = true;
-          if (event.type === "usage") usage = event.usage;
-          if (event.type === "tool-call") toolCalled = true;
-          yield event;
-        }
-        if (!this.auth.member && !this.completionOnly) this.warmer.after(req, ttl, usage, toolCalled);
-        return;
-      } catch (error) {
-        if (!(error instanceof ProviderHttpError) || ![401, 402, 429].includes(error.status)) throw error;
-        this.pool.failed(account, req.model, error.status);
-        if (started || req.signal?.aborted) throw error;
-        lastError = error;
-        available = available.filter(candidate => candidate.source !== account.source);
-      }
+    let usage: UsageStats | undefined;
+    let toolCalled = false;
+    const route = { provider: this.id, label: "Claude", accounts, model: req.model, key, signal: req.signal };
+    for await (const event of this.pool.route(route, account => this.streamAccount(req, account, ttl))) {
+      if (event.type === "usage") usage = event.usage;
+      if (event.type === "tool-call") toolCalled = true;
+      yield event;
     }
-    throw lastError ?? new ProviderHttpError(this.id, 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable");
+    if (!this.auth.member && !this.completionOnly) this.warmer.after(req, ttl, usage, toolCalled);
   }
 
   private workspace() {

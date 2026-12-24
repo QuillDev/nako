@@ -6,9 +6,10 @@ import { join } from "node:path";
 import { memberAgyProcess, withMemberAgy } from "./member-agy.ts";
 import { agyAccount } from "./signin.ts";
 import type { Credential } from "./auth.ts";
+import { codexInfo } from "./codex-logins.ts";
 import type { FetchLike } from "./http.ts";
 import { CODEX_BASE_URL, OPENROUTER_BASE_URL } from "./openai.ts";
-import type { UsageWindow } from "./claude-pool.ts";
+import type { UsageWindow } from "./account-pool.ts";
 
 type Json = Record<string, unknown>;
 
@@ -50,7 +51,9 @@ export function codexWindows(body: Json): UsageWindow[] {
 /** Bind a confirmed action to the login the page displayed, even when the token has no workspace ID. */
 export function codexResetAccount(credential: Credential): string {
   if (credential.kind !== "oauth") throw new Error("Sign in with your ChatGPT account");
-  return credential.accountId ?? createHash("sha256").update(credential.accessToken).digest("hex");
+  // People in one workspace share its ID, so the user is part of the key.
+  return [credential.accountId, codexInfo({ access_token: credential.accessToken }).userId].filter(Boolean).join(":")
+    || createHash("sha256").update(credential.accessToken).digest("hex");
 }
 
 function codexHeaders(credential: Credential): Record<string, string> {

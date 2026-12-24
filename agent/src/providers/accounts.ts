@@ -2,21 +2,13 @@ import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { BadRequestError } from "../errors.ts";
-import { type AuthJson, decodeJwtPayload, writePrivateJson } from "./auth.ts";
+import { writePrivateJson } from "./auth.ts";
+import { type AuthJson, codexInfo, codexRows, type Fields, object, string } from "./codex-logins.ts";
 import { memberCliBusy } from "./member-cli.ts";
 
 export type AccountProvider = "openai-codex" | "claude-subscription";
-type Fields = Record<string, unknown>;
 type Account = { id: string; email: string; plan: string; label: string; signed_in: boolean };
 export type LoginResult = Pick<Account, "email" | "plan" | "label"> & { outcome: "added" | "refreshed" };
-
-function object(value: unknown): Fields {
-  return value && typeof value === "object" ? value as Fields : {};
-}
-
-function string(value: unknown): string {
-  return typeof value === "string" ? value : "";
-}
 
 function read(path: string): Fields {
   if (!existsSync(path)) return {};
@@ -27,28 +19,6 @@ function read(path: string): Fields {
   } catch {
     throw new Error("Could not read the provider credential file");
   }
-}
-
-function codexInfo(row: Fields) {
-  const token = string(row.access_token);
-  const claims = decodeJwtPayload(token) ?? {};
-  const auth = object(claims["https://api.openai.com/auth"]);
-  const email = string(object(claims["https://api.openai.com/profile"]).email) || string(claims.email);
-  const principal = string(auth.chatgpt_user_id) || string(claims.sub) || email.toLowerCase();
-  const org = string(auth.chatgpt_account_id) || string(row.account_id);
-  const identity = principal || org ? JSON.stringify([principal, org]) : token;
-  const id = string(row.id) || "primary";
-  const label = email || string(row.label) || "ChatGPT";
-  return { identity, account: { id, label, email, plan: string(auth.chatgpt_plan_type), signed_in: Boolean(token) } };
-}
-
-function codexRows(auth: AuthJson): Fields[] {
-  const rows = [...(auth.credential_pool?.["openai-codex"] ?? [])];
-  const primary = auth.providers?.["openai-codex"]?.tokens;
-  if (primary?.access_token && !rows.some(row => codexInfo(row).identity === codexInfo(primary).identity)) {
-    rows.unshift({ ...primary, id: "primary", source: "device_code" });
-  }
-  return rows;
 }
 
 export function claudeInfo(dir: string, id: string) {

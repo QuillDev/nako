@@ -928,7 +928,7 @@ await Bun.sleep(12000);
     ]);
 
     const redeem = new PortalLink(runtime).methods().use_reset as (provider: string, account: string, force: boolean) => Promise<unknown>;
-    await expect(redeem("openai-codex", "acct-old", true)).rejects.toThrow("current ChatGPT account");
+    await expect(redeem("openai-codex", "acct-old", true)).rejects.toThrow("linked ChatGPT account");
     await expect(redeem("openai-codex", "acct-1", false)).rejects.toThrow("allowance remaining");
     const accepted = redeem("openai-codex", "acct-1", true);
     await expect(redeem("openai-codex", "acct-1", true)).rejects.toThrow("already in progress");

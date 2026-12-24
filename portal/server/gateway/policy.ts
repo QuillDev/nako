@@ -106,9 +106,10 @@ async function ownerPrompt(request: TurnRequest, config: AppConfig, chat: Module
     }
     await checkAccess();
   }
-  // System instructions are cached. Takeover state and the request number change every turn.
-  const instructions = [extra, !dive && desktopAuthHint(config), !dive && hints].filter(Boolean).join("\n\n");
-  return { instructions, guidance: dive ? hints : undefined, checkAccess, allowSilent };
+  // System instructions are saved when a chat starts. Takeover state changes every turn, and Slack rules must reach chats already open.
+  const live = dive || chat.source === "slack";
+  const instructions = [extra, !dive && desktopAuthHint(config), !live && hints].filter(Boolean).join("\n\n");
+  return { instructions, guidance: live ? hints : undefined, checkAccess, allowSilent };
 }
 
 function permissionHint(turnTools: RegisteredTool[]) {

@@ -46,10 +46,10 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     ].join("\n"),
     "utf8",
   );
-  const seen: Array<{ model: string; instructions: string }> = [];
+  const seen: Array<{ model: string; prompt: string }> = [];
   const fakeFetch: FetchLike = async (_url, init) => {
-    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; instructions: string };
-    seen.push({ model: body.model, instructions: body.instructions });
+    const body = JSON.parse(String(init?.body ?? "{}")) as { model: string; instructions: string; input: unknown };
+    seen.push({ model: body.model, prompt: body.instructions + JSON.stringify(body.input) });
     return new Response(
       [
         `data: ${JSON.stringify({ type: "response.output_text.delta", delta: "ok" })}`,
@@ -67,18 +67,18 @@ test("ignores config.yaml on disk and applies live DB edits on the next turn wit
     await runtime.config.set({ modules: { slack } });
     const dm = { platform: "slack", chatId: "D1:owner:U1", chatType: "dm", userId: "U1" };
     await runtime.handleInbound({ ...dm, text: "first" });
-    expect(seen[0]!.instructions).not.toContain("YAML-RULES");
+    expect(seen[0]!.prompt).not.toContain("YAML-RULES");
 
-    // A new Slack thread picks up the changed model and channel rules without a restart.
+    // A Slack chat that is already open picks up the changed model and channel rules without a restart.
     await runtime.config.set({
       model: { provider: "openai", default: "gpt-5.4-mini" },
       modules: { slack },
       slack: { channel_prompts: { D1: "DB-RULES" } },
     });
-    await runtime.handleInbound({ ...dm, chatId: "D1:1:owner:U1", text: "second" });
+    await runtime.handleInbound({ ...dm, text: "second" });
     expect(seen[1]!.model).toBe("gpt-5.4-mini");
-    expect(seen[1]!.instructions).toContain("DB-RULES");
-    expect(seen[1]!.instructions).not.toContain("YAML-RULES");
+    expect(seen[1]!.prompt).toContain("DB-RULES");
+    expect(seen[1]!.prompt).not.toContain("YAML-RULES");
   } finally {
     await runtime.close();
     rmSync(root, { recursive: true, force: true });

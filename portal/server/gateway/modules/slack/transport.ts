@@ -1880,9 +1880,10 @@ export class SlackTransport {
     return result.paused || result.outcome === "cancelled" || (silent && (!owesReply || this.#turnDelivery.getStore()?.sent));
   }
 
-  /** Adds the emoji a quiet reply names. True when it named one: a failed reaction is no reason to post an error. */
-  async #react(result: TurnOutput, channel: string, sourceTs: string | null, canReply: () => Promise<boolean>, chat: { chatId: string; linkedTurn?: string }) {
-    const name = result.outcome === "success" && sourceTs ? slackSilence(result.text)?.emoji : undefined;
+  /** Adds the emoji a quiet reply names, or a thumbs up when a direct message got none. True when there was one to add: a failed reaction is no reason to post an error. */
+  async #react(result: TurnOutput, channel: string, sourceTs: string | null, owesReply: boolean, canReply: () => Promise<boolean>, chat: { chatId: string; linkedTurn?: string }) {
+    const quiet = result.outcome === "success" && sourceTs ? slackSilence(result.text) : null;
+    const name = quiet?.emoji ?? (quiet && owesReply && !this.#turnDelivery.getStore()?.sent ? "+1" : undefined);
     if (!name) return false;
     try {
       if (await canReply()) await this.#call("reactions.add", { channel, timestamp: sourceTs, name }, chat);
@@ -1915,9 +1916,9 @@ export class SlackTransport {
       finished: async (session, result) => {
         const silent = !result.text.trim() || !!slackSilence(result.text);
         // An answer posted after this message arrived may already cover it.
-        const answered = !!sourceTs && Number(this.#answered.get(conversation) ?? 0) > Number(sourceTs);
-        const reacted = await this.#react(result, channel, sourceTs, canReply, { chatId, linkedTurn });
-        if (this.#staySilent(result, silent, owesReply && !answered && !reacted)) {
+        const owed = owesReply && !(Number(this.#answered.get(conversation) ?? 0) > Number(sourceTs ?? Infinity));
+        const reacted = await this.#react(result, channel, sourceTs, owed, canReply, { chatId, linkedTurn });
+        if (this.#staySilent(result, silent, owed && !reacted)) {
           await decided("no reply", null, session.id);
           return;
         }

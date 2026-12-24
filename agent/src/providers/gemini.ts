@@ -2,6 +2,8 @@
  * Google models two ways: Gemini via the AI SDK (API key), and the Antigravity CLI (`agy`)
  * driven through ACP on the user's Google sign-in. agy owns its own auth; we never read its token.
  */
+import type { AppConfig } from "../config/index.ts";
+import { prompt as promptText } from "../prompts/index.ts";
 import { type AcpPromptPart, AgySession, type AgySessionOptions } from "./agy-acp.ts";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
@@ -146,6 +148,8 @@ export type AntigravityClientOptions = {
   args?: string[];
   env?: Record<string, string | undefined>;
   timeoutMs?: number;
+  /** Prompt wording, read for each request. */
+  config?: () => AppConfig;
 };
 
 export class AntigravityClient implements ProviderClient {
@@ -156,6 +160,7 @@ export class AntigravityClient implements ProviderClient {
 
   readonly #timeoutMs: number;
   readonly #rootHome?: string;
+  readonly #config?: () => AppConfig;
   /** Live conversations by chat. */
   readonly #warm = new Map<string, WarmSession>();
   #closed = false;
@@ -164,6 +169,7 @@ export class AntigravityClient implements ProviderClient {
     this.id = options.id ?? "antigravity";
     this.#command = options.command;
     this.#rootHome = options.rootHome;
+    this.#config = options.config;
     this.#timeoutMs = options.timeoutMs ?? 180_000;
     this.#args = options.args ?? [];
     this.#env = options.env ?? process.env;
@@ -172,7 +178,7 @@ export class AntigravityClient implements ProviderClient {
   async *stream(req: CompletionRequest): AsyncIterable<StreamEvent> {
     const host = req.agentHost;
     if (req.tools?.length && !host) throw new Error("Antigravity tools require an MCP executor");
-    const instructions = agyInstructions(req);
+    const instructions = agyInstructions(req, this.#config?.());
     const cwd = this.#workspace(req);
     const options = { command: [this.#command, ...this.#args], env: this.#env, model: req.model, systemPrompt: instructions,
       tools: host?.tools ?? [], timeoutMs: this.#timeoutMs, signal: req.signal };
@@ -279,10 +285,10 @@ export class AntigravityClient implements ProviderClient {
   }
 }
 
-function agyInstructions(req: CompletionRequest): string {
+function agyInstructions(req: CompletionRequest, config?: AppConfig): string {
   return [req.systemPrompt, req.agentHost?.nativeTools
-    ? "Use your built-in tools for workspace operations and the nako MCP server for Nako capabilities."
-    : "Use only the tools supplied by the nako MCP server for this turn. If none are supplied, answer directly."].filter(Boolean).join("\n");
+    ? promptText(config, "antigravity.native_tools")
+    : promptText(config, "antigravity.nako_tools")].filter(Boolean).join("\n");
 }
 
 /** Anything agy fixes when a conversation opens must match, or the chat starts a new one. */

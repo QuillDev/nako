@@ -23,11 +23,12 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
     restricted: guestChat,
     prompt: async (ctx, chat) => {
       if (chat.source !== "slack" || guestChat(ctx, chat)) return undefined;
-      const slack = slackSettings(await ctx.config());
+      const config = await ctx.config();
+      const slack = slackSettings(config);
       const channel = slack.channelPrompts[(chat.chatId ?? "").split(":")[0]!];
       // Everyone's turns in a shared thread read the same history, so it leaves out the owner's private rules.
       const rules = sharedChat("slack", chat.chatId) ? [sharedNotes(slack.append), channel?.split(OWNER_ONLY_MARK)[0]] : [slack.append, channel];
-      return slackRules(...rules);
+      return slackRules(config, ...rules);
     },
     start: async (ctx, preparing) => {
       const botToken = ctx.env("SLACK_BOT_TOKEN");

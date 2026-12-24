@@ -1,7 +1,7 @@
 /** Pass Discord session state to the next worker so it can request a resume on reconnect. */
 import { z } from "zod";
 import { defineModule, type ModuleActions, type ModuleChat } from "../api.ts";
-import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport, discordGuestHint, discordSenderHint } from "./transport.ts";
+import { resolveDiscordAccount, type DiscordOptions, type DiscordSession, DiscordTransport } from "./transport.ts";
 
 const guestChat = (ctx: ModuleActions, chat: ModuleChat) => chat.source === "discord" &&
   (!chat.userId || chat.userId !== ctx.settings.my_account ||
@@ -18,7 +18,7 @@ export function createDiscord(connection: Pick<DiscordOptions, "gatewayUrl" | "a
     account: (ctx, id) => resolveDiscordAccount(connection, ctx.env("DISCORD_BOT_TOKEN"), id),
     prompt: async (ctx, chat) => {
       if (chat.source !== "discord") return undefined;
-      return [discordSenderHint, guestChat(ctx, chat) ? discordGuestHint : ""].filter(Boolean).join("\n\n");
+      return [ctx.prompt("discord.sender"), guestChat(ctx, chat) ? ctx.prompt("discord.guest") : ""].filter(Boolean).join("\n\n");
     },
     restricted: guestChat,
     start: async (ctx) => {

@@ -16,8 +16,8 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { extname, isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { slackSilenceHint } from "../transports/slack-silence.ts";
-import { loadEnv } from "../../../../agent/src/config/index.ts";
+import { slackSilenceRule } from "../transports/slack-silence.ts";
+import { type AppConfig, loadEnv } from "../../../../agent/src/config/index.ts";
 
 const FIELD_RANGES = [
   { min: 0, max: 59 },
@@ -346,6 +346,8 @@ export type CronRunner = (job: CronJob, prompt: string) => Promise<CronRunResult
 export type CronSchedulerOptions = {
   rootHome: string;
   run: CronRunner;
+  /** Prompt wording; the shipped defaults without it. */
+  config?: () => Promise<AppConfig>;
   /** Read at each delivery, so a platform that connects later is reachable. */
   deliverers?: Record<string, Deliverer> | (() => Record<string, Deliverer>);
   /** Loads a skill's SKILL.md text by name for jobs with `skills` / `skill`. */
@@ -373,6 +375,7 @@ export class CronScheduler {
   readonly jobsPath: string;
   readonly #rootHome: string;
   readonly #run: CronRunner;
+  readonly #config?: () => Promise<AppConfig>;
   readonly #liveDeliverers: () => Record<string, Deliverer>;
   readonly #loadSkill?: (name: string) => string | null;
   readonly #onAttachToSession?: (target: DeliveryTarget, text: string, job: CronJob) => Promise<void>;
@@ -388,6 +391,7 @@ export class CronScheduler {
     this.#rootHome = options.rootHome;
     this.jobsPath = join(options.rootHome, "cron", "jobs.json");
     this.#run = options.run;
+    this.#config = options.config;
     const deliverers = options.deliverers ?? {};
     this.#liveDeliverers = typeof deliverers === "function" ? deliverers : () => deliverers;
     this.#loadSkill = options.loadSkill;
@@ -541,7 +545,7 @@ export class CronScheduler {
     writeFileSync(join(dir, `${iso(now).replaceAll(":", "-")}.md`), `${header}${text}\n`, { mode: 0o600 });
   }
 
-  #buildPrompt(job: CronJob, extraBlocks: string[]): string {
+  #buildPrompt(config: AppConfig | undefined, job: CronJob, extraBlocks: string[]): string {
     const sections: string[] = [];
     const skillNames = Array.isArray(job.skills)
       ? job.skills
@@ -567,7 +571,7 @@ export class CronScheduler {
     }
     sections.push(...extraBlocks.filter((b) => b.trim().length > 0));
     if (job.prompt?.trim()) sections.push(job.prompt.trim());
-    if (resolveDeliveryTargets(job, Object.keys(this.#liveDeliverers())).some(t => t.platform === "slack")) sections.push(slackSilenceHint);
+    if (resolveDeliveryTargets(job, Object.keys(this.#liveDeliverers())).some(t => t.platform === "slack")) sections.push(slackSilenceRule(config));
     return sections.join("\n\n");
   }
 
@@ -635,7 +639,7 @@ export class CronScheduler {
         result = { text: scriptOutput ?? "", ok: true };
       } else {
         const extraBlocks = [monitor.block ?? "", scriptOutput ?? ""].filter(Boolean);
-        result = await this.#run(job, this.#buildPrompt(job, extraBlocks));
+        result = await this.#run(job, this.#buildPrompt(await this.#config?.(), job, extraBlocks));
       }
     } catch (error) {
       result = { text: `Cron job "${job.name ?? job.id}" failed: ${error instanceof Error ? error.message : String(error)}`, ok: false };

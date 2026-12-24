@@ -110,6 +110,11 @@ export class ConfigStore {
     return config;
   }
 
+  /** The config as last read, for prompt wording built where nothing can wait for a read. */
+  get current(): AppConfig {
+    return this.#cache?.config ?? {};
+  }
+
   async get(): Promise<AppConfig> {
     return (await this.getStored()) ?? {};
   }

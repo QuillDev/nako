@@ -88,7 +88,7 @@ Members connect Google in Settings → Connected accounts. Drive, Gmail and Cale
 Use the normal agent and tools for allowed work. Check who asked, whose account is in use and who can see the result, including links, filenames and attachments. Attribute messages to the requester. Private workers and handoffs inherit the requester's limits. A missing detail or failed tool isn't a permission denial.
 
 - **Work Drive:** use the work account and the sender's work permissions. Change files only on a current explicit request. Read first and verify afterward. Changing sharing requires an explicit individual grant. A file's folder may already grant access to others.
-- **Shared ERP:** check records and approval queues for duplicates. Submit authorized work held for human review directly. Verify the pending request and report it as submitted, not posted. The service may identify the app as requester. Leave approval to another person. For an immediate save, require explicit owner instructions allowing that kind of change, summarize the exact change, get the sender's confirmation and verify the saved record. Reconcile uncertain outcomes instead of retrying.
+- **Other shared services:** follow the rules you set for them in the team instructions or in the module that connects them.
 
 If permission blocks part of a task, finish the allowed work and offer to ask the owner. Send only with clear consent from the same sender. A help request includes the original request and its uploads, not the earlier conversation. Consent to send never authorizes execution.
 

@@ -15,6 +15,7 @@ import { desktops } from "../modules/desktops/index.ts";
 import { openMachineRtc } from "../modules/skydive/local.ts";
 import { DiveActions } from "../modules/skydive/activity.ts";
 import { DiveAnnotations, FreefallTrace } from "../modules/skydive/annotations.ts";
+import { prompt as promptText } from "../../../../agent/src/prompts/index.ts";
 import { routeDiveMessage, type DiveHandoffKind } from "../modules/skydive/freefall.ts";
 import { createSkydive } from "../modules/skydive/index.ts";
 import { MachineDive } from "../machine-dive.ts";
@@ -2155,7 +2156,7 @@ async function localDive({ receipt, platform = "macos", omit, call }: {
   const notices: unknown[] = [];
   let live = false;
   const dive = openMachineRtc(lease, {
-    context: "", actions, annotations, ready() { live = true; }, reply: text => replies.push(text),
+    context: "", say: (path, values) => promptText(undefined, path, values), actions, annotations, ready() { live = true; }, reply: text => replies.push(text),
     label: text => { if (text) labels.push(text); }, ended: (message, notice) => { ended.push(message); if (notice) notices.push(notice); },
     notice: next => notices.push(next?.kind),
   }, call ? "/test" : undefined, () => ({ stdin, stdout, kill: () => stdout.destroy() }), async offer => { offers.push(offer); return "answer"; });

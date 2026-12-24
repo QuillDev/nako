@@ -3,6 +3,7 @@ import { z } from "zod";
 import { CoreAgent, type AgentFacadeOptions } from "../../../agent/src/agent/facade.ts";
 import type { ModelService } from "../../../agent/src/agent/model-service.ts";
 import { ModelBodySchema, type ModelContext } from "../../../agent/src/agent/agent-context.ts";
+import { prompt as promptText } from "../../../agent/src/prompts/index.ts";
 import { type AppConfig, OWNER_ONLY_MARK, slackSettings } from "../../../agent/src/config/index.ts";
 import { ConfigStore } from "../../../agent/src/db/config.ts";
 import { draftSlackChange, type DraftRequest } from "./delegation/slack-draft.ts";
@@ -18,12 +19,6 @@ import { setSlackNames, slackNames } from "./transports/slack-names.ts";
 import { type ModulePolicy, turnPolicy } from "./policy.ts";
 
 const SLACK_JUDGE_TIMEOUT_MS = 20_000;
-const SLACK_JUDGE_PROMPT = [
-  "You are the judge who decides whether Nako, an AI assistant in a Slack workspace, should respond to or take action on a message.",
-  "You see how the message reached Nako, the instructions Nako follows in this channel, the recent messages, and the new message. Answer RESPOND when the message asks Nako something, follows up on Nako's work or reply, needs an action Nako owns, thanks or praises Nako, gives Nako context to remember, or the channel instructions say Nako should speak up. Nako can answer with just an emoji reaction. Answer SKIP for acknowledgments meant for someone else, people talking to each other or about Nako without wanting anything from it, and anything Nako would only echo.",
-  "When unsure whether the message is for Nako, answer SKIP.",
-  "Reply with RESPOND or SKIP alone on the first line, then one short line giving the reason.",
-].join("\n");
 
 type JudgeKey = "slack_judge_preset" | "comment_judge_preset";
 
@@ -106,7 +101,7 @@ class PortalAgent extends CoreAgent {
     const pick = await this.sharedPick(input.target.preset, config, "slack");
     const { registry } = this.getModelContext(config);
     if (registry.custom(pick.provider)) throw Error();
-    return draftSlackChange(input, registry.gatewayCompletionRoutes({ preset: pick }), this.githubFetch);
+    return draftSlackChange(config, input, registry.gatewayCompletionRoutes({ preset: pick }), this.githubFetch);
   }
 
   override async runTurn(turn: TurnRequest, callbacks: TurnCallbacks): Promise<TurnOutput> {
@@ -133,19 +128,15 @@ class PortalAgent extends CoreAgent {
     const channel = slack.channelPrompts[input.channel];
     const rules = input.slackEvent?.workspace ? this.runtime.vault().redact(channel?.split(OWNER_ONLY_MARK)[0] ?? "")
       : [slack.append, channel].filter(Boolean).join("\n\n");
-    const prompt = [
-      `[How it reached Nako]\n${input.tagged ? "It tagged Nako." : `It didn't tag Nako. It says one of Nako's names (${names.join(", ") || "none set"}), or it's in a channel Nako watches or a thread Nako is part of.`}`,
-      `[Channel instructions Nako follows here]\n${rules || "(none)"}`,
-      `[Recent messages, oldest first]\n${input.recent || "(none)"}`,
-      `[New message]\n${input.message}`,
-    ].join("\n\n");
+    const reached = input.tagged ? promptText(ctx.config, "slack.judge_tagged") : promptText(ctx.config, "slack.judge_untagged", { names: names.join(", ") || "none set" });
+    const text = promptText(ctx.config, "slack.judge_input", { reached, rules: rules || "(none)", recent: input.recent || "(none)", message: input.message });
     if (!input.chatId.startsWith(`${input.channel}:`)) return null;
     const checkAccess = async () => {
       const config = await new ConfigStore(this.runtime.store).get();
       if (!await audience(this.runtime.store, config, "slack", input.chatId, sharedChat("slack", input.chatId) ? "thread" : "channel", input.userId, input.slackEvent)) throw new Error("Chat unavailable");
     };
     for (const route of routes) route.checkAccess = checkAccess;
-    return this.#verdict(routes, pick.effort, input.sessionId, "slack", SLACK_JUDGE_PROMPT, prompt);
+    return this.#verdict(routes, pick.effort, input.sessionId, "slack", promptText(ctx.config, "slack.judge"), text);
   }
 
   async judgeComment(input: { sessionId: string; instructions: string; text: string }): Promise<SlackVerdict | null> {

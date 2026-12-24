@@ -10,6 +10,7 @@ import { getRootHome, loadEnv } from "../../../../agent/src/config/index.ts";
 import { CronScheduler } from "../cron/scheduler.ts";
 import { ACCESS_LISTS, type AccessList } from "../../../../agent/src/db/access.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
+import { promptError } from "../../../../agent/src/prompts/index.ts";
 import { getConfigPath, setConfigPath, unsetConfigPath } from "../../../../agent/src/db/config.ts";
 import { desktopManager } from "../desktops/reaper.ts";
 import { runSetup } from "../desktops/setup.ts";
@@ -126,6 +127,10 @@ export async function configCommand(argv: string[]): Promise<void> {
       await runtime.config.update((draft) => {
         const next = setConfigPath(draft, path, value);
         const [section, selected] = path.split(".");
+        if (section === "prompts") {
+          const error = promptError(next);
+          if (error) throw new Error(error);
+        }
         if (section === "modules") {
           for (const module of MODULES) {
             if (selected && selected !== module.name) continue;

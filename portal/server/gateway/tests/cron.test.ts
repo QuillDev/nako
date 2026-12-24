@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cronMatches, CronScheduler, type DeliveryTarget, nextCronTime } from "../cron/scheduler.ts";
-import { slackSilenceHint } from "../transports/slack-silence.ts";
+import { slackSilenceRule } from "../transports/slack-silence.ts";
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -102,8 +102,8 @@ describe("CronScheduler", () => {
     expect((await scheduler.tick()).toSorted()).toEqual(["daily", "remind", "watch"]);
 
     expect(delivered).toEqual([
-      { target: { platform: "slack", chatId: "C123", threadId: null }, text: `ran: summarize the news\n\n${slackSilenceHint}` },
-      { target: { platform: "portal", chatId: null }, text: `ran: summarize the news\n\n${slackSilenceHint}` },
+      { target: { platform: "slack", chatId: "C123", threadId: null }, text: `ran: summarize the news\n\n${slackSilenceRule()}` },
+      { target: { platform: "portal", chatId: null }, text: `ran: summarize the news\n\n${slackSilenceRule()}` },
       { target: { platform: "discord", chatId: "D9" }, text: "ran: new mail: 2\n\nalert me" },
     ]);
     const localDir = join(home, "cron", "output", "watch");

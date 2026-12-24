@@ -2,8 +2,9 @@ import { randomUUID } from "node:crypto";
 import { configuredGoogle, googleAuthorization, googleLogin } from "../../../agent/src/providers/google-oauth.ts";
 import type { Hub } from "../hub/api.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
-import { ERP_ORIGIN, switchWork, workRevision, workStatus, type WorkService } from "../../../agent/src/providers/work.ts";
-import { applicationLogin, authorization, githubLogin, oauthLogin, registerErp, type GoogleConsent, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
+import { accountService } from "../../../agent/src/providers/account-services.ts";
+import { switchWork, workRevision, workStatus, type WorkService } from "../../../agent/src/providers/work.ts";
+import { githubLogin, type GoogleConsent, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
 import { GithubToken, GoogleAccess, SelectService, ServiceApplication, WorkService as Services } from "../contracts/identity.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
@@ -129,11 +130,17 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     }
   }
 
-  async function erpClient() {
-    const key = `erp-client:${callback("erp")}`;
+  function provider(service: WorkService) {
+    const account = accountService(service);
+    if (!account) throw httpError(400, "This service isn't available here.");
+    return account;
+  }
+
+  async function moduleClient(service: WorkService) {
+    const key = `${service}-client:${callback(service)}`;
     const saved = store.meta(key);
     if (typeof saved === "string" && saved) return saved;
-    const id = await registerErp(callback("erp"));
+    const id = await provider(service).register(callback(service));
     store.setMeta(key, id);
     return id;
   }
@@ -148,12 +155,12 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     flow.launch = "";
     const redirectUri = callback(service);
     const google = service === "google" ? await configuredGoogle(flow.root, await db.sessions(), redirectUri) : undefined;
-    const clientId = google?.client_id ?? await erpClient();
+    const clientId = google?.client_id ?? await moduleClient(service);
     if (!valid(flow)) return failed();
     const state = randomUUID();
     if (google && !flow.google) return failed();
     const { url, verifier } = google && flow.google ? googleAuthorization(google, redirectUri, state, flow.google)
-      : authorization(clientId, redirectUri, state);
+      : provider(service).authorization(clientId, redirectUri, state);
     const nonce = randomUUID();
     flow.browser = { login: browser, nonce, state, clientId, verifier };
     const response = redirect(url);
@@ -185,8 +192,8 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       if (client.client_id !== browser.clientId || !flow.google) return failed();
       await save(flow, await googleLogin(client, flow.google, exchange));
     } else {
-      if (query.get("iss") !== ERP_ORIGIN) return failed();
-      await save(flow, await oauthLogin(browser.clientId, exchange));
+      if (query.get("iss") !== provider(service).issuer) return failed();
+      await save(flow, await provider(service).signIn(browser.clientId, exchange));
     }
     const response = redirect("/?services=connected");
     response.headers.set("Set-Cookie", `${name}=; Path=/; HttpOnly; SameSite=Lax; Secure; Max-Age=0`);
@@ -249,7 +256,9 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       try {
         const { client_id, client_secret } = await readBody(request, ServiceApplication);
         const flow = await begin(request, "erp");
-        await save(flow, await applicationLogin({ clientId: client_id, clientSecret: client_secret }));
+        const { application } = provider("erp");
+        if (!application) throw httpError(400, "This service needs a personal sign-in.");
+        await save(flow, await application({ clientId: client_id, clientSecret: client_secret }));
         return json({ ok: true });
       } catch { throw httpError(400, "Could not connect the ERP application. Check the credentials and try again."); }
     }),

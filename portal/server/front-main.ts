@@ -1,7 +1,9 @@
 import { chmodSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { z } from "zod";
 import { createPortal } from "./app.ts";
+import { loadCustomModules } from "./gateway/modules/custom.ts";
+import { MODULES } from "./gateway/modules/index.ts";
 import { front } from "./front.ts";
 import { Store } from "./store/store.ts";
 
@@ -22,6 +24,9 @@ const config = z.object({
 }).parse(await Bun.file(configPath).json());
 
 const store = new Store(join(config.data, "portal.db"));
+
+// Members sign in through this process, so it needs the sign-ins that custom modules supply.
+await loadCustomModules(config.home || dirname(config.data), MODULES);
 
 const app = createPortal({
   data: config.data,

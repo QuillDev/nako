@@ -1,7 +1,7 @@
 import { workErp } from "../delegation/work-erp.ts";
 import { deliverErpWrite } from "../delegation/erp-write.ts";
 import { McpConnection } from "../../../../agent/src/mcp/client.ts";
-import { personalErpTools } from "../delegation/slack-profiles.ts";
+import { personalErpTools } from "../delegation/erp-member.ts";
 import { z } from "zod";
 import { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { CoreAgent } from "../../../../agent/src/agent/facade.ts";

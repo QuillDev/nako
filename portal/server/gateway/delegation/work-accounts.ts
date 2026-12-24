@@ -2,28 +2,29 @@ import { createHash } from "node:crypto";
 import { workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { rejectBearer, workBearer, workGithubLogin, workGoogleInfo, workGoogleLogin } from "../../../../agent/src/providers/work.ts";
 import type { Delegation } from "./types.ts";
-import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
-import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
-import { workErp } from "./work-erp.ts";
+import { erpMember } from "./erp-member.ts";
+import { memberService, provideMemberService } from "./member-services.ts";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { replacedSources } from "./slack-profiles.ts";
+
+provideMemberService("erp", erpMember);
 
 export async function accountTools(ctx: Delegation, accountId: string | null, accounts: WorkAccounts, config: AppConfig) {
   const revisionKey = workScope(accounts);
   if (!revisionKey) return;
   const scope = createHash("sha256").update(`${ctx.requester}:${revisionKey}`).digest("hex");
   const { rootHome, store } = ctx.runtime;
-  function credentials(service: "github" | "erp") {
+  function credentials(service: "erp") {
     const revision = accounts[service];
     if (!accountId || !revision || revision === "blocked") throw Error("Service account unavailable");
     const id = accountId;
-    return [
-      async () => {
+    return {
+      authorize: async () => {
         await ctx.check();
         return workBearer(rootHome, store, id, service, revision);
       },
-      (token: string) => rejectBearer(rootHome, store, id, service, revision, token),
-    ] as const;
+      reject: (token: string) => rejectBearer(rootHome, store, id, service, revision, token),
+    };
   }
   const ghRevision = accounts.github;
   const login = accountId && ghRevision && ghRevision !== "blocked" ? async () => {
@@ -38,10 +39,7 @@ export async function accountTools(ctx: Delegation, accountId: string | null, ac
   const googleAccount = accountId && googleRevision && googleRevision !== "blocked"
     ? await workGoogleInfo(rootHome, store, accountId, googleRevision)
     : null;
-  const erpSetting = config.modules?.drive_sync?.settings?.erp_server;
-  const erpName = typeof erpSetting === "string" && erpSetting ? erpSetting : DEFAULT_ERP_SERVER_NAME;
-  const erp: ModuleMcpServer | "blocked" | null = accounts.erp === null || accounts.erp === "blocked"
-    ? accounts.erp
-    : workErp(ctx, ...credentials("erp"), erpName);
-  return { erp, work: { accounts, scope, login, google, googleAccount, sources: replacedSources(config, accounts) } };
+  const service = accounts.erp && accounts.erp !== "blocked" && config.modules?.erp?.enabled ? memberService("erp") : undefined;
+  const tools = service ? service.tools(ctx, credentials("erp"), config) : [];
+  return { tools, work: { accounts, scope, login, google, googleAccount, sources: replacedSources(config, accounts) } };
 }

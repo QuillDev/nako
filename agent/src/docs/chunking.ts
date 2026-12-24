@@ -61,10 +61,6 @@ export function makeGdriveDocId(account: string | null | undefined, fileId: stri
   return `gdrive:${account || "default"}:${fileId}`;
 }
 
-export function makeErpDocId(erpId: string): string {
-  return `erp:${erpId}`;
-}
-
 export function colToA1(colIndex: number): string {
   let n = Math.max(1, Math.floor(colIndex));
   let out = "";
@@ -77,7 +73,7 @@ export function colToA1(colIndex: number): string {
 }
 
 export function classifyDocType(mimeType: string, name = "", source = "gdrive"): string {
-  if (source === "erp_context") return "erp_context";
+  if (source !== "gdrive") return source;
   const m = (mimeType || "").toLowerCase();
   const lower = (name || "").toLowerCase();
   if (m === "application/vnd.google-apps.document") return "doc";
@@ -255,16 +251,9 @@ function pdfDeepLink(fileId: string, webViewLink: string, pageNum: number): stri
   return webViewLink ? `${webViewLink}#page=${pageNum}` : "";
 }
 
-export function erpDeepLink(erpId: string, heading = ""): string {
-  const base = `https://erp.fragile.co/context/${erpId}`;
-  if (!heading) return base;
-  const slug = heading.toLowerCase().replaceAll(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-  return slug ? `${base}#${slug}` : base;
-}
-
 export function chunkMarkdownDoc(
   markdown: string,
-  options: { fileId?: string; webViewLink?: string; tabId?: string; headingIds?: Record<string, string>; erpId?: string } = {},
+  options: { fileId?: string; webViewLink?: string; tabId?: string; headingIds?: Record<string, string>; link?: (heading: string) => string } = {},
 ): DocChunkInput[] {
   const blocks = parseMarkdownBlocks(markdown);
   const hmap = options.headingIds ?? {};
@@ -279,8 +268,8 @@ export function chunkMarkdownDoc(
     curLines = [];
     if (!body) return;
     const location = curHeading ? `Heading: ${curHeading}` : "Section: Top";
-    const link = options.erpId
-      ? erpDeepLink(options.erpId, curHeading)
+    const link = options.link
+      ? options.link(curHeading)
       : options.fileId
         ? docDeepLink(options.fileId, options.webViewLink ?? "", options.tabId ?? "", curHeadingId)
         : (options.webViewLink ?? "");
@@ -309,9 +298,9 @@ export function chunkMarkdownDoc(
   }
   flushSection();
 
-  if (chunks.length === 0 && (options.fileId || options.erpId)) {
-    const link = options.erpId
-      ? erpDeepLink(options.erpId)
+  if (chunks.length === 0 && (options.fileId || options.link)) {
+    const link = options.link
+      ? options.link("")
       : docDeepLink(options.fileId ?? "", options.webViewLink ?? "", options.tabId ?? "");
     chunks.push({ location: "Document (empty)", deep_link: link, content: "", line_start: null, line_end: null });
   }

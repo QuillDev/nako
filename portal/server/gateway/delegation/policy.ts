@@ -3,7 +3,7 @@ import { teamUploadRoot } from "../../../../agent/src/agent/team-uploads.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { describeGoogle, type GoogleAccount } from "../../../../agent/src/providers/google-oauth.ts";
-import { ErpReconnect } from "./work-erp.ts";
+import { ServiceReconnect } from "./member-services.ts";
 import { accountTools } from "./work-accounts.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
@@ -19,7 +19,7 @@ import type { RequestAudience } from "../modules/api.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackReply, slackRules } from "../transports/slack-silence.ts";
-import { draftRequester, personalErpTools, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, teamWorkspaceBaseInstructions, verifiedTurnContext, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
+import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, teamWorkspaceBaseInstructions, verifiedTurnContext, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { personFor, personProfile, teamDiscordToken, teamPreset, workspaceEnabled } from "./people.ts";
 import { draftTool } from "./slack-draft.ts";
 import { threadLinkTools } from "./slack-reads.ts";
@@ -404,7 +404,7 @@ function teamName(profile: SlackProfile | undefined, work?: boolean) {
 async function serviceTools(tools: RegisteredTool[], ctx: Delegation, config: AppConfig,
   accountId: string | null, accounts?: WorkAccounts) {
   const scoped = accounts && await accountTools(ctx, accountId, accounts, config);
-  if (scoped?.erp && scoped.erp !== "blocked") tools.push(...personalErpTools(ctx, scoped.erp));
+  if (scoped) tools.push(...scoped.tools);
   return scoped?.work;
 }
 
@@ -600,6 +600,6 @@ function guarded(tool: RegisteredTool, check: Delegation["check"]): RegisteredTo
       const result = await tool.execute(args, call);
       await check();
       return result;
-    } catch (error) { return { error: error instanceof ErpReconnect ? error.message : "Action unavailable. Check access before trying again." }; }
+    } catch (error) { return { error: error instanceof ServiceReconnect ? error.message : "Action unavailable. Check access before trying again." }; }
   } };
 }

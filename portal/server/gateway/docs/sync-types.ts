@@ -1,4 +1,4 @@
-/** Shared constants, types, and sync-state helpers for Google Drive and ERP doc sync. */
+/** Shared constants, types, and sync-state helpers for document sync. */
 import type { DocStore } from "../../../../agent/src/docs/store.ts";
 
 export const SHEET_PAGE_ROWS = 2000;
@@ -10,7 +10,7 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 30_000;
 
 export type DirtySkippedItem = {
   file_id?: string;
-  erp_id?: string;
+  remote_id?: string;
   doc_id: string;
   rel_dir: string;
   dirty_files: string[];
@@ -19,7 +19,7 @@ export type DirtySkippedItem = {
 
 export type SyncItemError = {
   file_id?: string;
-  erp_id?: string;
+  remote_id?: string;
   name?: string;
   error: string;
   retry?: boolean;
@@ -41,8 +41,8 @@ export type DriveSyncStats = {
   start_page_token?: string;
 };
 
-export type ErpSyncStats = {
-  source: "erp_context";
+export type SourceSyncStats = {
+  source: string;
   listed: number;
   pulled: number;
   removed: number;

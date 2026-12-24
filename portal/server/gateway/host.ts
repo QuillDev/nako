@@ -148,6 +148,7 @@ export function createPortalHost(runtime: NakoRuntime, options: PortalHostOption
   const skills = new SkillsStore(runtime.rootHome);
   const scheduler = new CronScheduler({
     rootHome: runtime.rootHome,
+    config: () => runtime.config.get(),
     deliverers: liveDeliverers,
     loadSkill: (name) => skills.view(name)?.content ?? null,
     onAttachToSession: async (target, text) => {

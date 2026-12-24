@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { sharedChat } from "../../../agent/src/agent/runtime.ts";
 import { isOwnerChat } from "./delegation/policy.ts";
+import type { AppConfig } from "../../../agent/src/config/index.ts";
+import { prompt } from "../../../agent/src/prompts/index.ts";
 import type { SessionRow } from "../../../agent/src/db/schemas.ts";
 import type { MessageSender, SessionStore } from "../../../agent/src/db/sessions.ts";
 
@@ -100,16 +102,16 @@ async function checkSenders(store: SessionStore, id: string, user: string, revie
 }
 
 /** The record as the thread reads it. */
-export function describeTaskOrigin(origin: TaskOrigin): string {
+export function describeTaskOrigin(config: AppConfig, origin: TaskOrigin): string {
   return [
-    `This thread works for the request in ${origin.replyTo}. Questions, blockers and results for the requester go there with send_message; this chat is private.`,
-    origin.rules ? `Standing rules from the requester, kept outside any handoff note:\n${origin.rules}` : "",
+    prompt(config, "task.origin", { target: origin.replyTo }),
+    origin.rules ? prompt(config, "task.rules", { rules: origin.rules }) : "",
   ].filter(Boolean).join("\n");
 }
 
 /** Asked once when a turn ends without posting to the request's chat. Not shown in the Portal. */
-export function deliveryCheck(origin: TaskOrigin): string {
-  return `[${describeTaskOrigin(origin)}\nThis turn posted nothing to ${origin.replyTo}. If the requester should hear something now (a question or decision you need, a blocker, or a finished result), post it there once with send_message, written for them, with no private reasoning or transcript. If nothing is owed yet, reply NO_REPLY.]`;
+export function deliveryCheck(config: AppConfig, origin: TaskOrigin): string {
+  return prompt(config, "task.delivery_check", { task: describeTaskOrigin(config, origin), target: origin.replyTo });
 }
 
 const normalize = (target: string) => target.trim();

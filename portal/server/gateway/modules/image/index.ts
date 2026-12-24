@@ -49,25 +49,12 @@ async function viaCodex(f: ProviderFetch, auth: ProviderAuth, model: string, pro
 }
 
 const AGY_AGENT = "nako-image";
-const agyAgent = `---
-name: ${AGY_AGENT}
-description: Makes one image
-mainAgent: true
-subagent: false
-inheritMcp: false
-excludeDefaultComponents: true
-tools: [generate_image]
----
-# Instructions
-Call generate_image exactly once for the request, passing every listed reference image in order, then stop.
-`;
-
 /** Antigravity's own image tool, run by an agent that has no other tool. It saves into the conversation's folder. */
-async function viaAntigravity(command: string, env: Record<string, string | undefined>, model: string, prompt: string, size: string, refs: Reference[], signal: AbortSignal): Promise<Uint8Array> {
+async function viaAntigravity(agent: string, command: string, env: Record<string, string | undefined>, model: string, prompt: string, size: string, refs: Reference[], signal: AbortSignal): Promise<Uint8Array> {
   const cwd = mkdtempSync(join(tmpdir(), "nako-agy-image-"));
   try {
     mkdirSync(join(cwd, ".agents", "agents"), { recursive: true });
-    writeFileSync(join(cwd, ".agents", "agents", `${AGY_AGENT}.md`), agyAgent);
+    writeFileSync(join(cwd, ".agents", "agents", `${AGY_AGENT}.md`), agent);
     const paths = refs.map((ref, i) => {
       const path = join(cwd, `reference-${i + 1}.${ref.mimeType.split("/")[1]}`);
       writeFileSync(path, ref.bytes);
@@ -145,7 +132,7 @@ function imageTool(ctx: ModuleActions<z.output<typeof Settings>>, { fetch: f = f
       const timeout = AbortSignal.timeout(300_000);
       const signal = tool.signal ? AbortSignal.any([tool.signal, timeout]) : timeout;
       const image = credential.kind === "cli"
-        ? await viaAntigravity(credential.command, env, model, args.prompt, args.size, refs, signal)
+        ? await viaAntigravity(ctx.prompt("image.agent", { name: AGY_AGENT }), credential.command, env, model, args.prompt, args.size, refs, signal)
         : await viaCodex(f, auth, model, args.prompt, args.size, refs, signal);
       const mimeType = sniffImageType(image);
       const out = args.output_path

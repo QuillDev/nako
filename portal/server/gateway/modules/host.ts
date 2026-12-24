@@ -8,6 +8,7 @@ import { channelNameKey } from "../../../../agent/src/db/gateway-view.ts";
 import type { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { prompt as promptText } from "../../../../agent/src/prompts/index.ts";
 import { type AppConfig, loadEnv } from "../../../../agent/src/config/index.ts";
 import type { NakoRuntime, ThreadSignal, TurnSink } from "../runtime.ts";
 import { chatLiveness } from "../desktops/reaper.ts";
@@ -698,6 +699,7 @@ export class ModuleHost {
       },
       startThread: (thread) => this.#startThread(module.name, thread),
       judge: (ask) => this.#deps.judge(ask),
+      prompt: (path, values) => promptText(runtime.config.current, path, values),
       config: () => module.name === "slack" || module.name === "discord" ? new ConfigStore(runtime.store).get() : runtime.config.get(),
       notify: (text) => this.#deps.notify(text),
       post: async (target, text) => {

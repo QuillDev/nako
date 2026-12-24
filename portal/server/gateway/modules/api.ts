@@ -179,6 +179,8 @@ export type ModuleActions<S = Record<string, unknown>> = {
   startThread(thread: { key: string; title: string; text: string; preset: string; archived?: boolean }): Promise<string>;
   /** Asks the comment judge picked in Settings, else the session's own model, whether to act on something; null when it couldn't decide. */
   judge(ask: { session: string; instructions: string; text: string }): Promise<{ respond: boolean; reason: string } | null>;
+  /** Prompt wording from the current config; `{name}` in it comes from `values`. */
+  prompt(path: string, values?: Record<string, string | number>): string;
   /** The config, read now. */
   config(): Promise<AppConfig>;
   /** Posts to the owner's inbox. */

@@ -37,6 +37,19 @@ ORDER BY at DESC LIMIT 10;
 
 Google Drive sync runs each cycle in a [child process](../portal/server/gateway/docs/drive-cycle.ts) because indexing a large sheet blocks its thread. Keep heavy synchronous document work out of the gateway process. The ERP provider still runs in the gateway because it needs the vault.
 
+### Prompts
+
+Keep prompt wording in [`agent/src/prompts/defaults.yaml`](../agent/src/prompts/defaults.yaml), never in code. Code decides which prompts apply and fills their `{placeholders}`, using `prompt(config, "group.name", values)` or `ctx.prompt` in a module. Identity and permission checks stay in code.
+
+`prompts.<group>.<name>` in the config replaces one default:
+
+```bash
+nako config set prompts.agent.name_chat 'Name this chat in three words.' --string --profile default
+nako config unset prompts.agent.name_chat --profile default
+```
+
+Replacements must keep the default's placeholders. Blank or incomplete wording falls back to the default. System instructions are saved when a chat starts, so changes to them reach new chats only.
+
 ## Embed the standalone agent
 
 Import the core directly from the repository root. Run the example in a clean environment with `NAKO_BUN_HOME` pointing to an isolated directory configured with a test model. The standalone default trusts its caller. Don't expose it directly to external messages.

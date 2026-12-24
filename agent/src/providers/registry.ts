@@ -283,7 +283,7 @@ export class ProviderRegistry {
     if (this.#auth.member) return memberAgyClient(this.#auth.rootHome, cred.command);
     if (this.#agy?.command !== cred.command) {
       void this.#agy?.client.close();
-      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, rootHome: this.#auth.rootHome }) };
+      this.#agy = { command: cred.command, client: new AntigravityClient({ id: "antigravity", command: cred.command, rootHome: this.#auth.rootHome, config: () => this.#config }) };
     }
     return this.#agy.client;
   }

@@ -1,4 +1,6 @@
 /** Token estimates, session-history conversion, and summarizing older turns when the context fills up. */
+import type { AppConfig } from "../config/index.ts";
+import { prompt } from "../prompts/index.ts";
 import { lstatSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import type { SessionStore } from "../db/sessions.ts";
@@ -158,13 +160,6 @@ export function summaryMessages(summaries: MessageRow[]): ChatMessage[] {
   return summaries.map(row => ({ role: "user", content: row.content ?? "" }));
 }
 
-const SUMMARIZER_PROMPT = [
-  "You compress an agent conversation so it can continue with less context.",
-  "Write a dense summary that keeps: the user's goals and standing instructions, decisions made, facts learned",
-  "(paths, ids, commands, numbers), tool results that still matter, work completed, and work still open.",
-  "Drop chit-chat and anything superseded. Output only the summary.",
-].join(" ");
-
 function excerpt(text: string, limit: number): string {
   if (text.length <= limit) return text;
   const marker = "\n[… excerpt …]\n";
@@ -187,6 +182,7 @@ function transcriptFor(summaries: MessageRow[], rows: MessageRow[], budget: numb
 }
 
 export type CompactionOptions = {
+  config?: AppConfig;
   store: SessionStore;
   sessionId: string;
   routes: ModelRoute[];
@@ -268,7 +264,7 @@ export async function compactIfNeeded(opts: CompactionOptions): Promise<Compacti
   let usage: UsageStats | undefined;
   for await (const { route, event } of streamWithFallback(opts.routes, {
     sessionId: opts.sessionId,
-    systemPrompt: SUMMARIZER_PROMPT,
+    systemPrompt: prompt(opts.config, "agent.summarize"),
     messages: [{ role: "user", content: transcript }],
     maxTokens: Math.max(64, Math.min(4_000, Math.floor(opts.contextWindow * 0.15))),
     signal: opts.signal,

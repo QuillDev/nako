@@ -1,4 +1,6 @@
 import { join } from "node:path";
+import type { AppConfig } from "../config/index.ts";
+import { prompt } from "../prompts/index.ts";
 import { isContextOverflow, isProviderServerError, PromptByteLimitError } from "../providers/http.ts";
 /** The streaming agent turn: provider rounds, parallel tool execution, steering, cancellation, usage. */
 import { type Failure, failureOf, failureOfText } from "../tools/failure.ts";
@@ -158,16 +160,6 @@ type HandoffSettings = { literal?: boolean; now?: string; noteRoutes?: ModelRout
 
 const HANDOFF_COMMAND = /^\/handoff(?:\s|$)/;
 
-const UPGRADE_PROMPT = `[The system prompt changed. Write only a handoff note for the new thread. Keep task facts, decisions, work completed, unresolved requests, promises and relevant identifiers. Do not carry over tool or skill instructions, commands, prompt rules, permissions, grants or assumptions about access. The new thread will check current instructions and skills. Unanswered messages are copied separately; do not repeat or answer them. Do not call tools.]`;
-
-const HANDOFF_PROMPT = (reason: string) => `[This thread is being handed off to a fresh one: ${reason}. Don't call any tools. Write the handoff note the next thread will start from, as plain text addressed to yourself:
-- the task in progress right now and what the user wants from it
-- what is done, what is left, and the very next step
-- decisions, constraints and preferences the user stated in this thread
-- exact paths, branches, PRs, ids, commands and numbers you'll need
-- anything you promised the user
-Keep it dense; leave out anything you can look up again. The new thread can read this one in full with search_context, so name what to look up rather than pasting long output. The user's messages since your last reply are copied after your note and answered in the next thread: don't answer or repeat them here. Write only the note: no greeting, no sign-off.]`;
-
 /** The abort reason when Nako is restarting, so a stopped tool says why. */
 export class RestartInterrupt extends Error {
   constructor() {
@@ -208,6 +200,8 @@ export type CompletedTool = { name: string; args: unknown; result: unknown };
 export type RunTurnOptions = {
   /** A passive listener may end a round without posting a reply. */
   allowSilent?: boolean;
+  /** Prompt wording; the shipped defaults without it. */
+  config?: AppConfig;
   store: SessionStore;
   sessionId: string;
   routes: ModelRoute[];
@@ -555,7 +549,7 @@ class TurnRunner {
       const line = modelWindow * (compaction.thresholdRatio ?? COMPACTION_THRESHOLD);
       annotate({ handoffEstimate: tokens, handoffLine: Math.round(line) });
       if (conversation.length < 4 || tokens <= line) return false;
-      reason = "its context is getting full";
+      reason = prompt(this.#opts.config, "handoff.reason_full");
     }
     this.#handoffTried = true;
     const lastReply = conversation.findLastIndex(row => row.role === "assistant");
@@ -567,7 +561,7 @@ class TurnRunner {
       if (handoff.promptUpgrade && row.sender_type === "agent" && (row.display_kind === HANDOFF_KIND || row.display_kind === HANDOFF_HIDDEN)) return false;
       return index > lastReply && (handoff.literal || !HANDOFF_COMMAND.test(row.content.trim()));
     });
-    const instruction = handoff.promptUpgrade ? UPGRADE_PROMPT : HANDOFF_PROMPT(reason);
+    const instruction = handoff.promptUpgrade ? prompt(this.#opts.config, "handoff.upgrade") : prompt(this.#opts.config, "handoff.note", { reason });
     const note = await this.#writeHandoffNote(instruction, handoff, tokens > modelWindow * NOTE_TRIM_RATIO);
     if (!note) return false;
     // Kept for the record but not drawn: the next thread shows the note where the two meet.
@@ -628,6 +622,7 @@ class TurnRunner {
     const modelWindow = settings.contextWindow ?? routes[0].contextWindow ?? contextWindowFor(routes[0].model);
     try {
       const result = await span("check compaction", () => compactIfNeeded({
+        config: this.#opts.config,
         store: this.#opts.store,
         sessionId: this.#opts.sessionId,
         routes,

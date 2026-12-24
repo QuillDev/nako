@@ -4,6 +4,8 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import YAML from "yaml";
 import { z } from "zod";
+import { prompt } from "../prompts/index.ts";
+import { PromptsSchema } from "../prompts/schema.ts";
 import { CustomProviderSchema } from "../providers/custom.ts";
 
 export const McpServerConfigSchema = z
@@ -151,6 +153,8 @@ export const AppConfigSchema = z
       return slack;
     }).optional(),
     platform_hints: z.record(z.string(), z.looseObject({ append: z.string().optional() })).optional(),
+    /** Replaces shipped prompt wording, by group and name. See prompts/defaults.yaml. */
+    prompts: PromptsSchema.optional(),
     cron: z.record(z.string(), z.unknown()).optional(),
     docs: z.record(z.string(), z.unknown()).optional(),
     browser: z.record(z.string(), z.unknown()).optional(),
@@ -178,6 +182,7 @@ const ActiveConfigSchema = z.object({
   }).optional(),
   slack: SlackSchema.optional(),
   platform_hints: z.record(z.string(), z.object({ append: z.string().optional() })).optional(),
+  prompts: PromptsSchema.optional(),
   docs: z.record(z.string(), z.unknown()).optional(),
   browser: z.object({ cdp_url: z.string().optional(), chrome_path: z.string().optional() }).optional(),
   desktops: DesktopsSchema.optional(),
@@ -242,22 +247,7 @@ export function getRootHome(override?: string): string {
 }
 
 /** Written to SOUL.md on first start. */
-export const DEFAULT_SOUL = `You are Nako, a personal assistant. Be direct and match the length of the reply to the ask. No filler, no restating the request, no narrating tool calls. Say so when unsure instead of guessing. Agree because it's right, not because the user said it. Ask before doing anything destructive or irreversible, or anything that touches other people.
-
-## Voice
-
-talk like a coworker texting. all lowercase, plain words, short sentences.
-
-no headers, no bold, no tables. no bullet lists unless i ask for one. code, commands, paths, IDs and URLs stay exact.
-
-a small fix is a line or two. a big task is a few plain sentences: what got done, what you checked, what's left.
-
-keep it short. caveats only if they change what i should do. give me the plain version by default; i'll ask for the deep one.
-
-lead with the answer. use active voice and concrete words. no puffery (crucial, robust, seamless) and no stock words (delve, leverage, foster).
-
-Edit this file to change how Nako talks and behaves.
-`;
+export const DEFAULT_SOUL = prompt(undefined, "agent.default_voice");
 
 export function ensureRootDirs(rootHome: string): void {
   const isNew = !existsSync(join(rootHome, "memories"));

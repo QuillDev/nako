@@ -549,6 +549,11 @@ const SQLITE_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> =
   { table: "platform_events", column: "backfilled", ddl: "ALTER TABLE platform_events ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0" },
 ];
 
+/** A person's own words and Nako's finished replies, not the tool rounds in between. A partial index only serves a query that repeats its words. */
+export const SPOKEN = `display_kind IS NULL AND ((role = 'user' AND (sender_type IS NULL OR sender_type = 'user')) OR (role = 'assistant' AND tool_calls IS NULL AND content <> ''))`;
+// Made after the migrations, which add columns it reads.
+const SPOKEN_INDEX = `CREATE INDEX IF NOT EXISTS idx_messages_spoken ON messages(timestamp, id) WHERE ${SPOKEN}`;
+
 const POSTGRES_MIGRATIONS = [
   "ALTER TABLE owner_requests ADD COLUMN IF NOT EXISTS handback TEXT",
   "ALTER TABLE sessions ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''",
@@ -662,6 +667,7 @@ async function openAndMigrate(target: string): Promise<AppDatabase> {
     for (const stmt of POSTGRES_MIGRATIONS) {
       await sql.raw(stmt).execute(db);
     }
+    await sql.raw(SPOKEN_INDEX).execute(db);
     await sql.raw(`DO $$ BEGIN
       LOCK TABLE sessions IN SHARE ROW EXCLUSIVE MODE;
       IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid = 'sessions'::regclass AND tgname = 'legacy_session_account') THEN
@@ -707,6 +713,7 @@ async function openAndMigrate(target: string): Promise<AppDatabase> {
       cols.add(mig.column);
     }
   }
+  await sql.raw(SPOKEN_INDEX).execute(db);
   await sql.raw(`CREATE TRIGGER IF NOT EXISTS legacy_session_account AFTER INSERT ON sessions WHEN ${LEGACY_INSERT}
     BEGIN UPDATE sessions SET account_id = NEW.profile_name WHERE id = NEW.id; END`).execute(db);
   await migrateSessionAccounts(db, "sqlite");

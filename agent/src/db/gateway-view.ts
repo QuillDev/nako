@@ -1,5 +1,6 @@
 /** The portal gateway log reads platform events and saved portal transcripts. */
 import { sql } from "kysely";
+import { SPOKEN } from "./database.ts";
 import { sessionAccount, type SessionStore } from "./sessions.ts";
 
 const PAGE = 50;
@@ -203,19 +204,14 @@ export class GatewayView {
     const you = !users.length || users.includes(YOU), nako = !f.to && (!users.length || users.includes(NAKO));
     const roles = [...(you && f.kind !== "nako" ? ["user"] : []), ...(nako && f.kind !== "people" ? ["assistant"] : [])];
     if ((platforms.length && !platforms.includes("portal")) || f.kind?.match(/^(replied|ignored)$/) || !roles.length) return [];
-    let q = this.#db.selectFrom("messages as m").innerJoin("sessions as s", "s.id", "m.session_id")
+    // SQLite keeps a cross join's order, so it reads the newest messages first instead of every portal chat.
+    let q = this.#db.selectFrom("messages as m").crossJoin("sessions as s").whereRef("s.id", "=", "m.session_id")
       .select(["m.id", "m.session_id", "m.role", "m.content", "m.timestamp", "s.title"])
-      .where("s.source", "=", "portal").where(sessionAccount("default", "s")).where("m.display_kind", "is", null);
-    q = q.where("m.role", "in", roles);
-    // A person's own words, and Nako's finished replies, not the tool rounds in between.
-    q = q.where((eb) => eb.or([
-      eb.and([eb("m.role", "=", "user"), eb.or([eb("m.sender_type", "is", null), eb("m.sender_type", "=", "user")])]),
-      eb.and([eb("m.role", "=", "assistant"), eb("m.tool_calls", "is", null), eb("m.content", "<>", "")]),
-    ]));
+      .where("s.source", "=", "portal").where(sessionAccount("default", "s")).where(sql.raw<boolean>(SPOKEN)).where("m.role", "in", roles);
     if (f.channel) q = q.where("m.session_id", "=", f.channel);
     if (f.text) q = q.where(sql<boolean>`lower(m.content) like ${`%${f.text.toLowerCase()}%`}`);
     if (f.before) q = q.where("m.timestamp", "<", f.before);
-    return q.orderBy("m.id", "desc").limit(limit).execute();
+    return q.orderBy("m.timestamp", "desc").orderBy("m.id", "desc").limit(limit).execute();
   }
 
   /** Everything said, newest first: people's messages and Nako's posts, each with what came of it. */

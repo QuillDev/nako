@@ -8,6 +8,8 @@ Invite a member in Portal → Settings → Users. Their passkey identifies them 
 
 For Slack or Discord, enable the module and admit the person's exact platform ID in `slack-users` or `discord-users`. A verified human DM or direct mention from an unlisted user can queue a private access request. After approval, the sender needs to send a new message. The original doesn't run. `slack-blocked` takes precedence.
 
+When Slack attributes a message to a verified user via the official ChatGPT app, Nako treats it as that user’s request without a second confirmation. The same permissions and channel rules apply. Send `!link` directly in Slack.
+
 To connect an admitted identity, DM `!link` to Nako on that platform. Enter the single-use code in Portal → Settings → Connected accounts within ten minutes. Never pass a code to someone else. A connection starts fresh conversations. Disconnect there or have the owner manage it under Settings → Users. Revoking Portal access disconnects linked accounts. Check platform admission separately. Slack needs `users:read` and `im:write` for verification and DMs.
 
 For owner access, match **My account** to the verified platform ID, include it in `slack-admins` or `discord-owners` and, if the platform user list is nonempty, include it there too. Owner tools can be available in channels. In Slack, the owner can also run commands in channels, using `!model` in threads because the registered `/model` slash command only works in a DM; in Discord, commands are one-on-one only. Everyone in a channel can read a thread reply.

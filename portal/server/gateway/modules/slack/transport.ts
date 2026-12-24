@@ -43,12 +43,23 @@ function requester(identity: string, dm: boolean, id: string) {
   return `:${identity}:${dm ? "dm" : "team"}:${id}`;
 }
 
-function automated(event: Record<string, unknown>) {
-  return event.bot_id !== undefined || event.bot_profile !== undefined || event.app_id !== undefined || event.webhook_id !== undefined;
+// Slack's public Marketplace ID, not an installation's bot ID or a display name.
+const chatGPT = z.object({ id: z.literal("A097V82EGG2"), team_id: z.string() });
+const chatGPTMessage = z.object({
+  app_id: chatGPT.shape.id, team: z.string(), mcp_app: chatGPT,
+  app_attribution: chatGPT.extend({ type: z.literal("mcp") }),
+});
+
+function automated(event: Record<string, unknown>, team?: string | null) {
+  if (event.bot_id !== undefined || event.bot_profile !== undefined || event.webhook_id !== undefined) return true;
+  if (event.app_id === undefined && event.mcp_app === undefined && event.app_attribution === undefined) return false;
+  if (!team) return true;
+  const { data } = chatGPTMessage.safeParse(event);
+  return !data || data.team !== team || data.mcp_app.team_id !== team || data.app_attribution.team_id !== team;
 }
 
-function humanMessage(event: Record<string, unknown>) {
-  return !automated(event) &&
+function humanMessage(event: Record<string, unknown>, team?: string | null) {
+  return !automated(event, team) &&
     (event.subtype === undefined || event.subtype === "file_share" || event.subtype === "thread_broadcast");
 }
 
@@ -325,7 +336,7 @@ export function slackChatId(event: Pick<SlackMessage, "channel" | "channel_type"
 export type SlackHost = Pick<ModuleContext, "access" | "log" | "votes" | "chats" | "kv" | "judgeSlack" | "containsCode"> & Partial<Pick<ModuleContext, "store" | "config" | "binding" | "linkCode" | "recentEvents" | "slackGoogle" | "slackWorkspace" | "requestAdmission">> & { bot(id: string): void };
 
 function isLinkRequest(event: SlackMessage) {
-  return event.type === "message" && event.text.trim() === "!link" && !event.subtype && !event.edited && !event.files.length && !event.attachments;
+  return !automated(event) && event.type === "message" && event.text.trim() === "!link" && !event.subtype && !event.edited && !event.files.length && !event.attachments;
 }
 
 /** Platform messages use the default workspace; the sender determines access. */
@@ -843,6 +854,7 @@ export class SlackTransport {
   }
 
   #admit(event: SlackMessage, team?: string) {
+    if (!humanMessage(event, team === this.#team ? team : null)) return;
     const admission = Promise.withResolvers<void>();
     this.#admissions.set(event, admission);
     const thread = slackChatId(event);
@@ -875,7 +887,7 @@ export class SlackTransport {
   /** Logs someone's edit or delete; the bot's own were logged when it made them. */
   async #onChange(event: z.infer<typeof ChangeEventSchema>): Promise<void> {
     const author = event.subtype === "message_changed" ? event.message : event.previous_message;
-    if (!author?.user || automated(event) || !humanMessage(author) || await this.#includesLink(event) || !await this.#admitted(author.user)) return;
+    if (!author?.user || automated(event) || !humanMessage(author, this.#team) || await this.#includesLink(event) || !await this.#admitted(author.user)) return;
     if (event.subtype === "message_changed") {
       const m = event.message!;
       await this.#log({ kind: "edited", channel: event.channel, messageId: m.ts, threadId: m.thread_ts, userId: m.user, text: m.text });
@@ -1303,7 +1315,7 @@ export class SlackTransport {
       if (await this.#includesLink(m)) continue;
       const feedback = feedbackBot && m.bot_id === feedbackBot && m.ts === threadTs;
       if (!feedback && (m.user !== this.#botUserId || (m.bot_id && m.bot_id !== this.#botId))) {
-        if (!m.user || !humanMessage(m)) continue;
+        if (!m.user || !humanMessage(m, this.#team)) continue;
         if (!admitted.has(m.user)) admitted.set(m.user, !!await this.#admitted(m.user));
         if (!admitted.get(m.user)) continue;
       }
@@ -1433,7 +1445,7 @@ export class SlackTransport {
 
   async #onMessage(event: SlackMessage, team?: string): Promise<void> {
     const userId = event.user;
-    if (!userId || !/^[UW][A-Z0-9]+$/.test(userId) || userId === this.#botUserId || !humanMessage(event)) return;
+    if (!userId || !/^[UW][A-Z0-9]+$/.test(userId) || userId === this.#botUserId) return;
     if (event.type !== "message" && event.type !== "app_mention") return;
     const isDm = event.channel_type === "im";
     if (!/^[CDG][A-Z0-9]+$/.test(event.channel) || isDm !== event.channel.startsWith("D")) return;
@@ -1579,7 +1591,7 @@ export class SlackTransport {
       for (const { message_id: id, thread_id: root } of candidates) {
         if (!id || !timestamp.safeParse(id).success || Number(id) >= Number(event.ts) || (root && !timestamp.safeParse(root).success)) continue;
         const match = await this.#messageAt(source, id, root, AbortSignal.timeout(10_000));
-        if (!match || match.user !== user || !humanMessage(match) || await this.#includesLink(match) || !match.text.toLowerCase().includes(query)) continue;
+        if (!match || match.user !== user || !humanMessage(match, this.#team) || await this.#includesLink(match) || !match.text.toLowerCase().includes(query)) continue;
         links.push(permalink(source, id, root));
       }
       if (links.length) released = true;

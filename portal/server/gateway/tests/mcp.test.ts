@@ -205,7 +205,7 @@ describe("MCP Streamable HTTP servers with a bearer header from .env", () => {
       port: 0,
       fetch: async (req) => {
         if (req.headers.get("authorization") !== `Bearer ${accepted}`) return new Response("unauthorized", { status: 401 });
-        const mcp = new McpServer({ name: "erp", version: "0.0.1" });
+        const mcp = new McpServer({ name: "wiki", version: "0.0.1" });
         mcp.registerTool("whoami", { description: "Who the token belongs to", inputSchema: {} }, async () => ({
           content: [{ type: "text", text: `signed in with ${accepted}` }],
         }));
@@ -216,26 +216,26 @@ describe("MCP Streamable HTTP servers with a bearer header from .env", () => {
     });
     cleanups.push(() => server.stop(true));
 
-    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-1\n");
+    writeFileSync(join(home, ".env"), "WIKI_TOKEN=token-1\n");
     const registry = new ToolRegistry();
     const manager = new McpManager({
       registry,
       rootHome: home,
-      env: { ERP_TOKEN: "token-1" },
-      servers: { erp: { url: `http://127.0.0.1:${server.port}/mcp`, headers: { Authorization: "Bearer ${ERP_TOKEN}" }, deferred: false } },
+      env: { WIKI_TOKEN: "token-1" },
+      servers: { wiki: { url: `http://127.0.0.1:${server.port}/mcp`, headers: { Authorization: "Bearer ${WIKI_TOKEN}" }, deferred: false } },
     });
     cleanups.push(() => manager.shutdown());
-    expect(await manager.start("erp")).toMatchObject({ state: "connected", tools: 1 });
-    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-1");
+    expect(await manager.start("wiki")).toMatchObject({ state: "connected", tools: 1 });
+    expect(await registry.call("mcp__wiki__whoami", {}, ctx(home))).toBe("signed in with token-1");
 
     // The old token stops working and a renewal job writes the new one into .env.
     accepted = "token-2";
-    writeFileSync(join(home, ".env"), "ERP_TOKEN=token-2\n");
-    expect(await registry.call("mcp__erp__whoami", {}, ctx(home))).toBe("signed in with token-2");
+    writeFileSync(join(home, ".env"), "WIKI_TOKEN=token-2\n");
+    expect(await registry.call("mcp__wiki__whoami", {}, ctx(home))).toBe("signed in with token-2");
   }, 30_000);
 });
 
-/** An OAuth-protected MCP server that signs in through the browser, like the ERP. */
+/** An OAuth-protected MCP server that signs in through the browser. */
 function oauthServer() {
   const codes = new Map<string, { challenge: string; redirect: string }>();
   const refreshed: string[] = [];
@@ -284,7 +284,7 @@ function oauthServer() {
       }
       if (url.pathname === "/mcp") {
         if (!req.headers.get("authorization")?.startsWith("Bearer session-")) return new Response("unauthorized", { status: 401 });
-        const mcp = new McpServer({ name: "erp", version: "0.0.1" });
+        const mcp = new McpServer({ name: "wiki", version: "0.0.1" });
         mcp.registerTool("whoami", { description: "Who is signed in", inputSchema: {} }, async () => ({ content: [{ type: "text", text: "alex" }] }));
         const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
         await mcp.connect(transport);
@@ -303,28 +303,28 @@ describe("MCP sign-in from the Portal", () => {
     ensureRootDirs(root);
     const { origin } = oauthServer();
     const runtime = new NakoRuntime({ rootHome: root, database: await openDatabase(":memory:") });
-    await runtime.config.set({ mcp_servers: { erp: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } });
+    await runtime.config.set({ mcp_servers: { wiki: { url: `${origin}/mcp`, auth: "oauth", deferred: false } } });
     runtime.facade = createAgentFacade(runtime, { connectMcp: false, agyCommand: null });
     cleanups.push(() => runtime.close());
     const portal = new PortalLink(runtime).methods() as Record<string, (...args: unknown[]) => Promise<unknown>>;
-    const callback = "https://portal.example.test/api/mcp/oauth/callback/erp";
+    const callback = "https://portal.example.test/api/mcp/oauth/callback/wiki";
 
-    const started = (await portal.mcp_start_signin!("erp", callback)) as { flow_id: string; status: string; authorization_url: string };
+    const started = (await portal.mcp_start_signin!("wiki", callback)) as { flow_id: string; status: string; authorization_url: string };
     expect(started.status).toBe("authorization_required");
-    expect(await portal.mcp_start_signin!("erp", callback).catch((e: Error) => e.message)).toContain("already open");
+    expect(await portal.mcp_start_signin!("wiki", callback).catch((e: Error) => e.message)).toContain("already open");
 
     // The user signs in; the server sends the browser back to the Portal's callback.
     const back = new URL((await fetch(started.authorization_url, { redirect: "manual" })).headers.get("location")!);
     expect(`${back.origin}${back.pathname}`).toBe(callback);
     const code = back.searchParams.get("code");
-    expect(await portal.mcp_oauth_callback!("erp", code, "forged-state", null, null)).toBe("expired");
-    expect(await portal.mcp_oauth_callback!("erp", code, back.searchParams.get("state"), null, null)).toBe("ok");
-    expect(await portal.mcp_oauth_callback!("erp", code, back.searchParams.get("state"), null, null)).toBe("rejected");
+    expect(await portal.mcp_oauth_callback!("wiki", code, "forged-state", null, null)).toBe("expired");
+    expect(await portal.mcp_oauth_callback!("wiki", code, back.searchParams.get("state"), null, null)).toBe("ok");
+    expect(await portal.mcp_oauth_callback!("wiki", code, back.searchParams.get("state"), null, null)).toBe("rejected");
 
     expect(await portal.mcp_signin!(started.flow_id)).toMatchObject({ status: "approved" });
     const listed = (await portal.mcp_servers!()) as { servers: Array<{ name: string; status: string; signed_in: boolean }> };
-    expect(listed.servers.find((s) => s.name === "erp")).toMatchObject({ status: "connected", signed_in: true });
-    const saved = JSON.parse(readFileSync(join(root, "mcp-tokens", "erp.json"), "utf8")) as { access_token: string };
+    expect(listed.servers.find((s) => s.name === "wiki")).toMatchObject({ status: "connected", signed_in: true });
+    const saved = JSON.parse(readFileSync(join(root, "mcp-tokens", "wiki.json"), "utf8")) as { access_token: string };
     expect(saved.access_token).toBe("session-1");
   }, 30_000);
 
@@ -334,21 +334,21 @@ describe("MCP sign-in from the Portal", () => {
     const tokens = join(home, "mcp-tokens");
     mkdirSync(tokens, { recursive: true });
     // Due for refresh in a moment: the session still has 61 seconds, refresh opens a minute before the end.
-    writeFileSync(join(tokens, "erp.json"), JSON.stringify({ access_token: "session-0", token_type: "Bearer", refresh_token: "session-0", expires_at: Date.now() / 1000 + 61 }));
-    writeFileSync(join(tokens, "erp.client.json"), JSON.stringify({ client_id: "nako-client", redirect_uris: ["http://127.0.0.1:41265/callback"] }));
+    writeFileSync(join(tokens, "wiki.json"), JSON.stringify({ access_token: "session-0", token_type: "Bearer", refresh_token: "session-0", expires_at: Date.now() / 1000 + 61 }));
+    writeFileSync(join(tokens, "wiki.client.json"), JSON.stringify({ client_id: "nako-client", redirect_uris: ["http://127.0.0.1:41265/callback"] }));
     writeFileSync(
-      join(tokens, "erp.meta.json"),
+      join(tokens, "wiki.meta.json"),
       JSON.stringify({ issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: `${origin}/token`, response_types_supported: ["code"] }),
     );
-    const manager = new McpManager({ registry: new ToolRegistry(), rootHome: home, servers: { erp: { url: `${origin}/mcp`, auth: "oauth" } } });
+    const manager = new McpManager({ registry: new ToolRegistry(), rootHome: home, servers: { wiki: { url: `${origin}/mcp`, auth: "oauth" } } });
     cleanups.push(() => manager.shutdown());
 
-    expect(await manager.start("erp")).toMatchObject({ state: "connected" });
+    expect(await manager.start("wiki")).toMatchObject({ state: "connected" });
     expect(refreshed).toEqual([]);
     await Bun.sleep(1500);
 
     expect(refreshed).toEqual(["session-0"]);
-    const saved = JSON.parse(readFileSync(join(tokens, "erp.json"), "utf8")) as { access_token: string };
+    const saved = JSON.parse(readFileSync(join(tokens, "wiki.json"), "utf8")) as { access_token: string };
     expect(saved.access_token).toBe("session-1");
   }, 30_000);
 });

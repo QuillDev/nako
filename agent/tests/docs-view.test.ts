@@ -83,7 +83,7 @@ function makeStore() {
       ],
     }),
   );
-  writeFileSync(join(repoDir, sheetRel, "tabs/01_Summary.csv"), 'Merchant,Jan\n"NZXT, Inc.",1200\n');
+  writeFileSync(join(repoDir, sheetRel, "tabs/01_Summary.csv"), 'Merchant,Jan\n"Acme, Inc.",1200\n');
   writeFileSync(join(repoDir, sheetRel, "tabs/01_Summary.formulas.json"), JSON.stringify({ B2: "=SUM(Detail!B2:B3)" }));
   writeFileSync(join(repoDir, sheetRel, "tabs/02_Detail.csv"), "Item,Cost\nRefurb shipping,35\n");
 
@@ -103,11 +103,11 @@ function makeStore() {
     docRel,
     0,
     "2026-12-05T21:00:00Z",
-    JSON.stringify({ remotes: { gdrive: { web_view_link: "https://docs.google.com/document/d/doc1/edit" }, erp_context: { id: "erp-1" } } }),
+    JSON.stringify({ remotes: { gdrive: { web_view_link: "https://docs.google.com/document/d/doc1/edit" }, wiki_pages: { id: "wiki-1" } } }),
   );
   db.query(
     `INSERT INTO remote_refs(doc_id, remote_name, remote_id, base_commit, base_rel_dir) VALUES (?, ?, ?, ?, ?)`,
-  ).run("gdrive:work:doc1", "erp_context", "erp-1", "abc", docRel);
+  ).run("gdrive:work:doc1", "wiki_pages", "wiki-1", "abc", docRel);
 
   db.query(
     `INSERT INTO docs(doc_id, source, account, remote_id, name, doc_type, folder_path, modified_time, web_view_link, local_path, trashed, last_synced_at, meta_json)
@@ -179,7 +179,7 @@ describe("docs-view", () => {
     const doc1 = listed.docs.find((d) => d.doc_id === "gdrive:work:doc1")!;
     expect(doc1.remotes).toEqual([
       { kind: "gdrive", label: "Drive", url: "https://docs.google.com/document/d/doc1/edit" },
-      { kind: "erp_context", label: "ERP", url: "" },
+      { kind: "wiki_pages", label: "wiki_pages", url: "" },
     ]);
 
     const md = readCachedDocContent(home, "gdrive:work:doc1", null, {});
@@ -191,7 +191,7 @@ describe("docs-view", () => {
     if (sheet.kind === "sheet") {
       expect(sheet.active_tab).toBe("Summary");
       expect(sheet.tabs.map((t) => t.title)).toEqual(["Summary", "Detail"]);
-      expect(sheet.rows).toEqual([["Merchant", "Jan"], ["NZXT, Inc.", "1200"]]);
+      expect(sheet.rows).toEqual([["Merchant", "Jan"], ["Acme, Inc.", "1200"]]);
       expect(sheet.formulas).toEqual({ B2: "=SUM(Detail!B2:B3)" });
     }
 

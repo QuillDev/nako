@@ -163,7 +163,7 @@ function makeSamplePptx(): Uint8Array {
       '<p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" ' +
       'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree>' +
       '<p:sp><p:nvSpPr><p:cNvPr id="2" name="N"/><p:cNvSpPr/><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr>' +
-      "<p:txBody><a:p><a:r><a:t>Call out NZXT DTC split</a:t></a:r></a:p></p:txBody></p:sp>" +
+      "<p:txBody><a:p><a:r><a:t>Call out Acme DTC split</a:t></a:r></a:p></p:txBody></p:sp>" +
       "</p:spTree></p:cSld></p:notes>",
   });
 }
@@ -504,7 +504,7 @@ describe("native doc sync: Google Drive", () => {
       expect(slideRead.markdown).toContain("- Rentals ahead of plan");
       expect(slideRead.markdown).toContain("## Slide 2: Subscription P&L");
       expect(slideRead.markdown).toContain("| Net rentals \\| total | 2,928.8 |");
-      expect(slideRead.markdown).toContain("Call out NZXT DTC split");
+      expect(slideRead.markdown).toContain("Call out Acme DTC split");
       expect(slideRead.markdown.indexOf("| Line | Actual |")).toBeLessThan(slideRead.markdown.indexOf("Preliminary close figures"));
     }
 
@@ -518,7 +518,7 @@ describe("native doc sync: Google Drive", () => {
     expect(byId.get("gdrive:work:sh_close")?.link).toBe("https://docs.google.com/spreadsheets/d/sh_close/edit#gid=42&range=A1:C2");
 
     const slideHits = (await docSearch.execute(
-      { query: "NZXT DTC split", channels: ["doc"], sql: "SELECT place_id, thread FROM hits WHERE detail LIKE 'slides %' ORDER BY rank", params: [], limit: 20, max_cell: 4000 },
+      { query: "Acme DTC split", channels: ["doc"], sql: "SELECT place_id, thread FROM hits WHERE detail LIKE 'slides %' ORDER BY rank", params: [], limit: 20, max_cell: 4000 },
       toolCtx,
     )) as { rows: Array<[string, string]> };
     expect(new Set(slideHits.rows.map((r) => r[0]))).toEqual(new Set(["gdrive:work:deck_1", "gdrive:work:deck_2"]));

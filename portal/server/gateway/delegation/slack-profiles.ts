@@ -4,10 +4,10 @@ import { prompt } from "../../../../agent/src/prompts/index.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import { slackReply } from "../transports/slack-silence.ts";
-import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
+import { replacedServices, workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { describeGoogle, type GoogleAccount } from "../../../../agent/src/providers/google-oauth.ts";
 import { memberService } from "./member-services.ts";
-import { personFor, personProfile, sharedPromptVersions, workSources } from "./people.ts";
+import { personFor, personProfile, serviceSettings, sharedPromptVersions, workSources } from "./people.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
 export type SlackProfile = NonNullable<Slack["default_profile"]> & { context?: string; extras?: string; portal_account?: string; individual?: boolean };
@@ -31,7 +31,7 @@ export function slackProfile(config: AppConfig, sender: string, useDefault: bool
 export function profileScope(config: AppConfig, profile: SlackProfile | undefined, workspace?: { channel?: string; linkedTurn?: string }, sender?: string) {
   const slack = config.slack;
   if (!profile || !slack) return "";
-  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), config.modules?.erp, ...sharedPromptVersions(slack, profile)];
+  const policy: unknown[] = [profile, slack.profile_instructions, slack.work_tools, slack.work_channels, workSources(config), ...serviceSettings(config), ...sharedPromptVersions(slack, profile)];
   const person = sender ? personFor(config, "slack", sender) : personFor(config, "portal", profile.portal_account ?? "");
   if (person) policy.push(person);
   if (profile === slack.default_profile) policy.push("default");
@@ -113,7 +113,7 @@ function identityLine(config: AppConfig, profile: SlackProfile, sender: string, 
 /** Per-speaker/channel/account verified context appended at the bottom of history instead of the system prompt. */
 export function verifiedTurnContext(config: AppConfig, profile: SlackProfile, sender: string, channel?: string, extra?: string,
   discord?: { channel: string; dm: boolean }, accounts?: WorkAccounts, googleAccount?: GoogleAccount | null, shared?: boolean) {
-  const personal = accounts && (["github", "erp"] as const).filter(service => accounts[service] && accounts[service] !== "blocked");
+  const personal = accounts && replacedServices(accounts);
   return [
     prompt(config, shared ? "person.intro_shared" : "person.intro", { sender }),
     identityLine(config, profile, sender, channel, discord),
@@ -130,7 +130,7 @@ export function verifiedTurnContext(config: AppConfig, profile: SlackProfile, se
 
 export function profileInstructions(config: AppConfig, voice: string, instructions: string | undefined, profile: SlackProfile, sender: string, channel?: string, teamInstructions?: string,
   discord?: { channel: string; dm: boolean }, accounts?: WorkAccounts) {
-  const personal = accounts && (["github", "erp"] as const).filter(service => accounts[service] && accounts[service] !== "blocked");
+  const personal = accounts && replacedServices(accounts);
   return [
     prompt(config, "safety.fixed"),
     personal?.length && prompt(config, "safety.connected_services_named", { services: personal.join(", ") }),
@@ -156,11 +156,11 @@ export function profileInstructions(config: AppConfig, voice: string, instructio
 // never silently falls back to the workspace MCP login.
 export function replacedSources(config: AppConfig, accounts: WorkAccounts) {
   const sources = new Set<string>();
-  const service = accounts.erp ? memberService("erp") : undefined;
-  for (const name of service?.servers(config) ?? []) sources.add(`mcp:${name}`);
+  const services = Object.keys(accounts.services).flatMap(name => memberService(name) ?? []);
+  for (const name of services.flatMap(service => service.servers(config))) sources.add(`mcp:${name}`);
   for (const [name, server] of Object.entries(config.mcp_servers ?? {})) {
     const url = server.url && URL.parse(server.url);
-    if (service?.matches(server)) sources.add(`mcp:${name}`);
+    if (services.some(service => service.matches(server))) sources.add(`mcp:${name}`);
     if (accounts.github && (/github/i.test(name) || (url && /(^|\.)github(copilot)?\.com$/.test(url.hostname)) ||
         [server.command, ...(server.args ?? [])].some(part => part && /github/i.test(part)))) sources.add(`mcp:${name}`);
   }

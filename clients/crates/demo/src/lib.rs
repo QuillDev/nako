@@ -228,7 +228,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
             },
             SessionRow {
                 id: "ses-4".into(),
-                title: "ERP Q4 margin tie-out".into(),
+                title: "Q4 margin tie-out".into(),
                 started_at: now - 260_000.0,
                 finished: true,
                 ..Default::default()
@@ -928,10 +928,10 @@ pub fn load_demo_docs(s: &mut AppState) {
         s.settings_mobile_detail = true;
         s.settings.context.open_docs();
         let doc = nako_client_model::DocSummary {
-            doc_id: "doc-erp".into(),
-            name: "ERP MCP Documentation".into(),
+            doc_id: "doc-ledger".into(),
+            name: "Ledger guide".into(),
             doc_type: "doc".into(),
-            folder_path: "Finance / ERP".into(),
+            folder_path: "Finance / Guides".into(),
             modified_time: "2026-12-07T18:00:00Z".into(),
             last_synced_at: "2026-12-07T20:00:00Z".into(),
             remotes: vec![],
@@ -946,7 +946,7 @@ pub fn load_demo_docs(s: &mut AppState) {
         s.docs.active_doc_id = Some(doc.doc_id.clone());
         s.docs.content = Some(DocContentResponse::Markdown {
             doc,
-            markdown: "# ERP MCP Documentation\n\nAll ledger checks run read-only first.\n\n- Use Snowflake for historical reads\n- Keep the root guide lean".into(),
+            markdown: "# Ledger guide\n\nAll ledger checks run read-only first.\n\n- Use the warehouse for historical reads\n- Keep the root guide lean".into(),
         });
     }
 

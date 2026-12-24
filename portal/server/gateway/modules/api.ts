@@ -245,7 +245,6 @@ export type NakoModule<T extends z.ZodObject = z.ZodObject> = {
   validate?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => string | null;
   mcp?: (ctx: ModuleActions<z.output<T>>, config: AppConfig, enabled: boolean) => ModuleMcpServer;
   tools?: (ctx: ModuleActions<z.output<T>>) => RegisteredTool[];
-  delegatedTools?: (ctx: ModuleActions<z.output<T>>, scope: Delegation) => RegisteredTool[];
   /** What Portal's own pages can ask of it. */
   methods?: (ctx: ModuleActions<z.output<T>>, config: AppConfig) => Record<string, (...args: unknown[]) => Promise<unknown>>;
   /** Supply instructions for matching chats. The host decides whether to cache them or include them per turn. */

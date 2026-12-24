@@ -2,7 +2,6 @@ import { acceptedHelpPolicy } from "./delegation/requests.ts";
 import { ownerTools } from "./delegation/owner-tool.ts";
 import { teamPreset } from "./delegation/people.ts";
 import type { WorkServers } from "./delegation/slack-profiles.ts";
-import type { Delegation } from "./delegation/types.ts";
 import type { RegisteredTool } from "../../../agent/src/tools/registry.ts";
 import { continuationRequest } from "./delegation/continuations.ts";
 import { machineChat } from "./machines.ts";
@@ -41,7 +40,6 @@ export type ModulePolicy = {
   flushReplies?(id?: string): Promise<void>;
   resolveSlackRecipient?(name: string): Promise<string | undefined>;
   sendTeamDM?(platform: "slack" | "discord", user: string, text: string, id: string, verify: () => Promise<boolean>, ownerRelay?: boolean, jpeg?: Buffer<ArrayBuffer>): Promise<void | { channel: string; id: string }>;
-  delegatedTools?: (config: AppConfig, scope: Delegation) => RegisteredTool[];
   prompt: (config: AppConfig, chat: ModuleChat) => Promise<string>;
   restricted: (config: AppConfig, chat: ModuleChat) => Promise<boolean>;
 };

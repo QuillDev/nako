@@ -1154,7 +1154,10 @@ export class SessionStore {
   }
 
   async kvWithPrefix(prefix: string): Promise<Array<{ key: string; value: string }>> {
-    return this.#appDb.db.selectFrom("kv").select(["key", "value"]).where("key", "like", `${prefix}%`).execute();
+    const rows = this.#appDb.db.selectFrom("kv").select(["key", "value"]);
+    // SQLite's LIKE ignores case, so it can't use the key's index.
+    if (this.kind === "sqlite") return rows.where(sql<boolean>`key GLOB ${`${prefix.replace(/[*?[]/g, "[$&]")}*`}`).execute();
+    return rows.where("key", "like", `${prefix}%`).execute();
   }
 
   async deleteKv(key: string): Promise<void> {

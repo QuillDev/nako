@@ -19,7 +19,7 @@ async function send(path: string, init: RequestInit) {
 const login = (actor: string) => ({ id: actor, label: `${actor}@example.test`, access: actor, expires: Date.now() + 3_600_000 });
 
 const account: AccountService = {
-  label: "the ERP",
+  label: "the wiki",
   issuer: SERVICE_ORIGIN,
   register: async redirect => (await send("/register", { method: "POST", body: JSON.stringify({ redirect_uris: [redirect] }) })).client_id,
   authorization(clientId, redirect, state) {
@@ -39,8 +39,8 @@ const account: AccountService = {
 };
 
 export function provideTestService() {
-  provideAccount("erp", account);
-  provideMemberService("erp", {
+  provideAccount("wiki", account, "Wiki");
+  provideMemberService("wiki", {
     servers: () => ["records"],
     matches: () => false,
     tools: (_, { authorize }) => ["history", "read"].map(name => defineTool({

@@ -11,9 +11,8 @@ export async function accountTools(ctx: Delegation, accountId: string | null, ac
   if (!revisionKey) return;
   const scope = createHash("sha256").update(`${ctx.requester}:${revisionKey}`).digest("hex");
   const { rootHome, store } = ctx.runtime;
-  function credentials(service: "erp") {
-    const revision = accounts[service];
-    if (!accountId || !revision || revision === "blocked") throw Error("Service account unavailable");
+  function credentials(service: string, revision: string) {
+    if (!accountId) throw Error("Service account unavailable");
     const id = accountId;
     return {
       authorize: async () => {
@@ -36,7 +35,9 @@ export async function accountTools(ctx: Delegation, accountId: string | null, ac
   const googleAccount = accountId && googleRevision && googleRevision !== "blocked"
     ? await workGoogleInfo(rootHome, store, accountId, googleRevision)
     : null;
-  const service = accounts.erp && accounts.erp !== "blocked" && config.modules?.erp?.enabled ? memberService("erp") : undefined;
-  const tools = service ? service.tools(ctx, credentials("erp"), config) : [];
+  const tools = Object.entries(accounts.services).flatMap(([name, revision]) => {
+    if (revision === "blocked" || !config.modules?.[name]?.enabled) return [];
+    return memberService(name)?.tools(ctx, credentials(name, revision), config) ?? [];
+  });
   return { tools, work: { accounts, scope, login, google, googleAccount, sources: replacedSources(config, accounts) } };
 }

@@ -991,26 +991,9 @@ pub struct DocItemQuery {
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct DocRemote {
-    pub kind: DocRemoteKind,
+    pub kind: String,
     pub label: String,
     pub url: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
-pub enum DocRemoteKind {
-    #[serde(rename = "gdrive")]
-    Gdrive,
-    #[serde(rename = "erp_context")]
-    ErpContext,
-}
-
-impl DocRemoteKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Gdrive => "gdrive",
-            Self::ErpContext => "erp_context",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -3429,7 +3412,8 @@ pub struct SecretWrite {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SelectService {
-    pub service: WorkService,
+    #[serde(deserialize_with = "nonempty")]
+    pub service: String,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub products: Option<Vec<GoogleProduct>>,
 }
@@ -3472,6 +3456,8 @@ pub struct ServerReleaseState {
 #[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceApplication {
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "optional_nonempty")]
+    pub service: Option<String>,
     #[serde(deserialize_with = "nonempty")]
     pub client_id: String,
     #[serde(deserialize_with = "nonempty")]
@@ -4468,7 +4454,12 @@ pub struct WordTiming(pub String, pub f64, pub f64);
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct WorkAccount {
-    pub service: WorkService,
+    #[serde(deserialize_with = "nonempty")]
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub app_sign_in: Option<bool>,
     pub status: WorkStatus,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub label: Option<String>,
@@ -4482,26 +4473,6 @@ pub struct WorkAccount {
     pub revision: Option<String>,
     #[serde(rename = "regularChats", default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
     pub regular_chats: Option<bool>,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Copy, Eq)]
-pub enum WorkService {
-    #[serde(rename = "github")]
-    Github,
-    #[serde(rename = "erp")]
-    Erp,
-    #[serde(rename = "google")]
-    Google,
-}
-
-impl WorkService {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Github => "github",
-            Self::Erp => "erp",
-            Self::Google => "google",
-        }
-    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

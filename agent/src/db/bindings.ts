@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomInt } from "node:crypto";
 import { z } from "zod";
-import { workAccounts, workScope } from "./work.ts";
+import { noAccounts, workAccounts, workScope } from "./work.ts";
 import { ConfigStore } from "./config.ts";
 import type { SessionStore } from "./sessions.ts";
 
@@ -238,7 +238,7 @@ export class ChatBindings {
     const state = decode(await this.#store.getKv(KEY));
     const link = await this.#resolve(state, platform, userId);
     const accountId = link?.accountId ?? null;
-    const accounts = accountId && platform === "slack" ? await workAccounts(this.#store, accountId) : { github: null, erp: null, google: null };
+    const accounts = accountId && platform === "slack" ? await workAccounts(this.#store, accountId) : noAccounts();
     // A previous link, an owner assignment, or Discord can prevent fallback, never grant access.
     const assigned = (await new ConfigStore(this.#store).get()).slack?.people?.find(person =>
       (platform === "slack" ? person.slack_id : person.discord_id) === userId)?.portal_account;
@@ -248,7 +248,7 @@ export class ChatBindings {
       if (!id || (platform === "slack" && id === accountId)) continue;
       const prior = await workAccounts(this.#store, id);
       if (prior.github) accounts.github ??= "blocked";
-      if (prior.erp) accounts.erp ??= "blocked";
+      for (const name of Object.keys(prior.services)) accounts.services[name] ??= "blocked";
     }
     const scope = workScope(accounts);
     const token = scope ? createHash("sha256").update(`${link?.token ?? "guest"}:${scope}`).digest("hex").slice(0, 32) : link?.token;

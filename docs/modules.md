@@ -39,6 +39,6 @@ These optional parts let a module connect a whole service. `services` in the SDK
 - `member` gives a member tools for their own account and names the shared servers it replaces. Nako checks the chat's access before handing over the login.
 - `documents(ctx, config)` keeps the service's documents searchable. Add `services.documentSettings` to the settings.
 
-Member accounts currently work only for a module named `erp`. Portal loads `account` in its own process, so restart Portal as well after changing it.
+A module with member accounts can't be named `github` or `google`. Use its name as the prefix of its document ids, so members who connect their own account aren't shown the shared copies. Portal loads `account` in its own process, so restart Portal as well after changing it.
 
 Restart Nako to pick up new or changed modules. An installed update restarts it too, and leaves the folder alone. A module that can't load, has a built-in module's name or was made for another SDK version stays off and shows the reason in Settings. The SDK version changes only when existing modules would break.

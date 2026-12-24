@@ -29,7 +29,7 @@ const vaultRoutes = new Set([
 ]);
 const publicRoutes = new Set([
   "GET /{path:.*}", "GET /api/me", "POST /api/login/options", "POST /api/register/options",
-  "GET /api/me/services/callback/erp", "GET /api/me/services/callback/google", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
+  "GET /api/me/services/callback/{service}", "GET /api/mcp/oauth/callback/{name}", "POST /api/logout",
 ]);
 const loginRoutes = new Set(["POST /api/login/finish", "POST /api/register/finish", "GET /api/desktop/session"]);
 const sharedRoutes = new Set([

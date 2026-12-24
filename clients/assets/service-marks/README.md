@@ -2,4 +2,4 @@
 
 `slack.svg` is the [Slack mark](https://cdn.worldvectorlogo.com/logos/slack-new-logo.svg), used to identify the integration under [Slack’s brand guidelines](https://slack.com/brand-guidelines). The marks belong to their respective owners and are not licensed under this project's MIT license.
 
-`erp.svg` is a custom price tag for this client.
+`service.svg` is a custom price tag for this client. It marks services that modules connect.

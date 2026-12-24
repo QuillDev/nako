@@ -3,7 +3,7 @@ use nako_client_ui_common::settings_ui::{inline_error, setting_row};
 use nako_client_state::access::{AccessDialog, AccessRequest};
 use nako_client_backend_types::Setting;
 use nako_client_contracts::{
-    ChatPlatform, GoogleProduct, SelectService, WorkAccount, WorkService, WorkStatus,
+    ChatPlatform, GoogleProduct, SelectService, WorkAccount, WorkStatus,
 };
 use nako_client_ui_common::icons;
 use nako_client_state::{ActiveModal, ActivePopover, AppState, Feedback};
@@ -23,9 +23,9 @@ static GOOGLE: Icon = Icon::svg(
     "account-google",
     include_str!("../../../../assets/service-marks/google.svg"),
 );
-static ERP: Icon = Icon::svg(
-    "account-erp",
-    include_str!("../../../../assets/service-marks/erp.svg"),
+static SERVICE: Icon = Icon::svg(
+    "account-service",
+    include_str!("../../../../assets/service-marks/service.svg"),
 );
 pub(super) static SLACK: Icon = Icon::svg(
     "account-slack",
@@ -59,6 +59,14 @@ fn open(s: &mut AppState, dialog: AccessDialog) {
     s.access.error = None;
     s.access.clear_inputs();
     s.modal = ActiveModal::Access(dialog);
+}
+
+fn title(account: &WorkAccount) -> &str {
+    match account.service.as_str() {
+        "github" => "GitHub",
+        "google" => "Google",
+        service => account.title.as_deref().unwrap_or(service),
+    }
 }
 
 fn size(phone: bool) -> ControlSize {
@@ -98,10 +106,10 @@ fn service_action(
     k: &Kit,
     layer: &mut Vec<El>,
 ) -> El {
-    let service = account.service;
+    let service = account.service.as_str();
     if account.status == WorkStatus::Connected {
         if matches!(
-            s.settings.feedback.get(&Setting::Service(service.as_str())),
+            s.settings.feedback.get(&Setting::Service(service.to_owned())),
             Some(Feedback::Done(_))
         ) {
             return row()
@@ -115,7 +123,10 @@ fn service_action(
                 );
         }
         return action("Disconnect", s, phone)
-            .on_press(move |s: &mut AppState| open(s, AccessDialog::DisconnectService(service)))
+            .on_press({
+                let dialog = AccessDialog::DisconnectService(service.to_owned(), title(account).to_owned());
+                move |s: &mut AppState| open(s, dialog.clone())
+            })
             .build(k);
     }
     let label = if account.status == WorkStatus::Reconnect {
@@ -123,36 +134,43 @@ fn service_action(
     } else {
         "Connect"
     };
-    if service == WorkService::Github {
+    if service == "github" {
         return action(label, s, phone)
             .on_press(|s: &mut AppState| open(s, AccessDialog::Github))
             .build(k);
     }
-    if service == WorkService::Google {
+    if service == "google" {
         return google_action(label, s, account, phone, k);
     }
+    let name = service.to_owned();
     let connect = action(label, s, phone)
         .on_press(move |s: &mut AppState| {
             s.request_access(AccessRequest::StartService(SelectService {
-                service,
+                service: name.clone(),
                 products: None,
             }))
         })
         .build(k);
+    if account.app_sign_in != Some(true) {
+        return connect;
+    }
     let mut options = IconButton::new(&icons::CHEVRON_DOWN)
         .control_size(size(phone))
-        .label("Other ERP sign-in options")
+        .label(&format!("Other {} sign-in options", title(account)))
         .disabled(s.access.busy)
         .width(if phone { 38.0 } else { 32.0 });
     if let Some(metrics) = k.metrics.button {
         options = options.height(metrics.get(size(phone)).height);
     }
+    let popover = ActivePopover::ServiceOptions(service.to_owned());
+    let opened = s.popover == popover;
     let options = options
-        .on_press(|s: &mut AppState| s.popover = ActivePopover::ErpOptions)
+        .on_press(move |s: &mut AppState| s.popover = popover.clone())
         .build(k)
         .corners([0.0, 24.0, 24.0, 0.0]);
-    let menu = Menu::new("erp-sign-in")
-        .open(matches!(s.popover, ActivePopover::ErpOptions))
+    let dialog = AccessDialog::Application(service.to_owned(), title(account).to_owned());
+    let menu = Menu::new(&format!("{service}-sign-in"))
+        .open(opened)
         .standard()
         .placement(Placement::BottomEnd)
         .on_close(AppState::close_popovers)
@@ -160,7 +178,7 @@ fn service_action(
         .item(
             MenuItem::new("Use app credentials")
                 .icon(&icons::KEY_ROUND)
-                .on_select(|s: &mut AppState| open(s, AccessDialog::Application)),
+                .on_select(move |s: &mut AppState| open(s, dialog.clone())),
         )
         .build(k, layer);
     row()
@@ -177,13 +195,13 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
     }
     let services = access.services.as_deref().unwrap_or_default();
     for account in services {
-        let (name, mark, size) = match account.service {
-            WorkService::Github => ("GitHub", &GITHUB, 24.0),
-            WorkService::Erp => ("ERP", &ERP, 30.0),
-            WorkService::Google => ("Google", &GOOGLE, 26.0),
+        let (mark, size) = match account.service.as_str() {
+            "github" => (&GITHUB, 24.0),
+            "google" => (&GOOGLE, 26.0),
+            _ => (&SERVICE, 30.0),
         };
         let status = match account.status {
-            WorkStatus::Shared if account.service == WorkService::Google => "Not connected",
+            WorkStatus::Shared if account.service == "google" => "Not connected",
             WorkStatus::Shared => "Shared account",
             WorkStatus::Reconnect => "Reconnect required",
             WorkStatus::Connected if account.application == Some(true) => {
@@ -194,12 +212,12 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
         list = list.child(account_row(
             mark,
             size,
-            name,
+            title(account),
             status,
             service_action(s, account, phone, k, layer),
             k,
         ));
-        if account.service == WorkService::Google && account.status == WorkStatus::Connected {
+        if account.service == "google" && account.status == WorkStatus::Connected {
             let scope = match (account.regular_chats, account.write) {
                 (Some(true), Some(true)) => "Works in 1:1 Portal chats and linked Slack.",
                 (Some(true), _) => "Read-only. Choose Change access and sign in again to let Nako edit.",
@@ -262,7 +280,7 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
     }
     if services
         .iter()
-        .any(|a| a.service != WorkService::Google && a.status == WorkStatus::Shared)
+        .any(|a| a.service != "google" && a.status == WorkStatus::Shared)
     {
         list = list.child(
             note(
@@ -408,15 +426,15 @@ pub(super) fn github_form(s: &AppState, k: &Kit) -> El {
         .child(note("Fine-grained tokens may need approval. For classic tokens, use Configure SSO if required.", k))
 }
 
-pub(super) fn application_form(s: &AppState, k: &Kit) -> El {
-    let id = TextInput::new("erp-client-id", &s.access.client_id)
+pub(super) fn application_form(s: &AppState, title: &str, k: &Kit) -> El {
+    let id = TextInput::new("service-client-id", &s.access.client_id)
         .label("Client ID")
         .large()
         .width(None)
         .on_edit(|s: &mut AppState| &mut s.access.client_id)
-        .on_submit(|_: &mut AppState, tx| tx.focus_when_shown("erp-client-secret", false))
+        .on_submit(|_: &mut AppState, tx| tx.focus_when_shown("service-client-secret", false))
         .build(k);
-    let secret = TextInput::new("erp-client-secret", &s.access.client_secret)
+    let secret = TextInput::new("service-client-secret", &s.access.client_secret)
         .label("Client secret")
         .secure()
         .large()
@@ -438,7 +456,7 @@ pub(super) fn application_form(s: &AppState, k: &Kit) -> El {
         .child(field("Client secret", secret))
         .child(
             note(
-                "Nako will use this application’s ERP permissions, not your personal ones.",
+                &format!("Nako will use this application’s {title} permissions, not your personal ones."),
                 k,
             )
             .font(k.ty.ui),

@@ -27,6 +27,8 @@ export function provideMemberService(name: string, service: MemberService): void
   services.set(name, service);
 }
 
+export const memberServices = () => [...services.keys()].toSorted();
+
 export function memberService(name: string): MemberService | undefined {
   return services.get(name);
 }

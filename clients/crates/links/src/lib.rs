@@ -956,11 +956,11 @@ mod tests {
         );
         assert_eq!(
             parse_portal_target(
-                "https://portal.nako.bot/#/docs/erp%20guide?tab=Setup+Guide",
+                "https://portal.nako.bot/#/docs/team%20guide?tab=Setup+Guide",
                 origin
             ),
             Some(PortalTarget::Docs {
-                id: Some("erp guide".into()),
+                id: Some("team guide".into()),
                 tab: Some("Setup Guide".into()),
             })
         );

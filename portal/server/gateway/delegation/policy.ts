@@ -3,7 +3,7 @@ import { teamUploadRoot } from "../../../../agent/src/agent/team-uploads.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { describeGoogle, type GoogleAccount } from "../../../../agent/src/providers/google-oauth.ts";
-import { ServiceReconnect } from "./member-services.ts";
+import { memberServices, ServiceReconnect } from "./member-services.ts";
 import { accountTools } from "./work-accounts.ts";
 import { AccessStore } from "../../../../agent/src/db/access.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
@@ -20,7 +20,7 @@ import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
 import { slackReply, slackRules } from "../transports/slack-silence.ts";
 import { draftRequester, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, teamWorkspaceBaseInstructions, verifiedTurnContext, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
-import { personFor, personProfile, teamDiscordToken, teamPreset, workspaceEnabled } from "./people.ts";
+import { personFor, personProfile, serviceSettings, teamDiscordToken, teamPreset, workspaceEnabled } from "./people.ts";
 import { draftTool } from "./slack-draft.ts";
 import { threadLinkTools } from "./slack-reads.ts";
 import { draftFollowup } from "./slack-followup.ts";
@@ -259,8 +259,6 @@ async function requestActions(ctx: Delegation, request: TurnRequest, config: App
 const WORK_SLACK = ["coworker_access", "profile_instructions", "team_invoice_submissions", "work_tools", "work_channels",
   "draft_channels", "thread_links", "team_preset", "chat_preset"] as const;
 const WORK_MODULES = {
-  erp: ["api_url", "client_id", "client_secret", "mcp_enabled"],
-  drive_sync: ["erp_server", "erp_api_url"],
   google: ["client", "workspace_domains"],
 };
 
@@ -275,7 +273,7 @@ function workSettings(config: AppConfig) {
   });
   const sources = Object.keys(slack?.work_tools ?? {}).map(name => mcp_servers?.[name]);
   const route = { ...model, reasoning_effort: undefined, service_tier: undefined };
-  return JSON.stringify([shared, route, fallback_model, custom_providers, connections, sources]);
+  return JSON.stringify([shared, route, fallback_model, custom_providers, connections, serviceSettings(config), sources]);
 }
 
 async function currentSettings(store: SessionStore, initial: AppConfig) {
@@ -434,7 +432,7 @@ export async function restrictedPolicy(runtime: NakoRuntime, request: TurnReques
 
   const { check, checkWrite, checkJob, changed } = await accessChecks(runtime, request, scope, listed, config, accounts, teamWorkspace);
   const eventId = humanEvent(request, actor, messageId);
-  const ctx: Delegation = { runtime, sessionId, requester, grant: {}, check, checkWrite, teamWorkspace, eventId };
+  const ctx: Delegation = { runtime, sessionId, requester, check, checkWrite, teamWorkspace, eventId };
   if (teamWorkspace) await rememberSlackContact(store, request.session, teamName(profile, work));
   const actions = await requestActions(ctx, request, config, scope, draft, send, help);
   if (actions.reply) return { guest: true, reply: actions.reply };
@@ -537,12 +535,12 @@ function serviceInstructions(config: AppConfig, accounts?: WorkAccounts, googleA
   return [
     prompt(config, "accounts.tools"),
     accounts.github && prompt(config, "accounts.github"),
-    accounts.erp && prompt(config, "accounts.erp"),
+    ...Object.keys(accounts.services).map(service => prompt(config, "accounts.service", { service })),
     accounts.google && accounts.google !== "blocked" && (googleAccount
       ? prompt(config, "accounts.google_tools", { account: describeGoogle(googleAccount), label: googleAccount.label })
       : prompt(config, "accounts.google_expired")),
-    ...(["github", "erp"] as const).map(service => {
-      const revision = accounts[service];
+    ...["github", ...new Set([...memberServices(), ...Object.keys(accounts.services)])].map(service => {
+      const revision = service === "github" ? accounts.github : accounts.services[service];
       return `${service}: ` + (!revision ? prompt(config, "accounts.shared")
         : revision === "blocked" ? prompt(config, "accounts.blocked")
         : prompt(config, "accounts.connected"));

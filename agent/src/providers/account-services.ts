@@ -4,7 +4,7 @@ import type { WorkLogin } from "./work-oauth.ts";
 export type AccountGrant = { code: string; redirect_uri: string; code_verifier: string } | { refresh_token: string };
 
 export type AccountService = {
-  /** Shown to members, like "the ERP". */
+  /** Shown to members, like "the wiki". */
   label: string;
   /** The `iss` a sign-in must come back with. */
   issuer: string;
@@ -15,12 +15,14 @@ export type AccountService = {
   application?(credentials: { clientId: string; clientSecret: string }): Promise<WorkLogin>;
 };
 
-const services = new Map<string, AccountService>();
+const services = new Map<string, AccountService & { title: string }>();
 
-export function provideAccount(name: string, service: AccountService): void {
-  services.set(name, service);
+export function provideAccount(name: string, service: AccountService, title: string): void {
+  services.set(name, { ...service, title });
 }
 
-export function accountService(name: string): AccountService | undefined {
+export function accountService(name: string) {
   return services.get(name);
 }
+
+export const accountServices = () => [...services.keys()].toSorted();

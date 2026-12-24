@@ -2,7 +2,7 @@
  * The session prompt keeps instructions and a snapshot of the skill index. Names and
  * descriptions help the model pick a skill; the agent loads the current body on demand.
  */
-import type { WorkAccounts } from "../db/work.ts";
+import { replacedServices, type WorkAccounts } from "../db/work.ts";
 import { describeGoogle, type GoogleAccount } from "../providers/google-oauth.ts";
 import { type AppConfig, loadSoulPrompt } from "../config/index.ts";
 import { prompt } from "../prompts/index.ts";
@@ -54,7 +54,7 @@ export function buildSystemPrompt(opts: BuildSystemPromptOptions): string {
 
   sections.push(prompt(config, "safety.coworker_requests"));
   if (opts.workAccounts) {
-    const replaced = (["github", "erp"] as const).filter(service => opts.workAccounts![service] && opts.workAccounts![service] !== "blocked");
+    const replaced = replacedServices(opts.workAccounts);
     if (replaced.length) sections.push(prompt(config, "accounts.exception", { services: replaced.join(", ") }));
     if (opts.workAccounts.google && opts.workAccounts.google !== "blocked") {
       const detail = opts.googleAccount ? describeGoogle(opts.googleAccount) : "their connected Google account";

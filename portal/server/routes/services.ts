@@ -2,10 +2,11 @@ import { randomUUID } from "node:crypto";
 import { configuredGoogle, googleAuthorization, googleLogin } from "../../../agent/src/providers/google-oauth.ts";
 import type { Hub } from "../hub/api.ts";
 import { activeMemberHome } from "../../../agent/src/providers/member.ts";
-import { accountService } from "../../../agent/src/providers/account-services.ts";
+import { workAccounts } from "../../../agent/src/db/work.ts";
+import { accountService, accountServices } from "../../../agent/src/providers/account-services.ts";
 import { switchWork, workRevision, workStatus, type WorkService } from "../../../agent/src/providers/work.ts";
 import { githubLogin, type GoogleConsent, type WorkLogin } from "../../../agent/src/providers/work-oauth.ts";
-import { GithubToken, GoogleAccess, SelectService, ServiceApplication, WorkService as Services } from "../contracts/identity.ts";
+import { GithubToken, GoogleAccess, SelectService, ServiceApplication } from "../contracts/identity.ts";
 import type { StateDbPool } from "../state-db.ts";
 import { LinkConnectionError } from "../../protocol/portal-peer.ts";
 import type { AgentCall } from "../agent-link.ts";
@@ -170,7 +171,7 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     return response;
   }
 
-  async function finish(request: Request, service: "erp" | "google") {
+  async function finish(request: Request, service: WorkService) {
     const query = new URL(request.url).searchParams;
     const id = query.get("launch");
     const state = query.get("state");
@@ -212,14 +213,19 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     "GET /api/me/services": member(async request => {
       const account = store.account(requireLogin(store, request, cookie)).account_id;
       const sessions = await db.sessions();
-      const services = await Promise.all(Services.options.map(service => workStatus(activeHome(), sessions, account, service)));
+      const names = new Set([...accountServices(), ...Object.keys((await workAccounts(sessions, account)).services)]);
+      const services = await Promise.all(["github", ...names, "google"].map(async service => {
+        const module = accountService(service);
+        return { ...await workStatus(activeHome(), sessions, account, service), ...(module && { title: module.title, app_sign_in: !!module.application }) };
+      }));
       const enabled = await configuredGoogle(activeHome(), sessions, callback("google")).then(() => true, () => false);
       return json({ services: services.filter(({ service, status }) => status !== "shared" || service === "github" || (service === "google" ? enabled : accountService(service))) });
     }),
     "POST /api/me/services/start": member(async request => {
       const { service } = await readBody(request, SelectService);
       if (service === "google") throw httpError(400, "Update your Portal client before connecting Google.");
-      if (service !== "erp") throw httpError(400, "GitHub requires a personal access token.");
+      if (service === "github") throw httpError(400, "GitHub requires a personal access token.");
+      provider(service);
       return launchLink(await begin(request, service));
     }),
     "POST /api/me/services/google/start": member(async request => {
@@ -231,12 +237,8 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       flow.google = { products, write: true, disclosure: 2 };
       return launchLink(flow);
     }),
-    "GET /api/me/services/callback/erp": async request => {
-      try { return await finish(request, "erp"); }
-      catch { return failed(); }
-    },
-    "GET /api/me/services/callback/google": async request => {
-      try { return await finish(request, "google"); }
+    "GET /api/me/services/callback/{service}": async (request, { service }) => {
+      try { return await finish(request, service!); }
       catch { return failed(); }
     },
     "POST /api/me/services/google/chat": member(async request => {
@@ -254,16 +256,23 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
     }),
     "POST /api/me/services/application": member(async request => {
       try {
-        const { client_id, client_secret } = await readBody(request, ServiceApplication);
-        const flow = await begin(request, "erp");
-        const { application } = provider("erp");
+        const body = await readBody(request, ServiceApplication);
+        // Older clients don't name the service.
+        const service = body.service ?? accountServices().find(name => accountService(name)?.application) ?? "";
+        const { application } = provider(service);
         if (!application) throw httpError(400, "This service needs a personal sign-in.");
-        await save(flow, await application({ clientId: client_id, clientSecret: client_secret }));
+        const flow = await begin(request, service);
+        await save(flow, await application({ clientId: body.client_id, clientSecret: body.client_secret }));
         return json({ ok: true });
-      } catch { throw httpError(400, "Could not connect the ERP application. Check the credentials and try again."); }
+      } catch { throw httpError(400, "Could not connect the application. Check the credentials and try again."); }
     }),
     "POST /api/me/services/disconnect": member(async request => {
       const { service } = await readBody(request, SelectService);
+      const account = store.account(requireLogin(store, request, cookie)).account_id;
+      // The name becomes part of a file path, so only take one we know.
+      if (!["github", "google", ...accountServices(), ...Object.keys((await workAccounts(await db.sessions(), account)).services)].includes(service)) {
+        throw httpError(400, "This service isn't available here.");
+      }
       const flow = await begin(request, service);
       await save(flow, null);
       return json({ ok: true });

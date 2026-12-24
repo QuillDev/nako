@@ -33,7 +33,7 @@ async function setup() {
     const session = await runtime.ensureChat("portal", chat, { accountId, userId: "member" });
     const text = "please ask";
     const row = await runtime.store.appendMessage({ sessionId: session.id, role: "user", content: text, sender: { type: "user", id: "member" } });
-    const ctx = { runtime, sessionId: session.id, requester: `portal:${accountId}`, grant: {}, check: async () => {}, ...overrides };
+    const ctx = { runtime, sessionId: session.id, requester: `portal:${accountId}`, check: async () => {}, ...overrides };
     registry.registerAll(approvalTools(ctx, {
       session, accountId, text, history: [row], requesterId: "member", rootHome, attachments: [], signal: new AbortController().signal,
     }));

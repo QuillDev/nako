@@ -418,7 +418,7 @@ test("switches a member's existing chat and linked Slack to personal service log
   cleanups.push(() => runtime.close());
   const { store } = runtime;
   await store.setKv("portal:role:work", "user");
-  await runtime.config.set({ modules: { slack: { enabled: true }, discord: { enabled: true }, erp: { enabled: true } },
+  await runtime.config.set({ modules: { slack: { enabled: true }, discord: { enabled: true }, wiki: { enabled: true } },
     model: { provider: "anthropic", default: "claude-sonnet-5-5" }, slack: {
       coworker_access: true, team_preset: "staff", default_profile: { team: "TTEST", permissions: "Only check shipments." },
     } });
@@ -502,8 +502,8 @@ print('author=' + os.environ.get('GIT_AUTHOR_NAME', ''), 'token=' + os.environ.g
   expect((await slack()).text).toBe("ok");
   expect(wire).toContain("author=disconnected token=reconnect-GitHub");
   await switchWork(root, store, "work", "github", home, await workRevision(store, "work", "github"), null, () => true);
-  await switchWork(root, store, "work", "erp", home, null, {
-    clientId: "erp-client", access: "erp-credential", label: "River", expires: Date.now() + 3_600_000, id: "river",
+  await switchWork(root, store, "work", "wiki", home, null, {
+    clientId: "wiki-client", access: "wiki-credential", label: "River", expires: Date.now() + 3_600_000, id: "river",
   }, () => true);
   const history = { name: "tool_call", args: { calls: [{ name: "mcp__records__history", arguments: {} }] } };
   calls.push(history, { name: "execute_code", args: { code: `print(call_tool('mcp__records__read', id='one'))` } });
@@ -511,13 +511,13 @@ print('author=' + os.environ.get('GIT_AUTHOR_NAME', ''), 'token=' + os.environ.g
   expect(offered()).not.toContain("work_read");
   expect(wire).toContain("river-history");
   expect(wire).toContain("river-read");
-  expect(wire).not.toContain("erp-credential");
-  expect([...new Set(sent.splice(0))]).toEqual([`${SERVICE_ORIGIN}/history Bearer erp-credential`, `${SERVICE_ORIGIN}/read Bearer erp-credential`]);
-  await switchWork(root, store, "work", "erp", home, await workRevision(store, "work", "erp"), null, () => true);
+  expect(wire).not.toContain("wiki-credential");
+  expect([...new Set(sent.splice(0))]).toEqual([`${SERVICE_ORIGIN}/history Bearer wiki-credential`, `${SERVICE_ORIGIN}/read Bearer wiki-credential`]);
+  await switchWork(root, store, "work", "wiki", home, await workRevision(store, "work", "wiki"), null, () => true);
   calls.push(github, history);
   expect((await say("read context history")).text).toBe("ok");
   expect(wire).toContain("token=reconnect-GitHub");
-  expect(wire).toMatch(/reconnect (the |your )?ERP/i);
+  expect(wire).toMatch(/reconnect (the |your )?wiki/i);
   expect(wire).not.toMatch(/author=river|old host shipment/);
   expect(sent).toEqual([]);
 });

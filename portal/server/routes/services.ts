@@ -214,7 +214,7 @@ export function workRoutes(store: Store, origin: Origin, db: StateDbPool, active
       const sessions = await db.sessions();
       const services = await Promise.all(Services.options.map(service => workStatus(activeHome(), sessions, account, service)));
       const enabled = await configuredGoogle(activeHome(), sessions, callback("google")).then(() => true, () => false);
-      return json({ services: services.filter(item => item.service !== "google" || item.status !== "shared" || enabled) });
+      return json({ services: services.filter(({ service, status }) => status !== "shared" || service === "github" || (service === "google" ? enabled : accountService(service))) });
     }),
     "POST /api/me/services/start": member(async request => {
       const { service } = await readBody(request, SelectService);

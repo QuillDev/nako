@@ -21,7 +21,7 @@ import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import type { NakoRuntime } from "../runtime.ts";
 import { SkillsStore } from "../../../../agent/src/skills/store.ts";
 import { secretError } from "../modules/host.ts";
-import { MODULES, erpDocuments, type SlackHost, SlackTransport } from "../modules/index.ts";
+import { MODULES, type SlackHost, SlackTransport } from "../modules/index.ts";
 import { SecretsVault } from "../../../../agent/src/vault/vault.ts";
 import { databaseTarget, fail, pipedText, printTable, readSecretValue, when, withRuntime } from "./helpers.ts";
 
@@ -417,8 +417,6 @@ export async function docsCommand(argv: string[]): Promise<void> {
     options: {
       bootstrap: { type: "boolean" },
       account: { type: "string" },
-      "drive-only": { type: "boolean" },
-      "erp-only": { type: "boolean" },
     },
   });
   const home = getRootHome();
@@ -447,24 +445,17 @@ export async function docsCommand(argv: string[]): Promise<void> {
 async function syncDocuments(
   home: string,
   env: Record<string, string | undefined>,
-  values: { account?: string; bootstrap?: boolean; "erp-only"?: boolean; "drive-only"?: boolean },
+  values: { account?: string; bootstrap?: boolean },
 ) {
   const store = DocStore.forRoot(home, env);
-  const drive = values["erp-only"] ? null : await runDocSyncCycle(store, driveProvider(home, env, values));
-  const erp = values["drive-only"] ? null : await withRuntime(async (runtime) => {
-    const config = await runtime.config.get();
-    return runDocSyncCycle(store, erpDocuments(config, home, env, (name) => runtime.vault().get(name)));
-  });
-  const runs = [drive, erp].filter((r) => r !== null);
-  const errors = runs.flatMap((r) => r.errors);
+  const run = await runDocSyncCycle(store, driveProvider(home, env, values));
   console.log(JSON.stringify({
-    ts: runs.at(-1)?.ts,
-    accounts: drive?.result ?? [],
-    erp_context: erp?.result ?? null,
-    warnings: runs.flatMap((r) => r.warnings),
-    errors,
+    ts: run.ts,
+    accounts: run.result ?? [],
+    warnings: run.warnings,
+    errors: run.errors,
     health: loadSyncHealth(store.root),
-    alert: runs.find((r) => r.alert)?.alert ?? null,
+    alert: run.alert,
   }, null, 2));
-  if (errors.length > 0) process.exitCode = 1;
+  if (run.errors.length > 0) process.exitCode = 1;
 }

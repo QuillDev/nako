@@ -187,7 +187,7 @@ pub fn connections(s: &AppState, k: &Kit, phone: bool, layer: &mut Vec<El>) -> E
             WorkStatus::Shared => "Shared account",
             WorkStatus::Reconnect => "Reconnect required",
             WorkStatus::Connected if account.application == Some(true) => {
-                "Fragile Auth application"
+                "Application"
             }
             WorkStatus::Connected => account.label.as_deref().unwrap_or("Connected"),
         };
@@ -411,7 +411,6 @@ pub(super) fn github_form(s: &AppState, k: &Kit) -> El {
 pub(super) fn application_form(s: &AppState, k: &Kit) -> El {
     let id = TextInput::new("erp-client-id", &s.access.client_id)
         .label("Client ID")
-        .placeholder("From Fragile Auth")
         .large()
         .width(None)
         .on_edit(|s: &mut AppState| &mut s.access.client_id)

@@ -11,7 +11,7 @@ import { ConfigStore } from "../../agent/src/db/config.ts";
 import { openDatabase } from "../../agent/src/db/database.ts";
 import { type AgentRuntimeFacade, createStubFacade, NakoRuntime } from "./gateway/runtime.ts";
 import type { FetchLike } from "../../agent/src/providers/http.ts";
-import { erpAccount } from "../../agent/src/providers/erp-account.ts";
+import { provideTestService, SERVICE_ORIGIN } from "./gateway/tests/account-service.ts";
 import { rejectBearer, workBearer, workRevision, type WorkService } from "../../agent/src/providers/work.ts";
 import { ProviderSignIns } from "../../agent/src/providers/signin.ts";
 import { createAgentFacade } from "./gateway/facade.ts";
@@ -1063,10 +1063,9 @@ test("members can only download exports delivered by the assistant in their own 
   expect((await request(member, link)).status).toBe(404);
 });
 
-const ERP_ORIGIN = erpAccount.issuer;
-
 async function workPortal() {
   const { app, api, owner, request, cookie, invite, runtime, store } = await memberPortal();
+  provideTestService();
   await runtime.config.set({ modules: { erp: { enabled: true } } });
   const alice = await invite("Alice");
   const bob = await invite("Bob");
@@ -1081,10 +1080,10 @@ async function workPortal() {
     const headers = new Headers(init!.headers);
     const params = new URLSearchParams(String(init!.body));
     switch (String(url)) {
-      case `${ERP_ORIGIN}/erp-gpt/mcp/oauth/register`:
+      case `${SERVICE_ORIGIN}/register`:
         registered = JSON.parse(String(init!.body)).redirect_uris[0] === registration;
         return Response.json({ client_id: "registered" });
-      case `${ERP_ORIGIN}/erp-gpt/mcp/oauth/token`:
+      case `${SERVICE_ORIGIN}/token`:
         if (!registered || params.get("client_id") !== "registered" || params.has("client_secret")) break;
         return exchange(params);
       case "https://api.github.com/user":
@@ -1095,17 +1094,10 @@ async function workPortal() {
           headers: { "github-authentication-token-expiration": "2020-01-01 00:00:00 UTC" },
         });
         break;
-      case `${ERP_ORIGIN}/auth/token/application`: {
+      case `${SERVICE_ORIGIN}/application`: {
         const input = JSON.parse(String(init?.body));
         if (input.clientId === "example" && input.clientSecret === "app-credential") {
-          return Response.json({ data: { token: "machine", sessionTtlSeconds: 3600 } });
-        }
-        break;
-      }
-      case `${ERP_ORIGIN}/auth/session`: {
-        const actor = headers.get("cookie")?.match(/^fragile-fms-session=(.+)$/)?.[1];
-        if (actor === "personal" || actor === "machine") {
-          return Response.json({ application: { user: { id: actor, userName: `${actor}@example.test` } } });
+          return Response.json({ token: "machine" });
         }
         break;
       }
@@ -1129,7 +1121,7 @@ async function workPortal() {
     const session = store.startLogin(store.login(alice)!);
     const response = await visit(link, `__Host-portal=${session}`);
     const provider = new URL(response.headers.get("location")!);
-    expect(provider.origin).toBe(ERP_ORIGIN);
+    expect(provider.origin).toBe(SERVICE_ORIGIN);
     const proof = response.headers.get("set-cookie")!.split(";")[0]!;
     const code = crypto.randomUUID();
     grants.set(code, provider.searchParams);

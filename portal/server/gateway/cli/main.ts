@@ -25,7 +25,7 @@ const HELP = `nako-bun: the Nako Bun runtime
   serve [--port <n>] [--no-portal] [--no-cron] [--no-doc-sync] [--no-discord] [--no-slack] [--no-mcp] [--portal-dir <dir>]
   handoff  Hand the running Nako over to this release; its running turns finish where they are
   cron list | run <id-or-name> | pause <id-or-name> | resume <id-or-name>
-  docs sync [--bootstrap] [--account <name>] [--drive-only] [--erp-only] | status
+  docs sync [--bootstrap] [--account <name>] | status
   sessions list [--archived] [--source <s>] [--limit <n>]
   sessions search <query> | archive <id> | unarchive <id> | rename <id> <title>
   trace [list] [--session <id>] [--limit <n>]   recent turns: time, rounds, history size

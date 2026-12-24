@@ -73,7 +73,7 @@ Members can connect providers under Settings → Providers. Credentials live on 
 
 For new chats without a personal setup, Portal can use an explicitly configured shared HTTP API model, not the owner's personal subscription. Disconnecting a subscription doesn't move its chats. Slack and Discord use the owner's models and count toward the owner's usage.
 
-### GitHub and ERP
+### GitHub and other services
 
 Members can connect their own accounts in Settings → Connected accounts. In Portal and linked Slack chats, for actions entirely inside a connected service, use only the member's selected login or app. That service authorizes the action instead of the owner's shared-account permissions and approval process. On denial, expiry or disconnection, stop and ask the member to reconnect. Never fall back to the owner. Discord can't use these connections. Other services keep their own rules.
 

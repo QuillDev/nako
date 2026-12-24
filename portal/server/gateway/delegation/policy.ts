@@ -17,7 +17,7 @@ import type { NakoRuntime, TurnRequest } from "../runtime.ts";
 import type { RequestAudience } from "../modules/api.ts";
 import type { ModulePolicy } from "../policy.ts";
 import type { SendMessageFn } from "../tools/messaging.ts";
-import { slackSenderHint, slackSilenceHint } from "../transports/slack-silence.ts";
+import { slackReplyHint, slackSenderHint } from "../transports/slack-silence.ts";
 import { draftRequester, personalErpTools, portalAssignment, portalProfile, profileInstructions, profileScope, slackContactPrefix, slackProfile, teamWorkspaceBaseInstructions, verifiedTurnContext, type SlackProfile, type WorkServers } from "./slack-profiles.ts";
 import { personFor, personProfile, teamDiscordToken, teamPreset, workspaceEnabled } from "./people.ts";
 import { draftTool } from "./slack-draft.ts";
@@ -147,7 +147,7 @@ function slackVoice(home: string) {
 }
 
 function slackInstructions(home: string, draft?: boolean) {
-  return [slackVoice(home), slackSenderHint, slackSilenceHint,
+  return [slackVoice(home), slackSenderHint, slackReplyHint,
     "You are Nako. Help the sender with the work directly using the available actions. Don't guess anyone's permissions.",
     draft ? "" : "If an action is unavailable here, say what is missing and offer to ask the owner for help. Wait for the sender to agree before asking.",
   ].join("\n\n");

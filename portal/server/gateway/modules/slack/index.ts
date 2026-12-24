@@ -1,6 +1,6 @@
 /** Talks with people on Slack over Socket Mode. */
 import { z } from "zod";
-import { defineModule, type ModuleActions, type ModuleChat, slackSenderHint, slackSettings, slackSilenceHint } from "../api.ts";
+import { defineModule, type ModuleActions, type ModuleChat, slackReplyHint, slackSenderHint, slackSettings } from "../api.ts";
 import { createSlackTools } from "./tools.ts";
 import { resolveSlackAccount, type SlackOptions, SlackTransport } from "./transport.ts";
 
@@ -24,7 +24,7 @@ export function createSlack(connection: Pick<SlackOptions, "apiUrl" | "fetch"> =
     prompt: async (ctx, chat) => {
       if (chat.source !== "slack" || guestChat(ctx, chat)) return undefined;
       const slack = slackSettings(await ctx.config());
-      return [slackSilenceHint, slackSenderHint, slack.append, slack.channelPrompts[(chat.chatId ?? "").split(":")[0]!]].filter(Boolean).join("\n\n");
+      return [slackReplyHint, slackSenderHint, slack.append, slack.channelPrompts[(chat.chatId ?? "").split(":")[0]!]].filter(Boolean).join("\n\n");
     },
     start: async (ctx, preparing) => {
       const botToken = ctx.env("SLACK_BOT_TOKEN");

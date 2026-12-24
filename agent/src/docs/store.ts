@@ -31,9 +31,6 @@ export {
   type SheetTabData,
 } from "./chunking.ts";
 
-export const DEFAULT_WORK_FOLDER_ID = "1OFzanD-HGP-1lnUY1w75iyAi4H61p7JG";
-export const DEFAULT_WORK_FOLDER_NAME = "Finance x Nako";
-
 export class DirtyDocError extends Error {
   readonly docId: string;
   readonly relDir: string;
@@ -267,7 +264,7 @@ export class DocStore {
       const defaultCfg: DocStoreConfig = {
         accounts: {
           work: {
-            folders: [{ id: DEFAULT_WORK_FOLDER_ID, name: DEFAULT_WORK_FOLDER_NAME }],
+            folders: [],
             tracked_file_ids: [],
           },
         },

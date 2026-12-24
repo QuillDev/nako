@@ -20,7 +20,7 @@ import {
   type SpreadsheetMeta,
   type ValueRange,
 } from "../docs/google.ts";
-import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../../../../agent/src/docs/store.ts";
+import { colToA1, DocStore } from "../../../../agent/src/docs/store.ts";
 import { runDriveCycle } from "../docs/drive-cycle.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { driveProvider, pullDriveFile, syncGoogleAccount } from "../docs/sync-drive.ts";
@@ -406,16 +406,21 @@ class FakeGoogleBackend implements GoogleBackend {
   }
 }
 
+const WATCHED_FOLDER = "fld_watched";
+const watchFolder = (store: DocStore) =>
+  store.saveConfig({ accounts: { work: { folders: [{ id: WATCHED_FOLDER, name: "Team Docs" }], tracked_file_ids: [] } } });
+
 describe("native doc sync: Google Drive", () => {
   test("bootstraps Drive docs, paged sheets, slides, and CSV into docs-view and search_context without spurious commits", async () => {
     const home = makeTempHome();
     const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
+    watchFolder(store);
 
     const backend = new FakeGoogleBackend();
-    backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
-    backend.addFolder("fld_close", "Month End Close", [DEFAULT_WORK_FOLDER_ID]);
-    backend.addFolder("fld_op", "Operating Model Forecast", [DEFAULT_WORK_FOLDER_ID]);
+    backend.addFolder(WATCHED_FOLDER, "Team Docs");
+    backend.addFolder("fld_close", "Month End Close", [WATCHED_FOLDER]);
+    backend.addFolder("fld_op", "Operating Model Forecast", [WATCHED_FOLDER]);
     backend.addFolder("fld_outside", "Random Unwatched");
 
     const imgRef = "[image1]: <data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk>";
@@ -529,11 +534,12 @@ describe("native doc sync: Google Drive", () => {
     const home = makeTempHome();
     const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
+    watchFolder(store);
 
     const backend = new FakeGoogleBackend();
-    backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
-    backend.addFolder("fld_close", "Month End Close", [DEFAULT_WORK_FOLDER_ID]);
-    backend.addFolder("fld_op", "Operating Model Forecast", [DEFAULT_WORK_FOLDER_ID]);
+    backend.addFolder(WATCHED_FOLDER, "Team Docs");
+    backend.addFolder("fld_close", "Month End Close", [WATCHED_FOLDER]);
+    backend.addFolder("fld_op", "Operating Model Forecast", [WATCHED_FOLDER]);
     backend.addDoc("doc_1", "Close Checklist", "# Step One\n\nReconcile bank feeds.\n", { parents: ["fld_close"], rev: "rev_1" });
 
     await syncGoogleAccount(store, backend, "work", { bootstrap: true });
@@ -601,7 +607,7 @@ describe("native doc sync: Google Drive", () => {
     backend.moveFile("doc_1", ["fld_op"]);
     const moved = await syncGoogleAccount(store, backend, "work");
     expect(moved.moved).toBe(1);
-    expect(store.getDoc("gdrive:work:doc_1")?.folder_path).toBe("Finance x Nako/Operating Model Forecast");
+    expect(store.getDoc("gdrive:work:doc_1")?.folder_path).toBe("Team Docs/Operating Model Forecast");
 
     backend.trashFile("doc_1");
     const trashed = await syncGoogleAccount(store, backend, "work");
@@ -616,11 +622,12 @@ const openSheetStore = () => {
   const home = makeTempHome();
   const store = DocStore.forRoot(home, {});
   store.ensureInitialized();
+  watchFolder(store);
   const backend = new FakeGoogleBackend();
-  backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
+  backend.addFolder(WATCHED_FOLDER, "Team Docs");
   let version = 0;
   const pull = async (name: string, values: unknown[][]) => {
-    backend.addSheet("sh", name, [{ sheetId: 1, title: "Parts", values }], { parents: [DEFAULT_WORK_FOLDER_ID], version: String(++version) });
+    backend.addSheet("sh", name, [{ sheetId: 1, title: "Parts", values }], { parents: [WATCHED_FOLDER], version: String(++version) });
     await pullDriveFile(store, backend, "work", "sh", { track: true });
   };
   const chunks = () => {
@@ -752,8 +759,8 @@ describe("native doc sync: a module's source", () => {
       remoteId: "doc_linked",
       name: "Shared Runbook",
       mimeType: DOC_MIME,
-      folderPath: "Finance x Nako",
-      parents: [DEFAULT_WORK_FOLDER_ID],
+      folderPath: "Team Docs",
+      parents: [WATCHED_FOLDER],
       owners: [],
       lastModifyingUser: "",
       modifiedTime: "2026-12-05T10:00:00Z",
@@ -907,6 +914,7 @@ describe("native doc sync: health and service", () => {
     const home = makeTempHome();
     const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
+    watchFolder(store);
     const makePdf = (labels: string[]): Uint8Array => {
       const dir = mkdtempSync(join(tmpdir(), "nako-test-slide-pdf-"));
       try {
@@ -924,10 +932,10 @@ describe("native doc sync: health and service", () => {
     };
 
     const backend = new FakeGoogleBackend();
-    backend.addFolder(DEFAULT_WORK_FOLDER_ID, "Finance x Nako");
+    backend.addFolder(WATCHED_FOLDER, "Team Docs");
     const pptx = makeSamplePptx();
     backend.addSlides("deck_vis", "Board Deck", pptx, {
-      parents: [DEFAULT_WORK_FOLDER_ID],
+      parents: [WATCHED_FOLDER],
       version: "1",
       modified: "2026-12-05T10:00:00Z",
       pdfBytes: makePdf(["Slide 1 Summary", "Slide 2 Forecast"]),
@@ -968,7 +976,7 @@ describe("native doc sync: health and service", () => {
 
     // Updating to a 1-slide deck re-exports once and removes stale slide-002.png.
     backend.addSlides("deck_vis", "Board Deck", pptx, {
-      parents: [DEFAULT_WORK_FOLDER_ID],
+      parents: [WATCHED_FOLDER],
       version: "2",
       modified: "2026-12-05T11:00:00Z",
       pdfBytes: makePdf(["Slide 1 Only"]),

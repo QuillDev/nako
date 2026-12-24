@@ -25,7 +25,6 @@ import type { Hub } from "../../hub/api.ts";
 import type { Store } from "../../store/store.ts";
 import { viewDesktop, skydiveControl, type DesktopLease, type MachineLease } from "../desktops/viewer.ts";
 import { activeHold, grantDesktopAccess, hasDesktopGrant, privateAccess, registerHold } from "../desktops/privacy.ts";
-import { erp } from "../modules/erp/index.ts";
 import { loadCustomModules } from "../modules/custom.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createImage } from "../modules/image/index.ts";
@@ -190,12 +189,16 @@ test("settings a running module can't use are refused and the old ones stay", as
 });
 
 test("a disabled module cannot save an unrecognized secret value, even when its other settings are incomplete", async () => {
-  const w = await world([erp]);
+  const service = defineModule({
+    name: "service", title: "Service", start: async () => ({}),
+    settings: z.object({ client_id: z.string(), client_secret: z.string().nullable().default(null).meta({ label: "Client secret", kind: "secret" }) }),
+  });
+  const w = await world([service]);
   try {
-    const save = (client_secret: string) => w.host.set("erp", { settings: { client_secret } });
+    const save = (client_secret: string) => w.host.set("service", { settings: { client_secret } });
     await save("HOOK");
     await expect(save("NotAVaultReference")).rejects.toThrow("select an existing vault secret");
-    expect((await w.runtime.config.get()).modules?.erp?.settings?.client_secret).toBe("HOOK");
+    expect((await w.runtime.config.get()).modules?.service?.settings?.client_secret).toBe("HOOK");
   } finally {
     w.host.stop();
     await w.runtime.close();

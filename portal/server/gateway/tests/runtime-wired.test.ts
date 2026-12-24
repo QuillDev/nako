@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import { createCoreAgent } from "../../../../agent/src/agent/facade.ts";
 import { CoreRuntime } from "../../../../agent/src/agent/runtime.ts";
 import { createAgentFacade } from "../facade.ts";
+import { provideTestService, SERVICE_ORIGIN } from "./account-service.ts";
 import { ensureRootDirs } from "../../../../agent/src/config/index.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { teamDiscordToken } from "../delegation/people.ts";
@@ -409,6 +410,7 @@ test("a teammate can use shared host tools only after opt-in and never gets raw 
 });
 
 test("switches a member's existing chat and linked Slack to personal service logins without reopening shared access", async () => {
+  provideTestService();
   const root = makeTempDir("nako-services-");
   ensureRootDirs(root);
   writeFileSync(join(root, ".env"), "ANTHROPIC_API_KEY=sk-ant-test-key-123456\n");
@@ -433,16 +435,7 @@ test("switches a member's existing chat and linked Slack to personal service log
   globalThis.fetch = Object.assign(async (url: RequestInfo | URL, init?: RequestInit) => {
     const request = new Request(url, init);
     sent.push(`${request.url} ${request.headers.get("authorization")}`);
-    if (request.url.endsWith("/erp-gpt/mcp")) {
-      if (request.method !== "POST") return new Response(null, { status: 405 });
-      const { id, method, params } = await request.json();
-      if (method === "initialize") return Response.json({ jsonrpc: "2.0", id, result: {
-        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
-      } });
-      if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id, result: { tools: [{ name: "read_context", inputSchema: { type: "object" } }] } });
-      if (method !== "tools/call") return new Response(null, { status: 202 });
-      return Response.json({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `river-${params.name}` }] } });
-    }
+    if (request.url.startsWith(SERVICE_ORIGIN)) return new Response(`river-${new URL(request.url).pathname.slice(1)}`);
     return Response.json({ login: "river-account" });
   }, { preconnect: original.preconnect });
   cleanups.push(() => { globalThis.fetch = original; });
@@ -512,14 +505,14 @@ print('author=' + os.environ.get('GIT_AUTHOR_NAME', ''), 'token=' + os.environ.g
   await switchWork(root, store, "work", "erp", home, null, {
     clientId: "erp-client", access: "erp-credential", label: "River", expires: Date.now() + 3_600_000, id: "river",
   }, () => true);
-  const history = { name: "tool_call", args: { calls: [{ name: "mcp__whim_erp__context_history", arguments: {} }] } };
-  calls.push(history, { name: "execute_code", args: { code: `print(call_tool('mcp__whim_erp__read_context', id='one'))` } });
+  const history = { name: "tool_call", args: { calls: [{ name: "mcp__records__history", arguments: {} }] } };
+  calls.push(history, { name: "execute_code", args: { code: `print(call_tool('mcp__records__read', id='one'))` } });
   expect((await say("read context history")).text).toBe("ok");
   expect(offered()).not.toContain("work_read");
-  expect(wire).toContain("river-context_history");
-  expect(wire).toContain("river-read_context");
+  expect(wire).toContain("river-history");
+  expect(wire).toContain("river-read");
   expect(wire).not.toContain("erp-credential");
-  expect([...new Set(sent.splice(0))]).toEqual(["https://fms-api.fragile.co/erp-gpt/mcp Bearer erp-credential"]);
+  expect([...new Set(sent.splice(0))]).toEqual([`${SERVICE_ORIGIN}/history Bearer erp-credential`, `${SERVICE_ORIGIN}/read Bearer erp-credential`]);
   await switchWork(root, store, "work", "erp", home, await workRevision(store, "work", "erp"), null, () => true);
   calls.push(github, history);
   expect((await say("read context history")).text).toBe("ok");

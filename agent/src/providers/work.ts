@@ -6,15 +6,12 @@ import { ConfigStore } from "../db/config.ts";
 import type { SessionStore } from "../db/sessions.ts";
 import { GOOGLE_CHAT, workKey, workRevision, type WorkService } from "../db/work.ts";
 import { SecretsVault } from "../vault/vault.ts";
-import { accountService, provideAccount } from "./account-services.ts";
-import { erpAccount } from "./erp-account.ts";
+import { accountService } from "./account-services.ts";
 import { activeMemberHome, memberHome } from "./member.ts";
 import { configuredGoogle, googleLogin } from "./google-oauth.ts";
 import { type GoogleConsent, type GoogleProduct, LoginRefused, WorkLogin } from "./work-oauth.ts";
 
 export { workRevision, type WorkService };
-provideAccount("erp", erpAccount);
-
 type Store = Pick<SessionStore, "getKv" | "setKv">;
 
 // Portal, the gateway and workers can race to spend the same single-use refresh token.

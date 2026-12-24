@@ -10,7 +10,7 @@ import { legacyHomes, migrateVault } from "../../../agent/src/vault/upgrade.ts";
 import { docIndexPath, resolveDocStoreRoot } from "../../../agent/src/docs/index-reader.ts";
 import { desktopManager } from "./desktops/reaper.ts";
 import { prefixedStore, queueMarked } from "./modules/host.ts";
-import { legacyErp, WatchSchema } from "./modules/index.ts";
+import { WatchSchema } from "./modules/index.ts";
 import type { NakoRuntime } from "./runtime.ts";
 
 type Env = Record<string, string | undefined>;
@@ -133,27 +133,6 @@ const STEPS: Step[] = [
         };
       }
       if (Object.keys(seeds).length > 0) await runtime.config.update((draft) => { draft.modules = { ...seeds, ...draft.modules }; });
-    },
-  },
-  {
-    // The old Drive timer also pulled ERP documents. Keep both original entries for rollback.
-    done: "upgrade:erp-module:default",
-    run: async (runtime, env) => {
-      const config = await runtime.config.get();
-      if (config.modules?.erp) return;
-      const drive = config.modules?.drive_sync;
-      const { server, docs, apiUrl } = legacyErp(config, runtime.rootHome, env);
-      if (!server?.url && !(drive && docs)) return;
-      const sync_enabled = Boolean(docs && drive?.enabled);
-      const mcp_enabled = Boolean(server?.url && server.enabled !== false);
-      const { interval_seconds, alert_target } = drive?.settings ?? {};
-      await runtime.config.update((draft) => {
-        draft.modules ??= {};
-        draft.modules.erp ??= {
-          enabled: sync_enabled || mcp_enabled,
-          settings: { api_url: apiUrl, mcp_enabled, sync_enabled, interval_seconds, alert_target },
-        };
-      });
     },
   },
   {

@@ -14,7 +14,6 @@ import { createAgentFacade } from "../facade.ts";
 import { linkSlack } from "./slack-host.ts";
 import { profileScope } from "../delegation/slack-profiles.ts";
 import { driveSync } from "../modules/drive_sync/index.ts";
-import { erp } from "../modules/erp/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createSlack } from "../modules/slack/index.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
@@ -165,7 +164,7 @@ async function setup() {
   cleanups.push(() => { delete process.env.SLACK_BOT_TOKEN; delete process.env.SLACK_APP_TOKEN; });
   const slack = fakeSlack();
   const host = (off: string[] = []) => {
-    const made = new ModuleHost({ runtime, modules: [createSlack(slack.connection), driveSync, erp], off, portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
+    const made = new ModuleHost({ runtime, modules: [createSlack(slack.connection), driveSync], off, portal: async () => ({}), notify: async () => {}, post: async () => {}, judge: async () => null });
     cleanups.push(async () => { try { await until(() => !runtime.busy); } finally { made.stop(); } });
     return made;
   };

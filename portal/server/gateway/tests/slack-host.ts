@@ -80,7 +80,7 @@ export function slackPolicy(runtime: NakoRuntime): ModulePolicy {
 
 export function directoryServer(directory: Record<string, unknown>): WorkServers {
   return () => [{
-    name: "whim-erp", config: { url: "https://work.example.org/erp-gpt/mcp" },
+    name: "records", config: { url: "https://work.example.org/mcp" },
     writeFetch: () => async () => { throw Error(); },
     async fetch(url, init) {
       const request = new Request(url, init);

@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { listCachedDocs, readCachedDocContent, searchCachedDocs } from "../../../../agent/src/docs-view.ts";
 import { HttpStatusError } from "../docs/http.ts";
-import { buildErpBackend, RealErpContextBackend, type ErpContextBackend, type ErpContextDoc } from "../docs/erp.ts";
 import {
   DOC_MIME,
   FOLDER_MIME,
@@ -25,10 +24,8 @@ import { colToA1, DEFAULT_WORK_FOLDER_ID, DocStore } from "../../../../agent/src
 import { runDriveCycle } from "../docs/drive-cycle.ts";
 import { loadSyncHealth, runDocSyncCycle } from "../docs/sync.ts";
 import { driveProvider, pullDriveFile, syncGoogleAccount } from "../docs/sync-drive.ts";
-import { erpSource } from "../docs/sync-erp.ts";
-import { syncSource } from "../docs/sync-source.ts";
+import { type DocumentSource, type SourceDocument, syncSource } from "../docs/sync-source.ts";
 import { scheduleDocuments } from "../modules/documents.ts";
-import { McpTokenStore } from "../../../../agent/src/mcp/oauth.ts";
 import { createContextTools } from "../context.ts";
 
 const temps: string[] = [];
@@ -741,13 +738,13 @@ describe("native doc sync: Google OAuth and backoff", () => {
   });
 });
 
-describe("native doc sync: ERP context", () => {
-  test("authenticates ERP context with session cookie, rotates & refreshes tokens, paginates, dedupes linked docs, and trashes deleted docs", async () => {
+describe("native doc sync: a module's source", () => {
+  test("pages through the source, skips docs linked elsewhere, and trashes deleted docs", async () => {
     const home = makeTempHome();
     const store = DocStore.forRoot(home, {});
     store.ensureInitialized();
 
-    // Seed a Drive doc linked to erp-linked so syncSource skips creating a duplicate erp:erp-linked doc.
+    // Seed a Drive doc linked to linked so syncSource skips creating a duplicate wiki:linked doc.
     store.saveDocument({
       docId: "gdrive:work:doc_linked",
       source: "gdrive",
@@ -770,128 +767,27 @@ describe("native doc sync: ERP context", () => {
     });
     const db = new Database(store.indexDbPath);
     db.query(
-      "INSERT INTO remote_refs(doc_id, remote_name, remote_id, base_commit, base_rel_dir) VALUES (?, 'erp_context', ?, ?, ?)",
-    ).run("gdrive:work:doc_linked", "erp-linked", store.headCommit(), store.getDoc("gdrive:work:doc_linked")!.local_path);
+      "INSERT INTO remote_refs(doc_id, remote_name, remote_id, base_commit, base_rel_dir) VALUES (?, 'wiki', ?, ?, ?)",
+    ).run("gdrive:work:doc_linked", "linked", store.headCommit(), store.getDoc("gdrive:work:doc_linked")!.local_path);
     db.close();
 
-    // Seed MCP token files mimicking live whim-erp with expires_in: 0 (no expires_at).
-    const tokenStore = new McpTokenStore(join(home, "mcp-tokens"), "whim-erp");
-    tokenStore.saveMetadata({
-      issuer: "https://fms-api.fragile.co",
-      authorization_endpoint: "https://fms-api.fragile.co/erp-gpt/mcp/oauth/authorize",
-      token_endpoint: "https://fms-api.fragile.co/erp-gpt/mcp/oauth/token",
-      response_types_supported: ["code"],
-    });
-    tokenStore.saveClientInformation({ client_id: "erp-client-1", token_endpoint_auth_method: "none" });
-    tokenStore.saveTokens({ access_token: "initial-tok", refresh_token: "initial-tok", token_type: "Bearer", expires_in: 0 });
-
-    const erpDocs = new Map<string, ErpContextDoc>([
-      [
-        "erp-1",
-        {
-          id: "erp-1",
-          title: "Close Runbook",
-          body: "# Close Runbook\n\nVerify cash before accruals.\n",
-          revision: 1,
-          updatedAt: "2026-12-05T10:01:00Z",
-          owner: { name: "Alex" },
-          updatedBy: { name: "Alex" },
-        },
-      ],
-      [
-        "erp-2",
-        {
-          id: "erp-2",
-          title: "FX Policy",
-          body: "# FX Policy\n\nTranslate monthly at spot rate.\n",
-          revision: 1,
-          updatedAt: "2026-12-05T10:02:00Z",
-          owner: { name: "Alex" },
-          updatedBy: { name: "Alex" },
-        },
-      ],
-      [
-        "erp-linked",
-        {
-          id: "erp-linked",
-          title: "Shared Runbook",
-          body: "# Shared Runbook\n",
-          revision: 1,
-          updatedAt: "2026-12-05T10:00:00Z",
-        },
-      ],
+    const pages = new Map<string, SourceDocument>([
+      ["close", { id: "close", title: "Close Runbook", body: "# Close Runbook\n\nVerify cash before accruals.\n", revision: 1 }],
+      ["fx", { id: "fx", title: "FX Policy", body: "# FX Policy\n\nTranslate monthly at spot rate.\n", revision: 1 }],
+      ["linked", { id: "linked", title: "Shared Runbook", body: "# Shared Runbook\n", revision: 1 }],
     ]);
-
-    let activeToken = "refreshed-tok-1";
-    let rotateNext = true;
-    const observedCookies: string[] = [];
-    const observedAuthHeaders: Array<string | null> = [];
-
-    const fakeFetch = async (input: string | URL, init?: RequestInit): Promise<Response> => {
-      const url = new URL(String(input));
-      if (url.pathname === "/erp-gpt/mcp/oauth/token") {
-        const params = new URLSearchParams(String(init?.body ?? ""));
-        expect(params.get("grant_type")).toBe("refresh_token");
-        expect(params.get("client_id")).toBe("erp-client-1");
-        return new Response(
-          JSON.stringify({ access_token: activeToken, refresh_token: activeToken, token_type: "Bearer", expires_in: 3600 }),
-          { status: 200, headers: { "Content-Type": "application/json" } },
-        );
-      }
-      const headers = new Headers(init?.headers);
-      const cookie = headers.get("cookie") ?? "";
-      observedCookies.push(cookie);
-      observedAuthHeaders.push(headers.get("authorization"));
-      if (cookie !== `fragile-fms-session=${activeToken}`) {
-        return new Response(JSON.stringify({ error: "auth.invalidAuthToken" }), { status: 401 });
-      }
-      const respHeaders = new Headers({ "Content-Type": "application/json" });
-      if (rotateNext) {
-        rotateNext = false;
-        activeToken = "rotated-cookie-tok-2";
-        respHeaders.append("Set-Cookie", `fragile-fms-session=${activeToken}; Path=/; Max-Age=3600; HttpOnly`);
-      }
-
-      if (url.pathname === "/erp-context") {
-        const page = Number(url.searchParams.get("page") ?? "1");
-        const items = [...erpDocs.values()];
-        const pageSize = 2; // force multi-page pagination
-        const slice = items.slice((page - 1) * pageSize, page * pageSize);
-        return new Response(
-          JSON.stringify({
-            success: true,
-            data: slice,
-            pageInfo: { total: items.length, page, limit: pageSize, hasNextPage: page * pageSize < items.length },
-          }),
-          { status: 200, headers: respHeaders },
-        );
-      }
-      const erpId = url.pathname.slice("/erp-context/".length);
-      return new Response(JSON.stringify({ success: true, data: erpDocs.get(erpId) }), { status: 200, headers: respHeaders });
+    const wiki: DocumentSource = {
+      source: "wiki", prefix: "wiki", folder: "Wiki",
+      link: (id, heading) => `https://wiki.example.test/${id}${heading && `#${heading}`}`,
+      list: async page => ({ data: [...pages.values()].slice((page - 1) * 2, page * 2), more: page * 2 < pages.size }),
+      get: async id => pages.get(id)!,
     };
+    expect(await syncSource(store, wiki)).toMatchObject({ listed: 3, pulled: 2, skipped: 1, errors: [] });
+    expect(store.getDoc("wiki:linked")).toBeNull();
+    expect(searchCachedDocs(home, "spot rate", 10, {}).results).toMatchObject([{ doc_id: "wiki:fx", heading: "FX Policy" }]);
 
-    const built = buildErpBackend(home, { env: {}, fetch: fakeFetch });
-    expect(built.backend).toBeInstanceOf(RealErpContextBackend);
-    const first = await syncSource(store, erpSource(built.backend!));
-    expect(first.listed).toBe(3);
-    expect(first.pulled).toBe(2);
-    expect(first.skipped).toBe(1); // erp-linked skipped because linked to Drive doc
-    expect(first.errors).toEqual([]);
-    expect(observedAuthHeaders.every((h) => h === null)).toBe(true);
-    expect(observedCookies[0]).toBe("fragile-fms-session=refreshed-tok-1");
-    expect(observedCookies[1]).toBe("fragile-fms-session=rotated-cookie-tok-2");
-    expect(tokenStore.tokens()?.access_token).toBe("rotated-cookie-tok-2");
-    expect(store.getDoc("erp:erp-linked")).toBeNull();
-    expect(searchCachedDocs(home, "spot rate", 10, {}).results.map((r) => r.doc_id)).toEqual(["erp:erp-2"]);
-
-    // Second run with 401 on current token forces refresh + retries once, and trashes deleted erp-2.
-    erpDocs.delete("erp-2");
-    activeToken = "refreshed-after-401-tok-3";
-    const second = await syncSource(store, erpSource(built.backend!));
-    expect(second.pulled).toBe(0);
-    expect(second.removed).toBe(1);
-    expect(second.errors).toEqual([]);
-    expect(tokenStore.tokens()?.access_token).toBe("refreshed-after-401-tok-3");
+    pages.delete("fx");
+    expect(await syncSource(store, wiki)).toMatchObject({ pulled: 0, removed: 1, errors: [] });
     expect(searchCachedDocs(home, "spot rate", 10, {}).results).toEqual([]);
   });
 });
@@ -915,22 +811,17 @@ describe("native doc sync: health and service", () => {
     store.ensureInitialized();
     store.saveConfig({ accounts: {} });
 
-    let failErp = true;
-    const flakyErp: ErpContextBackend = {
-      listDocs: async () => {
-        if (failErp) throw new Error("ERP 401 Unauthorized");
-        return { data: [], pageInfo: { hasNextPage: false } };
+    let failing = true;
+    const wiki: DocumentSource = {
+      source: "wiki", prefix: "wiki", folder: "Wiki", link: () => "",
+      list: async () => {
+        if (failing) throw new Error("401 Unauthorized");
+        return { data: [], more: false };
       },
-      getDoc: async () => {
-        throw new Error("unexpected");
-      },
+      get: async () => { throw new Error("unexpected"); },
     };
-
-    const erp = {
-      source: "erp_context", label: "ERP", configured: true,
-      sync: (target: DocStore) => syncSource(target, erpSource(flakyErp)),
-    };
-    const run = () => runDocSyncCycle(store, erp);
+    const provider = { source: "wiki", label: "Wiki", configured: true, sync: (target: DocStore) => syncSource(target, wiki) };
+    const run = () => runDocSyncCycle(store, provider);
 
     const f1 = await run();
     expect(f1.errors.length).toBe(1);
@@ -945,7 +836,7 @@ describe("native doc sync: health and service", () => {
     expect(f3.alert?.message).toContain("3 times in a row");
     expect(loadSyncHealth(store.root).alerting).toBe(true);
 
-    // A healthy Drive cycle cannot clear the ERP alert or reset its cooldown.
+    // A healthy Drive cycle cannot clear the wiki alert or reset its cooldown.
     const drive = await runDocSyncCycle(store, driveProvider(home, {}));
     expect(drive.alert).toBeNull();
     expect(listCachedDocs(home, {}).healthy).toBe(false);
@@ -955,10 +846,10 @@ describe("native doc sync: health and service", () => {
     expect(f4.alert).toBeNull();
 
     // Recovery goes to the configured alert target and marks the store healthy.
-    failErp = false;
-    scheduleDocuments(moduleAt(home), () => erp);
+    failing = false;
+    scheduleDocuments(moduleAt(home), () => provider);
     await tick();
-    expect(delivered).toEqual(["slack:D123 ERP doc sync recovered and is healthy again."]);
+    expect(delivered).toEqual(["slack:D123 Wiki doc sync recovered and is healthy again."]);
     expect(listCachedDocs(home, {}).healthy).toBe(true);
   });
 

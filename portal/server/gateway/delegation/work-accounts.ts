@@ -2,12 +2,9 @@ import { createHash } from "node:crypto";
 import { workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { rejectBearer, workBearer, workGithubLogin, workGoogleInfo, workGoogleLogin } from "../../../../agent/src/providers/work.ts";
 import type { Delegation } from "./types.ts";
-import { erpMember } from "./erp-member.ts";
-import { memberService, provideMemberService } from "./member-services.ts";
+import { memberService } from "./member-services.ts";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
 import { replacedSources } from "./slack-profiles.ts";
-
-provideMemberService("erp", erpMember);
 
 export async function accountTools(ctx: Delegation, accountId: string | null, accounts: WorkAccounts, config: AppConfig) {
   const revisionKey = workScope(accounts);

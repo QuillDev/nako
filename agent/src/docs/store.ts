@@ -256,7 +256,7 @@ export class DocStore {
       this.git(["config", "commit.gpgsign", "false"]);
       writeFileSync(
         join(this.repoDir, "README.md"),
-        "# Nako Local Document Store\n\nGit-backed local mirror of Google Drive and ERP context documents.\n",
+        "# Nako Local Document Store\n\nGit-backed local mirror of Google Drive and other documents.\n",
         "utf8",
       );
       this.git(["add", "README.md"]);

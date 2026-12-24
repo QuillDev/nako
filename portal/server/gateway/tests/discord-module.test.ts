@@ -8,7 +8,7 @@ import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
 import { pendingAdmissions } from "../delegation/admissions.ts";
 import { bindDiscord } from "./discord-host.ts";
 import { createDiscord } from "../modules/discord/index.ts";
-import { erp } from "../modules/erp/index.ts";
+import { driveSync } from "../modules/drive_sync/index.ts";
 import { ModuleHost } from "../modules/host.ts";
 import { createStubFacade, NakoRuntime } from "../runtime.ts";
 
@@ -95,7 +95,7 @@ async function setup() {
   const discord = fakeDiscord();
   const inbox: string[] = [];
   const host = () => {
-    const made = new ModuleHost({ runtime, modules: [createDiscord(discord.connection), erp], portal: async () => ({}), notify: async text => { inbox.push(text); }, post: async () => {}, judge: async () => null });
+    const made = new ModuleHost({ runtime, modules: [createDiscord(discord.connection), driveSync], portal: async () => ({}), notify: async text => { inbox.push(text); }, post: async () => {}, judge: async () => null });
     cleanups.push(() => made.stop());
     return made;
   };
@@ -293,16 +293,16 @@ test("Discord connects only while enabled, and --no-discord keeps it off", async
   expect(live.platforms()).toEqual(["discord"]);
   await runtime.store.createSession({ source: "discord", chatId: "DM1:U1", userId: "U1", chatType: "dm", displayName: "Sam" });
   await runtime.store.createSession({ source: "discord", chatId: "G1:U1", userId: "U1", chatType: "channel", displayName: "Sam" });
-  const erpSettings = async () => (await live.view()).find((m) => m.name === "erp")!;
-  const targets = async () => (await erpSettings()).fields.find((f) => f.key === "alert_target")!.destinations;
+  const syncSettings = async () => (await live.view()).find((m) => m.name === "drive_sync")!;
+  const targets = async () => (await syncSettings()).fields.find((f) => f.key === "alert_target")!.destinations;
   expect(await targets()).toEqual([{ target: "discord:DM1", label: "Discord · Sam" }]);
-  await live.set("erp", { settings: { alert_target: "discord:DM1" } });
+  await live.set("drive_sync", { settings: { alert_target: "discord:DM1" } });
   await live.set("discord", { enabled: false });
   await until(() => discord.sockets.length === 0);
   expect(live.platforms()).toEqual([]);
   expect(discord.closed).toEqual([1000]);
   expect(await targets()).toEqual([]);
-  expect((await erpSettings()).settings.alert_target).toBe("discord:DM1");
+  expect((await syncSettings()).settings.alert_target).toBe("discord:DM1");
 
   await runtime.config.set({ modules: { discord: { enabled: true } } });
   const flagged = new ModuleHost({ runtime, modules: [createDiscord(discord.connection)], off: ["discord"], portal: async () => ({}), notify: async () => undefined, post: async () => {}, judge: async () => null });
@@ -324,7 +324,7 @@ test("imported Discord history offers no account, DM destination or way to send 
   const settings = await live.set("discord", { enabled: true });
   await until(() => discord.opened.length === 1);
   expect(settings.find((m) => m.name === "discord")!.fields.find((f) => f.key === "my_account")!.accounts).toEqual([]);
-  expect(settings.find((m) => m.name === "erp")!.fields.find((f) => f.key === "alert_target")!.destinations).toEqual([]);
+  expect(settings.find((m) => m.name === "drive_sync")!.fields.find((f) => f.key === "alert_target")!.destinations).toEqual([]);
   expect(live.sink("discord", chatId)).toBeUndefined();
   const send = async () => live.deliver("discord", { chatId }, "private");
   await expect(send()).rejects.toThrow();
@@ -342,7 +342,7 @@ test("a verified Discord account receives DM me without becoming an owner, and c
   expect(account.label).toContain("Alex");
   const saved = await live.set("discord", { enabled: true, settings: { my_account: id } });
   expect(saved.find((m) => m.name === "discord")!.fields[0]!.accounts).toContainEqual(account);
-  const me = saved.find((m) => m.name === "erp")!.fields.find((f) => f.key === "alert_target")!.destinations![0]!;
+  const me = saved.find((m) => m.name === "drive_sync")!.fields.find((f) => f.key === "alert_target")!.destinations![0]!;
   expect(me.target).toBe("discord:me");
   await live.deliver("discord", { chatId: "me" }, "private");
   expect(await runtime.access.get("discord-owners")).toEqual(["OWNER"]);

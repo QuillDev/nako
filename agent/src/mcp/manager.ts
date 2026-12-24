@@ -36,7 +36,7 @@ type ServerEntry = {
   tools: McpToolInfo[];
 };
 
-/** `whim-erp` → `whim_erp`: registry names keep to letters, digits and `_`. */
+/** `my-server` → `my_server`: registry names keep to letters, digits and `_`. */
 function cleanName(s: string): string {
   return s.replaceAll(/[^A-Za-z0-9_]/g, "_");
 }

@@ -1,11 +1,12 @@
 import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import { DEFAULT_ERP_API_URL, DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import type { FetchLike } from "../docs/http.ts";
+import { ServiceReconnect } from "./member-services.ts";
 import type { Delegation } from "./types.ts";
 
 const url = `${DEFAULT_ERP_API_URL}/erp-gpt/mcp`;
 
-export class ErpReconnect extends Error {
+export class ErpReconnect extends ServiceReconnect {
   constructor() { super("ERP access denied. Reconnect the ERP in Portal's connected accounts. Do not retry with another account."); }
 }
 

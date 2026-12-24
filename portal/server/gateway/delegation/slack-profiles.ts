@@ -1,19 +1,13 @@
 import { createHash } from "node:crypto";
-import { join } from "node:path";
-import { z } from "zod";
 import { type AppConfig } from "../../../../agent/src/config/index.ts";
 import { prompt } from "../../../../agent/src/prompts/index.ts";
 import type { SessionStore } from "../../../../agent/src/db/sessions.ts";
-import { McpConnection, type McpToolInfo } from "../../../../agent/src/mcp/client.ts";
-import { mcpToolName, type ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
-import { defineTool, type RegisteredTool } from "../../../../agent/src/tools/registry.ts";
+import type { ModuleMcpServer } from "../../../../agent/src/mcp/manager.ts";
 import { slackReply } from "../transports/slack-silence.ts";
-import { DEFAULT_ERP_SERVER_NAME } from "../docs/erp.ts";
 import { workAccounts, workScope, type WorkAccounts } from "../../../../agent/src/db/work.ts";
 import { describeGoogle, type GoogleAccount } from "../../../../agent/src/providers/google-oauth.ts";
-import { deliverErpWrite, isErpWrite } from "./erp-write.ts";
+import { memberService } from "./member-services.ts";
 import { personFor, personProfile, sharedPromptVersions, workSources } from "./people.ts";
-import type { Delegation } from "./types.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
 export type SlackProfile = NonNullable<Slack["default_profile"]> & { context?: string; extras?: string; portal_account?: string; individual?: boolean };
@@ -158,81 +152,17 @@ export function profileInstructions(config: AppConfig, voice: string, instructio
   ].filter(Boolean).join("\n\n");
 }
 
-const personalErpToolNames = [
-  "search_operations", "describe_operation", "read", "search_context", "read_context", "write",
-  "context_history", "write_context", "edit_context", "share_context", "link_context",
-];
-
 // Match configured aliases as well as the built-in name so a switched service
 // never silently falls back to the workspace MCP login.
 export function replacedSources(config: AppConfig, accounts: WorkAccounts) {
   const sources = new Set<string>();
-  if (accounts.erp) {
-    sources.add(`mcp:${DEFAULT_ERP_SERVER_NAME}`);
-    const alias = config.modules?.drive_sync?.settings?.erp_server;
-    if (alias) sources.add(`mcp:${alias}`);
-  }
+  const service = accounts.erp ? memberService("erp") : undefined;
+  for (const name of service?.servers(config) ?? []) sources.add(`mcp:${name}`);
   for (const [name, server] of Object.entries(config.mcp_servers ?? {})) {
     const url = server.url && URL.parse(server.url);
-    if (accounts.erp && url && /\/erp-gpt\/mcp\/?$/.test(url.pathname)) sources.add(`mcp:${name}`);
+    if (service?.matches(server)) sources.add(`mcp:${name}`);
     if (accounts.github && (/github/i.test(name) || (url && /(^|\.)github(copilot)?\.com$/.test(url.hostname)) ||
         [server.command, ...(server.args ?? [])].some(part => part && /github/i.test(part)))) sources.add(`mcp:${name}`);
   }
   return sources;
-}
-
-/** Register a teammate's personal ERP MCP tools under the same mcp__<server>__<tool> names as the host. */
-export function personalErpTools(ctx: Delegation, module: ModuleMcpServer): RegisteredTool[] {
-  const server = module.config;
-  if (!server?.url) return [];
-  const endpoint = new URL(server.url);
-  const name = module.name;
-  const connect = async <T>(use: (connection: McpConnection) => Promise<T>, signal?: AbortSignal, writing = false) => {
-    const transport = writing && module.writeFetch ? module.writeFetch(ctx.checkWrite ?? ctx.check) : module.fetch;
-    const home = ctx.runtime.rootHome;
-    const connection = new McpConnection(name, { ...server, auth: "header" }, {
-      tokenDir: join(home, "mcp-tokens"), env: {},
-      fetch: async (target, init) => {
-        if (writing && !module.writeFetch) await ctx.checkWrite?.();
-        await ctx.check();
-        const combined = signal && init?.signal ? AbortSignal.any([signal, init.signal]) : signal ?? init?.signal;
-        combined?.throwIfAborted();
-        return (transport ?? fetch)(target, { ...init, redirect: "error", signal: combined });
-      },
-    });
-    try {
-      await connection.connect();
-      return await use(connection);
-    } finally { await connection.close(); }
-  };
-  let catalog: Promise<McpToolInfo[]> | undefined;
-  const discover = async () => {
-    const deadline = AbortSignal.timeout(4000);
-    const listed = await Promise.race([
-      connect(connection => connection.listTools(), deadline),
-      new Promise<McpToolInfo[]>(resolve => deadline.addEventListener("abort", () => resolve([]), { once: true })),
-    ]);
-    await ctx.check();
-    return listed;
-  };
-  return personalErpToolNames.map(tool => {
-    const run = (args: Record<string, unknown>, signal?: AbortSignal) => {
-      if (isErpWrite(tool, args)) {
-        return deliverErpWrite(ctx, endpoint.origin, args,
-          () => connect(connection => connection.callTool(tool, args, signal), signal, true), tool);
-      }
-      return connect(connection => connection.callTool(tool, args, signal), signal);
-    };
-    return defineTool({
-      name: mcpToolName(name, tool), source: `mcp:${name}`, deferred: true, description: "",
-      parameters: z.record(z.string(), z.unknown()),
-      loadMetadata: async () => {
-        catalog ??= discover();
-        const info = (await catalog.catch(() => [])).find(t => t.name === tool);
-        if (!info) return { description: `${tool} in ERP. Check your connection.`, inputSchema: { type: "object" } };
-        return { description: info.description || `${tool} from MCP server ${name}`, inputSchema: info.inputSchema };
-      },
-      execute: (args, caller) => run(args, caller.signal),
-    });
-  });
 }

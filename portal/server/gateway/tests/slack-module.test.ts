@@ -331,6 +331,34 @@ test("Slack identifies the linked account, not an admin with the same display na
   expect(prompts[1]).toContain("<@U456> (sky)");
 });
 
+function viaChatGPT(id = "A097V82EGG2") {
+  const app = { id, team_id: "TTEST", name: "ChatGPT" };
+  return { team: "TTEST", app_id: id, mcp_app: app, app_attribution: { ...app, type: "mcp" } };
+}
+
+test("Slack answers a ChatGPT mention once in the sender's thread with their permissions and prior messages", async () => {
+  const { slack, responses } = await team({ guest: true, work: true });
+  const message = { ...viaChatGPT(), type: "message", channel: "C1", channel_type: "channel", user: "U456", thread_ts: "64.0" };
+  const other = viaChatGPT("AOTHER");
+  slack.history.pages.set("C1:64.0", [
+    { ...message, ts: "64.0", text: "blue chairs" },
+    { ...message, ...other, ts: "65.0", text: "unrelated automation" },
+  ]);
+  const ask = { ...message, text: "<@UBOT> check stock" };
+  const refused = [other, { bot_id: "B1" }, { webhook_id: "W1" }, { app_attribution: other.app_attribution }, { team: "TOTHER" }];
+  for (const [i, fields] of refused.entries()) slack.event({ ...ask, ...fields, ts: `70.${i}`, text: "<@UBOT> not my request" });
+  slack.event({ ...ask, ts: "71.0", type: "app_mention" });
+  slack.event({ ...ask, ts: "71.0" });
+  await until(() => slack.cleared.includes("71.0"));
+  expect(slack.posts.map(p => [p.channel, p.thread_ts])).toEqual([["C1", "64.0"]]);
+  const messages = JSON.stringify(JSON.parse(responses[0]!).messages);
+  expect(messages).toContain("U456");
+  expect(messages).toContain("Help with ordinary work.");
+  expect(messages).toContain("blue chairs");
+  expect(messages).toContain("check stock");
+  expect(messages).not.toMatch(/unrelated automation|not my request/);
+});
+
 test("only a verified human's own DM gets a claimable !link code, kept out of chat, votes, history and the log", async () => {
   const { runtime, slack, host, prompts } = await setup();
   const live = host();
@@ -340,7 +368,7 @@ test("only a verified human's own DM gets a claimable !link code, kept out of ch
   const dm = { type: "message", user: "U123", channel: "D9", channel_type: "im", text: "!link" };
   const refused = [
     { channel: "C1", channel_type: "channel" }, { channel: "D9", channel_type: "mpim" }, { channel: "D2" },
-    { text: "!link extra" }, { bot_id: "B1" }, { app_id: "A1" }, { user: "UAPP", channel: "DUAPP" },
+    { text: "!link extra" }, viaChatGPT(), { bot_id: "B1" }, { app_id: "A1" }, { user: "UAPP", channel: "DUAPP" },
     { user: "UUNKNOWN", channel: "DUUNKNOWN" }, { edited: { user: "U123" } }, { files: [{ name: "test.txt" }] },
   ];
   for (const [i, body] of refused.entries()) slack.event({ ...dm, ts: `10.${i}`, ...body });

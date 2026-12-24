@@ -40,11 +40,7 @@ fn service_launch(hash: &str) -> Option<ServiceReturn> {
     {
         return None;
     }
-    let callback = match service {
-        "erp" => nako_client_api::service_callback(),
-        "google" => nako_client_api::google_service_callback(),
-        _ => return None,
-    };
+    let callback = nako_client_api::service_callback(service);
     Some(ServiceReturn::Launch(format!(
         "{}?launch={id}",
         callback.path()

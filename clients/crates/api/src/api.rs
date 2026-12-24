@@ -254,13 +254,8 @@ pub fn list_services() -> Call<WorkServices> {
     Call::new(Method::GET, path, Body::None)
 }
 
-pub fn service_callback() -> Call<Raw> {
-    let path = "/api/me/services/callback/erp".to_owned();
-    Call::new(Method::GET, path, Body::None)
-}
-
-pub fn google_service_callback() -> Call<Raw> {
-    let path = "/api/me/services/callback/google".to_owned();
+pub fn service_callback(service: &str) -> Call<Raw> {
+    let path = format!("/api/me/services/callback/{}", segment(service));
     Call::new(Method::GET, path, Body::None)
 }
 

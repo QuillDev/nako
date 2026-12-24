@@ -492,7 +492,7 @@ pub enum Setting {
     McpTool(String, String),
     Install(String),
     AddServer,
-    Service(&'static str),
+    Service(String),
 }
 
 #[derive(Debug)]

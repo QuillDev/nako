@@ -84,12 +84,17 @@ export type CoreContextDeps = {
 type DocArgs = { doc_id?: string; log_outcome?: "hit" | "miss"; query?: string; how_found?: string; notes?: string; limit: number };
 
 /** Read up to the chunk limit from a cached document or record a search outcome. */
-function docAction(deps: CoreContextDeps, args: DocArgs, skipErp: boolean) {
+function docAction(deps: CoreContextDeps, args: DocArgs, skipServices: string[]) {
   if (!args.doc_id) return { error: "doc_id is required with log_outcome" };
-  if (skipErp && args.doc_id.startsWith("erp:")) return { error: "Use connected ERP tools for ERP context." };
+  const hidden = (id: string) => {
+    const name = skipServices.find(service => id.startsWith(`${service}:`));
+    return name ? { error: `Use your connected ${name} tools for its documents.` } : undefined;
+  };
+  const refused = hidden(args.doc_id);
+  if (refused) return refused;
   if (!args.log_outcome) {
     const read = readDoc(deps, args.doc_id, args.limit);
-    return skipErp && read.doc?.source === "erp_context" ? { error: "Use connected ERP tools for ERP context." } : read;
+    return (read.doc && hidden(read.doc.doc_id)) ?? read;
   }
   return logDocOutcome(deps, { outcome: args.log_outcome, doc_id: args.doc_id, query: args.query, how_found: args.how_found, notes: args.notes });
 }
@@ -119,9 +124,9 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
         const reader = await policy.reader(ctx);
         const accountId = searchAccount(ctx, reader);
         if (!accountId || (!reader.all && !reader.userId)) return { error: "search isn't available in this chat" };
-        const skipErp = !!ctx.work?.accounts.erp;
+        const skipServices = Object.keys(ctx.work?.accounts.services ?? {});
         const searching = Boolean(args.query?.trim() || args.sql);
-        if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args, skipErp) : { error: "docs are only searchable by the owner" };
+        if (args.log_outcome || (args.doc_id && !searching)) return reader.all ? docAction(deps, args, skipServices) : { error: "docs are only searchable by the owner" };
         if (!searching) return { error: "Pass a query, sql, or a doc_id to read." };
         const after = seconds(args.after);
         const before = seconds(args.before);
@@ -133,7 +138,7 @@ export function createCoreContextTools(deps: CoreContextDeps): RegisteredTool[] 
           chatId: ctx.chatId,
           portal: reader.portal,
           sources: policy.sources.filter(s => !ctx.work?.accounts.github || s.name !== "github"),
-          skipErp,
+          skipServices,
           docsPath: reader.all ? ownerDocIndex(deps) : undefined,
           ...(reader.all ? {} : { onlyUser: reader.userId! }),
           query: args.query,

@@ -368,7 +368,7 @@ test("files added or removed at the same moment all keep their change", async ()
   const b = "1g53Ep-yuhSMNym3bq7WL1zo_HDSSIcAYvfCnOXkxBAw";
   await Promise.all([
     w.watched.add({ id: a, name: "Supporting tabs", mime_type: SHEET_MIME, home: w.home.id }),
-    w.watched.add({ id: b, name: "NZXT review", mime_type: SHEET_MIME, home: w.home.id }),
+    w.watched.add({ id: b, name: "Acme review", mime_type: SHEET_MIME, home: w.home.id }),
     w.watched.remove(FILE),
     w.tick(),
   ]);

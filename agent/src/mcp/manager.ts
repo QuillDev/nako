@@ -169,7 +169,7 @@ export class McpManager {
 
   /**
    * Refreshes a server's OAuth tokens when they come due, even while nothing calls it. Some
-   * servers (the ERP) only renew a session that is still alive, so a refresh that waits for the
+   * servers only renew a session that is still alive, so a refresh that waits for the
    * next tool call after an idle hour finds the session gone and needs a new browser sign-in.
    */
   #keepSignedIn(name: string): void {

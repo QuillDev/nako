@@ -63,9 +63,10 @@ export async function workEnvironment(ctx: ToolContext, base: NodeJS.ProcessEnv 
   const env = { ...base };
   const secrets: string[] = [];
   const work = ctx.work;
-  // The ERP adapter supplies credentials at request time, not to subprocesses.
-  if (work?.accounts.erp) {
-    for (const key of Object.keys(env)) if (/^(NAKO_)?(ERP|FMS)_.*(TOKEN|SECRET|API_KEY)$/.test(key)) delete env[key];
+  // Modules supply credentials at request time, not to subprocesses.
+  for (const service of Object.keys(work?.accounts.services ?? {})) {
+    const shared = new RegExp(`^(NAKO_)?${service.toUpperCase()}_.*(TOKEN|SECRET|API_KEY)$`);
+    for (const key of Object.keys(env)) if (shared.test(key)) delete env[key];
   }
   const injected: string[] = [];
   if (work?.accounts.github) {

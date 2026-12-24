@@ -1,7 +1,7 @@
 use nako_client_backend_types::{BackendCmd, Setting};
 use nako_client_contracts::{
     ChatConnection, ChatContact, ChatPlatform, GithubToken, GoogleProduct, MemberRole, PortalRole,
-    PortalUser, PortalUsers, ServiceApplication, UserPrompt, WorkAccount, WorkService, WorkStatus,
+    PortalUser, PortalUsers, ServiceApplication, UserPrompt, WorkAccount, WorkStatus,
 };
 use crate::{ActiveModal, ActiveRoute, AppState, SettingsPage};
 use rune::{TextEdit, Tx};
@@ -10,7 +10,7 @@ use rune_kit::ComboboxState;
 pub use nako_client_backend_types::access::{AccessRequest, AccessResult, Sensitive};
 
 struct PendingLogin {
-    service: WorkService,
+    service: String,
     previous_revision: Option<String>,
     poll_at: f64,
     expires: f64,
@@ -46,8 +46,9 @@ pub enum AccessDialog {
         products: Vec<GoogleProduct>,
         expanded: bool,
     },
-    Application,
-    DisconnectService(WorkService),
+    /// A module's service, by name and title.
+    Application(String, String),
+    DisconnectService(String, String),
     Connection {
         back: Option<(PortalUser, MemberRole)>,
         platform: ChatPlatform,
@@ -106,9 +107,10 @@ impl AccessState {
         }))
     }
 
-    pub fn application(&mut self) -> AccessRequest {
+    pub fn application(&mut self, service: String) -> AccessRequest {
         let secret = std::mem::take(&mut self.client_secret);
         AccessRequest::ConnectApplication(Sensitive::new(ServiceApplication {
+            service: Some(service),
             client_id: self.client_id.text.trim().to_owned(),
             client_secret: secret.text.trim().to_owned(),
         }))
@@ -174,7 +176,7 @@ impl AppState {
                                 || login.previous_revision != r.revision)
                     })
                 {
-                    self.setting_result(Setting::Service(login.service.as_str()), Ok(()), tx);
+                    self.setting_result(Setting::Service(login.service.clone()), Ok(()), tx);
                     self.access.pending = None;
                 }
                 self.access.services = Some(rows);
@@ -200,7 +202,7 @@ impl AppState {
         }
     }
 
-    fn open_service(&mut self, service: WorkService, url: &str, tx: &mut Tx) {
+    fn open_service(&mut self, service: String, url: &str, tx: &mut Tx) {
         if self.route != ActiveRoute::Settings(SettingsPage::Connections) {
             return;
         }
@@ -390,9 +392,9 @@ impl AppState {
                 if matches!(
                     self.modal,
                     ActiveModal::Access(
-                        AccessDialog::DisconnectService(_)
+                        AccessDialog::DisconnectService(..)
                             | AccessDialog::Github
-                            | AccessDialog::Application
+                            | AccessDialog::Application(..)
                     )
                 ) {
                     self.close_modal();

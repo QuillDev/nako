@@ -40,8 +40,7 @@ export const ServerReleaseState = z.object({
   installed: text.nullable(), latest: text.nullable(), available: flag, updating: flag, error: text.nullable(), changes: text.array().nullable(),
 }).meta({ rustEq: true });
 
-export const DocRemoteKind = z.enum(["gdrive", "erp_context"]);
-export const DocRemote = z.object({ kind: DocRemoteKind, label: text, url: text });
+export const DocRemote = z.object({ kind: text, label: text, url: text });
 export const DocSummary = z.object({
   doc_id: text, name: text, doc_type: text, folder_path: text, modified_time: text, last_synced_at: text, remotes: DocRemote.array(),
 });

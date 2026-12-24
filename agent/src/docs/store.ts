@@ -642,7 +642,7 @@ export class DocStore {
 
     mkdirSync(newAbsDir, { recursive: true });
 
-    const expectedRelFiles = new Set([...Object.keys(input.files), "meta.json", "erp_base.md"]);
+    const expectedRelFiles = new Set([...Object.keys(input.files), "meta.json"]);
     for (const filePath of walkFiles(newAbsDir)) {
       const rel = relative(newAbsDir, filePath).replaceAll("\\", "/");
       if (!expectedRelFiles.has(rel)) unlinkSync(filePath);

@@ -2,7 +2,7 @@ use nako_client_ui_common::settings_ui::{inline_error, role_label, section_headi
 use nako_client_state::access::{AccessDialog, AccessRequest};
 use nako_client_contracts::{
     AccountStatus, ChatContact, ChatPlatform, GoogleAccess, InviteUser, MemberRole, PortalRole,
-    PortalUser, SetConnection, WorkService,
+    PortalUser, SetConnection,
 };
 use nako_client_ui_common::icons;
 use nako_client_state::{ActiveModal, AppState};
@@ -456,7 +456,7 @@ fn incomplete(s: &AppState, dialog: &AccessDialog) -> bool {
         AccessDialog::Slack => s.access.link_code.text.trim().is_empty(),
         AccessDialog::Github => s.access.github_token.text.trim().is_empty(),
         AccessDialog::Google { products, .. } => products.is_empty(),
-        AccessDialog::Application => {
+        AccessDialog::Application(..) => {
             s.access.client_id.text.trim().is_empty()
                 || s.access.client_secret.text.trim().is_empty()
         }
@@ -477,8 +477,8 @@ fn submit(s: &mut AppState) {
         AccessDialog::Google { products, .. } => {
             AccessRequest::StartGoogle(GoogleAccess { products })
         }
-        AccessDialog::Application => s.access.application(),
-        AccessDialog::DisconnectService(service) => AccessRequest::DisconnectService(service),
+        AccessDialog::Application(service, _) => s.access.application(service),
+        AccessDialog::DisconnectService(service, _) => AccessRequest::DisconnectService(service),
         AccessDialog::Connection {
             back,
             platform,
@@ -548,6 +548,11 @@ pub fn dialog(
     layer: &mut Vec<El>,
 ) {
     let mut menus = Vec::new();
+    let service_title = match dialog {
+        AccessDialog::Application(_, title) => format!("Connect {title} application"),
+        AccessDialog::DisconnectService(_, title) => format!("Disconnect {title}?"),
+        _ => String::new(),
+    };
     let (title, action, body) = match dialog {
         AccessDialog::Slack => ("Connect Slack", "Connect", connections::slack_form(s, k)),
         AccessDialog::Github => ("Connect GitHub", "Connect", connections::github_form(s, k)),
@@ -556,20 +561,16 @@ pub fn dialog(
             "Continue to Google",
             connections::google_form(products, *expanded, k),
         ),
-        AccessDialog::Application => (
-            "Connect ERP application",
+        AccessDialog::Application(_, title) => (
+            service_title.as_str(),
             "Connect",
-            connections::application_form(s, k),
+            connections::application_form(s, title, k),
         ),
-        AccessDialog::DisconnectService(service) => (
-            match service {
-                WorkService::Github => "Disconnect GitHub?",
-                WorkService::Erp => "Disconnect ERP?",
-                WorkService::Google => "Disconnect Google?",
-            },
+        AccessDialog::DisconnectService(service, _) => (
+            service_title.as_str(),
             "Disconnect",
             note(
-                if *service == WorkService::Google {
+                if service == "google" {
                     "Google access stops in all chats. Private Google chats become read-only. Past messages stay."
                 } else {
                     "Nako will lose access until you reconnect. It won’t switch back to the shared account."
@@ -720,7 +721,7 @@ pub fn dialog(
     let destructive = matches!(
         dialog,
         AccessDialog::Revoke(_)
-            | AccessDialog::DisconnectService(_)
+            | AccessDialog::DisconnectService(..)
             | AccessDialog::Connection {
                 linked_id: Some(_),
                 ..

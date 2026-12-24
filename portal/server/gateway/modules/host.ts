@@ -1,5 +1,4 @@
 /** Runs enabled modules, and carries out what they ask of the core. */
-import type { Delegation } from "../delegation/types.ts";
 import { assertTrustedOrigin } from "../task-origin.ts";
 import { ConfigStore } from "../../../../agent/src/db/config.ts";
 import { ChatBindings } from "../../../../agent/src/db/bindings.ts";
@@ -405,13 +404,6 @@ export class ModuleHost {
       const { settings, error } = this.#check(module, config);
       return [module.mcp(this.#actions(module, settings), config, Boolean(saved.enabled && !error))];
     });
-  }
-
-  delegatedTools(config: AppConfig, scope: Delegation): RegisteredTool[] {
-    const erp = this.#deps.modules.find(module => module.name === "erp");
-    if (!erp?.delegatedTools || !config.modules?.erp?.enabled || this.#deps.off?.includes("erp")) return [];
-    const { settings, error } = this.#check(erp, config);
-    return error ? [] : erp.delegatedTools(this.#actions(erp, settings), scope);
   }
 
   /** The tools enabled modules give the agent. */

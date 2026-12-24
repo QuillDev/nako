@@ -192,12 +192,12 @@ function seedDocStore(rootHome: string) {
 const texts = (rows: unknown[][]) => rows.map(([text]) => text).toSorted();
 
 describe("search_context", () => {
-  test("connected services don't mix shared GitHub and ERP caches into Drive results", async () => {
+  test("connected services don't mix shared GitHub and module caches into Drive results", async () => {
     const home = mkdtempSync(join(tmpdir(), "nako-context-"));
     cleanups.push(() => rmSync(home, { recursive: true, force: true }));
     const docs = new Database(join(seedDocStore(home), "index.sqlite"));
-    docs.run("UPDATE docs SET source='erp_context',doc_id='erp:one' WHERE doc_id='gdrive:work:sheet1'");
-    docs.run("UPDATE chunks SET doc_id='erp:one' WHERE doc_id='gdrive:work:sheet1'");
+    docs.run("UPDATE docs SET source='wiki_pages',doc_id='wiki:one' WHERE doc_id='gdrive:work:sheet1'");
+    docs.run("UPDATE chunks SET doc_id='wiki:one' WHERE doc_id='gdrive:work:sheet1'");
     docs.close();
     const path = join(home, "state.db");
     const db = await openDatabase(path);
@@ -207,18 +207,18 @@ describe("search_context", () => {
     const built = createBuiltinTools({ rootHome: home, sessions: store, historyPath: path });
     cleanups.push(() => built.shutdown());
     const ctx = { accountId: "default", sessionId: "one", rootHome: home, cwd: home };
-    const member = { ...ctx, work: { accounts: { github: "a", erp: "b", google: null }, scope: "test", sources: new Set<string>() } };
+    const member = { ...ctx, work: { accounts: { github: "a", google: null, services: { wiki: "b" } }, scope: "test", sources: new Set<string>() } };
     const search = (c: ToolContext) => built.registry.call("search_context", { query: "vintage", sql: "select channel, place from hits order by channel, place" }, c);
     expect(await search(ctx)).toMatchObject({ rows: [["doc", "Close Schedule"], ["doc", "Op Model Logic"], ["github", "example/project"]] });
     expect(await search(member)).toMatchObject({ rows: [["doc", "Op Model Logic"]] });
     // SQLite reads a quoted string as a table name too.
     for (const table of ["'docs'.'chunks'", "'chunks'"]) {
-      const read = (c: ToolContext) => built.registry.call("search_context", { sql: `select doc_id from ${table} where doc_id = 'erp:one' limit 1` }, c);
-      expect(await read(ctx)).toMatchObject({ rows: [["erp:one"]] });
+      const read = (c: ToolContext) => built.registry.call("search_context", { sql: `select doc_id from ${table} where doc_id = 'wiki:one' limit 1` }, c);
+      expect(await read(ctx)).toMatchObject({ rows: [["wiki:one"]] });
       expect(await read(member)).toMatchObject({ error: expect.any(String) });
     }
-    expect(await built.registry.call("search_context", { doc_id: "erp:one" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
-    expect(await built.registry.call("search_context", { doc_id: "sheet1" }, member)).toMatchObject({ error: expect.stringContaining("ERP") });
+    expect(await built.registry.call("search_context", { doc_id: "wiki:one" }, member)).toMatchObject({ error: expect.stringContaining("wiki") });
+    expect(await built.registry.call("search_context", { doc_id: "sheet1" }, member)).toMatchObject({ error: expect.stringContaining("wiki") });
   });
 
   test("searches chats, Slack and docs in one ranked list of same-shaped rows, with filters, sql and doc reads", async () => {

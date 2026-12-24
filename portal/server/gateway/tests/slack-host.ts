@@ -87,7 +87,7 @@ export function directoryServer(directory: Record<string, unknown>): WorkServers
       if (request.method !== "POST") return new Response(null, { status: 405 });
       const { id: rpcId, method, params } = await request.json();
       if (method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpcId, result: {
-        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "erp", version: "1" },
+        protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "wiki", version: "1" },
       } });
       if (method === "tools/list") return Response.json({ jsonrpc: "2.0", id: rpcId, result: { tools: [] } });
       if (method !== "tools/call") return new Response(null, { status: 202 });

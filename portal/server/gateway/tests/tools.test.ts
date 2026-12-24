@@ -51,7 +51,7 @@ describe("personal service logins", () => {
   test("simultaneous shells and tracked jobs use each member's git author and HTTPS credential without changing the shared shell", async () => {
     const { ctx, call } = setup();
     const member = (user: string, id: string): ToolContext => ({ ...ctx, work: {
-      accounts: { github: user, erp: null, google: null }, scope: user, sources: new Set(),
+      accounts: { github: user, google: null, services: {} }, scope: user, sources: new Set(),
       login: async () => ({ id, label: `@${user}`, access: `fixture-${user}` }),
     } });
     const a = member("river", "101"), b = member("brook", "102");
@@ -80,28 +80,28 @@ describe("personal service logins", () => {
 
   test("switching one service leaves the other login alone and stops a tracked job on a new connection", async () => {
     const { ctx, call, exits } = setup();
-    const prior = { NAKO_ERP_TOKEN: process.env.NAKO_ERP_TOKEN, GH_TOKEN: process.env.GH_TOKEN };
+    const prior = { NAKO_WIKI_TOKEN: process.env.NAKO_WIKI_TOKEN, GH_TOKEN: process.env.GH_TOKEN };
     let current = true;
     const team = { ...ctx, checkJob: async () => { if (!current) throw Error("connection changed"); } };
-    const erp = { ...team, work: { accounts: { github: null, erp: "revision", google: null }, scope: "erp", sources: new Set<string>() } };
-    const github = { ...team, work: { accounts: { github: "blocked", erp: null, google: null }, scope: "gh", sources: new Set<string>() } };
+    const wiki = { ...team, work: { accounts: { github: null, google: null, services: { wiki: "revision" } }, scope: "wiki", sources: new Set<string>() } };
+    const github = { ...team, work: { accounts: { github: "blocked", google: null, services: {} }, scope: "gh", sources: new Set<string>() } };
     try {
-      process.env.NAKO_ERP_TOKEN = "fixture-erp";
+      process.env.NAKO_WIKI_TOKEN = "fixture-wiki";
       process.env.GH_TOKEN = "fixture-github";
       const command = `if [ "$GH_TOKEN" = fixture-github ]; then echo shared-github; fi
-        if [ "$NAKO_ERP_TOKEN" = fixture-erp ]; then echo shared-erp; fi`;
-      expect((await call("terminal", { command }, erp)).output.trim()).toBe("shared-github");
-      expect((await call("terminal", { command }, github)).output.trim()).toBe("shared-erp");
-      expect((await call("terminal", { command }, team)).output.trim()).toBe("shared-github\nshared-erp");
+        if [ "$NAKO_WIKI_TOKEN" = fixture-wiki ]; then echo shared-wiki; fi`;
+      expect((await call("terminal", { command }, wiki)).output.trim()).toBe("shared-github");
+      expect((await call("terminal", { command }, github)).output.trim()).toBe("shared-wiki");
+      expect((await call("terminal", { command }, team)).output.trim()).toBe("shared-github\nshared-wiki");
     } finally {
       for (const [key, value] of Object.entries(prior)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
     }
-    const job = await call("terminal", { command: "read line; echo finished", background: true, notify: true }, erp);
+    const job = await call("terminal", { command: "read line; echo finished", background: true, notify: true }, wiki);
     current = false;
-    const result = await call("process_manage", { action: "wait", session_id: job.session_id, timeout: 2 }, erp);
+    const result = await call("process_manage", { action: "wait", session_id: job.session_id, timeout: 2 }, wiki);
     expect(result.status).toBe("exited");
     expect(result.output).not.toContain("finished");
     expect(exits).toHaveLength(0);
@@ -110,7 +110,7 @@ describe("personal service logins", () => {
   test("browser scripts keep their session variables and login separate per connection", async () => {
     const { ctx, call } = setup();
     const run = async (name: string) => {
-      const work = { scope: name, accounts: { github: name, erp: null, google: null }, sources: new Set<string>(),
+      const work = { scope: name, accounts: { github: name, google: null, services: {} }, sources: new Set<string>(),
         login: async () => ({ id: "101", label: `@${name}`, access: `fixture-${name}` }) };
       return JSON.stringify(await call("browser_exec", { code: `import os
 print(globals().get('previous', 'fresh'), os.getenv('GIT_AUTHOR_NAME'), os.getenv('GH_TOKEN'))
@@ -126,7 +126,7 @@ previous = 'returning'` }, { ...ctx, work }));
   test("workers refresh credentials and disconnected logins still run ordinary commands without falling back", async () => {
     const { ctx, call } = setup();
     let token = "fixture-first";
-    const user = { ...ctx, work: { scope: "switched", accounts: { github: "revision", erp: null, google: null }, sources: new Set<string>(), login: async () => {
+    const user = { ...ctx, work: { scope: "switched", accounts: { github: "revision", google: null, services: {} }, sources: new Set<string>(), login: async () => {
       if (!token) throw Error("unavailable");
       return { id: "101", label: "@river", access: token };
     } } };
@@ -153,7 +153,7 @@ print(os.environ.get('GH_TOKEN'))` }, user);
       ...ctx,
       work: {
         scope: "google-user",
-        accounts: { github: null, erp: null, google: "rev-1" },
+        accounts: { github: null, google: "rev-1", services: {} },
         sources: new Set(),
         google: async () => {
           if (!token) throw Error("disconnected");
@@ -590,10 +590,10 @@ describe("deferred tools", () => {
       query: "50",
       limit: "50",
       includeExplanation: "true",
-      arguments: '{"org":"fragile"}',
+      arguments: '{"org":"example"}',
       tags: '["api"]',
     }, c);
-    expect(coerced).toEqual({ query: "50", limit: 50, includeExplanation: true, arguments: { org: "fragile" }, tags: ["api"] });
+    expect(coerced).toEqual({ query: "50", limit: 50, includeExplanation: true, arguments: { org: "example" }, tags: ["api"] });
   });
 
   test("tool_search finds tools when some query words are missing and ranks full matches first", async () => {

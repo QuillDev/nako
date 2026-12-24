@@ -3,7 +3,6 @@ use nako_client_api as api;
 use nako_client_contracts::{
     ChangeRole, ChatConnection, ClaimConnection, GithubToken, GoogleAccess, InviteUser,
     MemberRole, PortalUsers, SelectService, ServiceApplication, SetConnection, UserPrompt,
-    WorkService,
 };
 
 #[derive(Clone)]
@@ -40,7 +39,7 @@ pub enum AccessRequest {
     NewGoogleChat,
     ConnectGithub(Sensitive<GithubToken>),
     ConnectApplication(Sensitive<ServiceApplication>),
-    DisconnectService(WorkService),
+    DisconnectService(String),
     Connect(String, SetConnection),
     Disconnect(Option<String>, SetConnection),
     Users,
@@ -54,7 +53,7 @@ pub enum AccessRequest {
 pub enum AccessResult {
     Connections(Vec<ChatConnection>),
     ConnectionChanged,
-    Browser(WorkService, Sensitive<String>),
+    Browser(String, Sensitive<String>),
     ServiceChanged,
     GoogleChat(String),
     Users(PortalUsers),
@@ -99,10 +98,10 @@ impl AccessRequest {
                     .call(api::start_google(body))
                     .await
                     .map_err(safe_error("Couldn’t start sign-in. Try again."))?;
-                Browser(WorkService::Google, Sensitive(login.url))
+                Browser("google".into(), Sensitive(login.url))
             }
             Self::StartService(body) => {
-                let service = body.service;
+                let service = body.service.clone();
                 let login = c
                     .call(api::start_service(body))
                     .await

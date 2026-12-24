@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { AppConfig } from "../../../../agent/src/config/index.ts";
+import { memberServices } from "./member-services.ts";
 import type { SlackProfile } from "./slack-profiles.ts";
 
 type Slack = NonNullable<AppConfig["slack"]>;
@@ -36,9 +37,13 @@ export function sharedPromptVersions(slack: AppConfig["slack"], profile?: SlackP
 }
 
 export function workSources(config: AppConfig) {
-  const sources = Object.keys(config.slack?.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
-  const erp = config.modules?.drive_sync?.settings?.erp_server;
-  return config.slack?.default_profile && erp ? [...sources, erp] : sources;
+  return Object.keys(config.slack?.work_tools ?? {}).map(name => config.mcp_servers?.[name]);
+}
+
+/** Settings of the modules members sign in to. Part of the chat key, with an empty slot when there are none. */
+export function serviceSettings(config: AppConfig) {
+  const names = memberServices();
+  return names.length ? names.map(name => config.modules?.[name]) : [undefined];
 }
 
 export function teamPreset(config: AppConfig, source: string): string | undefined {
@@ -52,7 +57,7 @@ export function teamDiscordToken(config: AppConfig, user: string, bindingToken?:
   const policy = ["team", user, bindingToken, personFor(config, "discord", user), profile,
     // Preserve conversation keys for hosts that never configured sandbox skills or repositories.
     slack?.profile_instructions, slack?.team_preset, null, null, slack?.team_invoice_submissions,
-    config.modules?.erp, slack?.work_tools, workSources(config), ...sharedPromptVersions(slack, profile)];
+    ...serviceSettings(config), slack?.work_tools, workSources(config), ...sharedPromptVersions(slack, profile)];
   if (slack?.coworker_access) policy.push("coworker_access");
   return createHash("sha256").update(JSON.stringify(policy)).digest("hex").slice(0, 32);
 }

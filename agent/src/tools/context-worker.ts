@@ -16,7 +16,8 @@ export type ContextJob = {
   chatId?: string;
   /** The integration sources logged in platform_events that search reads; none means chats and docs only. */
   sources: ContextSource[];
-  skipErp?: boolean;
+  /** Services whose cached documents stay out. Their document ids start with the service name. */
+  skipServices: string[];
   /** Path to the local doc index, omitted for participant-scoped searches. */
   docsPath?: string;
   onlyUser?: string;
@@ -56,9 +57,9 @@ function sqlString(value: string): string {
 }
 
 /** Rejects statements that could attach another database, inspect schemas via PRAGMA, or address the hidden raw schema. */
-function forbiddenSql(query: string, rawSchema: string | null, skipErp = false): boolean {
+function forbiddenSql(query: string, rawSchema: string | null, skipServices: string[]): boolean {
   const stripped = query.replace(/--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g, " ");
-  if (skipErp && /\b(?:docs|chunks|chunks_fts)\b/i.test(stripped)) return true;
+  if (skipServices.length && /\b(?:docs|chunks|chunks_fts)\b/i.test(stripped)) return true;
   if (/\b(?:attach|pragma\w*)\b/i.test(stripped)) return true;
   return rawSchema !== null && stripped.toLowerCase().includes(rawSchema.toLowerCase());
 }
@@ -143,7 +144,7 @@ function visibleChat(schema: string, portal: ContextJob["portal"], chatId?: stri
 }
 
 /** The one row shape every source is read through: the `context` view, plus one view per source keyed by its row id. */
-function defineViews(db: Database, history: boolean, docs: string | null, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipErp = false, chatId?: string): void {
+function defineViews(db: Database, history: boolean, docs: string | null, schema: string, sources: ContextSource[], portal: ContextJob["portal"], skipServices: string[], chatId?: string): void {
   const parts: string[] = [];
   if (history) {
     const names = sources.length ? sources.map((s) => sqlString(s.name)).join(", ") : "NULL";
@@ -178,7 +179,7 @@ function defineViews(db: Database, history: boolean, docs: string | null, schema
         COALESCE(NULLIF(c.deep_link, ''), d.web_view_link) AS link, 'doc:' || c.id AS id,
         d.doc_type || ' in ' || COALESCE(NULLIF(d.folder_path, ''), d.source) AS detail
       FROM ${docs}.chunks c JOIN ${docs}.docs d ON d.doc_id = c.doc_id WHERE d.trashed = 0
-        ${skipErp ? "AND d.source <> 'erp_context' AND d.doc_id NOT LIKE 'erp:%'" : ""}`);
+        ${skipServices.map(name => `AND substr(d.doc_id, 1, ${name.length + 1}) <> ${sqlString(`${name}:`)}`).join(" ")}`);
     parts.push(`SELECT ${LIST} FROM context_doc`);
   }
   const empty = `SELECT ${COLUMNS.map((c) => `NULL AS ${c}`).join(", ")} WHERE 0`;
@@ -262,7 +263,7 @@ function cell(value: unknown, max: number): unknown {
 /** SQLite also takes a quoted string as a table name, so hidden docs need a name nobody can write. */
 function attachDocs(db: Database, job: ContextJob): string | null {
   if (!job.docsPath) return null;
-  const schema = job.skipErp ? `d_${randomBytes(6).toString("hex")}` : "docs";
+  const schema = job.skipServices.length ? `d_${randomBytes(6).toString("hex")}` : "docs";
   db.query(`ATTACH DATABASE ? AS ${schema}`).run(job.docsPath);
   return schema;
 }
@@ -290,12 +291,12 @@ export function runContextJob(job: ContextJob): ContextReply {
   try {
     const history = Boolean(job.path) && db.query(`SELECT 1 FROM ${schema}.sqlite_master WHERE name = 'platform_events'`).get() !== null;
     const docs = attachDocs(db, job);
-    defineViews(db, history, docs, schema, job.sources, job.portal, job.skipErp, job.chatId);
+    defineViews(db, history, docs, schema, job.sources, job.portal, job.skipServices, job.chatId);
     const hits = job.query?.trim() ? search(db, job, history, docs, schema) : [];
     if (!job.sql) return { results: hits };
-    if (forbiddenSql(job.sql, schema === "main" ? null : schema, job.skipErp)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
+    if (forbiddenSql(job.sql, schema === "main" ? null : schema, job.skipServices)) return { error: "ATTACH, PRAGMA, and internal schemas are not allowed" };
     if (schema !== "main") scopeRawTables(db, schema, job.sources, job.chatId);
-    if (docs && job.skipErp) hideTables(db, tableNames(db, docs));
+    if (docs && job.skipServices.length) hideTables(db, tableNames(db, docs));
 
     db.run(`CREATE TEMP TABLE hits (rank, ${LIST.replace("text", "snippet")})`);
     const insert = db.prepare(`INSERT INTO hits VALUES (${Array(COLUMNS.length + 1).fill("?").join(", ")})`);

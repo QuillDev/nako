@@ -167,10 +167,10 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
     assert_eq!(rt.state.route, ActiveRoute::Settings(SettingsPage::Context));
     assert!(rt.find("settings-view").is_some());
     assert!(rt.find("context-doc-back").is_some());
-    assert!(rt.find("doc-md-doc-erp").is_some());
+    assert!(rt.find("doc-md-doc-ledger").is_some());
     rt.click("context-doc-back");
-    assert!(rt.find("doc-doc-erp").is_some());
-    rt.click("doc-doc-erp");
+    assert!(rt.find("doc-doc-ledger").is_some());
+    rt.click("doc-doc-ledger");
     assert!(rt.find("context-doc-back").is_some());
 }
 

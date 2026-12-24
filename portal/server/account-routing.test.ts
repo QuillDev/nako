@@ -1066,14 +1066,14 @@ test("members can only download exports delivered by the assistant in their own 
 async function workPortal() {
   const { app, api, owner, request, cookie, invite, runtime, store } = await memberPortal();
   provideTestService();
-  await runtime.config.set({ modules: { erp: { enabled: true } } });
+  await runtime.config.set({ modules: { wiki: { enabled: true } } });
   const alice = await invite("Alice");
   const bob = await invite("Bob");
   const me = api(alice);
   const id = String((await me("me")).account_id);
   const origin = "https://portal.example.test";
   const visit = (url: string, cookies = "") => app.handler(new Request(url, { headers: { Cookie: cookies } }));
-  const registration = `${origin}/api/me/services/callback/erp`;
+  const registration = `${origin}/api/me/services/callback/wiki`;
   const grants = new Map<string, URLSearchParams>();
   let registered = false;
   const network = spyOn<{ fetch: FetchLike }, "fetch">(globalThis, "fetch").mockImplementation(async (url, init) => {
@@ -1117,7 +1117,7 @@ async function workPortal() {
   }
 
   async function consent(url?: string) {
-    const link = url ?? String((await me("me/services/start", { service: "erp" })).url);
+    const link = url ?? String((await me("me/services/start", { service: "wiki" })).url);
     const session = store.startLogin(store.login(alice)!);
     const response = await visit(link, `__Host-portal=${session}`);
     const provider = new URL(response.headers.get("location")!);
@@ -1159,7 +1159,7 @@ test("GitHub verifies a member’s personal token before switching and never fal
   const rev = (await revision("github"))!;
   expect(await workBearer(...args, "github", rev)).toBe("ghp_classic");
   expect(await me("me/services")).toEqual({ services: [
-    { service: "github", status: "connected", label: "@river", application: false }, { service: "erp", status: "shared" },
+    { service: "github", status: "connected", label: "@river", application: false }, { service: "wiki", title: "Wiki", app_sign_in: true, status: "shared" },
   ] });
   expect(await (await request(bob, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "shared" }] });
   await rejectBearer(...args, "github", rev, "ghp_classic");
@@ -1170,7 +1170,7 @@ test("GitHub verifies a member’s personal token before switching and never fal
   expect(await me("me/services")).toMatchObject({ services: [{ status: "reconnect" }, { status: "shared" }] });
 });
 
-test("only the initiating member’s browser can complete ERP sign-in", async () => {
+test("only the initiating member’s browser can complete a module’s sign-in", async () => {
   const { me, bob, cookie, request, visit, consent, revision, app } = await workPortal();
   const verifier = "v".repeat(43);
   const challenge = createHash("sha256").update(verifier).digest("base64url");
@@ -1179,62 +1179,62 @@ test("only the initiating member’s browser can complete ERP sign-in", async ()
   expect((await visit(handoff)).headers.get("set-cookie")).toBeNull();
   const native = await app.handler(new Request(handoff, { headers: { "User-Agent": "NakoDesktop/0.1 (Rune)" } }));
   expect(native.headers.get("set-cookie")).toContain("__Host-portal=");
-  expect((await request(cookie, "/api/me/services/start", { service: "erp" })).status).toBe(403);
-  const link = String((await me("me/services/start", { service: "erp" })).url);
-  expect((await visit(link)).headers.get("location")).toStartWith("/?services=login#service_launch=erp:");
+  expect((await request(cookie, "/api/me/services/start", { service: "wiki" })).status).toBe(403);
+  const link = String((await me("me/services/start", { service: "wiki" })).url);
+  expect((await visit(link)).headers.get("location")).toStartWith("/?services=login#service_launch=wiki:");
   expect((await visit(link, `__Host-portal=${bob}`)).headers.get("location")).toBe("/?services=failed");
   const { back, proof } = await consent(link);
   expect((await visit(back)).headers.get("location")).toBe("/?services=failed");
-  expect(await revision("erp")).toBeNull();
+  expect(await revision("wiki")).toBeNull();
   expect((await visit(back, proof)).headers.get("location")).toBe("/?services=connected");
   expect((await visit(back, proof)).headers.get("location")).toBe("/?services=failed");
 });
 
-test("ERP application replaces personal access; disconnect and re-invite never restore old or shared access", async () => {
+test("a module’s application replaces personal access; disconnect and re-invite never restore old or shared access", async () => {
   const { me, alice, id, owner, invite, request, consent, visit, revision, args } = await workPortal();
   await owner(`users/${id}/role`, { role: "admin" });
   const wrong = await consent();
   const altered = new URL(wrong.back);
   altered.searchParams.set("iss", "https://unrelated.example.test");
   expect((await visit(altered.href, wrong.proof)).headers.get("location")).toBe("/?services=failed");
-  expect(await revision("erp")).toBeNull();
+  expect(await revision("wiki")).toBeNull();
   const { back, proof } = await consent();
   expect((await visit(back, proof)).headers.get("location")).toBe("/?services=connected");
-  const personal = (await revision("erp"))!;
-  expect(await workBearer(...args, "erp", personal)).toBe("personal");
+  const personal = (await revision("wiki"))!;
+  expect(await workBearer(...args, "wiki", personal)).toBe("personal");
   const config = new ConfigStore(args[1]);
-  for (const erp of [{ enabled: false }, { enabled: true, settings: { mcp_enabled: false } }]) {
-    await config.set({ modules: { erp } });
+  for (const wiki of [{ enabled: false }, { enabled: true, settings: { mcp_enabled: false } }]) {
+    await config.set({ modules: { wiki } });
     expect(await me("me/services")).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
-    await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
+    await expect(workBearer(...args, "wiki", personal)).rejects.toThrow(/Reconnect/);
   }
   await config.set({});
-  await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
-  await config.set({ modules: { erp: { enabled: true } } });
-  expect(await workBearer(...args, "erp", personal)).toBe("personal");
+  await expect(workBearer(...args, "wiki", personal)).rejects.toThrow(/Reconnect/);
+  await config.set({ modules: { wiki: { enabled: true } } });
+  expect(await workBearer(...args, "wiki", personal)).toBe("personal");
   const refused = await request(alice, "/api/me/services/application", { client_id: "example", client_secret: "sensitive refusal" });
   expect(refused.status).toBe(400);
   expect(await refused.text()).not.toContain("sensitive refusal");
-  expect(await revision("erp")).toBe(personal);
+  expect(await revision("wiki")).toBe(personal);
   const connect = () => me("me/services/application", { client_id: "example", client_secret: "app-credential" });
   await connect();
-  const machine = (await revision("erp"))!;
-  await expect(workBearer(...args, "erp", personal)).rejects.toThrow(/Reconnect/);
-  expect(await workBearer(...args, "erp", machine)).toBe("machine");
+  const machine = (await revision("wiki"))!;
+  await expect(workBearer(...args, "wiki", personal)).rejects.toThrow(/Reconnect/);
+  expect(await workBearer(...args, "wiki", machine)).toBe("machine");
   expect(await me("me/services")).toEqual({ services: [
-    { service: "github", status: "shared" }, { service: "erp", status: "connected", label: "machine@example.test", application: true },
+    { service: "github", status: "shared" }, { service: "wiki", title: "Wiki", app_sign_in: true, status: "connected", label: "machine@example.test", application: true },
   ] });
   const pending = await consent();
-  await me("me/services/disconnect", { service: "erp" });
+  await me("me/services/disconnect", { service: "wiki" });
   expect((await visit(pending.back, pending.proof)).headers.get("location")).toBe("/?services=failed");
-  expect(await revision("erp")).not.toBe(machine);
-  expect(await revision("erp")).not.toBeNull();
-  await expect(workBearer(...args, "erp", machine)).rejects.toThrow(/Reconnect/);
+  expect(await revision("wiki")).not.toBe(machine);
+  expect(await revision("wiki")).not.toBeNull();
+  await expect(workBearer(...args, "wiki", machine)).rejects.toThrow(/Reconnect/);
   await connect();
-  const before = (await revision("erp"))!;
+  const before = (await revision("wiki"))!;
   await owner(`users/${id}/revoke`, {});
   const restored = await invite("Alice", id);
-  await expect(workBearer(...args, "erp", before)).rejects.toThrow(/Reconnect/);
+  await expect(workBearer(...args, "wiki", before)).rejects.toThrow(/Reconnect/);
   expect(await (await request(restored, "/api/me/services")).json()).toMatchObject({ services: [{ status: "shared" }, { status: "reconnect" }] });
 });
 

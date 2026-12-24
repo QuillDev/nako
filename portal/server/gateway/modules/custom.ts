@@ -129,7 +129,7 @@ async function load(name: string, path: string): Promise<NakoModule> {
   }
   if (custom.account || custom.member) {
     if (name === "github" || name === "google") throw new Error("Nako already connects this service");
-    if (custom.account) provideAccount(name, custom.account);
+    if (custom.account) provideAccount(name, custom.account, custom.title);
     if (custom.member) provideMemberService(name, custom.member);
   }
   return adapt(name, custom);

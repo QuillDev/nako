@@ -247,7 +247,7 @@ pub enum ActivePopover {
     Processes,
     DefaultModelPicker,
     SlackJudgePicker,
-    ErpOptions,
+    ServiceOptions(String),
     DictationModelPicker,
     VoicePicker,
     VoiceSpeedPicker,
@@ -3915,7 +3915,7 @@ impl AppState {
         if self.demo_mode {
             self.search_hits = vec![SearchHit {
                 id: "ses-4".into(),
-                title: "ERP Q4 margin tie-out".into(),
+                title: "Q4 margin tie-out".into(),
                 snippet: format!("…the {q} numbers tie out against the ledger export"),
                 archived: false,
                 snoozed_until: None,

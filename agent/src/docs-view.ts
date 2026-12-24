@@ -15,7 +15,7 @@ export { resolveDocStoreRoot } from "./docs/index-reader.ts";
 export class DocNotFoundError extends Error {}
 
 export type DocRemote = {
-  kind: "gdrive" | "erp_context";
+  kind: string;
   label: string;
   url: string;
 };
@@ -237,7 +237,7 @@ function remotesForDoc(row: IndexedDocRow, refs: RemoteRefRow[]): DocRemote[] {
   const meta = safeJsonParse<{ remotes?: Record<string, Record<string, unknown>> }>(row.meta_json);
   const metaRemotes = meta?.remotes ?? {};
   const names = new Set<string>();
-  if (row.source === "gdrive" || row.source === "erp_context") names.add(row.source);
+  names.add(row.source);
   for (const ref of refs) names.add(ref.remote_name);
   for (const key of Object.keys(metaRemotes)) names.add(key);
 
@@ -246,12 +246,11 @@ function remotesForDoc(row: IndexedDocRow, refs: RemoteRefRow[]): DocRemote[] {
     const url = safeWebUrl(metaRemotes.gdrive?.web_view_link) || safeWebUrl(row.web_view_link);
     remotes.push({ kind: "gdrive", label: "Drive", url });
   }
-  if (names.has("erp_context")) {
-    const url =
-      safeWebUrl(metaRemotes.erp_context?.web_view_link) ||
-      safeWebUrl(metaRemotes.erp_context?.url) ||
-      (row.source === "erp_context" ? safeWebUrl(row.web_view_link) : "");
-    remotes.push({ kind: "erp_context", label: "ERP", url });
+  names.delete("gdrive");
+  for (const kind of names) {
+    const own = row.source === kind;
+    const url = safeWebUrl(metaRemotes[kind]?.web_view_link) || safeWebUrl(metaRemotes[kind]?.url) || (own ? safeWebUrl(row.web_view_link) : "");
+    remotes.push({ kind, label: (own && row.folder_path) || kind, url });
   }
   return remotes;
 }

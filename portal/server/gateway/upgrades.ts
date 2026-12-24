@@ -42,8 +42,6 @@ const OldDocsSchema = z.object({
   sync_enabled: z.boolean().optional(),
   sync_interval_seconds: z.number().positive().optional(),
   comment_watch_interval_seconds: z.number().positive().optional(),
-  erp_server: z.string().optional(),
-  erp_api_url: z.string().optional(),
   alert_target: z.string().optional(),
 }).catch({});
 
@@ -126,8 +124,6 @@ const STEPS: Step[] = [
           enabled: true,
           settings: {
             ...atLeast(15, docs.sync_interval_seconds),
-            ...(docs.erp_server ? { erp_server: docs.erp_server } : {}),
-            ...(docs.erp_api_url ? { erp_api_url: docs.erp_api_url } : {}),
             ...(docs.alert_target?.trim() ? { alert_target: docs.alert_target.trim() } : {}),
           },
         };

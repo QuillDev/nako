@@ -175,6 +175,28 @@ fn interactive_navigation_sidebar_docs_and_all_settings_pages() {
 }
 
 #[test]
+fn adding_a_secret_never_replaces_one_with_the_same_name() {
+    let mut s = test_state();
+    nako_client_demo::load_demo_chat(&mut s, false, false);
+    let mut rt = new_runtime(s);
+    let add = |rt: &mut Runtime<AppState>, note: &str| {
+        rt.update(|s, tx| {
+            s.open_new_secret("SHIPPING_KEY".into());
+            s.settings.new_secret_value = TextEdit::new("value");
+            s.settings.new_secret_note = TextEdit::new(note);
+            s.save_new_secret(tx);
+        });
+    };
+    add(&mut rt, "first");
+    add(&mut rt, "second");
+    assert_eq!(rt.state.settings.form_error.as_deref(), Some("That name already exists."));
+    assert!(matches!(rt.state.modal, ActiveModal::NewSecret { .. }));
+    let notes: Vec<_> = rt.state.settings.secrets.iter().flatten()
+        .filter(|secret| secret.name == "SHIPPING_KEY").map(|secret| secret.note.as_str()).collect();
+    assert_eq!(notes, ["first"]);
+}
+
+#[test]
 fn interactive_composer_popups_model_picker_and_secret_dock() {
     let mut s = test_state();
     nako_client_demo::load_demo_chat(&mut s, false, false);

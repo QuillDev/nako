@@ -1845,16 +1845,12 @@ impl AppState {
     }
 
     pub fn save_new_secret(&mut self, tx: &mut Tx) {
-        let ActiveModal::NewSecret { module_field } = &self.modal else {
-            return;
-        };
-        if self.settings.saving {
+        if !matches!(self.modal, ActiveModal::NewSecret { .. }) || self.settings.saving {
             return;
         }
         let name = self.settings.new_secret_name.text.trim().to_owned();
         let value = self.settings.new_secret_value.text.clone();
         let note = self.settings.new_secret_note.text.trim().to_owned();
-        let create = module_field.is_some();
         if name.is_empty() || value.is_empty() {
             self.settings.form_error = Some("Enter both a secret name and value.".to_owned());
             return;
@@ -1862,7 +1858,7 @@ impl AppState {
         self.settings.form_error = None;
         if self.demo_mode {
             let list = self.settings.secrets.get_or_insert_with(Vec::new);
-            if create && list.iter().any(|secret| secret.name == name) {
+            if list.iter().any(|secret| secret.name == name) {
                 self.settings.form_error = Some("That name already exists.".to_owned());
                 return;
             }
@@ -1879,7 +1875,7 @@ impl AppState {
         } else {
             self.settings.saving = true;
             self.send_cmd(BackendCmd::SaveSecret {
-                name, value, note, create, form: self.settings.form,
+                name, value, note, create: true, form: self.settings.form,
             });
         }
     }

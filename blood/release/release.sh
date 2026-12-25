@@ -43,3 +43,10 @@ if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app"
   echo "$head" >"$state/app"
   echo "published the Android app $version"
 fi
+# So does the Windows app.
+app=(blood/{desktop,kit,media,phone,tls,tray,windows,package.lock,release/windows.sh})
+if [[ ! -f $state/windows ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/windows")" "$head" -- "${app[@]}"; then
+  bash release/windows.sh "$version"
+  echo "$head" >"$state/windows"
+  echo "published the Windows app $version"
+fi

@@ -31,13 +31,20 @@ priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Bu
 /// Where this program is, which build it is, and what it may take updates from. A phone's `program` only names the folder for downloads.
 pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
 
-pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, std.sys.Env, std.sys.Fs } {
+/// The version `release/windows.sh` left beside the program.
+priv fn version_beside() -> Option<str> needs { std.sys.Fs, nako_windows.C } {
+    if !(std.os.target() is .Windows) { return .None }
+    let said = (try std.sys.Fs.read_text(std.path.join(std.path.parent(nako_windows.program()) ?? ".", "VERSION"))).ok() ?? return .None
+    if said.trim().len() > 0 { .Some(said.trim()) } else { .None }
+}
+
+pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, nako_windows.C, std.sys.Env, std.sys.Fs } {
     let phone = nako_phone.C.here() == 1
     let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
     Install {
         // Windows can't check an update's signature yet, so it takes none.
         list: if std.os.target() is .Windows { "" } else { std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else { UPDATE_LIST.clone() }) }, key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
-        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? version_beside() ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
     }
 }
 

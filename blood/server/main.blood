@@ -378,7 +378,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
         provide { Gateway.Local(desk, realm, jobs, news, replies, checks, written, host.news, agent.clone()) } {
             provide { RequestChats.Local(desk, jobs, agent), nako_gateway.ConnectorReach.Local(slack.state, discord.state, slack.seat, discord.seat, setup.background, setup.site.home), nako_gateway.OwnerRequests.Local(setup.site.home, setup.background), Api(setup.token, setup.site, realm), Pump(desk, news, realm, setup.background, line, setup.site, setup.token), TwoLanes(readers, realm, setup.site, setup.token), http.PipeLane.None } {
                 std.sys.Stdio.eprintln("nako (blood) on http://127.0.0.1:${setup.port}")
-                let chat_setup = nako_gateway.SlackSetup { build: own_build().build, reach: setup.site.reach.clone(), cwd, private_chats: true }
+                let chat_setup = nako_gateway.SlackSetup { build: own_build().build, reach: setup.site.reach.clone(), cwd, private_chats: true, server: setup.site.server.clone() }
                 let name = if setup.site.server == "" { nako_gateway.random_hex(16)? } else { setup.site.server.clone() }
                 if !setup.site.read_only { announce(setup.site.home, name, setup.port.to_u64(), setup.site.peer_token, setup.site.server != "")? }
                 defer leave(setup.site.home, name)

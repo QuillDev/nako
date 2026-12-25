@@ -1,0 +1,34 @@
+/// Keeps two servers on one home out of each other's Slack and Discord chats while one hands over to the next.
+namespace nako_gateway
+
+priv struct ChatClaim { claim: nako_agent.db.Claim, session: str }
+
+/// Whether another server works in this chat now.
+priv fn held_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } {
+    if server == "" { return false }
+    try { match nako_agent.db.get_session(session)? { .Some(row) => nako_agent.db.claim_holder(row, server)?.is_some(), .None => false } } catch { _ => false }
+}
+
+/// Takes the chat for a turn that is about to start. A chat that moved to a fresh thread keeps its claim.
+priv fn hold_chat(mut all: SlackTurns, server: str, row: nako_agent.db.Session) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if server == "" { return }
+    let key = nako_agent.db.claim_key(row)
+    let claim = match all.claims.lookup(key) { .Some(mine) => mine.claim.clone(), .None => nako_agent.db.take_claim(row, server, random_hex(16) ?? fail Refused { why: "Couldn't start the turn" })? ?? fail Refused { why: "Another Nako is working in this chat" } }
+    all.claims.insert(key, ChatClaim { claim, session: row.id.clone() })
+}
+
+/// Lets go of chats whose turn is over, and renews the others.
+priv fn keep_claims(mut all: SlackTurns, server: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    if server == "" { return }
+    let now = std.sys.Clock.now()
+    let renew = now >= all.renewed + nako_agent.db.RENEW_MS.to_u64() * 1_000_000
+    if renew { all.renewed = now }
+    for key in all.claims.keys() {
+        let .Some(c) = all.claims.lookup(key) else { continue }
+        if !all.runner.live.contains(c.session) {
+            if (try nako_agent.db.release_claim(c.claim)).is_ok() { let _ = all.claims.remove(key) }
+        } else if renew && (try nako_agent.db.renew_claim(c.claim)).ok() == .Some(false) {
+            std.sys.Stdio.eprintln("chats: another server took over a chat while its turn ran here")
+        }
+    }
+}

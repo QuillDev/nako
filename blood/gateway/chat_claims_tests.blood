@@ -1,0 +1,30 @@
+namespace nako_gateway
+
+test "a message waits while another server works in its chat, and is answered once that one is done" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_shared()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        let setup = SlackSetup { server: "new", ..shared_setup() }
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, move setup) } {
+            let task = shared_task("UMATE", "t1", "pull november")?
+            let row = nako_agent.db.get_session(task.session)? ?? fail Refused { why: "no chat" }
+            let old = nako_agent.db.take_claim(row, "old", "x")? ?? fail Refused { why: "no claim" }
+            assert SlackAgent.accept(task)? is .Started
+            assert SlackAgent.next_done() is .None && next_job(jobs) is .None
+            nako_agent.db.release_claim(old)?
+            assert SlackAgent.next_done() is .None
+            if SlackAgent.next_check() is .Some(check) { SlackAgent.end_check(check.id, true) }
+            let first = must_job(jobs)?
+            assert nako_agent.db.claim_holder(row, "old")? == Option<str>.Some("new")
+            model_says(news, first, .Text { text: "done" }, "stop")
+            let done = SlackAgent.next_done() ?? fail Refused { why: "no answer" }
+            assert done.id == "t1" && done.text == "done" && SlackAgent.next_done() is .None
+            assert !nako_agent.db.is_claimed(row)?
+        }
+    }
+}

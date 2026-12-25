@@ -7,6 +7,7 @@ int nako_phone_pick(int picture, uint8_t *out, size_t n) { (void)picture; (void)
 int nako_phone_save(const uint8_t *name, size_t name_n, const uint8_t *bytes, size_t n) { (void)name; (void)name_n; (void)bytes; (void)n; return 0; }
 int nako_phone_microphone(int on) { (void)on; return 0; }
 int nako_phone_hear(uint8_t *out, size_t n) { (void)out; (void)n; return 0; }
+int nako_phone_install(const uint8_t *path, size_t n) { (void)path; (void)n; return 0; }
 int nako_phone_typing(int on) { (void)on; return 0; }
 int nako_phone_light(void) { return 0; }
 int nako_phone_leave(void) { return 0; }

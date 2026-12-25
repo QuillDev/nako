@@ -559,6 +559,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
             let (r, s, k) = open_window(own.list.len() > 0)
             defer r.close()
             s.on_phone = phone
+            s.app_version = own.version.clone()
             choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
             let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates }
             let done: Option<u8> = .None

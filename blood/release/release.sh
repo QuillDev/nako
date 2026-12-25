@@ -36,3 +36,10 @@ gh release edit "$tag" -R "$gh_repo" --title "Nako Blood nightly $version" >/dev
 gh release view "$tag" -R "$gh_repo" --json assets -q '.assets[].name' | grep '^nako-blood-' | sort | head -n -3 |
   while read -r old; do gh release delete-asset "$tag" "$old" -R "$gh_repo" --yes; done
 echo "published $version"
+# The Android app goes out after the server, and only when something in it changed.
+app=(blood/{android,desktop,kit,media,phone,tls,tray,package.lock} clients/android/res)
+if [[ ! -f $state/app ]] || ! git -C "$state/repo" diff --quiet "$(<"$state/app")" "$head" -- "${app[@]}"; then
+  bash release/android.sh "$version"
+  echo "$head" >"$state/app"
+  echo "published the Android app $version"
+fi

@@ -257,7 +257,7 @@ priv fn foot_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move ms
 
 priv fn draw_update_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if !any_ready(s) { return }
-    let label = if app_ready(s) { version_label(APP_VERSION) } else if s.foot.release is .Some(r) && r.installed is .Some(version) { version_label(version) } else { "Update" }
+    let label = if app_ready(s) { version_label(s.app_version) } else if s.foot.release is .Some(r) && r.installed is .Some(version) { version_label(version) } else { "Update" }
     foot_button(mut v, "update", "Update ready", false, .Foot(.Update)) { mut v =>
         words_in(mut v, "text", label, 11.0, SANS, MUTED)
         icon_in(s, mut v, "icon", "arrow_down_to_line_pink", 14.0, 1.0)
@@ -373,7 +373,7 @@ priv fn version_notes(s: State, agent: AgentBuild) -> Vec<Note> {
     let out = [Note { text: if kind.len() > 0 { kind } else { "Nako Agent" }, face: SANS_MEDIUM, rgb: TEXT, top: 0.0 }, Note { text: agent.version.clone() }]
     if agent.build.len() > 0 && agent.build != agent.version { out.push(Note { text: agent.build.clone() }) }
     out.push(Note { text: "Nako Desktop", face: SANS_MEDIUM, rgb: TEXT, top: 0.0, ruled: true })
-    out.push(Note { text: APP_VERSION })
+    out.push(Note { text: s.app_version.clone() })
     if s.app is .Failed(why) { out.push(Note { text: why.clone(), rgb: DANGER, top: 4.0 }) }
     if agent.queued is .Some(q) { out.push(Note { text: "Restart queued for $q", rgb: TEXT, top: 8.0 }) }
     if release_error(s).len() > 0 { out.push(Note { text: release_error(s), rgb: DANGER, top: 8.0 }) }

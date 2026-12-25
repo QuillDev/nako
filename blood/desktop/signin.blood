@@ -231,6 +231,7 @@ priv fn clear_login(mut s: State) {
     s.in_tab = old.in_tab
     s.on_phone = old.on_phone
     s.app = old.app.clone()
+    s.app_version = old.app_version.clone()
     s.app_at = old.app_at
     s.updates_on = old.updates_on
     s.server = Server { url: "", token: "", cookie: "", turn: old.server.turn + 1 }

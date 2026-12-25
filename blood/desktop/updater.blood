@@ -4,10 +4,13 @@ namespace nako_desktop
 /// Where newer Blood builds are listed. Empty until some are published, which leaves the updater off.
 /// `NAKO_BLOOD_UPDATE_URL` names another list, and `NAKO_BLOOD_UPDATE_KEY` another key.
 priv const UPDATE_LIST: str = ""
+/// `release/android.sh` publishes the phone's builds here.
+priv const PHONE_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-android-nightly/latest.json"
 /// Whose builds are trusted: the key in `clients/pubkey.txt`.
 priv const UPDATE_KEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1N0MwMzQzQUJENkM5MDAKUldRQXlkYXJRd044VmRKRFFxQk5teUpjL1VjMXlzTE9XM095c1ZQa1Q3bjNUR3loVUVjL21MT0oK"
 /// The Rust app's builds are signed with the same key, so ours have a name of their own, in the list and in the archive.
 priv const PLATFORM: str = "blood-linux-x64"
+priv const PHONE_PLATFORM: str = "blood-android-arm64"
 priv const PROGRAM: str = "nako-desktop-blood"
 priv const MOST_UPDATE: u64 = 268_435_456
 priv const FIRST_CHECK_NS: u64 = 5_000_000_000
@@ -25,13 +28,15 @@ priv struct Build { version: Option<str>, url: str, signature: str, size: Option
 @derive(std.Json)
 priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Build> = Map.new() }
 
-/// Where this program is, and what it may take updates from.
-pub struct Install { pub list: str, pub key: str, pub program: str, pub auto: bool, pub test_tls: bool }
+/// Where this program is, which build it is, and what it may take updates from. A phone's `program` only names the folder for downloads.
+pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
 
-pub fn this_install(test_tls: bool) -> Install needs { std.sys.Env, std.sys.Fs } {
+pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, std.sys.Env, std.sys.Fs } {
+    let phone = nako_phone.C.here() == 1
+    let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
     Install {
-        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? UPDATE_LIST.clone(), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
-        program: (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "", auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else { UPDATE_LIST.clone() }), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
+        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
     }
 }
 
@@ -158,9 +163,9 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
         Refused { message, .. } => fail Refused { message },
         std.json.Bad { .. } => fail Refused { message: "The update server sent something unexpected" },
     }
-    let .Some(build) = list.platforms.lookup(PLATFORM) else { return .Latest }
+    let .Some(build) = list.platforms.lookup(if own.phone { PHONE_PLATFORM } else { PLATFORM }) else { return .Latest }
     let version = (build.version ?? list.version).trim().clone()
-    if !is_newer(version, APP_VERSION) { return .Latest }
+    if !is_newer(version, own.version) { return .Latest }
     let notes = build.notes ?? list.notes ?? ""
     if had is .Some(.Ready { version: old, path, .. }) && old == version && ((try std.sys.Fs.exists(path)).ok() ?? false) { return .Ready { version, notes, path: path.clone() } }
     let folder = std.path.parent(own.program) ?? fail Refused { message: "Couldn't find where this app is installed" }
@@ -171,7 +176,9 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
     let note = nako_tls.signed_note(zip.view_of(), build.signature, own.key) ?? fail Refused { message: "The update isn't signed by Nako" }
     // The list isn't signed, so the version in the signed note must be the one it offers. That stops an old build passing as a new one.
     if !note.split("\t").contains("version:$version") { fail Refused { message: "The update was signed for another version" } }
-    let program = unzip_one(zip, PROGRAM)?
+    // The same key signs the Rust app's APK, so the signed name must be this app's.
+    if own.phone && !note.split("\t").contains("file:nako-$version-$PHONE_PLATFORM.apk") { fail Refused { message: "The update is for another app" } }
+    let program = if own.phone { zip } else { unzip_one(zip, PROGRAM)? }
     let name = staged_name(version)
     let to = std.path.join(folder, name)
     tidy(folder, "")
@@ -186,7 +193,7 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
 }
 
 pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<News>)
-    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    needs { nako_phone.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
     if own.list.len() == 0 { return }
     tidy(std.path.parent(own.program) ?? return, "")
@@ -199,6 +206,12 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
         }
         wait = CHECK_EVERY_NS
         if ask is .Some(.Install { path }) {
+            if own.phone {
+                // The owner may still say no, so the build stays ready. Android stops the app when it replaces it.
+                let opened = nako_phone.C.install(std.bytes.of_str(path)) == 1
+                let _ = news.send(News.AppUpdated(if opened && had is .Some(ready) { ready.clone() } else { AppUpdate.Failed("Couldn't open Android's installer") }))
+                continue
+            }
             let done = (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_)
             let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
             continue
@@ -221,7 +234,7 @@ pub fn check_app(mut s: State) {
 }
 
 pub fn heard_update(mut s: State, move update: AppUpdate) needs { std.sys.Clock } {
-    if s.app is .Installing { .. } { if update is .Failed(why) { s.error = why.clone() } else { return } }
+    if s.app is .Installing { .. } { if update is .Failed(why) { s.error = why.clone() } else if !s.on_phone || !s.app_sent { return } }
     s.app_at = std.sys.Clock.now()
     s.app = move update
 }

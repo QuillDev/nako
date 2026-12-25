@@ -17,6 +17,28 @@ priv fn hold_chat(mut all: SlackTurns, server: str, row: nako_agent.db.Session) 
     all.claims.insert(key, ChatClaim { claim, session: row.id.clone() })
 }
 
+priv const STOP_ASKED: str = "turn-stop:"
+
+/// Asks the server working in this chat to end its turn. False when none is.
+priv fn stop_elsewhere(server: str, session: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if !held_elsewhere(server, session) { return false }
+    let row = nako_agent.db.get_session(session)? ?? return false
+    nako_agent.db.set_kv("$STOP_ASKED${nako_agent.db.claim_key(row)}", "1")?
+    true
+}
+
+/// The sessions whose turn here someone asked another server to stop.
+priv fn stops_asked(all: SlackTurns) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if all.claims.len() == 0 { return out }
+    for asked in nako_agent.db.kv_with_prefix(STOP_ASKED)? {
+        let .Some(c) = all.claims.lookup(asked.key[STOP_ASKED.len()..].clone()) else { continue }
+        nako_agent.db.delete_kv(asked.key)?
+        out.push(c.session.clone())
+    }
+    out
+}
+
 /// Lets go of chats whose turn is over, and renews the others.
 priv fn keep_claims(mut all: SlackTurns, server: str) needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
     if server == "" { return }

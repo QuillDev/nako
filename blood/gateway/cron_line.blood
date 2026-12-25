@@ -254,6 +254,9 @@ pub fn run_cron(home: str, on: bool, calls: std.sync.Channel<CronCall>, jobs: st
 /// still runs, as in the TypeScript, because the turn waits for its output.
 pub fn drain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_mutex { mut n => n.cron.draining = true } }
 
+/// Lets jobs that are due start again.
+pub fn undrain_cron(news: std.sync.Shared<std.sync.Mutex<HostNews>>) { news.with_mutex { mut n => n.cron.draining = false } }
+
 pub fn cron_idle(news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool { news.with_mutex { mut n => n.cron.running.len() == 0 && !n.cron.asked.any({ r => r.result is .None }) } }
 
 /// Stops running jobs, from the database thread. A job still running is recorded as failed instead of running again later.

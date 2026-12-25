@@ -417,7 +417,7 @@ priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.
             keep_turn(mut all, jobs, live)?
             // The next turn must not revive what this person cancelled.
             if !task.owner && !discord { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("stop"), display_kind: .Some("steer"), sender: .Some(sender) })? }
-        }
+        } else { let _ = stop_elsewhere(setup.server, task.session)? }
         return .Stopped
     }
     let c = get_config()?

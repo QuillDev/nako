@@ -197,7 +197,8 @@ pub fn Turn.pause(mut t: Turn) { t.pausing = true }
 /// Stopped in the tool state once the server is stopping. A turn that begins after that only saves what it was asked.
 pub const DRAINING: str = "server-draining"
 
-/// Stopped in the tool state once this server gave its once-per-home work to the next one. Its running turns still finish.
+/// Stopped in the tool state while another server does the once-per-home work: before this one took it over, and after it gave it away.
+/// Running turns still finish.
 pub const HANDED_OVER: str = "server-handed-over"
 
 /// Starts the turn, or leaves it for the next start while the server is stopping.

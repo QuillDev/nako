@@ -149,7 +149,7 @@ pub fn DiscordLine.release(move l: DiscordLine) {
 /// Waits for the module to be on and takes its account. None when the server stops. One that is stopping connects nothing new.
 priv fn sit_down(seat: std.sync.Shared<std.sync.Mutex<Seat>>, stop: std.tasks.CancelSource) -> Option<str> needs { std.tasks.Tasks, nako_agent.tools.ToolState } {
     while !stop.token().is_cancelled() {
-        if !nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) {
+        if !nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) {
             let mine = seat.with_mutex { mut k => k.on = k.want.clone(); k.on.clone() }
             if mine is .Some(_) { return mine }
         }
@@ -457,6 +457,7 @@ pub fn tick_slack(news: std.sync.Channel<SlackNews>, calls: std.sync.Channel<Sla
     let s = held ?? return
     if due { s.requests_due = true }
     if s.accepted { try { turns.with_mutex({ mut t => resume_saved(mut t, "slack", s.me.team, s.me.bot_user)? }) } catch { _ => std.sys.Stdio.eprintln("slack: turns from before the restart couldn't be read") } }
+    if nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { s.requests_due = false; s.requests_checked = std.sys.Clock.now() }
     provide { SlackAgent.Local(turns, jobs, turn_news, setup.clone()) } { pump_slack(mut s, news, calls, work) }
     state.with_mutex { mut held => held = .Some(s.clone()) }
 }
@@ -520,6 +521,7 @@ pub fn tick_discord(news: std.sync.Channel<DiscordNews>, calls: std.sync.Channel
     let s = held ?? return
     if due { s.requests_due = true }
     if s.accepted { try { turns.with_mutex({ mut t => resume_saved(mut t, "discord", "", s.bot)? }) } catch { _ => std.sys.Stdio.eprintln("discord: turns from before the restart couldn't be read") } }
+    if nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { s.requests_due = false; s.requests_checked = std.sys.Clock.now() }
     provide { SlackAgent.Local(turns, jobs, turn_news, setup.clone()) } { pump_discord(mut s, calls, work) }
     state.with_mutex { mut h => h = .Some(s.clone()) }
 }
@@ -563,7 +565,7 @@ pub service ConnectorReach {
     fn runs(platform: str) -> bool;
 }
 
-/// Whether a TypeScript Nako is doing this home's background work now. It holds SQLite's lock bytes in this file while it does.
+/// Whether another Nako is doing this home's background work now. It holds SQLite's lock bytes in this file while it does.
 priv fn other_nako_works(home: str) -> bool needs { std.sys.Fs } {
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(std.path.join(home, "gateway-supervisor.lock")), .Read, 0) ?? return false
     defer std.sys.Fs.close_quiet(move fd)
@@ -582,7 +584,7 @@ priv fn other_delivers(home: str, platform: str) -> bool needs { sql.Db, std.sys
 /// True once the platform accepted this bot, until it refuses the bot or the settings stop it. Answers go out as web requests,
 /// so a dropped live connection doesn't count.
 pub layer ConnectorReach.Local(slack: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, discord: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<Seat>>, discord_seat: std.sync.Shared<std.sync.Mutex<Seat>>, background: bool, home: str): ConnectorReach needs { sql.Db, std.sys.Fs, nako_agent.tools.ToolState } {
-    fn here() -> bool { background }
+    fn here() -> bool { background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) }
     fn runs(platform: str) -> bool {
         match platform {
             "slack" => slack_seat.with_mutex { mut k => k.begun && k.on == k.want },
@@ -599,7 +601,7 @@ pub layer ConnectorReach.Local(slack: std.sync.Shared<std.sync.Mutex<Option<Slac
         }
     }
     fn delivers(platform: str) -> bool fails { sql.Error } {
-        if !background { return other_delivers(home, platform)? }
+        if !background || nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER) { return other_delivers(home, platform)? }
         let account: Option<str> = match platform {
             "slack" => slack.with_mutex { mut h => match h { .Some(s) if s.accepted => Option<str>.Some(s.me.my_account.clone()), _ => Option<str>.None } },
             "discord" => discord.with_mutex { mut h => match h { .Some(s) if s.accepted => Option<str>.Some(s.my_account.clone()), _ => Option<str>.None } },

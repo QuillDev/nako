@@ -35,9 +35,8 @@ pub enum CronAnswer { Done, Names { names: Vec<str> }, Rule { text: str }, Wait 
 
 pub linear struct CronCall { ask: CronAsk, back: std.sync.Sink<Option<CronAnswer>> }
 
-priv struct CronLive { id: str, turn: nako_agent.turn.Turn }
-
-pub struct CronTurns { live: Vec<CronLive> = [], done: Map<str, CronResult> = Map.new(), traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "" }
+/// `done` holds each ended turn's result until its job asks for it.
+pub struct CronTurns { runner: Runner = Runner {}, done: Map<str, CronResult> = Map.new() }
 
 pub linear struct CronLine {
     calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>,
@@ -260,11 +259,7 @@ pub fn close_cron(calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako
 {
     news.with_mutex { mut n => n.cron.on = false; n.cron.stopping = true }
     stop.cancel()
-    turns.with_mutex { mut t =>
-        for live in mut t.live { if (try live.turn.stop()) is .Err(_) { std.sys.Stdio.eprintln("cron: a stopped turn couldn't be saved") }; t.traces.push(live.turn.trace_record("cancelled")) }
-        t.live = []
-        nako_agent.db.save_traces(std.mem.take(mut t.traces), t.build)
-    }
+    turns.with_mutex { mut t => t.runner.stop_all() }
     jobs.close()
     calls.close()
     while calls.try_recv() is .Ok(c) { drop_cron_call(move c) }

@@ -1,0 +1,93 @@
+/// Runs the turns of every platform that hands it common messages. It lives on the database thread, and workers do the model calls and tools.
+/// Adapters check a sender with their platform and make the message. Nothing here knows a platform's own format.
+namespace nako_gateway
+
+/// What an adapter hands to the runner. `source` names the platform, which the agent is told, and `chat` is that platform's key for the chat.
+pub struct Message { pub source: str, pub chat: str, pub sender: nako_agent.db.Sender, pub text: str, pub images: Option<str> = .None }
+
+/// How a turn ended. `outcome` is `success`, `cancelled` or `failure`, and `text` is what the chat hears.
+pub struct RunEnd { pub key: str, pub session: str, pub outcome: str, pub text: str }
+
+/// A message saved in its chat, whose turn hasn't started yet.
+pub struct Opened { pub row: nako_agent.db.Session, trace: nako_agent.turn.TurnTrace }
+
+pub struct Runner { live: Vec<nako_agent.turn.Turn> = [], ended: Vec<RunEnd> = [], traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "" }
+
+/// What a finished turn means for its chat.
+priv fn read_end(key: str, session: str, r: nako_agent.turn.TurnResult) -> RunEnd {
+    let end = RunEnd { key: key.clone(), session: session.clone(), outcome: "success", text: r.text.clone() }
+    if r.status == "completed" { return end }
+    if r.status == "interrupted" { end.outcome = "cancelled"; return end }
+    end.outcome = "failure"
+    let why = if r.error.len() > 0 { r.error.clone() } else if r.status == "max-turns" { "Reached the tool-round limit" } else { r.status.clone() }
+    end.text = if r.provider_down { nako_agent.turn.PROVIDER_DOWN.clone() } else { "The turn failed: $why" }
+    end
+}
+
+/// Opens a new chat with this message in it.
+pub fn Runner.open(m: Message, title: str) -> Opened needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } {
+    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: m.source.clone(), chat_id: .Some(m.chat.clone()), title: .Some(title.clone()) })?
+    let trace = nako_agent.turn.TurnTrace.new(row.id, m.source)
+    let saving = std.sys.Clock.now()
+    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(m.text.clone()), prompt_images: m.images.clone(), sender: .Some(m.sender.clone()) })?
+    trace.step("save user message", saving)
+    Opened { row, trace }
+}
+
+/// Starts the turn that answers an opened message. `preparing` is when work on its options began.
+pub fn Runner.start(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, at: Opened, options: nako_agent.turn.TurnOptions, preparing: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let turn = nako_agent.turn.Turn.new(options)
+    turn.trace = at.trace.clone()
+    turn.trace.step("build prompt", preparing)
+    turn.start()?
+    keep_run(mut r, jobs, move turn)?
+}
+
+/// Hands out the turn's new work and keeps it until it is over.
+priv fn keep_run(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, move turn: nako_agent.turn.Turn) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    for job in turn.take_jobs() { let _ = jobs.send(job.clone()) }
+    for note in turn.take_notices() {
+        let .Finished { result } = note else { continue }
+        let end = read_end(turn.options.key, turn.options.session, result)
+        if end.outcome == "failure" {
+            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: end.session.clone(), role: "assistant", content: .Some(end.text.clone()), finish_reason: .Some("failure") })?
+        }
+        r.traces.push(turn.trace_record(end.outcome))
+        r.ended.push(end)
+    }
+    if !turn.is_over() { r.live.push(move turn) }
+}
+
+/// Takes one piece of news from the workers. False when there is none.
+pub fn Runner.hear(mut r: Runner, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    let .Ok(item) = news.try_recv() else { return false }
+    let at = r.live.find_index({ t => t.options.key == item.turn }) ?? return true
+    let turn = (try r.live.remove(at)).ok() ?? return true
+    let session = turn.options.session.clone()
+    let source = turn.options.platform.clone()
+    let saved = try { turn.hear(item)?; keep_run(mut r, jobs, move turn)?; true } catch { _ => false }
+    if !saved {
+        std.sys.Stdio.eprintln("$source: a turn stopped because the database failed")
+        nako_agent.tools.ToolState.stop(item.turn)
+        r.ended.push(RunEnd { key: item.turn.clone(), session, outcome: "failure", text: "The turn failed: the database failed" })
+    }
+    true
+}
+
+pub fn Runner.is_running(r: Runner, key: str) -> bool { r.live.any({ t => t.options.key == key }) }
+
+pub fn Runner.keys(r: Runner) -> Vec<str> { [t.options.key.clone() for t in r.live] }
+
+pub fn Runner.take_ended(mut r: Runner) -> Vec<RunEnd> { std.mem.take(mut r.ended) }
+
+pub fn Runner.save_timings(mut r: Runner) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(std.mem.take(mut r.traces), r.build) }
+
+/// Ends every turn, keeping what was said so far.
+pub fn Runner.stop_all(mut r: Runner) needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    for turn in mut r.live {
+        if (try turn.stop()) is .Err(_) { std.sys.Stdio.eprintln("${turn.options.platform}: a stopped turn couldn't be saved") }
+        r.traces.push(turn.trace_record("cancelled"))
+    }
+    r.live = []
+    r.save_timings()
+}

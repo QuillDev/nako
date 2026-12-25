@@ -48,65 +48,31 @@ priv fn begin_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError, std.os.Errno, nako_agent.db.NoSession }
 {
     let config = get_config()?.root
-    let chat = "${job_id(job)}:${now_ms().to_i64()}"
-    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "cron", chat_id: .Some(chat.clone()), title: .Some(job_name(job)) })?
-    let trace = nako_agent.turn.TurnTrace.new(row.id, "cron")
-    let saving = std.sys.Clock.now()
-    let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(prompt.clone()), sender: .Some(nako_agent.db.Sender { kind: "cron", id: .Some(job_id(job)) }) })?
-    trace.step("save user message", saving)
+    let said = Message { source: "cron", chat: "${job_id(job)}:${now_ms().to_i64()}", sender: nako_agent.db.Sender { kind: "cron", id: .Some(job_id(job)) }, text: prompt.clone() }
+    let at = Runner.open(said, job_name(job))?
     let preparing = std.sys.Clock.now()
-    let m = job_model(setup.reach, config, row, job)?
+    let m = job_model(setup.reach, config, at.row, job)?
     let cwd = field(job, "workdir")
     if cwd.len() == 0 { cwd = json_text(json_get(config, "terminal"), "cwd") ?? "" }
     if cwd.len() == 0 { cwd = setup.cwd.clone() }
     let key = random_hex(16)?
-    let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions {
-        session: row.id.clone(), key: key.clone(), routes: m.routes.clone(), effort: m.effort.clone(), preset: m.instructions.clone(), tools: job_specs(job, config), connected: true,
+    let options = nako_agent.turn.TurnOptions {
+        session: at.row.id.clone(), key: key.clone(), routes: m.routes.clone(), effort: m.effort.clone(), preset: m.instructions.clone(), tools: job_specs(job, config), connected: true,
         rules: .Some(nako_agent.model.HostRules { native: json_get(job, "enabled_toolsets").is_null() }),
-        system: nako_agent.skills.session_prompt(config, row.id, row.account_id, setup.reach.home, nako_agent.prompts.prompt(config, "agent.lookup"))?.text, layers: owner_layers(config, setup.reach.home), root_home: setup.reach.home.clone(), cwd, platform: "cron", chat_id: chat, prompts: nako_agent.prompts.own_prompts(config),
+        system: nako_agent.skills.session_prompt(config, at.row.id, at.row.account_id, setup.reach.home, nako_agent.prompts.prompt(config, "agent.lookup"))?.text, layers: owner_layers(config, setup.reach.home), root_home: setup.reach.home.clone(), cwd, platform: said.source.clone(), chat_id: said.chat.clone(), prompts: nako_agent.prompts.own_prompts(config),
         max_rounds: json_get(json_get(config, "agent"), "max_turns").as_u64() ?? 60,
-    })
-    trace.step("build prompt", preparing)
-    turn.trace = trace
-    t.build = setup.build.clone()
-    turn.start()?
-    news.with_mutex { mut n => n.cron.turns.push(key.clone()) }
-    keep_cron(mut t, jobs, news, CronLive { id: key.clone(), turn })?
+    }
+    t.runner.build = setup.build.clone()
+    t.runner.start(jobs, at, options, preparing)?
+    note_cron(mut t, news)
     key
 }
 
-/// Hands out the turn's new work and keeps it until it is over.
-priv fn keep_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, move live: CronLive) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    for job in live.turn.take_jobs() { let _ = jobs.send(job.clone()) }
-    for note in live.turn.take_notices() {
-        if note is .Finished { result } {
-            let r = CronResult { text: result.text.clone(), ok: result.status == "completed" }
-            if !r.ok && result.status != "interrupted" {
-                r.text = if result.provider_down { nako_agent.turn.PROVIDER_DOWN.clone() } else { "The turn failed: ${if result.error.len() > 0 { result.error.clone() } else if result.status == "max-turns" { "Reached the tool-round limit" } else { result.status.clone() }}" }
-                let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: live.turn.options.session.clone(), role: "assistant", content: .Some(r.text.clone()), finish_reason: .Some("failure") })?
-            }
-            t.done.insert(live.id.clone(), r)
-            t.traces.push(live.turn.trace_record(if result.status == "completed" { "success" } else if result.status == "interrupted" { "cancelled" } else { "failure" }))
-        }
-    }
-    if !live.turn.is_over() { t.live.push(move live); return }
-    news.with_mutex { mut n => n.cron.turns.retain { k => k != live.id } }
-}
-
-priv fn hear_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool
-    needs { sql.Db, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
-{
-    let .Ok(item) = turn_news.try_recv() else { return false }
-    let at = t.live.find_index({ l => l.id == item.turn }) ?? return true
-    let live = (try t.live.remove(at)).ok() ?? return true
-    let saved = try { live.turn.hear(item)?; keep_cron(mut t, jobs, news, live)?; true } catch { _ => false }
-    if !saved {
-        std.sys.Stdio.eprintln("cron: a turn stopped because the database failed")
-        nako_agent.tools.ToolState.stop(item.turn)
-        news.with_mutex { mut n => n.cron.turns.retain { k => k != item.turn } }
-        t.done.insert(item.turn.clone(), CronResult { text: "The turn failed: the database failed", ok: false })
-    }
-    true
+/// Keeps the results of ended turns for their jobs, and says which turns may still call tools.
+priv fn note_cron(mut t: CronTurns, news: std.sync.Shared<std.sync.Mutex<HostNews>>) {
+    for end in t.runner.take_ended() { t.done.insert(end.key.clone(), CronResult { text: end.text.clone(), ok: end.outcome == "success" }) }
+    let keys = t.runner.keys()
+    news.with_mutex { mut n => n.cron.turns = keys.clone() }
 }
 
 /// Where a job's output goes. A chat key that belongs to a person is checked again before every post.
@@ -161,7 +127,7 @@ priv fn answer_cron(mut t: CronTurns, jobs: std.sync.Channel<nako_agent.turn.Job
         .Run { job, prompt } => .Wait { platform: "cron", id: begin_cron(mut t, jobs, news, setup, job, prompt)? },
         .Ran { id } => match t.done.remove(id) {
             .Some(result) => .Ran { result },
-            .None => if t.live.any({ l => l.id == id }) { .Wait { platform: "cron", id: id.clone() } } else { .Failed { why: "The turn was lost" } },
+            .None => if t.runner.is_running(id) { .Wait { platform: "cron", id: id.clone() } } else { .Failed { why: "The turn was lost" } },
         },
         .Deliver { target, text } => deliver_cron(target, text, up, news, slack, discord)?,
         .Delivered { platform, id } => match (if platform == "slack" { take_result(slack, platform, id, up.slack, false) } else { take_result(discord, platform, id, up.discord, false) }) {
@@ -178,8 +144,8 @@ pub fn tick_cron(calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako_
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     turns.with_mutex { mut t =>
-        while hear_cron(mut t, jobs, turn_news, news) {}
-        nako_agent.db.save_traces(std.mem.take(mut t.traces), t.build)
+        while t.runner.hear(jobs, turn_news) { note_cron(mut t, news) }
+        t.runner.save_timings()
         while calls.try_recv() is .Ok(c) {
             let CronCall { ask, back } = move c
             let said: CronAnswer = try { answer_cron(mut t, jobs, ask, setup, up, news, slack, discord)? } catch {

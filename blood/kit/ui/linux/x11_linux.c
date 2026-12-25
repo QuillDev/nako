@@ -107,6 +107,7 @@ static inline size_t x11_format_wm_class(const char *inst, char buf[512]) {
 static void x11_apply_min_size(LinuxShell *s) {
     uint32_t hints[18];
     x11_pack_size_hints(s->min_w_pt, s->min_h_pt, effective_scale(s), hints);
+    if (s->placed) hints[0] |= 1u; // USPosition
     xcb_change_property(s->xcb, XCB_PROP_MODE_REPLACE, s->xwin,
                         XCB_ATOM_WM_NORMAL_HINTS, XCB_ATOM_WM_SIZE_HINTS, 32u, 18u, hints);
     xcb_flush(s->xcb);
@@ -460,6 +461,16 @@ UI_LINUX_INTERNAL uint64_t x11_window_act(LinuxShell *s, uint64_t act, uint32_t 
     xcb_ungrab_pointer(s->xcb, XCB_CURRENT_TIME);
     x11_ask_manager(s, s->net_moveresize, (uint32_t[5]){ x, y, act == UI_WINDOW_ACT_MOVE ? 8u : way[edges], 1u, 1u });
     return 1;
+}
+
+UI_LINUX_INTERNAL void x11_move(LinuxShell *s, float x, float y) {
+    s->placed = true;
+    // Says the place was chosen, or the window manager picks one when the window is shown.
+    x11_apply_min_size(s);
+    float es = effective_scale(s);
+    uint32_t at[2] = { (uint32_t)(int32_t)lroundf(x * es), (uint32_t)(int32_t)lroundf(y * es) };
+    xcb_configure_window(s->xcb, s->xwin, XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y, at);
+    xcb_flush(s->xcb);
 }
 
 UI_LINUX_INTERNAL uint64_t x11_raise(LinuxShell *s) {
@@ -1204,7 +1215,7 @@ UI_LINUX_INTERNAL bool open_x11(LinuxShell *s) {
     s->net_max_h = intern(s->xcb, "_NET_WM_STATE_MAXIMIZED_HORZ");
     s->net_moveresize = intern(s->xcb, "_NET_WM_MOVERESIZE");
     s->wm_change_state = intern(s->xcb, "WM_CHANGE_STATE");
-    if (s->frameless) {
+    if (s->frameless || s->is_panel) {
         // Motif's hints, which window managers still read: only the decorations field is set, to none.
         xcb_atom_t motif = intern(s->xcb, "_MOTIF_WM_HINTS");
         uint32_t hints[5] = { 2u, 0u, 0u, 0u, 0u };

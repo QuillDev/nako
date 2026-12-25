@@ -19,6 +19,8 @@ pub struct Prefs {
     pub origin: str = "",
     /// The login, as `name=value`.
     pub cookie: str = "",
+    /// The modules whose program was turned on or off here, by name.
+    pub programs: Map<str, Program> = Map.new(),
 }
 
 /// The panel being resized.

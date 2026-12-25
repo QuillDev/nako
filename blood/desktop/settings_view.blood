@@ -795,6 +795,16 @@ priv fn draw_modules(s: State, mut v: ui.View<Msg>) needs { Theme } {
                 switch_in(mut v, "switch", "Use ${m.title}", m.enabled, .Module(.Toggle { name: m.name.clone(), on: !m.enabled }))
                 icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
             }
+            if program_of(m) is .Some(_) {
+                let on = is_on_here(s, m.name)
+                v.row("here-${m.name}", ui.Box { min_h: 36.0, gap: 12.0, align: .Center, pad: ui.Insets { left: 18.0, top: 0.0, right: 32.0, bottom: 0.0 } }) { mut v =>
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        line_in(mut v, "title", "On this computer", 12.0, SANS, MUTED)
+                        if s.programs.errors.lookup(m.name) is .Some(e) { problem(s, mut v, e) }
+                    }
+                    switch_in(mut v, "switch", "Use ${m.title} on this computer", on, .Module(.Here { name: m.name.clone(), on: !on }))
+                }
+            }
         }
     }
 }

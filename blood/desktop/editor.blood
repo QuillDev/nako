@@ -604,7 +604,7 @@ priv fn op_for(key: ui.KeyIn, m: ui.Mods) -> Option<EditOp> {
 }
 
 /// Sends `op` to the message box, or to the dialog box called `of`.
-priv fn box_msg(of: str, move op: EditOp) -> Msg { if of.len() == 0 { .Edit(op) } else if of == PRESET_BOX { .Preset(.Note(op)) } else { .Module(.Edit { key: of.clone(), op }) } }
+priv fn box_msg(of: str, move op: EditOp) -> Msg { if of.len() == 0 { .Edit(op) } else if of == PRESET_BOX { .Preset(.Note(op)) } else if of == PANEL_BOX { .Panel(.Edit(op)) } else { .Module(.Edit { key: of.clone(), op }) } }
 
 priv fn edit_reply(of: str, e: ui.InputEvent, pressed: bool, hints: bool) -> ui.Reply<Msg> {
     match e.kind {

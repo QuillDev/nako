@@ -1,0 +1,101 @@
+/// The parts of modules that run on this computer. The server offers them, and the owner turns them on here.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct ModuleProgram { pub platform: str, pub file: str }
+
+/// What a module has for the owner's computers.
+@derive(std.Json)
+pub struct ModuleClient { pub programs: Vec<ModuleProgram>, pub files: Vec<str> = [], pub can: Vec<str> = [] }
+
+/// A module's program on this computer.
+@derive(std.Json)
+pub struct Program {
+    /// The server it came from. Another server's module never runs because of this.
+    pub server: str = "",
+    pub on: bool = false,
+    /// The chat in its panel.
+    pub session: str = "",
+    /// Where its picture was put.
+    pub at: Option<Corner> = .None,
+}
+
+@derive(std.Json, Copy, std.Eq)
+pub struct Corner { pub x: i64, pub y: i64 }
+
+pub struct ProgramStart { pub name: str, pub file: str, pub files: Vec<str>, pub at: Option<Corner> }
+
+pub enum ProgramAsk {
+    Start(ProgramStart),
+    Stop(str),
+    /// A line for a running program.
+    Line { name: str, text: str },
+}
+
+/// A chat as a program hears of it. `own` marks the one in its panel.
+@derive(std.Json)
+pub struct ProgramChat { pub id: str, pub title: str, pub status: Option<str>, pub own: bool }
+
+pub struct Programs {
+    pub running: Vec<str> = [],
+    /// Why one isn't running.
+    pub errors: Map<str, str> = Map.new(),
+    pub asks: Vec<ProgramAsk> = [],
+    /// The last line each heard about each chat.
+    pub told: Map<str, Map<str, str>> = Map.new(),
+}
+
+/// This computer, as a module names it.
+priv fn platform() -> str { if std.os.target() is .Windows { "windows-x64" } else { "linux-x64" } }
+
+/// The program a module that is on has for this computer.
+pub fn program_of(m: ModuleInfo) -> Option<str> {
+    if !m.enabled { return .None }
+    let .Some(c) = m.client else { return .None }
+    for p in c.programs { if p.platform == platform() { return .Some(p.file.clone()) } }
+    .None
+}
+
+pub fn program_here(s: State, name: str) -> Program {
+    if s.prefs.programs.lookup(name) is .Some(p) && p.server == s.origin { p.clone() } else { Program { server: s.origin.clone() } }
+}
+
+pub fn is_on_here(s: State, name: str) -> bool { program_here(s, name).on }
+
+pub fn set_here(mut s: State, name: str, on: bool) {
+    let p = program_here(s, name)
+    p.on = on
+    s.prefs.programs.insert(name.clone(), p)
+    let _ = s.programs.errors.remove(name)
+    sync_programs(mut s)
+}
+
+/// Starts what the server offers and is on here, and stops the rest. A phone and a browser run none.
+pub fn sync_programs(mut s: State) {
+    if s.on_phone || s.in_tab { return }
+    let wanted: Vec<ProgramStart> = []
+    for m in s.offered {
+        if !is_on_here(s, m.name) { continue }
+        if program_of(m) is .Some(file) && m.client is .Some(c) { wanted.push(ProgramStart { name: m.name.clone(), file, files: c.files.clone(), at: program_here(s, m.name).at }) }
+    }
+    for name in s.programs.running.clone() {
+        if !wanted.any({ w => w.name == name }) { s.programs.asks.push(.Stop(name.clone())); s.programs.running.retain { n => n != name } }
+    }
+    for w in wanted {
+        if s.programs.running.contains(w.name) { continue }
+        s.programs.running.push(w.name.clone())
+        let _ = s.programs.errors.remove(w.name)
+        let _ = s.programs.told.remove(w.name)
+        s.programs.asks.push(.Start(w.clone()))
+    }
+}
+
+/// Applies what a program said.
+pub fn heard_program(mut s: State, name: str, what: ProgramNews) -> Vec<Ask> needs { std.sys.Clock } {
+    match what {
+        .Clicked => return click_program(mut s, name),
+        .Moved(at) => { let p = program_here(s, name); p.at = .Some(at); s.prefs.programs.insert(name.clone(), p) },
+        .Ended(why) => { s.programs.running.retain { n => n != name }; s.programs.errors.insert(name.clone(), why.clone()) },
+    }
+    []
+}

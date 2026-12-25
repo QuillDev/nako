@@ -270,6 +270,8 @@ pub fn load_modules(mut s: State) { if s.me.role == "owner" { s.tab_asks.push(.R
 pub fn note_modules(mut s: State, modules: Vec<ModuleInfo>) {
     s.modules_failed = false
     s.desks_on = .Some(modules.any({ m => m.name == "desktops" && m.enabled }))
+    s.offered = modules.clone()
+    sync_programs(mut s)
 }
 
 /// The chat or page whose desktops should be loaded now, or empty for none.

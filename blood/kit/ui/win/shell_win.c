@@ -769,7 +769,7 @@ static void apply_dwm_attributes(WinShell *s) {
     BOOL dark = s->theme_light ? FALSE : TRUE;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
 
-    int backdrop = s->is_overlay ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
+    int backdrop = s->is_panel ? DWMSBT_NONE : DWMSBT_MAINWINDOW;
     (void)DwmSetWindowAttribute(s->hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &backdrop, sizeof(backdrop));
 }
 

@@ -81,8 +81,8 @@ Blood skips a pure test when nothing it uses has changed.
 
 - The proxy holds Slack and Discord and takes the GitHub and Drive webhooks. Portal still connects to the server directly.
 - One server runs at a time. An update waits for its running work, then replaces it. Messages wait in the proxy meanwhile.
-- Scheduled jobs use the shared runner. It opens a chat, starts and tracks the turn, reads how it ended and stops it. It doesn't check permissions, add to a running turn or save for a restart yet, because no job needs that.
-- Portal chats, members' chats, and Slack with Discord still start and track their own turns.
+- One runner type holds the running turns of scheduled jobs, Slack, Discord, Portal and members' chats. Each platform keeps its own details beside a turn.
+- Only scheduled jobs use the common message and let the runner start and finish their turns. The others still check permissions, start, join, finish and save turns in their own code.
 - Many decisions still read the database, and so do their tests.
 
-Next, in order: Slack, Discord and Portal chats onto the runner, then Portal through the proxy, then two servers during an update. Update this list in the change that finishes each part.
+Next, in order: those steps into the runner, then Portal through the proxy, then two servers during an update. Update this list in the change that finishes each part.

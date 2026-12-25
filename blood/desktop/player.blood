@@ -210,7 +210,7 @@ priv fn draw_sound(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
     module_frame(s, mut v, file_name(p.file.path), "", std.num.min(540.0, v.width() - 32.0), false, false, { mut v =>
         if p.fetching || p.failed {
             v.row("status", ui.Box { min_h: 108.0, align: .Center }) { mut v =>
-                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { "Can’t play this audio. Try downloading it." } else { "Loading…" }, 13.0, SANS, MUTED) }
+                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { if std.os.target() is .Windows { "Playing audio isn’t available on Windows yet. Try downloading it." } else { "Can’t play this audio. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
                 play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone()))
             }
             return
@@ -259,7 +259,7 @@ priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
             }
             drags_window(s, mut v)
             if !ready {
-                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { "Can’t preview this video. Try downloading it." } else { "Loading…" }, 13.0, SANS, MUTED) }
+                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { if std.os.target() is .Windows { "Playing video isn’t available on Windows yet. Try downloading it." } else { "Can’t preview this video. Try downloading it." } } else { "Loading…" }, 13.0, SANS, MUTED) }
                 return
             }
             v.row("frame", ui.Box { h: .Fixed(room.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }) { mut v =>

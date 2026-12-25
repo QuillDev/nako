@@ -37,7 +37,7 @@ pub fn open_file(s: State, file: FileRef, with: Vec<FileRef>) -> Msg {
     if (is_audio(file.path) || is_video(file.path)) && file.session.len() > 0 {
         return .PlayFile { file: file.clone(), reel: if is_video(file.path) { [f.clone() for f in with if is_video(f.path)] } else { [] } }
     }
-    if is_readable(file.path) { .Preview(file.clone()) } else { .Save(file.clone()) }
+    if is_readable(file.path) { .Preview(file.clone()) } else { .Fetch(file.clone()) }
 }
 
 pub fn preview_of(path: str, bytes: Vec<u8>, sheet: u64) -> Option<PreviewPage> {

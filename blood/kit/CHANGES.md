@@ -1,6 +1,6 @@
 # Changes to Blood's UI kit
 
-A copy of `ui`, `ui.app` and the packages they need, from Blood 0.0.20 (MIT, see `LICENSE`). The macOS, Windows, iOS and Android hosts and Blood's own tests are left out, and each `package.blood` drops them. To take a newer Blood, copy those folders again and redo the changes below.
+A copy of `ui`, `ui.app` and the packages they need, from Blood 0.0.20 (MIT, see `LICENSE`). The macOS, iOS and Android hosts, Blood's own tests and the Windows host's smoke tests are left out, and each `package.blood` drops them. To take a newer Blood, copy those folders again and redo the changes below.
 
 - `ui/linux/`: the right and middle mouse buttons reach the app on Wayland and X11, not only the left one.
 - Files dragged from another app: `Window.file_drag` says where they are and `Window.take_drop` hands over the list they leave, on Wayland and X11 (`ui/window/core.blood`, `ui/host/abi.blood`, `ui/ui_host_abi_gen.h`, `ui/linux/`).
@@ -14,3 +14,9 @@ A copy of `ui`, `ui.app` and the packages they need, from Blood 0.0.20 (MIT, see
 - Tab order: `Style.tab_stop` puts a control last or leaves it out, and a node with only `on_input` is no stop unless it asks to be (`ui/slab/slab.blood`, `ui/routing/routes.blood`, `ui/step.blood`, `ui/window/reserve.blood`). `FocusLook.Edge` gives such a node the blue ring (`ui/routing/projection.blood`).
 - `ui/android/` is a window for Android that draws with the renderer in `ui/linux/`. For it, `ui_gpu_set_window` moves the renderer to another window or takes it off the screen, and the renderer can be given its size in pixels (`ui/linux/ui_linux.h`, `ui/linux/wgpu_linux.c`).
 - The editor reads document text and revisions through the public accessors from Blood 0.0.23 (`doc/contract.blood`, `ui/editor.blood`, `ui/routing/ephemera.blood`).
+- Color emoji on Linux: runs draw emoji with the system's color font into a sheet of their own, and measure them by the same rules. Without such a font they stay ordinary text (`ui/linux/emoji_linux.h`, `ui/linux/text_linux.c`, `ui/linux/wgpu_linux.c`, `ui/linux/ui_linux.h`, `ui/linux/shaders.wgsl.inc`).
+- `ui/win/`: the right and middle mouse buttons reach the app, and the pointer leaving the window counts as movement. Windows without the system frame keep its shadow, snapping and resizing. `Window.act`, `Window.state`, `Window.raise` and `Window.take_drop` work as on Linux. `Window.file_drag` never says files are over the window, only where they were dropped, and `Window.take_pinch` never reports one, since Windows sends a pinch as Ctrl and the wheel (`ui/win/shell_win.c`, `ui/package.blood`).
+- `ui/win/`: what stops the window from opening is printed to stderr (`ui/win/d3d12_win.c`, `ui/win/shell_win.c`).
+- Linux windows keep their picture and draw only what changed. What a scroll only moved is copied to its new place (`ui/ui_damage.h`, `ui/linux/wgpu_linux.c`). For that, scrolled content is shown on whole pixels, and text that moved by whole pixels isn't loosened (`ui/routing/projection.blood`, `ui/routing/ephemera.blood`, `ui/window/core.blood`, `app/runner.blood`).
+- `ui/linux/`: shaped and measured lines are remembered, and without a graphics card two threads draw, 30 times a second at most (`ui/linux/text_linux.c`, `ui/linux/wgpu_linux.c`, `ui/linux/shell_linux.c`).
+- `Runner.focused` says whether a window has the keyboard without asking the desktop about its display (`app/runner.blood`).

@@ -202,8 +202,7 @@ priv fn look_input(e: ui.InputEvent) -> ui.Reply<Msg> {
         .Move => .Send(.Look(.Move { x: e.x, y: e.y })),
         .Up { .. } => .Send(.Look(.Release)),
         .Cancel => .Send(.Look(.Cancel)),
-        // A notch is 24 points here and 120 in the Rust app.
-        .Wheel { dy, precise, .. } => .Send(.Look(.Wheel { x: e.x, y: e.y, by: std.num.clamp(0.0 - dy * if precise { 1.0 } else { 5.0 }, -180.0, 180.0) * if e.mods.ctrl || e.mods.cmd { 0.01 } else { 0.002 } })),
+        .Wheel { dy, .. } => .Send(.Look(.Wheel { x: e.x, y: e.y, by: std.num.clamp(0.0 - dy, -180.0, 180.0) * if e.mods.ctrl || e.mods.cmd { 0.01 } else { 0.002 } })),
         .Key { key, .. } => match key {
             .Left => .Send(.Look(.Step(false))),
             .Right => .Send(.Look(.Step(true))),

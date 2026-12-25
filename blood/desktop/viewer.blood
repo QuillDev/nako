@@ -590,7 +590,7 @@ pub fn draw_viewer(s: State, mut v: ui.View<Msg>) needs { Theme } {
                     dot_in(mut v, "dot", if w.error.len() > 0 { DANGER } else if nako_drives(w.dive) { PRIMARY } else { SUCCESS }, 7.0)
                     // A personal computer says here why Dive stopped.
                     let why: str = if w.machine && !live && w.dive.status is .Some(d) { d.message.clone() } else { "" }
-                    line_in(mut v, "name", if why.len() > 0 { why } else { w.name }, 13.0, SANS, if why.len() > 0 { WARNING } else { TEXT })
+                    line_in(mut v, "name", if why.len() > 0 { why } else if std.os.target() is .Windows && !w.machine { "${w.name} · Live video isn’t available on Windows yet, so this is slower" } else { w.name }, 13.0, SANS, if why.len() > 0 { WARNING } else { TEXT })
                     if chat && live { small_outline(s, mut v, "stop", "stop_red", 10.0, if w.dive.call is .Some(_) { "Hang up" } else if w.dive.private { "Stop Nako" } else { "Stop Dive" }, true, .Dive(.Stop)) }
                     if !prompt { bar_button(s, mut v, "size", if w.full { "square" } else { "expand" }, if w.full { "Restore" } else { "Maximize" }, .SizeViewer) }
                     bar_button(s, mut v, "close", "close", "Close desktop", .CloseViewer)

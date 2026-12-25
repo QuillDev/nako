@@ -1,10 +1,14 @@
-/// `http.Tls` over the system OpenSSL. It checks the certificate and the host name, and nothing here can turn that off.
+/// `http.Tls` over the system OpenSSL, or Schannel in Windows. It checks the certificate and the host name, and nothing here can turn that off.
 /// Revocation is not checked.
 namespace nako_tls
 
 /// The library itself. Safe to share between threads: a session is only used by one caller at a time.
 pub shareable extern service C {
+    @target(os: "linux")
     priv fn open(fd: i32, host: [u8], test_ca: [u8], mut session: [u64]) -> i32 = "nako_tls_open";
+    /// Blood numbers sockets itself in Windows, so this takes the real one too.
+    @target(os: "windows")
+    priv fn open_socket(fd: i32, socket: u64, host: [u8], test_ca: [u8], mut session: [u64]) -> i32 = "nako_tls_open_socket";
     priv fn handshake(h: u64, wait_ms: i64) -> i32 = "nako_tls_handshake";
     priv fn read(h: u64, mut into: [u8], wait_ms: i64) -> i64 = "nako_tls_read";
     priv fn write(h: u64, data: [u8], wait_ms: i64) -> i64 = "nako_tls_write";
@@ -147,9 +151,11 @@ priv fn start(store: std.sync.Shared<std.sync.Mutex<Table>>, fd: u64, config: ht
     if fd > std.i32.MAX.to_u64() { fail refuse(config.server_name, .Handshake, "bad socket") }
     let sock = std.os.from_raw(fd.to_i32())
     let calm = (try std.sys.Net.set_nonblocking(sock, true)).ok() is .Some(_)
-    let raw = std.os.into_raw(move sock)
     let session: [u64; 1] = [0]
-    let got: i32 = if calm { C.open(raw, std.bytes.of_str(config.server_name), std.bytes.of_str(test_ca), mut session) } else { -8 }
+    let got: i32 = if !calm { -8 } else if std.os.target() is .Windows {
+        std.os.with_win32_socket(sock.borrow(), { socket => C.open_socket(fd.to_i32(), socket, std.bytes.of_str(config.server_name), std.bytes.of_str(test_ca), mut session) }) ?? -8
+    } else { C.open(fd.to_i32(), std.bytes.of_str(config.server_name), std.bytes.of_str(test_ca), mut session) }
+    let _ = std.os.into_raw(move sock)
     if got <= 0 { fail why(got.to_i64(), config.server_name) }
     let h = session[0]
     let ms = if config.timeout_ms > 0 { config.timeout_ms } else { DEFAULT_HANDSHAKE_MS }

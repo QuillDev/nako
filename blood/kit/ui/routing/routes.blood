@@ -860,14 +860,16 @@ fn Scene.place_scrolls<Msg>(mut w: Scene<Msg>) {
         let most = if height > 0.0 { ui.nonneg_f32(ui.engine.content_h_laid(w.slab.v.decl, i, w.slab.laid.target) - height) } else { 0.0 }
         let at = w.eph.scroll_of(id)
         let to = at
+        let whole = false
         for h in w.holds {
             if h.id != id { continue }
             if h.marks is .Some(marks) {
-                for (mark, y) in marks { if w.slab.v.decl.find(mark) is .Some(m) { to = at + w.slab.laid.target[m.to_u64()].y - y; break } }
+                for (mark, y) in marks { if w.slab.v.decl.find(mark) is .Some(m) { to = at + w.slab.laid.target[m.to_u64()].y - y; whole = true; break } }
             } else if at == h.at { to = most }
         }
+        let held = to
         to = ui.engine.clamp(to, most)
-        if to != at && w.eph.scroll_by(id, to - w.eph.scroll_at(id, w.now_ns).x, most, w.now_ns) { w.scroll_moved = true }
+        if to != at && w.eph.scroll_moved_to(id, to, whole && to == held, w.now_ns) { w.scroll_moved = true }
     }
     w.holds.clear()
 }

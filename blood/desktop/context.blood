@@ -285,7 +285,6 @@ pub fn load_context(mut s: State) {
     s.set.context.due = 0
     s.set.context.turn += 1
     s.set.error = ""
-    if s.set.context.filters is .None { s.tab_asks.push(.LogFilters) }
     if docs_only(s.set.context) {
         s.set.context.loading = false
         if s.set.docs is .None && !s.set.context.docs_asked { s.set.context.docs_asked = true; s.tab_asks.push(.Read { part: "docs", path: "/api/docs" }) }
@@ -294,6 +293,8 @@ pub fn load_context(mut s: State) {
         s.tab_asks.push(.Log { turn: s.set.context.turn, path: log_path(s.set.context, .None), more: false })
     }
     if wants_docs(s.set.context) { s.tab_asks.push(.Read { part: "doc-hits", path: "/api/docs/search?q=${segment(s.set.context.text)}" }) }
+    // These are answered in order, and only the search box needs the filters.
+    if s.set.context.filters is .None { s.tab_asks.push(.LogFilters) }
 }
 
 priv fn clear_log(mut c: ContextPage) {

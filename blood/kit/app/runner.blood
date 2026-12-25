@@ -665,6 +665,12 @@ pub fn Runner.window_handle<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id
     }
 }
 
+/// Whether window `id` has the keyboard. `Runner.window` says so too, but asks the desktop about its display each time.
+@budget(max_heap_allocs: 0)
+pub fn Runner.focused<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> bool {
+    find_live(r, id) is .Some(ix) && r.live[ix].focused
+}
+
 pub fn Runner.window<WinId: std.Eq, Msg>(r: ui.app.Runner<WinId, Msg>, id: WinId) -> Option<ui.WindowInfo> needs { ui.WindowHost } {
     match find_live(r, id) {
         .Some(ix) => .Some(slot_window_info(r, ix))
@@ -909,6 +915,7 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
                     let open_now = sample_host_clock(mut r)
                     if open_now > 0u64 { lw.session.sync_clock(open_now) }
                     r.live.push(move lw)
+                    follow_scale(mut r, r.live.len() - 1u64)
                     r.had_any_window = true
                     r.quit_fired = false
                 }
@@ -917,6 +924,12 @@ pub fn Runner.reconcile_windows<WinId: std.Copy + std.Eq, Msg>(mut r: ui.app.Run
         di += 1u64
     }
     if r.live.len() > 0u64 || (r.sh.quit_msg is .None) { r.quit_fired = false }
+}
+
+/// Takes the pixels a point of the display window `ix` is on, which changes only along with its size.
+priv fn follow_scale<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) needs { ui.WindowHost } {
+    let grain = slot_window_info(r, ix).scale * r.live[ix].sh.ui_scale()
+    if grain > 0.0 && std.f32.is_finite(grain) { r.live[ix].session.scene.eph.grain = grain; r.live[ix].sh.core.grain = grain }
 }
 
 priv fn advance_step<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) -> ui.app.TurnPump<Msg> needs { ui.WindowHost } {
@@ -2027,8 +2040,9 @@ priv fn advance_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: ui.app.Ru
             r.phase = .Idle
             return .Done
         }
-        if ev.kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
-            queue_window_change_for(mut r, ix)
+        if ev.kind == ui.engine.EV_RESIZE {
+            follow_scale(mut r, ix)
+            if r.live[ix].has_change { queue_window_change_for(mut r, ix) }
         }
     }
     finish_routing(mut r)
@@ -2252,6 +2266,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
         r.phase = .Idle
         return .Done
     }
+    if ev_kind == ui.engine.EV_RESIZE { follow_scale(mut r, ix) }
     if ev_kind == ui.engine.EV_RESIZE && r.live[ix].has_change {
         queue_window_change_for(mut r, ix)
     }

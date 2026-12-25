@@ -227,7 +227,7 @@ def sandbox(w, app, roots, *args):
 def build(w, name, edits=()):
     """Builds a copy of the workspace, after making `edits` to nako_tls."""
     at = w / f"src-{name}"
-    shutil.copytree(HERE.parent, at, ignore=shutil.ignore_patterns("store-main"))
+    shutil.copytree(HERE.parent, at, ignore=shutil.ignore_patterns("store-main", ".blood", "dist"))
     for file, old, new in edits:
         path = at / "tls" / file
         if path.read_text().count(old) != 1: sys.exit(f"{name}: {file} has no single {old!r}")

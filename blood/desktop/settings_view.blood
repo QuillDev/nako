@@ -304,7 +304,7 @@ priv fn draw_general(s: State, mut v: ui.View<Msg>) needs { Theme } {
 
 priv fn draw_alerts(s: State, mut v: ui.View<Msg>) needs { Theme } {
     setting_row(mut v, "alerts", "Desktop alerts") { mut v => switch_in(mut v, "switch", "Desktop alerts", s.prefs.alerts, .ToggleAlerts) }
-    words_in(mut v, "about", "Show OS alerts when a turn finishes or needs approval while unfocused.", 11.0, SANS, MUTED)
+    words_in(mut v, "about", if std.os.target() is .Windows { "Desktop alerts aren’t available on Windows yet." } else { "Show OS alerts when a turn finishes or needs approval while unfocused." }, 11.0, SANS, MUTED)
     v.row("test", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => if s.set.done == "alert" { done_button(s, mut v, "sent", "Send test notification") } else { small_button(mut v, "button", "Send test notification", true, .TestAlert) } }
     if s.set.wrong_at == "alert" { problem(s, mut v, s.set.error) }
 }

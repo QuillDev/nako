@@ -78,7 +78,7 @@ priv fn held_to(mut s: State, b: Bar, now: u64) -> Option<f32> {
 /// Where a page is now. The message box scrolls by whole lines and keeps its own place.
 priv fn bar_now(s: State, scene: ui.Scene<Msg>, id: ui.Id) -> Option<Bar> {
     let rect = scene.rect_of(id)?
-    if id != draft_id(s) { return .Some(Bar { id, rect, at: scene.scroll_of(id), most: scene.scroll_range_for(id.bits)?.most }) }
+    if id != draft_id(s) { return .Some(Bar { id, rect, at: scene.eph.scroll_at(id, scene.now_ns).x, most: scene.scroll_range_for(id.bits)?.most }) }
     // A reply's box can be scrolled partly out of its page.
     if s.replying.len() > 0 {
         let page = scene.rect_of(ui.Id.root().child("all").child("root").child("page").child("scroll-requests"))?
@@ -115,7 +115,7 @@ pub fn run_bars(mut s: State, mut scene: ui.Scene<Msg>) -> bool needs { std.sys.
             if id == draft_id(s) {
                 let line = (to / EDIT_LINE).round().to_u64()
                 if line != s.edit.top { s.edit.ops.push(.TopLine(line)); changed = true }
-            } else if scene.eph.scroll_by(id, to - b.at, b.most, scene.now_ns) { b.at = to; b.scrolled_at = now; changed = true }
+            } else if scene.eph.scroll_by(id, to - scene.scroll_of(id), b.most, scene.now_ns) { b.at = to; b.scrolled_at = now; changed = true }
         }
         let since = now - b.scrolled_at
         let alpha: f32 = if b.scrolled_at == 0 { 0.0 } else if since < STAYS_NS { 1.0 } else if since < STAYS_NS + FADES_NS { 1.0 - (since - STAYS_NS).to_f32() / FADES_NS.to_f32() } else { 0.0 }

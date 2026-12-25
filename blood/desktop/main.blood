@@ -259,7 +259,7 @@ priv fn ask_pictures(mut s: State) {
 }
 
 /// The icons also drawn on pink or red, where they are white in both themes.
-priv const ON_COLOR: [str; 14] = ["external", "play", "plus", "close", "arrow_up", "temporary", "check", "loader", "mic", "arrow_right", "chevron_left", "chevron_right", "arrow_down_to_line", "message_square"]
+priv const ON_COLOR: [str; 15] = ["file", "external", "play", "plus", "close", "arrow_up", "temporary", "check", "loader", "mic", "arrow_right", "chevron_left", "chevron_right", "arrow_down_to_line", "message_square"]
 
 /// Loads the icons in the theme's colors. The window holds 256 images at once, pictures in chats included, so only what the theme uses is kept.
 priv fn load_icons(mut s: State, mut sh: ui.Window) needs { ui.WindowHost, Place } {
@@ -286,8 +286,9 @@ priv fn load_icon(mut s: State, mut sh: ui.Window, name: str, body: str) needs {
     s.icons.insert(name.clone(), id)
 }
 
-priv fn open_link(url: str) -> bool needs { std.sys.Process } {
+priv fn open_link(url: str) -> bool needs { std.sys.Process, nako_windows.C } {
     if !url.starts_with("https://") && !url.starts_with("http://") { return false }
+    if std.os.target() is .Windows { return nako_windows.open_link(url) }
     let ran = (try std.sys.run_bytes(std.sys.Command { program: "xdg-open", args: [url.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
     // A browser started by this call may still be running when the time is up.
     ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
@@ -306,6 +307,7 @@ pub struct Lines {
     pub watch: view std.sync.Channel<str>,
     pub links: view std.sync.Channel<str>,
     pub files: view std.sync.Channel<FileAsk>,
+    pub saves: view std.sync.Channel<FileAsk>,
     pub tabs: view std.sync.Channel<TabAsk>,
     pub desks: view std.sync.Channel<DeskAsk>,
     pub views: view std.sync.Channel<ViewAsk>,
@@ -353,6 +355,17 @@ pub fn open_window(updates_on: bool) -> (ui.app.Runner<ui.app.Main, Msg>, State,
     (move r, move s, Kept { first })
 }
 
+priv const NO_WINDOW: u8 = 2
+
+/// Windows shows nothing when a program without a console ends, so this says why.
+priv fn say_no_window(log: str) needs { std.sys.Fs, nako_windows.C } {
+    if !(std.os.target() is .Windows) { return }
+    let said = (try std.sys.Fs.read_text(log)).ok() ?? ""
+    let lines: Vec<str> = []
+    for line in said.split("\n") { let l = line.trim(); if l.len() > 0 && !lines.contains(l) && lines.len() < 8 { lines.push(l.clone()) } }
+    nako_windows.alert("Nako couldn’t open its window.\n\n${if lines.len() > 0 { std.text.join(lines, "\n") } else { "Windows gave no reason." }}\n\nThis is also in $log")
+}
+
 /// One turn of the window's loop. Returns the exit code once it is over.
 pub fn turn_window(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: State, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
     let going = r.next(mut s,
@@ -364,10 +377,10 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Stat
         { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) })
     if !going { return .Some(if s.relaunch { RELAUNCH } else { 0 }) }
     if !k.opened {
-        if !r.is_open(ui.app.MAIN) { return .Some(2) }
+        if !r.is_open(ui.app.MAIN) { return .Some(NO_WINDOW) }
         k.opened = true
     }
-    s.focused = r.window(ui.app.MAIN) is .Some(info) && info.focused
+    s.focused = r.focused(ui.app.MAIN)
     let changed = false
     let drag = ui.FileDrag { over: false, x: 0.0, y: 0.0 }
     let dropped: Option<str> = .None
@@ -427,7 +440,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<ui.app.Main, Msg>, mut s: Stat
     if watching != k.watched { k.watched = watching; let _ = l.watch.send(k.watched.clone()) }
     if s.link is .Some(url) { let _ = l.links.send(url.clone()); s.link = .None }
     if prepare(l.asks, l.pages, mut r, mut s, mut k.widths) { changed = true }
-    for ask in std.mem.replace(mut s.file_asks, []) { let _ = l.files.send(ask.clone()) }
+    for ask in std.mem.replace(mut s.file_asks, []) { if ask is .Save { .. } { let _ = l.saves.send(ask.clone()) } else { let _ = l.files.send(ask.clone()) } }
     for ask in std.mem.replace(mut s.tab_asks, []) { let _ = l.tabs.send(ask.clone()) }
     ask_all(l.asks, l.pages, poll_group(mut s))
     let due: Vec<Ask> = []
@@ -484,10 +497,10 @@ priv const LOOK_NS: u64 = 500_000_000
 /// Names a file with a made-up authority to trust as well. For tests: setting it keeps the app on this machine.
 priv const TEST_CA: str = "NAKO_BLOOD_TEST_CA"
 
-pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, std.sys.ProcSys } { run_app() } }
+pub fn main() -> u8 { provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } { run_app() } }
 
 /// Runs the app until its window closes.
-pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, std.sys.ProcSys } {
+pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } {
     let test_ca = std.sys.Env.var(TEST_CA) ?? ""
     let line = std.sync.Shared.new_mutex(Server {})
     defer std.sync.Shared.release_mutex(move line)
@@ -507,6 +520,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     defer std.sync.Channel.release(move links)
     let files: std.sync.Channel<FileAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move files)
+    let saves: std.sync.Channel<FileAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move saves)
     let tabs: std.sync.Channel<TabAsk> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move tabs)
     let desks: std.sync.Channel<DeskAsk> = std.sync.Channel.new(0)
@@ -533,6 +548,11 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     let desktop = this_desktop()
     let here = this_machine()
     let phone = nako_phone.C.here() == 1
+    let log = std.path.join(here.config, "log.txt")
+    if std.os.target() is .Windows {
+        let _ = nako_windows.private_folder(here.config)
+        let _ = nako_windows.start_log(log)
+    }
     let code = scope {
         let stop = std.tasks.scope_token()
         let caller = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, asks, news) } }
@@ -542,7 +562,10 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         let loader_d = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_asks(line, pages, news) } }
         let follower = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { follow_events(line, news, watch, stop) } }
         let opener = fork { while (try links.recv()).ok() is .Some(url) { if !(if phone { nako_phone.C.open(std.bytes.of_str(url)) == 1 } else { open_link(url) }) { let _ = news.send(News.NotOpened { url: url.clone() }) } } }
-        let filer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_files(line, files, news) } }
+        let filer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(line, files, news) } }
+        // Downloads can take long, so nothing else waits behind them.
+        let saver_a = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(line, saves, news) } }
+        let saver_b = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()), Loads.Machine(here.downloads.clone()) } { answer_files(line, saves, news) } }
         let tabber = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_tabs(line, tabs, news) } }
         let desker = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_desks(line, desks, news) } }
         let viewer = fork { provide { nako_tls.OpenSsl(test_ca), Wire.Direct, Place.Machine(here.clone()) } { answer_views(line, views, calls, heard, video, played, news) } }
@@ -562,10 +585,11 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
             s.on_phone = phone
             s.app_version = own.version.clone()
             choose_server(mut s, std.sys.Env.var("NAKO_BLOOD_URL") ?? "", std.sys.Env.var("NAKO_BLOOD_TOKEN") ?? "", test_ca.len() > 0)
-            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates }
+            let l = Lines { line, signs, alerts, asks, pages, news, watch, links, files, saves, tabs, desks, views, voice, looks, media, updates }
             let done: Option<u8> = .None
             let keys = PhoneKeys {}
             while done is .None { done = turn_window(l, mut r, mut s, mut k); if phone { turn_phone(l, mut r, mut s, mut keys) } }
+            if done == .Some(NO_WINDOW) { say_no_window(log) }
             write_saved(mut s, mut k.written)
             done ?? 0
         }
@@ -575,6 +599,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         pages.close()
         links.close()
         files.close()
+        saves.close()
         tabs.close()
         desks.close()
         views.close()
@@ -590,6 +615,8 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
         follower.join_ok()
         opener.join_ok()
         filer.join_ok()
+        saver_a.join_ok()
+        saver_b.join_ok()
         tabber.join_ok()
         desker.join_ok()
         viewer.join_ok()

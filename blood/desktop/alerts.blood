@@ -97,6 +97,7 @@ priv fn show_and_listen(first: Alert, asks: std.sync.Channel<Alert>, news: std.s
 }
 
 pub fn answer_alerts(asks: std.sync.Channel<Alert>, news: std.sync.Channel<News>) needs { std.sys.Process } {
+    if std.os.target() is .Windows { while (try asks.recv()).ok() is .Some(_) { let _ = news.send(News.AlertFailed) }; return }
     while (try asks.recv()).ok() is .Some(alert) {
         match (try show_and_listen(alert, asks, news)) {
             .Ok(done) => if done { return },

@@ -463,8 +463,12 @@ pub fn run_editor(mut s: State, mut w: Widths, mut sh: ui.Window, room: f32) -> 
             },
             .Paste => {
                 let text = sh.clipboard_read() ?? ""
-                // Copied files come with their paths as text.
-                if s.edit.plain { insert(mut s, text) } else if text.len() == 0 || text.starts_with("/") || text.starts_with("file://") { s.files_for = box_name(s); s.file_asks.push(.Paste { text }) } else { insert(mut s, text) }
+                // Copied files come with their paths as text. On Windows they don't, and a picture can come with text of its own.
+                if s.edit.plain { insert(mut s, text) } else if std.os.target() is .Windows {
+                    insert(mut s, text)
+                    s.files_for = box_name(s)
+                    s.file_asks.push(.Paste { text: "" })
+                } else if text.len() == 0 || text.starts_with("/") || text.starts_with("file://") { s.files_for = box_name(s); s.file_asks.push(.Paste { text }) } else { insert(mut s, text) }
             },
             .Insert(text) => insert(mut s, text),
             .Undo => swap(mut s, true),

@@ -832,6 +832,21 @@ struct TriVOut {
     @location(1) color: vec4f,
     @location(2) @interpolate(flat) clip_ix: u32,
 }
+// A plain solid quad over the whole area being drawn, so its edges are never seen.
+@fragment
+fn solid_fs(in: QuadVOut) -> @location(0) vec4<f32> { return f16x4(quads[in.iid].fill); }
+
+// The kept picture onto the window, pixel for pixel.
+@vertex
+fn show_vs(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    return vec4<f32>(f32(vid & 1u) * 4.0 - 1.0, f32(vid >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn show_fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(image_tex, vec2<i32>(at.xy), 0);
+}
+
 @vertex
 fn tri_vs(@builtin(vertex_index) v: u32, @builtin(instance_index) i: u32) -> TriVOut {
     let t = triangles[i];

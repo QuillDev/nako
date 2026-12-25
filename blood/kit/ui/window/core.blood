@@ -184,6 +184,8 @@ pub struct ShellCore {
     priv runs_fresh: bool = false
     /// True when at least one entry in `last_runs` is remembered as auto-loosened for re-presents.
     priv has_auto_loose: bool = false
+    /// Pixels a point, as `Ephemera.grain`.
+    grain: f32 = 1.0
     /// True while `sync_moving_run_loose` has stamped `1.0` into `fb.runs` awaiting `restore_auto_loose`.
     priv loose_applied: bool = false
 }
@@ -388,6 +390,10 @@ pub fn ShellCore.restore_auto_loose(mut c: ui.engine.ShellCore) {
     c.loose_applied = false
 }
 
+/// Whether `px` is a whole number of pixels. A run moved by that much looks the same at rest, so it needs no loosening.
+@budget(max_heap_allocs: 0)
+priv fn whole_step(px: f32) -> bool { (px - std.f32.floor(px + 0.5)).abs() < 0.002 }
+
 /// Temporarily sets `TextRun.loose = 1.0` on onscreen runs whose effective layout anchor moved
 /// since the previous onscreen frame while `active` is true (when `shift == (0, 0)` and the
 /// caller left `loose == 0.0`), eliminating 1 px baseline snapping during smooth layout
@@ -425,6 +431,7 @@ pub fn ShellCore.sync_moving_run_loose(mut c: ui.engine.ShellCore, active: bool)
         let moved = same_slot && std.f32.is_finite(ax) && std.f32.is_finite(ay)
             && std.f32.is_finite(prev.x) && std.f32.is_finite(prev.y)
             && ((ax - prev.x).abs() > 0.0001 || (ay - prev.y).abs() > 0.0001)
+            && !(whole_step((ax - prev.x) * c.grain) && whole_step((ay - prev.y) * c.grain))
         let next_auto = false
         if active && r.loose == 0.0 && sh[0u64] == 0.0 && sh[1u64] == 0.0 && (moved || was_ours) {
             c.fb.runs[i] = ui.engine.TextRun { loose: 1.0, ..r }

@@ -6,6 +6,10 @@ pub struct FileRef { pub session: str, pub path: str, pub row: Option<i64> }
 pub enum FileAsk {
     Show { file: FileRef },
     Save { file: FileRef },
+    /// Asks how large a file is.
+    Size { file: FileRef },
+    /// Shows a saved file in its folder.
+    ShowFolder { path: str },
     /// Fetches a picture at its own size, for the viewer.
     Full { file: FileRef },
     /// Draws the page at `at` of a PDF, for the viewer.
@@ -107,6 +111,7 @@ pub fn listed_files(list: str) -> Vec<str> {
         let low = lower(uri)
         let from: u64 = if low.starts_with("file:///") { 7 } else if low.starts_with("file://localhost/") { 16 } else { continue }
         let path = decoded(cut(uri, from, uri.len()))
+        if std.os.target() is .Windows && path.len() > 2 && path.byte(2) == ':' { path = cut(path, 1, path.len()) }
         if !path.contains("\0") { out.push(path) }
     }
     out
@@ -119,7 +124,7 @@ priv fn whole_file(server: Server, file: FileRef) -> Option<Vec<u8>> needs { Pla
 }
 
 pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<FileAsk>, news: std.sync.Channel<News>)
-    needs { Place, Wire, std.sys.Clock }
+    needs { Place, Wire, Loads, std.sys.Clock }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         let server = server_on(line)
@@ -153,14 +158,14 @@ pub fn answer_files(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.syn
                 tell(line, server, news, News.Previewed { path: file.path.clone(), sheet, page })
             },
             .Save { file } => {
-                let item = try {
-                    let bytes = call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, true)}").with_max_response_bytes(MAX_FILE))?
-                    if Place.save(file_name(file.path), bytes) is .Some(path) { News.Saved { path } } else { News.Failed { error: "Couldn't save ${file_name(file.path)}" } }
-                } catch {
-                    Refused { message } => News.Failed { error: message },
-                }
+                let item = try { News.Saved { path: file.path.clone(), to: Loads.save(line, server, news, file)? } } catch { Refused { message, status } => News.NotSaved { path: file.path.clone(), error: message, gone: status == 404 } }
                 tell(line, server, news, move item)
             },
+            .Size { file } => {
+                let item = try { News.Sized { path: file.path.clone(), size: Loads.size(server, file_url(file, true))? } } catch { Refused { message, status } => News.NotSaved { path: file.path.clone(), error: message, gone: status == 404 } }
+                tell(line, server, news, move item)
+            },
+            .ShowFolder { path } => if !Loads.show(path) { tell(line, server, news, News.Failed { error: "Could not open the folder." }) },
             .Peek { path } => {
                 if is_picture(path) {
                     let got = Place.read(path, MAX_FILE)

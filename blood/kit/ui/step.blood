@@ -3723,7 +3723,7 @@ priv fn sync_hover_state(mut shown: ui.engine.Shown, mut out: ui.engine.Projecte
 }
 
 @budget(max_heap_allocs: 0)
-fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameKind {
+fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32, precise: bool) -> ui.engine.FrameKind {
     w.hover_only_paint = false
     w.eph.pointer_x = x
     w.eph.pointer_y = y
@@ -3732,7 +3732,9 @@ fn on_wheel<Msg>(mut w: Scene<Msg>, x: f32, y: f32, dy: f32) -> ui.engine.FrameK
     let moved = false
     loop {
         let .Some((s, idx)) = w.scroll_range_below(x, y, cursor) else { break () }
-        if s.most > 0.0 && w.eph.scroll_by(ui.Id { bits: s.key }, dy, s.most, w.now_ns) {
+        let id = ui.Id { bits: s.key }
+        // A notch glides. A trackpad's own small steps don't.
+        if s.most > 0.0 && (if precise || !(w.motion.pref is .Full) { w.eph.scroll_by(id, dy, s.most, w.now_ns) } else { w.eph.glide_by(id, dy, s.most, w.now_ns) }) {
             moved = true
             break ()
         }
@@ -3927,7 +3929,7 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             }
             (need, .Done)
         }
-        ui.Input.Wheel { x, y, dy } => (on_wheel(mut w, x, y, dy), .Done)
+        ui.Input.Wheel { x, y, dy, precise, .. } => (on_wheel(mut w, x, y, dy, precise), .Done)
         ui.Input.Pan { x, y, dy } => (on_pan(mut w, x, y, dy), .Done)
         ui.Input.Key { key, mods } => {
             let reveal = w.eph.pointer_focus

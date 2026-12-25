@@ -107,7 +107,7 @@ What the Rust desktop app in `clients/` does, and where the Blood app stands. Ta
 | Pictures in messages | Real server | Desktop app on the TypeScript server |
 | Full-size picture viewer | Real server | Desktop app on both servers |
 | Step through pictures, zoom, show in chat | Real server | Desktop app on both servers. Stepping by the right arrow key, zoom by the wheel |
-| Download a file | Real server | Desktop app on the TypeScript server. A PDF, saved from the viewer |
+| Download a file | Real server | Desktop app on the TypeScript server. A PDF, saved from the viewer. Zips in the download view, desktop app on both servers: a small one, a taken name, other letters, one that is gone and one of 140 MB. Quill also used it on real Windows (build 4adfc13a). Show in folder is not confirmed anywhere |
 
 ## Composer
 
@@ -119,7 +119,7 @@ What the Rust desktop app in `clients/` does, and where the Blood app stands. Ta
 | Attach by typed path | Real server | Desktop app on both servers, with no picker installed. The file was sent. Return in the dialog attaches it, but the message box does not take the keyboard back; left as it is |
 | Attachment thumbnails and text previews | Real server | Desktop app on the TypeScript server. Picture and text tiles. Opening a tile full size was not tried |
 | Drop files on the window | Real server | Desktop app on both servers, on X11 from a GTK app, then sent. The browser app did it on the TypeScript server, by script. Wayland was only tried on the fake. Dropping on a reply to a request was not tried |
-| Paste files and pictures | Real server | Desktop app on both servers (Blood server at 7b828fff), with a stand-in for `wl-paste`: two copied files, then a copied picture, all sent. The browser app did it on the TypeScript server, by script. Real clipboard not tried |
+| Paste files and pictures | Real server | Desktop app on both servers (Blood server at 7b828fff), with a stand-in for `wl-paste`: two copied files, then a copied picture, all sent. The browser app did it on the TypeScript server, by script. Quill also pasted a screenshot on real Windows (build 4adfc13a). Copied files there were only tried under Wine |
 | Model picker | Real server | Desktop app on the TypeScript server, in an open chat. Picking a preset saved. Presets only, as the Rust app shows the owner |
 | Slash commands | Real server | Desktop app on the TypeScript server. The list in an open chat; none was run. A new chat offers none, as in the Rust app. Printed output was seen on the fake |
 | `$skill` suggestions | Real server | Desktop app on the TypeScript server, with a made-up skill. The list only; none was picked |
@@ -128,7 +128,7 @@ What the Rust desktop app in `clients/` does, and where the Blood app stands. Ta
 | Drafts kept per chat and after a restart | Real server | Desktop app on both servers. One chat. Attached files are not kept |
 | Read-only note for Slack, Discord and scheduled chats | Real server | Desktop app on both servers. Slack only. Private Google chats were only tried on the fake |
 | Slack chats: who said it, earlier messages, labelled links | Real server | Browser app on the TypeScript server, desktop app on both servers, with a made-up chat. Earlier messages were unfolded on desktop only. Selecting text in them was not tried |
-| Dictation: record, cancel, to draft, and send | Real server | Desktop app on both servers, with a made-up microphone playing a tone and a made-up speech program. Linux only |
+| Dictation: record, cancel, to draft, and send | Real server | Desktop app on both servers, with a made-up microphone playing a tone and a made-up speech program. Quill also used it on real Windows (build 4adfc13a), with a real microphone and real transcription |
 
 ## Chat files
 

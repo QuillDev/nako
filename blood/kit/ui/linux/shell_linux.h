@@ -64,6 +64,10 @@
 #define BENCH_MAX   512u
 #define MAX_OUTPUTS 8u
 #define TICK_NS     8333333uLL
+// Without a graphics card the processor draws every frame, so animations take fewer.
+#define SLOW_TICK_NS 33333333uLL
+// Points a mouse wheel scrolls a notch, as in Chromium and the Rust app.
+#define WHEEL_NOTCH 120
 #define WL_FRAME_WAIT_NS 100000000uLL
 
 #define EV_TICK   1u
@@ -199,6 +203,7 @@ typedef struct LinuxShell {
     xcb_atom_t            net_max_v, net_max_h, net_moveresize, wm_change_state;
     xcb_atom_t            xdnd_selection, xdnd_types, xdnd_copy, uri_list;
     bool                  axis_fine;
+    int32_t               axis_steps;
 
     // Keyboard: xkbcommon state, and key repeat on Wayland (X11 repeats on its own).
     struct xkb_context   *xkb_ctx;

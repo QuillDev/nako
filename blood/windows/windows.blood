@@ -1,0 +1,112 @@
+/// What the desktop app asks of Windows itself. Text is UTF-8.
+namespace nako_windows
+
+pub shareable extern service C {
+    /// Lets only this user open a file or folder, then reads that back. Makes a folder that isn't there; its parent must exist. Returns 1 when nobody but the user, the system and administrators can open it.
+    @target(os: "windows")
+    priv fn make_private(path: [u8], folder: i32) -> i32 = "nako_windows_make_private";
+    @target(os: "windows")
+    priv fn is_private(path: [u8]) -> i32 = "nako_windows_is_private";
+    /// Sends what would be printed as errors to a file, started over each time.
+    @target(os: "windows")
+    priv fn start_log(path: [u8]) -> i32 = "nako_windows_start_log";
+    /// Shows a message box, and waits until it is closed.
+    @target(os: "windows")
+    priv fn alert(text: [u8]) -> i32 = "nako_windows_alert";
+    /// Opens a web address in the user's browser. Returns 1 when it did.
+    @target(os: "windows")
+    priv fn open_link(url: [u8]) -> i32 = "nako_windows_open_link";
+    /// Asks for files. Fills in their paths, one per line, and returns how many bytes that took, 0 when none were picked, or less when it can't ask.
+    @target(os: "windows")
+    priv fn pick(pictures: i32, mut into: [u8]) -> i64 = "nako_windows_pick";
+    /// Looks for files or a picture on the clipboard, and holds what it finds. 1 is files, one path a line, 2 a PNG, 3 a picture as RGBA of `size`, 0 neither, and -1 a clipboard that won't open.
+    @target(os: "windows")
+    priv fn look_at_clipboard(mut size: [i32]) -> i32 = "nako_windows_look_at_clipboard";
+    /// How many bytes the last look found.
+    @target(os: "windows")
+    priv fn clipboard_size() -> i64 = "nako_windows_clipboard_size";
+    /// Copies them out and lets them go.
+    @target(os: "windows")
+    priv fn take_clipboard(mut into: [u8]) -> i32 = "nako_windows_take_clipboard";
+    /// Shows a file in its folder. Returns 1 when it did.
+    @target(os: "windows")
+    priv fn show_file(path: [u8]) -> i32 = "nako_windows_show_file";
+    /// The user's downloads folder. Returns its length, or 0.
+    @target(os: "windows")
+    priv fn downloads(mut into: [u8]) -> i64 = "nako_windows_downloads";
+    /// Starts recording the microphone as 16-bit mono sound. Returns 1 when it did.
+    @target(os: "windows")
+    priv fn mic_open(rate: i32) -> i32 = "nako_windows_mic_open";
+    /// Waits up to `ms` for sound. Returns how many bytes came, 0 for none yet, or less when the microphone is gone.
+    @target(os: "windows")
+    priv fn mic_read(ms: i32, mut into: [u8]) -> i64 = "nako_windows_mic_read";
+    @target(os: "windows")
+    priv fn mic_close() = "nako_windows_mic_close";
+    /// The running program's path. Returns its length, or 0.
+    @target(os: "windows")
+    priv fn program(mut into: [u8]) -> i64 = "nako_windows_program";
+    /// 1 when apps should be light, 0 when dark.
+    @target(os: "windows")
+    priv fn light() -> i32 = "nako_windows_light";
+}
+
+pub fn private_folder(path: str) -> bool needs { C } { std.os.target() is .Windows && C.make_private(std.bytes.of_str(path), 1) == 1 }
+pub fn private_file(path: str) -> bool needs { C } { std.os.target() is .Windows && C.make_private(std.bytes.of_str(path), 0) == 1 }
+pub fn is_private(path: str) -> bool needs { C } { std.os.target() is .Windows && C.is_private(std.bytes.of_str(path)) == 1 }
+pub fn start_log(path: str) -> bool needs { C } { std.os.target() is .Windows && C.start_log(std.bytes.of_str(path)) == 1 }
+pub fn alert(text: str) needs { C } { if std.os.target() is .Windows { let _ = C.alert(std.bytes.of_str(text)) } }
+pub fn open_link(url: str) -> bool needs { C } { std.os.target() is .Windows && C.open_link(std.bytes.of_str(url)) == 1 }
+pub fn show_file(path: str) -> bool needs { C } { std.os.target() is .Windows && C.show_file(std.bytes.of_str(path)) == 1 }
+pub fn light() -> bool needs { C } { std.os.target() is .Windows && C.light() == 1 }
+
+pub fn program() -> str needs { C } {
+    if !(std.os.target() is .Windows) { return "" }
+    let into: Vec<u8> = Vec.filled(4096, 0)
+    let n = C.program(mut into)
+    if n > 0 { std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()]) } else { "" }
+}
+
+/// The downloads folder, wherever the user keeps it.
+pub fn downloads() -> Option<str> needs { C } {
+    if !(std.os.target() is .Windows) { return .None }
+    let into: Vec<u8> = Vec.filled(4096, 0)
+    let n = C.downloads(mut into)
+    if n > 0 { .Some(std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()])) } else { .None }
+}
+
+/// Only one thread may record, and it closes the microphone when done.
+pub fn open_mic(rate: u64) -> bool needs { C } { std.os.target() is .Windows && C.mic_open(rate.to_i32()) == 1 }
+pub fn close_mic() needs { C } { if std.os.target() is .Windows { C.mic_close() } }
+
+/// Adds the sound that came within `ms` to `pcm`. False when the microphone is gone.
+pub fn read_mic(ms: u64, mut pcm: std.bytes.Bytes) -> bool needs { C } {
+    if !(std.os.target() is .Windows) { return false }
+    let into: Vec<u8> = Vec.filled(65_536, 0)
+    let n = C.mic_read(ms.to_i32(), mut into)
+    if n > 0 { pcm.push_bytes(into.view_of()[0..n.to_u64()]) }
+    n >= 0
+}
+
+pub enum Copied { Files(Vec<str>), Png(Vec<u8>), Picture { w: u32, h: u32, rgba: Vec<u8> } }
+
+/// The files or the picture on the clipboard. Only one thread may ask.
+pub fn copied() -> Option<Copied> needs { C } {
+    if !(std.os.target() is .Windows) { return .None }
+    let size: [i32; 2] = [0, 0]
+    let kind = C.look_at_clipboard(mut size)
+    if kind <= 0 { return .None }
+    let bytes: Vec<u8> = Vec.filled(C.clipboard_size().to_u64(), 0)
+    if C.take_clipboard(mut bytes) != 1 { return .None }
+    if kind == 1 { return .Some(Copied.Files([line.clone() for line in std.text.from_utf8_lossy(bytes.view_of()).split("\n") if line.len() > 0])) }
+    if kind == 2 { return .Some(Copied.Png(bytes)) }
+    .Some(Copied.Picture { w: size[0].to_u32(), h: size[1].to_u32(), rgba: bytes })
+}
+
+/// `.None` when the picker couldn't open.
+pub fn pick(pictures: bool) -> Option<Vec<str>> needs { C } {
+    if !(std.os.target() is .Windows) { return .None }
+    let into: Vec<u8> = Vec.filled(262_144, 0)
+    let n = C.pick(if pictures { 1 } else { 0 }, mut into)
+    if n < 0 { return .None }
+    .Some([line.clone() for line in std.text.from_utf8_lossy(into.view_of()[0..n.to_u64()]).split("\n") if line.len() > 0])
+}

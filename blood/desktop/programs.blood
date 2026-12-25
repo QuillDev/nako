@@ -32,11 +32,17 @@ pub enum ProgramAsk {
     Line { name: str, text: str },
 }
 
+/// A chat as a program hears of it. `own` marks the one in its panel.
+@derive(std.Json)
+pub struct ProgramChat { pub id: str, pub title: str, pub status: Option<str>, pub own: bool }
+
 pub struct Programs {
     pub running: Vec<str> = [],
     /// Why one isn't running.
     pub errors: Map<str, str> = Map.new(),
     pub asks: Vec<ProgramAsk> = [],
+    /// The last line each heard about each chat.
+    pub told: Map<str, Map<str, str>> = Map.new(),
 }
 
 /// This computer, as a module names it.
@@ -50,7 +56,7 @@ pub fn program_of(m: ModuleInfo) -> Option<str> {
     .None
 }
 
-priv fn program_here(s: State, name: str) -> Program {
+pub fn program_here(s: State, name: str) -> Program {
     if s.prefs.programs.lookup(name) is .Some(p) && p.server == s.origin { p.clone() } else { Program { server: s.origin.clone() } }
 }
 
@@ -79,14 +85,15 @@ pub fn sync_programs(mut s: State) {
         if s.programs.running.contains(w.name) { continue }
         s.programs.running.push(w.name.clone())
         let _ = s.programs.errors.remove(w.name)
+        let _ = s.programs.told.remove(w.name)
         s.programs.asks.push(.Start(w.clone()))
     }
 }
 
 /// Applies what a program said.
-pub fn heard_program(mut s: State, name: str, what: ProgramNews) -> Vec<Ask> {
+pub fn heard_program(mut s: State, name: str, what: ProgramNews) -> Vec<Ask> needs { std.sys.Clock } {
     match what {
-        .Clicked => (),
+        .Clicked => return click_program(mut s, name),
         .Moved(at) => { let p = program_here(s, name); p.at = .Some(at); s.prefs.programs.insert(name.clone(), p) },
         .Ended(why) => { s.programs.running.retain { n => n != name }; s.programs.errors.insert(name.clone(), why.clone()) },
     }

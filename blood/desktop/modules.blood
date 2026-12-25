@@ -275,10 +275,10 @@ pub fn secret_made(mut s: State, turn: u64, field: str, name: str) needs { std.s
 }
 
 /// Runs the inputs waiting in one box. The editor works on the message box, so lend it this box's text.
-priv fn run_box(mut s: State, mut w: Widths, mut sh: ui.Window, mut b: TextBox) -> bool needs { ui.WindowHost, std.sys.Clock } {
+priv fn run_box(mut s: State, mut w: Widths, mut sh: ui.Window, mut b: TextBox, room: f32 = BOX_ROOM) -> bool needs { ui.WindowHost, std.sys.Clock } {
     let draft = std.mem.replace(mut s.draft, b.text.clone())
     let edit = std.mem.replace(mut s.edit, b.edit.clone())
-    let (changed, _) = run_editor(mut s, mut w, mut sh, BOX_ROOM)
+    let (changed, _) = run_editor(mut s, mut w, mut sh, room)
     b.text = std.mem.replace(mut s.draft, move draft)
     b.edit = std.mem.replace(mut s.edit, move edit)
     changed

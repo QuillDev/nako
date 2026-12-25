@@ -44,6 +44,8 @@ pub enum Ask {
     /// Puts a queued message into the running turn.
     SendNow { session: str, id: str, timestamp: f64 },
     Create { text: str, files: Vec<str>, model: Option<ModelSelection>, temporary: bool },
+    /// Says something in the chat beside a module's program, or starts that chat.
+    TellProgram { name: str, session: str, id: str, text: str },
     ChatModel { session: str },
     Load,
     CacheRates,
@@ -164,6 +166,8 @@ pub enum News {
     Groups { groups: Vec<ChatGroup> },
     /// From a module's program on this computer.
     Program { name: str, what: ProgramNews },
+    /// What was said beside it reached `session`, or didn't.
+    ProgramTold { name: str, id: str, session: str, row: Option<i64>, error: str },
     Idle { group: str, result: IdleResult },
     Speaking { id: u64, secs: u64, level: f32 },
     Heard { id: u64, text: str },
@@ -388,6 +392,15 @@ priv fn answer(server: Server, ask: Ask) -> Option<News>
                     .Ok(delivery) => .Some(News.Sent { session: session.clone(), id: id.clone(), delivery }),
                     .Err(e) => .Some(News.NotSent { session: session.clone(), id: id.clone(), text: text.clone(), files: files.clone(), error: e.message }),
                 }
+            },
+            .TellProgram { name, session, id, text } => {
+                let sent: Result<Delivery, Refused> = if session.len() > 0 { try post_form(server, "/api/sessions/${segment(session)}/messages", [("text", text.clone()), ("id", id.clone())], []) } else { .Err(Refused { message: "", status: 404 }) }
+                // The chat was deleted, so another one starts.
+                if sent is .Err(e) && e.status == 404 { sent = try post_form(server, "/api/sessions", [("text", text.clone())], []) }
+                .Some(match move sent {
+                    .Ok(d) => News.ProgramTold { name: name.clone(), id: id.clone(), session: if d.session.len() > 0 { d.session.clone() } else { session.clone() }, row: d.row_id, error: "" },
+                    .Err(e) => News.ProgramTold { name: name.clone(), id: id.clone(), session: session.clone(), row: .None, error: e.message },
+                })
             },
             .SendNow { session, id, timestamp } => {
                 let sent = try post(server, "/api/sessions/${segment(session)}/send-now", SendNowBody { id: id.clone(), timestamp })

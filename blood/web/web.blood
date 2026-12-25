@@ -146,7 +146,7 @@ priv struct View {
     asks: Vec<nako_desktop.ViewAsk> = [], sounds: Vec<nako_desktop.Heard> = [], taken: Vec<nako_desktop.ViewAsk> = [], heard: Vec<nako_desktop.Heard> = []
 }
 
-priv struct Main { r: ui.app.Runner<ui.app.Main, nako_desktop.Msg>, s: nako_desktop.State, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, page: str = "" }
+priv struct Main { r: ui.app.Runner<nako_desktop.Win, nako_desktop.Msg>, s: nako_desktop.State, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, page: str = "" }
 
 priv linear struct App { ch: Channels, main: Main }
 

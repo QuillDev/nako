@@ -216,6 +216,8 @@ pub enum Msg {
     /// Something done in the Users page's dialogs.
     Access(AccessOp),
     Module(ModuleOp),
+    /// In the chat beside a module's program.
+    Panel(PanelOp),
     Service(ServiceOp),
     Master(MasterOp),
     Context(ContextOp),
@@ -417,6 +419,7 @@ pub struct State {
     /// The modules the server has, as last heard.
     pub offered: Vec<ModuleInfo> = [],
     pub programs: Programs = Programs {},
+    pub panel: Panel = Panel {},
     /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
     pub stale: bool = true,
     pub expanded: Set<str> = Set.new(),
@@ -989,6 +992,7 @@ priv fn sent_to(s: State, id: str, asked: str) -> str {
 priv fn prune_outbox(mut s: State) {
     prune_for(mut s, s.page.clone())
     prune_for(mut s, mini_page(s))
+    prune_for(mut s, panel_page(s))
 }
 
 priv fn prune_for(mut s: State, page: Page) {
@@ -1128,6 +1132,7 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             let known = s.chats.find_index({ c => c.id == f.session })
             // A new chat isn't listed yet, and a group moves up when one of its chats does.
             let asks: Vec<Ask> = if known is .Some(i) && s.chats[i].group is .None { [] } else { [Ask.List] }
+            if s.panel.of.len() > 0 && f.session == panel_session(s) { asks.append_move(read_panel(s)) }
             if f.session == dive_session(s) { asks.push(read_dive(s, f.session)); return asks }
             // The server sends a chat's own events only to a window that has it open, so this is how the thread in the box hears of them.
             if s.dock.mini.len() > 0 && f.session == s.dock.mini { asks.append_move([read_mini(s), Ask.Overview { group: s.dock.group.clone() }]); return asks }
@@ -1151,9 +1156,10 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             }
         },
         "request.closed" => drop_request(mut s, f.id),
-        "alert" => if s.prefs.alerts && !s.focused { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) },
+        "alert" => if s.prefs.alerts && !s.focused && (s.panel.of.len() == 0 || f.session != panel_session(s)) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) },
         "session.moved" => {
             for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
+            for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p); s.panel.stale = true } }
             if s.open == f.from {
                 // What was being typed moves along.
                 close_reply(mut s)
@@ -1207,8 +1213,8 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
             s.error = move error
             if s.open.len() > 0 { return [refresh(s)] }
         },
-        .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s) },
-        .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true },
+        .MiniOpened { page, since } => { take_mini(mut s, move page, since); prune_outbox(mut s); s.panel.stale = true },
+        .MiniNotOpened { session, error } => { s.minis.insert(session, MiniThread { error }); s.stale = true; s.panel.stale = true },
         .Older { page, before } => {
             s.loading_older = false
             if s.page.session == page.session && (s.page.cursor ?? s.page.start) == before {
@@ -1386,6 +1392,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .AppUpdated(update) => heard_update(mut s, move update),
         .Relaunch => { s.relaunch = true; s.closing = true },
         .Groups { groups } => s.groups = move groups,
+        .ProgramTold { name, id, session, row, error } => return program_told(mut s, name, id, session, row, error),
         .Program { name, what } => return heard_program(mut s, name, what),
         .Idle { group, result } => {
             if group != s.dock.group { return [] }
@@ -1656,7 +1663,10 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Copy(text) => s.copy = .Some(text),
         .OpenOutside(url) => s.link = .Some(url),
         .OpenLink(url) => {
-            if target_of(url, s.origin) is .Some(target) { return open_target(mut s, target) }
+            if target_of(url, s.origin) is .Some(target) {
+                if s.panel.of.len() > 0 { close_panel(mut s); s.raise = .Some("") }
+                return open_target(mut s, target)
+            }
             s.link = .Some(url)
         },
         .Older => {
@@ -1765,6 +1775,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Access(op) => act_access(mut s, move op),
         .Service(op) => act_service(mut s, move op),
         .Module(op) => return act_module(mut s, move op),
+        .Panel(op) => return act_panel(mut s, move op),
         .Unfold(key) => {
             s.set.unfolded = if s.set.unfolded == key { "" } else { key }
             let _ = s.set.typed.remove("menu-filter")

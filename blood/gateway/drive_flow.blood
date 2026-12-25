@@ -9,6 +9,8 @@ pub struct DriveRequest { pub file: str, pub comment: str, pub item: str, pub na
 /// Comments waiting for an answer, and answers waiting to be posted.
 pub const DRIVE_ASKED: str = "comment_watch:default:asked:"
 pub const DRIVE_ANSWERS: str = "comment_watch:default:answer:"
+/// The reply under each open request that says Nako is on it. The answer replaces it.
+pub const DRIVE_ACKS: str = "comment_watch:default:ack:"
 
 priv const DRIVE_RETRY_MS: i64 = 60_000
 priv const DRIVE_TRIES: u64 = 3

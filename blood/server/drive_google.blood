@@ -123,6 +123,7 @@ priv fn google_json(login: str, method: http.Method, url: str, body: Option<std.
     let wait: u64 = 1
     for go in 0..7 {
         let said = try { GoogleWeb.call(login, method, url, sent, ms)? } catch { Refused { message, .. } => fail GoogleFault { why: message } }
+        if method == .Delete && said.status >= 200 && said.status <= 299 { return .Null }
         if said.status >= 200 && said.status <= 299 { return std.json.Value.parse(said.text) ?? fail GoogleFault { why: "Google's answer couldn't be read" } }
         if !retry || go == 6 || !is_passing(said.status, said.text) { fail GoogleFault { status: said.status, why: said.why.clone(), body: said.text.clone() } }
         let until = std.sys.Clock.now() + std.num.min<u64>(std.num.parse_u64(said.retry_after) ?? wait, 180) * 1_000_000_000

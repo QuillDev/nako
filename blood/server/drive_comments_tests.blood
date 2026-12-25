@@ -65,3 +65,30 @@ test "the judge sees what else the same person just wrote on the file" {
     let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
     assert recent_comments(comments, comments[0], "nako") == "these charts don't line up"
 }
+
+test "an answer replaces its own taking-a-look reply, is never posted twice, and never takes another request's" {
+    let ack = "nako here: \u{1F440} taking a look"
+    let replies = json_items(nako_gateway.parse_json("[${comment("r1", true, ack)},${comment("ask2", false, "and this?")},${comment("r2", true, ack)}]")?)
+    assert answer_step(replies, "nako here: 27.", "r1", ["r1", "r2"], "nako") == .Edit { reply: "r1" }
+    // The second one was posted, but the server never heard so.
+    assert find_ack(replies, "", ["r1"], "nako") == "r2" && find_ack(replies, "", ["r1", "r2"], "nako") == ""
+    let after = json_items(nako_gateway.parse_json("[${comment("r1", true, "nako here: 27.")}]")?)
+    assert answer_step(after, "nako here: 27.", "r1", ["r1"], "nako") == .Done
+    // An addition, or an answer whose reply someone deleted, gets one of its own.
+    assert answer_step(after, "nako here: 28 now.", "r1", ["r1"], "nako") == .Add && answer_step([], "nako here: 27.", "r1", ["r1"], "nako") == .Add
+}
+
+test "a taking-a-look reply goes up while a request is open, and comes down if it is closed without an answer" {
+    assert ack_step("", true, false) == .Post && ack_step("r1", true, false) == .Wait
+    assert ack_step("r1", false, true) == .Wait && ack_step("r1", false, false) == .Remove
+}
+
+test "the owner is told about an answer, not about the reply it replaces" {
+    let file = CommentFile { id: "notes", name: "Notes", mime: "", home: "", added_at: 1_000_000.0 }
+    let looking = comment("top", false, "plan?", "[${comment("r1", true, ack_text("nako"))}]")
+    let (now, told) = reply_notices(file, "nako", [nako_gateway.parse_json(looking)?], std.json.Value.Null, { id => id.clone() })
+    assert told.len() == 0
+    let answered = comment("top", false, "plan?", "[${comment("r1", true, "nako here: 27.")}]")
+    let after = reply_notices(file, "nako", [nako_gateway.parse_json(answered)?], js_object(now), { id => id.clone() }).1
+    assert after.len() == 1 && !after[0].edited
+}

@@ -37,7 +37,11 @@ priv enum DriveAsk {
     MayAsk { file: str },
     /// The oldest answer that still has to be posted, and that it was.
     Answer,
-    Answered { id: str },
+    /// `item` is the request it answered.
+    Answered { id: str, item: str },
+    /// The next "taking a look" reply to post or remove, and that one was posted. Without a reply it is forgotten.
+    Ack,
+    Acked { item: str, reply: Option<str> },
     Checked { files: Vec<str>, error: Option<str> },
     Get { key: str },
     Set { key: str, value: Option<str> },
@@ -56,8 +60,54 @@ priv enum DriveAsk {
 
 priv enum DriveAnswer {
     Done, Files { files: Vec<CommentFile>, since: Option<f64> }, Ids { ids: Vec<str> }, Model { model: Option<nako_agent.model.TurnModel>, prompts: std.json.Value },
-    Value { value: Option<str> }, Rows { rows: Vec<(str, str)> }, Turn { session: str, text: str }, Watches { files: Vec<CommentWatch> }, Watching { file: CommentWatch }, Removed { yes: bool }, Answer { id: str, value: std.json.Value },
+    Value { value: Option<str> }, Rows { rows: Vec<(str, str)> }, Turn { session: str, text: str }, Watches { files: Vec<CommentWatch> }, Watching { file: CommentWatch }, Removed { yes: bool },
+    /// `ack` is the reply to replace, or "" when none is known. `held` are all the known ones.
+    Answer { id: str, value: std.json.Value, ack: str, held: Vec<str> },
+    Ack { ack: DriveAck, remove: bool, held: Vec<str> },
     No { status: u16, why: str },
+}
+
+/// A "taking a look" reply. `reply` is "" until its posting was confirmed.
+priv struct DriveAck { item: str, file: str, comment: str, reply: str }
+
+@derive(Copy, Eq)
+priv enum AckStep { Wait, Post, Remove }
+
+/// An answer takes the reply over, so it stays while one waits to be posted. A request closed without an answer takes it away.
+priv fn ack_step(reply: str, open: bool, answering: bool) -> AckStep {
+    if answering { return .Wait }
+    if !open { return .Remove }
+    if reply == "" { .Post } else { .Wait }
+}
+
+priv fn saved_acks() -> Vec<DriveAck> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<DriveAck> = []
+    for row in nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ACKS)? {
+        let v = std.json.Value.parse(row.value) ?? std.json.Value.Null
+        out.push(DriveAck { item: row.key[nako_gateway.DRIVE_ACKS.len()..].clone(), file: nako_gateway.json_text(v, "file") ?? "", comment: nako_gateway.json_text(v, "comment") ?? "", reply: nako_gateway.json_text(v, "reply") ?? "" })
+    }
+    out
+}
+
+priv fn save_ack(a: DriveAck) needs { sql.Db } fails { sql.Error } {
+    nako_agent.db.set_kv("${nako_gateway.DRIVE_ACKS}${a.item}", js_object([("file", js_text(a.file)), ("comment", js_text(a.comment)), ("reply", js_text(a.reply))]).encode())?
+}
+
+priv fn next_ack(acks: Vec<DriveAck>) -> Option<(DriveAck, bool)> needs { sql.Db } fails { sql.Error } {
+    if acks.len() == 0 { return .None }
+    let answers = nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS)?
+    for a in acks {
+        let step = ack_step(a.reply, nako_agent.db.get_kv("${nako_gateway.DRIVE_ASKED}${a.item}")?.is_some(), answers.any({ r => r.key.starts_with("${nako_gateway.DRIVE_ANSWERS}${a.item}:") }))
+        if step != .Wait { return .Some((a.clone(), step == .Remove)) }
+    }
+    .None
+}
+
+priv fn held_replies(acks: Vec<DriveAck>) -> Vec<str> { [a.reply.clone() for a in acks if a.reply != ""] }
+
+/// Whether an answer or a "taking a look" reply has to go out.
+priv fn replies_due() -> bool needs { sql.Db } fails { sql.Error } {
+    nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS)?.len() > 0 || next_ack(saved_acks()?)?.is_some()
 }
 
 /// Reaches the database thread.
@@ -88,7 +138,7 @@ pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now
         realm.with_mutex { mut r => r.watch.answers.insert(id, told.clone()) }
     }
     if realm.with_mutex({ mut r => now_ms >= r.watch.looked_ms + 1000 }) {
-        let due = (nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS) ?? []).len() > 0
+        let due = replies_due() ?? false
         realm.with_mutex { mut r => r.watch.looked_ms = now_ms; r.watch.replies_due = due }
     }
 }
@@ -140,11 +190,27 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
         .MayAsk { file } => return .Removed { yes: nako_gateway.drive_chat(nako_gateway.get_config()?, file).is_some() },
         .Answer => {
             let rows = nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS)?
-            if rows.len() > 0 { return .Answer { id: rows[0].key[nako_gateway.DRIVE_ANSWERS.len()..].clone(), value: std.json.Value.parse(rows[0].value) ?? std.json.Value.Null } }
+            if rows.len() > 0 {
+                let value = std.json.Value.parse(rows[0].value) ?? std.json.Value.Null
+                let item = nako_gateway.json_text(value, "item") ?? ""
+                let acks = saved_acks()?
+                return .Answer { id: rows[0].key[nako_gateway.DRIVE_ANSWERS.len()..].clone(), value, ack: match acks.find({ a => a.item == item }) { .Some(a) => a.reply.clone(), .None => "" }, held: held_replies(acks) }
+            }
         }
-        .Answered { id } => nako_agent.db.delete_kv("${nako_gateway.DRIVE_ANSWERS}$id")?,
+        .Answered { id, item } => { nako_agent.db.delete_kv("${nako_gateway.DRIVE_ANSWERS}$id")?; nako_agent.db.delete_kv("${nako_gateway.DRIVE_ACKS}$item")? }
+        .Ack => {
+            let acks = saved_acks()?
+            if next_ack(acks)? is .Some((ack, remove)) { return .Ack { ack: ack.clone(), remove, held: held_replies(acks) } }
+        }
+        .Acked { item, reply } => match reply {
+            .Some(id) => if saved_acks()?.find({ a => a.item == item }) is .Some(a) { save_ack(DriveAck { reply: id.clone(), ..a.clone() })? },
+            .None => nako_agent.db.delete_kv("${nako_gateway.DRIVE_ACKS}$item")?,
+        },
         .Keep { file, items, messages, requests } => {
-            for r in requests { nako_agent.db.set_kv("${nako_gateway.DRIVE_ASKED}${r.item}", r.json().encode())? }
+            for r in requests {
+                nako_agent.db.set_kv("${nako_gateway.DRIVE_ASKED}${r.item}", r.json().encode())?
+                save_ack(DriveAck { item: r.item.clone(), file: r.file.clone(), comment: r.comment.clone(), reply: "" })?
+            }
             return .Ids { ids: keep_comments_read(file, items, messages)? }
         }
         .Checked { files, error } => for id in files {
@@ -270,7 +336,8 @@ priv fn reply_notices(file: CommentFile, name: str, comments: Vec<std.json.Value
     for c in comments {
         let thread = nako_gateway.json_text(c, "id") ?? ""
         for reply in json_items(nako_gateway.json_get(c, "replies")) {
-            if !is_signed(reply, name) { continue }
+            // The owner hears about the answer that replaces it.
+            if !is_signed(reply, name) || is_ack(reply, name) { continue }
             let id = nako_gateway.json_text(reply, "id") ?? ""
             let text = nako_gateway.json_text(reply, "content") ?? ""
             let told = nako_gateway.json_text(before, id)

@@ -174,32 +174,70 @@ priv fn drive_request(config: std.json.Value, file: CommentFile, c: DriveCandida
     nako_gateway.DriveRequest { file: file.id.clone(), comment, item: item_id(c.item), name, text, due: made_ms(c.item) ?? 0 }
 }
 
-/// Whether the thread already has this answer. One whose confirmation was lost is found here, so it isn't posted twice.
-priv fn is_answered(file: str, comment: str, text: str) -> bool needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
-    let now = read_drive("", "files/${url_part(file)}/comments/${url_part(comment)}", [("fields", "id,replies($COMMENT_FIELDS)")])?
-    json_items(nako_gateway.json_get(now, "replies")).any({ r => is_mine(r) && nako_agent.text.trim(comment_text(r)) == text })
+/// What stands under a request until its answer replaces it.
+priv fn ack_text(name: str) -> str { "$name here: \u{1F440} taking a look" }
+
+priv fn is_ack(item: std.json.Value, name: str) -> bool { is_mine(item) && nako_agent.text.trim(comment_text(item)) == ack_text(name) }
+
+/// A thread's replies as they are now.
+priv fn thread_replies(file: str, comment: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    json_items(nako_gateway.json_get(read_drive("", "files/${url_part(file)}/comments/${url_part(comment)}", [("fields", "id,replies($COMMENT_FIELDS)")])?, "replies"))
 }
 
-/// Posts what finished turns answered.
+/// The "taking a look" reply of a request, or "". One whose confirmation was lost is found in the thread, unless another request has it.
+priv fn find_ack(replies: Vec<std.json.Value>, reply: str, held: Vec<str>, name: str) -> str {
+    for r in replies { if is_ack(r, name) && (if reply == "" { !held.contains(item_id(r)) } else { item_id(r) == reply }) { return item_id(r) } }
+    ""
+}
+
+@derive(Eq)
+priv enum AnswerStep { Done, Edit { reply: str }, Add }
+
+/// An answer whose confirmation was lost is already there, so it isn't posted twice.
+priv fn answer_step(replies: Vec<std.json.Value>, text: str, reply: str, held: Vec<str>, name: str) -> AnswerStep {
+    if replies.any({ r => is_mine(r) && nako_agent.text.trim(comment_text(r)) == text }) { return .Done }
+    let at = find_ack(replies, reply, held, name)
+    if at == "" { .Add } else { .Edit { reply: at } }
+}
+
+/// Adds a reply, or replaces the one named. Answers its id.
+priv fn put_reply(file: str, comment: str, reply: str, text: str) -> str needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let at = "${DRIVE_API}files/${url_part(file)}/comments/${url_part(comment)}/replies"
+    let body: Option<std.json.Value> = .Some(js_object([("content", js_text(text))]))
+    item_id(if reply == "" { google_json("", .Post, "$at?fields=id", body, GOOGLE_MS, false)? } else { google_json("", .Patch, "$at/${url_part(reply)}?fields=id", body, GOOGLE_MS, false)? })
+}
+
+/// Anything but a plain refusal is tried again.
+priv fn give_up_reply(f: GoogleFault, what: str) needs { std.sys.Stdio } fails { GoogleFault } {
+    if !is_gone(f) && f.status != 400 { fail f.clone() }
+    std.sys.Stdio.eprintln("comment watch: $what: ${f.why}")
+}
+
+/// Posts what finished turns answered, then says which new requests are being looked at.
 priv fn post_answers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str) needs { GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
     while !is_closing(realm) {
-        let .Answer { id, value } = desk_ask(.Answer)? else { return }
+        let .Answer { id, value, ack, held } = desk_ask(.Answer)? else { break }
         let file = nako_gateway.json_text(value, "file") ?? ""
         let comment = nako_gateway.json_text(value, "comment") ?? ""
         try {
             let text = nako_agent.text.trim(nako_agent.text.head("$name here: ${nako_agent.text.trim(nako_gateway.json_text(value, "text") ?? "")}", 4000))
-            if !is_answered(file, comment, text)? {
-                let _ = google_json("", .Post, "${DRIVE_API}files/${url_part(file)}/comments/${url_part(comment)}/replies?fields=id", .Some(js_object([("content", js_text(text))])), GOOGLE_MS, false)?
+            match answer_step(thread_replies(file, comment)?, text, ack, held, name) {
+                .Done => {}
+                .Edit { reply } => { let _ = put_reply(file, comment, reply, text)? }
+                .Add => { let _ = put_reply(file, comment, "", text)? }
             }
-        } catch {
-            GoogleFault { status, why, body } => {
-                let f = GoogleFault { status, why, body }
-                // Anything but a plain refusal is tried again.
-                if !is_gone(f) && f.status != 400 { fail f }
-                std.sys.Stdio.eprintln("comment watch: an answer couldn't be posted: ${f.why}")
-            }
-        }
-        let _ = desk_ask(.Answered { id })?
+        } catch { GoogleFault { status, why, body } => give_up_reply(GoogleFault { status, why, body }, "an answer couldn't be posted")? }
+        let _ = desk_ask(.Answered { id, item: nako_gateway.json_text(value, "item") ?? "" })?
+    }
+    while !is_closing(realm) {
+        let .Ack { ack, remove, held } = desk_ask(.Ack)? else { return }
+        let reply: Option<str> = .None
+        try {
+            let at = find_ack(thread_replies(ack.file, ack.comment)?, ack.reply, held, name)
+            if remove { if at != "" { let _ = google_json("", .Delete, "${DRIVE_API}files/${url_part(ack.file)}/comments/${url_part(ack.comment)}/replies/${url_part(at)}", .None, GOOGLE_MS, false)? } }
+            else { reply = .Some(if at == "" { put_reply(ack.file, ack.comment, "", ack_text(name))? } else { at }) }
+        } catch { GoogleFault { status, why, body } => give_up_reply(GoogleFault { status, why, body }, "a reply couldn't be posted or removed")? }
+        let _ = desk_ask(.Acked { item: ack.item.clone(), reply })?
     }
 }
 

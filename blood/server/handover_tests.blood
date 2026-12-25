@@ -1,20 +1,30 @@
 namespace nako_server
 
-test "the home's work moves only to a live next server, one step at a time, and comes back when that one is gone" {
-    let now = HandNow { holds: true, next: true, eased: false, given: false, passes: false, quiet: false }
-    assert hand_step(now) == .Ease
-    now.eased = true
-    assert hand_step(now) == .Stay
-    now.passes = true
-    assert hand_step(now) == .Give
-    now.given = true
-    assert hand_step(now) == .Stay
-    now.quiet = true
-    assert hand_step(now) == .LetGo
-    now.next = false
-    assert hand_step(now) == .Resume
-    now.holds = false
-    assert hand_step(now) == .Take
-    now.next = true
-    assert hand_step(now) == .Stay
+test "new work moves at once, then Slack and Discord, and the lock only once the old server's passes are over" {
+    let old = HandNow { holds: true, next: true, moved: false, hears: true, offered: false, passes: false, quiet: false }
+    assert hand_step(old) == .Move
+    old.moved = true
+    assert hand_step(old) == .Stay
+    old.quiet = true
+    assert hand_step(old) == .Give
+    old.hears = false
+    assert hand_step(old) == .Stay
+    old.passes = true
+    assert hand_step(old) == .LetGo
+    old.holds = false
+    assert hand_step(old) == .Stay
+}
+
+test "the next server listens as soon as it may, and takes the lock after" {
+    let new = HandNow { holds: false, next: false, moved: false, hears: false, offered: true, passes: true, quiet: true }
+    assert hand_step(new) == .Hear
+    new.hears = true
+    assert hand_step(new) == .Take
+}
+
+test "the old server goes on when the next one is gone" {
+    let old = HandNow { holds: true, next: false, moved: true, hears: false, offered: false, passes: false, quiet: false }
+    assert hand_step(old) == .Resume
+    old.holds = false
+    assert hand_step(old) == .Take
 }

@@ -6,7 +6,7 @@ exec(open(here + "/connectors.py").read().split("\nsrv = None; finished = False\
 import datetime, shutil
 def free():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
-SCRIPTS["zlinger"] = [(8, "slow answer")]; SCRIPTS["zportal"] = [(9, "portal answer")]; SCRIPTS["zhalt"] = [(60, "never said")]
+SCRIPTS["zlinger"] = [(24, "slow answer")]; SCRIPTS["zportal"] = [(26, "portal answer")]; SCRIPTS["zhalt"] = [(60, "never said")]
 door = free(); said = 7000; logs = []
 on.update({"NAKO_SHARED_HOME": "1", "NAKO_BLOOD_FRONT_PORT": str(door), "NAKO_BLOOD_FRONT_PORTAL_PORT": str(web), "NAKO_DRAIN_TIMEOUT_S": "20", "NAKO_BLOOD_CRON": "1"})
 def dsay(text):
@@ -41,12 +41,18 @@ try:
     say("UMATE", "C1", "<@UBOT> zcount one"); dsay("zdiscord one"); until("the first answers", lambda: sposts("42 orders") == 1 and dcount("7 parcels") == 1)
     check("one server answers through the proxy", (sposts("42 orders"), dcount("7 parcels")) == (1, 1), log())
     # The clock looks every 30 seconds. `early` still runs when the next server comes, and `due` comes due after that.
-    os.makedirs(home + "/scripts", exist_ok=True); os.makedirs(home + "/cron", exist_ok=True); open(home + "/cron/jobs.json", "w").write(json.dumps({"jobs": [job("early", 0, "sleep 6"), job("due", 45)]}))
+    os.makedirs(home + "/scripts", exist_ok=True); os.makedirs(home + "/cron", exist_ok=True); open(home + "/cron/jobs.json", "w").write(json.dumps({"jobs": [job("early", 0, "sleep 14"), job("due", 45)]}))
     until("the first job", lambda: ran("early"), 40)
     talk, halt = call("/sessions", "zportal")["session"], call("/sessions", "zhalt")["session"]; until("the Portal's turns", lambda: all(any(w in json.dumps(a) for a in asked) for w in ("zportal", "zhalt")))
     say("UMATE", "C2", "<@UBOT> zlinger"); until("the slow turn", lambda: any("zlinger" in json.dumps(a) for a in asked)); began = time.time()
     servers.append(server()); sent = 1; down = 0
-    while not works(1) and time.time() < began + 25:
+    port = lambda: open(home + "/servers/serving").read().split()[0]; was = port()
+    until("new traffic on the next server", lambda: port() != was, 10); early_done = inbox("early"); fresh = call("/sessions", "zcount fresh")["session"]
+    until("a new chat's answer", lambda: any("42 orders" in (t or "") for t in told(fresh)), 10)
+    check("new traffic and turns go to the new server while a job still runs on the old one", port() != was and early_done == 0 and any("42 orders" in (t or "") for t in told(fresh)), [was, port(), early_done, told(fresh), log()])
+    sent += 1; say("UMATE", "C1", f"<@UBOT> zcount {sent}"); dsay(f"zdiscord {sent}"); until("Slack on the new server", lambda: "hears Slack and Discord now" in open(logs[1]).read(), 10)
+    check("Slack and Discord move before the job is over", "hears Slack and Discord now" in open(logs[1]).read() and inbox("early") == 0, log())
+    while not works(1) and time.time() < began + 35:
         sent += 1; say("UMATE", "C1", f"<@UBOT> zcount {sent}"); dsay(f"zdiscord {sent}"); down += not up(); time.sleep(0.4)
     check("the new server takes over while the old one still works", works(1) and sposts("slow answer") == 0 and servers[0].poll() is None, [time.time() - began, log()])
     check("the job that ran was finished first, once", (ran("early"), inbox("early")) == (1, 1), [ran("early"), inbox("early"), log()])
@@ -69,7 +75,7 @@ try:
     until("the next job", lambda: inbox("due"), 70); check("the job that came due later ran once, on the new server", (ran("due"), inbox("due"), ran("early")) == (1, 1, 1), [ran("due"), inbox("due"), ran("early"), log()])
     a = sposts("42 orders"), dcount("7 parcels"); say("UMATE", "C1", "<@UBOT> zcount after"); dsay("zdiscord after"); until("answers from the new server", lambda: (sposts("42 orders"), dcount("7 parcels")) == (a[0] + 1, a[1] + 1))
     # A next server that dies while it takes over.
-    servers.append(server()); until("the old one easing", lambda: "the next server is up" in open(logs[1]).read()); servers[2].kill(); servers[2].wait()
+    servers.append(server()); until("the old one easing", lambda: "new work goes to the next server" in open(logs[1]).read()); servers[2].kill(); servers[2].wait()
     a = sposts("42 orders"), dcount("7 parcels"); say("UMATE", "C1", "<@UBOT> zcount kept"); dsay("zdiscord kept"); until("answers after the next one died", lambda: (sposts("42 orders"), dcount("7 parcels")) == (a[0] + 1, a[1] + 1), 25)
     check("a next server that dies leaves this one working", servers[1].poll() is None and (sposts("42 orders"), dcount("7 parcels")) == (a[0] + 1, a[1] + 1) and up(), [servers[1].poll(), a, log()])
     check("no token is in a log", not any("fake-" in open(l).read() for l in [*logs, top + "/front-log"]))

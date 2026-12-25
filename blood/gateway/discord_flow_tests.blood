@@ -21,7 +21,7 @@ layer DiscordWeb.Room(room: std.sync.Shared<std.sync.Mutex<DiscordRoom>>): Disco
     }
 }
 
-priv enum DiscordStep { Say { text: str }, Answer { text: str }, Posts { n: u64 }, Block, Pause, Findings, Decline, Blocked }
+priv enum DiscordStep { Say { text: str }, SayAs { id: str, text: str }, Answer { text: str }, Posts { n: u64 }, Block, Pause, Findings, Decline, Blocked }
 
 /// Plays the steps against the real turn runner with one worker. Returns the posts.
 priv fn play_discord(steps: Vec<DiscordStep>) -> Vec<str>
@@ -49,6 +49,7 @@ priv fn play_discord(steps: Vec<DiscordStep>) -> Vec<str>
             let crew = fork { work_discord(work) }
             for step in steps {
                 if step is .Say { text } { let _ = work.send(DiscordWork.Event { event: discord_dm("202", text), edit: false }) }
+                if step is .SayAs { id, text } { let _ = work.send(DiscordWork.Event { event: json_with(discord_dm("202", text), "id", json_str(id)), edit: false }) }
                 if step is .Block { let _ = try nako_agent.db.set_kv("access:default:discord-users", "[]") }
                 if step is .Findings { let _: Option<()> = try discord_request("accept", "compose"); state.requests_due = true }
                 if step is .Decline { let _: Option<()> = try discord_request("decline", "queued"); state.requests_due = true }
@@ -71,6 +72,8 @@ priv fn play_discord(steps: Vec<DiscordStep>) -> Vec<str>
             crew.join_ok()
         }
     }
+    // A chat with a message still noted as running would never get an owner's answer.
+    if state.runs.len() > 0 { fail Refused { why: "a message is still waiting for its answer" } }
     room.with_mutex { mut r => r.posts.clone() }
 }
 
@@ -80,6 +83,16 @@ test "a teammate's direct message is answered once, in parts, even after a rate 
         let posts = play_discord([.Say { text: "count orders" }, .Answer { text: long }, .Posts { n: 2 }])?
         assert posts == ["7001: ${"a".repeat(1500)}", "-: ${"b".repeat(1500)}"]
         assert sql"SELECT count(*) FROM platform_events WHERE detail = 'replied'".scalar_opt<i64>()? == Option<i64>.Some(2)
+    }
+}
+
+test "a message sent while an answer is being written gets its own answer, and the first one isn't lost" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let posts = play_discord([
+            .SayAs { id: "7001", text: "count orders" }, .Pause, .SayAs { id: "7002", text: "and returns?" }, .Pause, .Answer { text: "12 orders" }, .Pause,
+            .SayAs { id: "7003", text: "and refunds?" }, .Pause, .Answer { text: "3 returns" }, .Answer { text: "1 refund" }, .Posts { n: 3 },
+        ])?
+        assert posts == ["7001: 12 orders", "7002: 3 returns", "7003: 1 refund"]
     }
 }
 

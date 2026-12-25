@@ -97,7 +97,8 @@ pub enum DiscordAnswer { No, Yes, AskPlace { m: DiscordMessage, token: str, team
 /// Reaches the database thread. A refusal stops the message.
 pub shareable service DiscordDesk { fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused }; }
 
-priv struct DiscordRun { chat: str, reply_to: str }
+/// `joined` is set for a message that joined a running turn instead of starting one.
+priv struct DiscordRun { chat: str, reply_to: str, joined: bool = false }
 
 pub struct DiscordState { pub bot: str, pub my_account: str, runs: Map<str, DiscordRun> = Map.new(), count: u64 = 0,
     /// Chats where returned findings are being written up, and the messages waiting for that.
@@ -153,6 +154,10 @@ priv fn start_discord(mut s: DiscordState, p: DiscordPlan) -> DiscordAnswer need
     s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone() })
     let took = try SlackAgent.accept(task)
     if took is .Ok(how) && how is .Started { return .Started { chat: p.chat.clone() } }
+    if took is .Ok(how) && how is .Queued {
+        s.runs.insert(id.clone(), DiscordRun { chat: p.chat.clone(), reply_to: p.m.id.clone(), joined: true })
+        return .Yes
+    }
     let _ = s.runs.remove(id)
     if took is .Err(e) { fail Refused { why: e.why.clone() } }
     .Yes
@@ -249,6 +254,8 @@ pub fn answer_discord_ask(mut s: DiscordState, ask: DiscordAsk) -> DiscordAnswer
 /// Turns a finished turn into a reply to post. None when it isn't this chat's.
 pub fn finish_discord(mut s: DiscordState, done: SlackDone) -> Option<DiscordReplyJob> needs { sql.Db } fails { sql.Error } {
     let run = match done.back { .Some(b) => DiscordRun { chat: b.chat.clone(), reply_to: (b.thread ?? "").clone() }, .None => s.runs.remove(done.id) ?? return .None }
+    // Once the turn is over, no message that joined it waits for an answer.
+    if !done.more && !s.runs.values().any({ r => r.chat == run.chat && !r.joined }) { s.runs.retain { _, r => r.chat != run.chat } }
     s.requests_due = true
     let row = nako_agent.db.get_session(done.session)? ?? return .None
     let at = parse_discord_chat(run.chat) ?? return .None

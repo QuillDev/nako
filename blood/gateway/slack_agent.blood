@@ -25,6 +25,8 @@ priv struct SlackLive { session: str, route: str = "", back: Option<SlackBack> =
     first_try: Option<bool> = .None,
     /// A teammate's access ended, so the turn failed instead of being stopped by them.
     lost: bool = false,
+    /// Its last answer is on its way, so the next message it reads is the one it answers now.
+    answered: bool = false,
     /// Whose links to their own messages this turn was given. Its answer needs each of them to still be allowed.
     links: Vec<EventLinks> = [] }
 
@@ -266,6 +268,19 @@ priv fn keep_turn(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Jo
     errdefer drop_uploads(uploads)
     hand_out(mut all, jobs, mut live)?
     for note in live.turn.take_notices() {
+        // Discord answers each message on its own. A Slack thread gets one reply.
+        if live.plan.ask.session.source == "discord" && !live.worker {
+            if note is .Answered { text } && may_go_on(live.plan) {
+                all.done.push(SlackDone { id: live.task.clone(), session: session.clone(), outcome: "success", text: text.clone(), more: true, back: back_of(live) })
+                live.answered = true
+            }
+            if note is .Steered { id, .. } && live.answered {
+                live.answered = false
+                live.task = id.clone()
+                // News of an ended command has no message to answer under.
+                live.back = if id == "" { .Some(SlackBack { chat: (live.plan.ask.session.chat_id ?? "").clone(), thread: .None }) } else { .None }
+            }
+        }
         if note is .Finished { result } {
             if result.status == "switched" { watch_jobs(mut all, live); all.switches.push(live.clone()); return }
             if result.status == "paused" {

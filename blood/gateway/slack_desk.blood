@@ -28,6 +28,8 @@ pub enum SlackAccepted { Started, Queued, Later, Stopped }
 
 /// How a turn ended. `sent_here` means one of its tools already posted the answer in this conversation.
 pub struct SlackDone { pub id: str, pub session: str, pub outcome: str, pub text: str, pub paused: bool = false, pub sent_here: bool = false,
+    /// The turn goes on with a message that joined it, whose answer comes under that message's own id.
+    pub more: bool = false,
     /// `text` is a note anyone in the chat may read, posted instead of the usual one about a failure.
     pub notice: bool = false,
     /// The turn asked for a code change and nothing was proposed.

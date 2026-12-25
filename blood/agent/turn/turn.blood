@@ -66,6 +66,8 @@ pub enum Notice {
     ToolStarted { call: nako_agent.db.ToolCall },
     ToolFinished { call: nako_agent.db.ToolCall, content: str, failed: bool },
     Steered { id: str, text: str, row_id: i64 },
+    /// A complete answer, given while other messages wait. The turn goes on with those.
+    Answered { text: str },
     /// What came of a message sent into the running reply. `accepted` only when the provider confirmed it.
     SendSettled { id: str, accepted: bool },
     /// The provider waits for the owner's answer before running a tool.
@@ -466,6 +468,7 @@ priv fn reply_ended(mut t: Turn, error: Option<nako_agent.model.ModelError>) nee
         })?
     }
     if h.calls.len() > 0 { run_tools(mut t, h.calls)?; return }
+    if t.waiting.len() > 0 && h.text != "" { t.notices.push(.Answered { text: h.text.clone() }) }
     if add_waiting(mut t)? || t.next_speaker { begin_round(mut t)? } else { finish(mut t, "completed") }
 }
 

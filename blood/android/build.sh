@@ -4,7 +4,7 @@
 set -euo pipefail
 umask 077
 cd "$(dirname "$0")"
-BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.20/blood}
+BLOOD=${BLOOD:-$HOME/.blood/toolchains/v0.0.23/blood}
 sdk=${ANDROID_HOME:-$HOME/.local/share/android-toolchain/sdk}
 export ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-$(ls -1d "$sdk"/ndk/* | sort -V | tail -n 1)}
 deps=${NAKO_ANDROID_DEPS:-$HOME/.cache/nako-android-deps}

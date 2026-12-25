@@ -1,0 +1,21 @@
+[Unit]
+Description=Nako (%i)
+Wants=nako-front.service
+After=nako-front.service network-online.target
+Conflicts=nako-server.service nako-bun.service nako-bun-supervisor.service nako-portal.service
+
+[Service]
+Type=exec
+WorkingDirectory=%h
+UMask=0077
+EnvironmentFile=%h/.config/nako/server.env
+EnvironmentFile=%h/.local/share/nako/blood/slots/%i.env
+Environment=NAKO_BLOOD_EXTENSION=%h/.local/share/nako/blood/slots/%i/extensions/nako-passkeys
+ExecStart=%h/.local/share/nako/blood/slots/%i/nako
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=1900
+
+[Install]
+WantedBy=default.target

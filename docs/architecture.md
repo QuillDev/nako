@@ -80,9 +80,10 @@ Blood skips a pure test when nothing it uses has changed.
 ## What is built
 
 - The proxy holds Slack and Discord and takes the GitHub and Drive webhooks. It can also pass the Portal's connections on (`NAKO_BLOOD_FRONT_PORTAL_PORT`), and one made while the server is down waits up to a minute for the next.
-- One server runs at a time. An update waits for its running work, then replaces it. Messages wait in the proxy meanwhile.
+- Two servers can run during an update (`server/handover.blood`). The new one starts beside the old one and takes over once the old one's jobs and checks are done. The old one finishes its turns and stops. If the new one dies first, the old one goes on.
+- The installer does this only on a machine set up with two slots (`release/systemd-pair`). Anywhere else an update still waits for running work and replaces the one server, while messages wait in the proxy.
 - One runner type holds the running turns of scheduled jobs, Slack, Discord, Portal and members' chats. Each platform keeps its own details beside a turn.
 - The runner decides whether a message starts a turn, joins the running one or waits. Only scheduled jobs use the common message and let it start and finish their turns. The others still check permissions, start, finish and save turns in their own code.
 - Many decisions still read the database, and so do their tests.
 
-Next, in order: those steps into the runner, then two servers during an update. Update this list in the change that finishes each part.
+Next: those steps into the runner. Update this list in the change that finishes each part.

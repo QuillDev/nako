@@ -1,0 +1,15 @@
+[Unit]
+Description=Nako's proxy, which keeps listening while servers are replaced
+Requires=nako-server.socket
+After=nako-server.socket network-online.target
+Conflicts=nako-bun.service nako-bun-supervisor.service nako-portal.service
+
+[Service]
+Type=exec
+UMask=0077
+Sockets=nako-server.socket
+EnvironmentFile=%h/.config/nako/server.env
+EnvironmentFile=%h/.local/share/nako/blood/slots/front.env
+ExecStart=%h/.local/share/nako/blood/current/nako front
+Restart=on-failure
+RestartSec=1

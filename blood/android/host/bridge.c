@@ -19,7 +19,7 @@
 static JavaVM *vm;
 static jclass phone;
 static pthread_key_t leaving;
-static atomic_int light, backs;
+static atomic_int light, backs, front;
 
 static void detach(void *env) { (void)env; (*vm)->DetachCurrentThread(vm); }
 
@@ -101,6 +101,7 @@ int nako_phone_save(const uint8_t *name, size_t name_n, const uint8_t *bytes, si
 int nako_phone_typing(int on) { return call_on("onTyping", on != 0); }
 int nako_phone_light(void) { return atomic_load(&light); }
 int nako_phone_leave(void) { return call_on("leave", true); }
+int nako_phone_front(void) { return atomic_load(&front); }
 int nako_phone_backs(void) { return atomic_load(&backs); }
 
 // Blood's runtime links this, and Android only has it from version 14. The app starts no programs on a phone.
@@ -202,6 +203,7 @@ static void set_window(JNIEnv *env, jclass c, jobject surface, jint w, jint h, j
 }
 
 static void event(JNIEnv *env, jclass c, jint kind, jint mods, jint a, jint b) { (void)env; (void)c; ui_android_event((uint32_t)kind, (uint32_t)mods, a, b); }
+static void set_front(JNIEnv *env, jclass c, jboolean on) { (void)env; (void)c; atomic_store(&front, on); }
 static void set_light(JNIEnv *env, jclass c, jboolean on) { (void)env; (void)c; atomic_store(&light, on); }
 static void back(JNIEnv *env, jclass c) { (void)env; (void)c; atomic_fetch_add(&backs, 1); }
 
@@ -215,7 +217,7 @@ JNIEXPORT jint JNI_OnLoad(JavaVM *given, void *reserved) {
     phone = (*env)->NewGlobalRef(env, found);
     static const JNINativeMethod METHODS[] = {
         { "start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", start }, { "window", "(Landroid/view/Surface;IIF)V", set_window }, { "event", "(IIII)V", event },
-        { "light", "(Z)V", set_light }, { "back", "()V", back },
+        { "light", "(Z)V", set_light }, { "front", "(Z)V", set_front }, { "back", "()V", back },
     };
     return (*env)->RegisterNatives(env, phone, METHODS, sizeof METHODS / sizeof *METHODS) == 0 ? JNI_VERSION_1_6 : JNI_ERR;
 }

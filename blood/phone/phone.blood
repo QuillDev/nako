@@ -16,6 +16,8 @@ pub shareable extern service C {
     pub fn light() -> i32 = "nako_phone_light";
     /// Goes to the home screen, and leaves the app running.
     pub fn leave() -> i32 = "nako_phone_leave";
+    /// 1 while the app is on the screen. Android gives it no network behind another app.
+    pub fn front() -> i32 = "nako_phone_front";
     /// How many times Back was pressed.
     pub fn backs() -> i32 = "nako_phone_backs";
 }

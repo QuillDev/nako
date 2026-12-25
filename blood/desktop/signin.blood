@@ -121,6 +121,16 @@ priv fn swap_tls(tls: http.TlsStream, text: str) -> str needs { http.Tls } fails
     std.text.from_utf8_lossy(got.view_of())
 }
 
+/// Connects within `DIAL_NS`. It tries again after a failure, because a phone gets its network back a moment after the app is on the screen.
+priv fn dial_soon(host: str, port: u16) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } {
+    let until = std.sys.Clock.now() + DIAL_NS
+    while std.sys.Clock.now() < until {
+        let dialed = try nako_tls.dial(host, port, until)
+        match move dialed { .Ok(fd) => return .Some(move fd), .Err(_) => std.sys.Clock.sleep(std.time.millis(250)) }
+    }
+    .None
+}
+
 /// Fetches the headers of `origin` + `target` as the desktop app. `http` always calls itself
 /// "blood", and the server only gives a login to a client that says it is NakoDesktop.
 priv fn head_of(origin: str, target: str) -> str
@@ -132,7 +142,7 @@ priv fn head_of(origin: str, target: str) -> str
     let port = url.port ?? if secure { 443 } else { 80 }
     let host = if url.port is .Some(p) { "${url.host}:$p" } else { url.host.clone() }
     let text = "GET $target HTTP/1.1\r\nHost: $host\r\nUser-Agent: NakoDesktop/0.1.0 (Blood)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-    let dialed = (try nako_tls.dial(url.host, port, std.sys.Clock.now() + DIAL_NS)).ok()
+    let dialed = dial_soon(url.host, port)
     let .Some(fd) = move dialed else { fail away }
     if !secure {
         defer std.sys.Net.close_quiet(move fd)
@@ -158,8 +168,19 @@ priv fn cookie_for(origin: str, code: str, verifier: str) -> str
     fail Refused { message: "Portal rejected the sign-in code. Make sure you are signed in in your browser." }
 }
 
+/// Waits until a phone shows the app again. False when the user cancelled.
+priv fn in_front(asks: std.sync.Channel<SignAsk>) -> bool needs { nako_phone.C } {
+    while nako_phone.C.front() == 0 {
+        match asks.recv_timeout(TICK) {
+            .Ok(_) => return false,
+            .Err(why) => if why is .Closed { return false },
+        }
+    }
+    true
+}
+
 priv fn sign_in(origin: str, asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused, std.sys.IoError, std.os.Errno }
+    needs { nako_phone.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused, std.sys.IoError, std.os.Errno }
 {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
@@ -169,11 +190,11 @@ priv fn sign_in(origin: str, asks: std.sync.Channel<SignAsk>, news: std.sync.Cha
     let challenge = proof_text(std.crypto.sha256(std.bytes.of_str(verifier)))
     let _ = news.send(News.SignInUrl { url: "$origin/#/desktop?port=${std.sys.Net.local_port(listener)?}&state=$state&challenge=$challenge" })
     let code = wait_for_code(listener, state, asks)?
-    if code.len() == 0 { "" } else { cookie_for(origin, code, verifier)? }
+    if code.len() == 0 || !in_front(asks) { "" } else { cookie_for(origin, code, verifier)? }
 }
 
 pub fn answer_signs(asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>)
-    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+    needs { nako_phone.C, Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         match ask {

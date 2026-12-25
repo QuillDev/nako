@@ -2471,6 +2471,13 @@ pub struct ModuleChoice {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleClient {
+    pub programs: Vec<ModuleProgram>,
+    pub files: Vec<String>,
+    pub can: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleDestination {
     pub target: String,
     pub label: String,
@@ -2534,6 +2541,14 @@ pub struct ModuleInfo {
     pub error: Option<String>,
     pub fields: Vec<ModuleField>,
     pub settings: std::collections::HashMap<String, Option<ModuleValue>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    pub client: Option<ModuleClient>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleProgram {
+    pub platform: String,
+    pub file: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

@@ -78,6 +78,24 @@ pub type DownloadTarget = String;
 #[cfg(not(target_arch = "wasm32"))]
 pub type DownloadTarget = rune::FileHandle;
 
+#[derive(Clone, Debug)]
+pub struct ClientStart {
+    pub name: String,
+    pub program: String,
+    pub files: Vec<String>,
+    pub at: Option<(i32, i32)>,
+}
+
+#[derive(Debug)]
+pub enum ClientModuleEvent {
+    Clicked,
+    Moved(i32, i32),
+    /// It couldn't start, or closed by itself.
+    Ended(String),
+    /// The chat a message went to.
+    Told(Result<String, String>),
+}
+
 #[derive(Debug)]
 pub enum BackendCmd {
     Access(u64, crate::access::AccessRequest),
@@ -229,6 +247,15 @@ pub enum BackendCmd {
         session: String,
         request: std::sync::Arc<()>,
         since: Option<i64>,
+    },
+    /// Installs a module's client part and runs it.
+    StartClientModule(ClientStart),
+    StopClientModule(String),
+    /// Says something in the chat of a module's client part, or starts that chat.
+    TellClientModule {
+        name: String,
+        session: Option<String>,
+        text: String,
     },
     ReplyToThread {
         session: String,
@@ -663,6 +690,10 @@ pub enum BackendEvent {
     GroupArchiveIdleResult {
         group: String,
         result: GroupArchiveIdleResult,
+    },
+    ClientModule {
+        name: String,
+        event: ClientModuleEvent,
     },
     MiniThreadLoaded {
         session: String,

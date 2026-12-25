@@ -246,6 +246,27 @@ pub fn render_mini_transcript(
     reduced_motion: bool,
     k: &Kit,
 ) -> El {
+    let viewport = col()
+        .key("group-mini-scroll")
+        .w_full()
+        .h(260.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .child(mini_messages(s, session_id, messages, live, running, reduced_motion, k));
+    scroll_bar(k, "group-mini-scroll-area", "group-mini-scroll", viewport)
+        .w_full()
+        .h(260.0)
+}
+
+/// The messages of a chat shown small, without a scroller.
+pub fn mini_messages(
+    s: &AppState,
+    session_id: &str,
+    messages: &[HistoryMessage],
+    live: Option<&Live>,
+    running: bool,
+    reduced_motion: bool,
+    k: &Kit,
+) -> El {
     let blocks = build_transcript_blocks(messages, &[]);
     let refs = Rc::new(s.ref_lookup().with_files(session_id, &blocks));
     let mut stream = col().w_full().gap(12.0).px(14.0).py(10.0);
@@ -267,15 +288,7 @@ pub fn render_mini_transcript(
             ));
         }
     }
-    let viewport = col()
-        .key("group-mini-scroll")
-        .w_full()
-        .h(260.0)
-        .scroll(ScrollSpec::stick_bottom())
-        .child(stream);
-    scroll_bar(k, "group-mini-scroll-area", "group-mini-scroll", viewport)
-        .w_full()
-        .h(260.0)
+    stream
 }
 
 fn processes_popover(
@@ -1542,7 +1555,7 @@ fn render_pending_body(
     out.child(media_strip(s, session_id, None, images, true, k))
 }
 
-fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
+pub fn render_request(s: &AppState, req: &PortalRequest, k: &Kit) -> El {
     match req {
         PortalRequest::Approval { id, params, .. } => {
             let mut card = col()

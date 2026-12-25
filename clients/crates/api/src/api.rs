@@ -284,6 +284,11 @@ pub fn list_modules() -> Call<Vec<ModuleInfo>> {
     Call::new(Method::GET, path, Body::None)
 }
 
+pub fn get_module_file(name: &str, file: &str) -> Call<Raw> {
+    let path = format!("/api/modules/{}/client/{}", segment(name), segment(file));
+    Call::new(Method::GET, path, Body::None)
+}
+
 pub fn master_password_status() -> Call<MasterPasswordStatus> {
     let path = "/api/nakopass/password".to_owned();
     Call::new(Method::GET, path, Body::None)

@@ -136,6 +136,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
         s.mini_threads.insert(
             "ses-rune-2".into(),
             MiniThreadCache {
+                requests: Vec::new(),
                 messages: vec![
                     HistoryMessage::User {
                         text: "can you check tray notifications on windows?".into(),
@@ -764,6 +765,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
             ..Default::default()
         };
         s.settings.modules = Some(vec![ModuleInfo {
+            client: None,
             name: "desktops".into(),
             title: "Desktops".into(),
             custom: None,
@@ -772,6 +774,7 @@ pub fn load_demo_chat(s: &mut AppState, streaming: bool, light: bool) {
             fields: Vec::new(),
             settings: HashMap::new(),
         }, ModuleInfo {
+            client: None,
             name: "review".into(),
             title: "Pull request reviews".into(),
             custom: None,

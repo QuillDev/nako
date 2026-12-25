@@ -5,7 +5,7 @@ use nako_client_auth::native as auth;
 #[cfg(target_arch = "wasm32")]
 use nako_client_auth::{web_auth, web_push};
 use nako_client_backend_types::{
-    BackendBridge, BackendCmd, BackendEvent, DesktopAction, DownloadTarget, MessageDelivery,
+    BackendBridge, BackendCmd, BackendEvent, ClientModuleEvent, DesktopAction, DownloadTarget, MessageDelivery,
     SessionCreds, Setting, UploadFile, sent_image_url, spawn_task,
 };
 #[cfg(not(target_arch = "wasm32"))]
@@ -272,6 +272,8 @@ async fn run_worker(
     let release_check_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let release_update_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut watched_session: Option<String> = None;
+    // Dropping one closes that program.
+    let mut client_modules: std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>> = Default::default();
     let mut is_looking = true;
     let looking_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut load_poll_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -1152,6 +1154,7 @@ async fn run_worker(
             }
 
             BackendCmd::SignOut | BackendCmd::Disconnect => {
+                client_modules.clear();
                 watched_session = None;
                 if let Some(handle) = ws_abort.take() {
                     handle.stop();
@@ -1284,6 +1287,43 @@ async fn run_worker(
                             }
                             Err(e) if e == "401" => emit(BackendEvent::SignedOut),
                             Err(error) => emit(BackendEvent::ViewerChatFailed { request, error }),
+                        }
+                    });
+                }
+            }
+
+            #[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+            BackendCmd::StartClientModule(start) => {
+                if let Some(c) = creds.clone() {
+                    let (tx, rx) = tokio::sync::oneshot::channel();
+                    client_modules.insert(start.name.clone(), tx);
+                    spawn_task(crate::client_module::run(c, start, rx, emit.clone()));
+                }
+            }
+            #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
+            BackendCmd::StartClientModule(_) => {}
+            BackendCmd::StopClientModule(name) => drop(client_modules.remove(&name)),
+
+            BackendCmd::TellClientModule { name, session, text } => {
+                if let Some(c) = creds.clone() {
+                    let emit = emit.clone();
+                    spawn_task(async move {
+                        let told = |result| emit(BackendEvent::ClientModule { name: name.clone(), event: ClientModuleEvent::Told(result) });
+                        if let Some(session) = session {
+                            let body = contracts::SendMessage { text: text.clone(), id: None };
+                            match c.call_status(api::send_message(&session, body, Vec::new())).await {
+                                Ok(_) => return told(Ok(session)),
+                                Err((401, _)) => return emit(BackendEvent::SignedOut),
+                                // The chat was deleted, so another one starts.
+                                Err((404, _)) => {}
+                                Err((_, error)) => return told(Err(error)),
+                            }
+                        }
+                        let body = contracts::CreateChat { text, model: None, temporary: None };
+                        match c.call_status(api::create_session(body, Vec::new())).await {
+                            Ok(created) => told(Ok(created.into_session())),
+                            Err((401, _)) => emit(BackendEvent::SignedOut),
+                            Err((_, error)) => told(Err(error)),
                         }
                     });
                 }

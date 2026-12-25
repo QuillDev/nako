@@ -33,7 +33,10 @@ priv struct ModuleField {
 }
 
 @derive(std.Json)
-priv struct ModuleView { name: str, title: str, @std.Json(omit_empty: true) custom: Option<bool>, enabled: bool, error: Option<str>, fields: Vec<ModuleField>, settings: std.json.Value }
+priv struct ClientView { programs: Vec<ClientProgram>, files: Vec<str>, can: Vec<str> }
+
+@derive(std.Json)
+priv struct ModuleView { @std.Json(omit_empty: true) client: Option<ClientView>, name: str, title: str, @std.Json(omit_empty: true) custom: Option<bool>, enabled: bool, error: Option<str>, fields: Vec<ModuleField>, settings: std.json.Value }
 
 @derive(sql.Row)
 priv struct KnownChat { chat_id: Option<str>, display_name: Option<str>, user_id: Option<str> }
@@ -279,9 +282,31 @@ priv fn module_views(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) 
             shown.push(f.key, value)
         }
         let error: Option<str> = if !enabled && one.broken == "" { if one.own.is_some() { nako_agent.db.get_kv(stopped_key(m.name))? } else { .None } } else { match settings_problem(one, config, names, site.home) { .Some(why) => .Some(why.clone()), .None => if one.own.is_some() && site.background { realm.with_mutex({ mut r => r.own.problem(m.name) }) } else { idle_reason(m.name)? } } }
-        out.push(ModuleView { name: m.name.clone(), title: m.title.clone(), custom: if one.custom { .Some(true) } else { .None }, enabled, error, fields, settings: shown.finish() })
+        let client: Option<ClientView> = if one.own is .Some(own) && own.client is .Some(c) && shares_client(own, config, names, site.home)? { .Some(ClientView { programs: c.programs.clone(), files: c.files.clone(), can: c.can.clone() }) } else { .None }
+        out.push(ModuleView { client, name: m.name.clone(), title: m.title.clone(), custom: if one.custom { .Some(true) } else { .None }, enabled, error, fields, settings: shown.finish() })
     }
     std.json.Value.parse(std.json.encode(out)) ?? std.json.Value.Null
+}
+
+/// Whether the owner's apps may install a module's client part: it is on, its settings work, and turning it on agreed to that.
+priv fn shares_client(m: Manifest, config: std.json.Value, names: Vec<str>, home: str) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    if m.client.is_none() || !nako_gateway.json_flag(saved_module(config, m.name), "enabled") { return false }
+    if settings_problem(list_own(home, m.name), config, names, home).is_some() { return false }
+    let agreed = nako_agent.db.get_kv(agreed_key(m.name))? ?? return false
+    new_asks(m, agreed).len() == 0
+}
+
+/// A file of a module's client part, for the owner's app. Only files its manifest names.
+pub fn send_module_file(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let missing = Refused { status: 404, message: "This module has no such file" }
+    let (name, file) = (path_param(req), param_at(req, 1))
+    let one = (listed_modules(site.home).find({ l => l.spec.name == name }) ?? fail missing).clone()
+    let m = one.own.clone() ?? fail missing
+    let c = m.client.clone() ?? fail missing
+    if !c.files.contains(file) && !c.programs.any({ p => p.file == file }) { fail missing }
+    if !shares_client(m, model_config()?, vault_names(site.home) ?? [], site.home)? { fail missing }
+    let headers: Vec<(str, str)> = [("Content-Disposition", disposition(file, false)), ("Cache-Control", "private, no-cache"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "sandbox")]
+    send_path(req, request_id, "${site.home}/modules/$name/client/$file", "application/octet-stream", headers, .None, realm)?
 }
 
 pub fn modules_reply(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, Gateway, nako_gateway.ConnectorReach, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {

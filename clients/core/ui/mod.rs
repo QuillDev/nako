@@ -1,3 +1,6 @@
+#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
+pub mod client_chat;
+
 use nako_client_ui_chat as chat;
 use nako_client_ui_composer as composer;
 use nako_client_ui_desktops::{desktop_viewer, desktops};

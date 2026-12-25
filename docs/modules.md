@@ -95,6 +95,25 @@ The module can send Nako these requests, each with an `id` of its own. Nako answ
 - A post to Slack or Discord is saved before Nako answers and sent after. While the platform is off it is tried again for an hour. If Nako can't tell whether it arrived, it isn't sent again, and you get the text in Notifications.
 - Timers go in the manifest: `"timers": [{ "name": "refresh", "every_s": 3600 }]`. Nako sends `nako/timer` with the `name`. The next one waits until the last is answered, and missed runs aren't made up.
 
+### On your computers
+
+A module can carry a program for your computers. Turning the module on lets your desktop apps offer it. Each computer then has its own switch, **On this computer** in Settings → Modules, which starts off. The app downloads the files from your server when you flip it, and again when they change.
+
+```json
+"client": {
+  "programs": { "windows-x64": "nako.exe", "macos-arm64": "nako", "linux-x64": "nako" },
+  "files": ["model.vrm"],
+  "can": ["chat"]
+}
+```
+
+- Put the files in the module's `client` folder. Only the names listed here are served, and only to you.
+- A module with only a client part leaves out `run`, and then has no tools, timers, `can` or `service`.
+- The program runs as you on that computer, so the same trust applies. It gets no login. Files are only downloaded over https, or from this machine.
+- The app starts it in its folder with the argument `nako`, then the X and Y it was last at, if any. It must close when its input does.
+- It writes lines: `at X Y` when its 560-point square picture was put somewhere, `click` when clicked, and `bye` before it closes.
+- With `chat`, a click opens a panel beside it with a chat of its own.
+
 ### Teammates' own accounts
 
 A module can declare a service that teammates connect with their own account. Nako keeps the login and checks who may use it. The module gets a login only inside the request that needs it. Members can't connect one yet, because the Portal side isn't built.

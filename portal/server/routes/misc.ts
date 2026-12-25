@@ -72,6 +72,8 @@ export function miscRoutes(store: Store, origin: Origin, hub: MiscHub, services:
       if (!Array.isArray(modules)) throw httpError(404, "Modules aren't available here");
       return json(modules);
     }),
+    // Only modules for the Blood server have a client part.
+    "GET /api/modules/{name}/client/{file}": auth(() => { throw httpError(404, "This module has no such file"); }),
     "POST /api/modules/{name}/account": auth(async (request, params) => {
       const { id } = await readBody(request, ModuleAccountLookup);
       return json(await hub.backend("module_account", params.name!, id));

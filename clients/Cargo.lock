@@ -1618,6 +1618,7 @@ dependencies = [
  "nako-client-audio",
  "nako-client-auth",
  "nako-client-backend-types",
+ "nako-client-config",
  "nako-client-contracts",
  "nako-client-local-machines",
  "nako-client-model",

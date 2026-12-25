@@ -1,9 +1,9 @@
-/// What the desktop app asks of Windows itself. Empty on other systems.
+/// What the desktop app asks of Windows itself. Empty on other systems. Build it with build.sh, which makes the resources.
 Package {
     name: "nako_windows"
     version: "0.1.0"
     ffi: Ffi {
         symbols: ["nako_windows_*"]
-        windows: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["advapi32", "comdlg32", "gdi32", "ole32", "shell32", "user32", "winmm"] }
+        windows: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["advapi32", "comdlg32", "gdi32", "ole32", "shell32", "user32", "winmm", "nako_resources"], lib_dirs: ["."] }
     }
 }

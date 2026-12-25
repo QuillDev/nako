@@ -374,7 +374,6 @@ priv fn version_notes(s: State, agent: AgentBuild) -> Vec<Note> {
     if agent.build.len() > 0 && agent.build != agent.version { out.push(Note { text: agent.build.clone() }) }
     out.push(Note { text: "Nako Desktop", face: SANS_MEDIUM, rgb: TEXT, top: 0.0, ruled: true })
     out.push(Note { text: s.app_version.clone() })
-    if std.os.target() is .Windows { out.push(Note { text: "Updating the app from here isn’t available on Windows yet." }) }
     if s.app is .Failed(why) { out.push(Note { text: why.clone(), rgb: DANGER, top: 4.0 }) }
     if agent.queued is .Some(q) { out.push(Note { text: "Restart queued for $q", rgb: TEXT, top: 8.0 }) }
     if release_error(s).len() > 0 { out.push(Note { text: release_error(s), rgb: DANGER, top: 8.0 }) }

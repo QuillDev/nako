@@ -602,6 +602,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     if std.os.target() is .Windows {
         let _ = nako_windows.private_folder(here.config)
         let _ = nako_windows.start_log(log)
+        unpack(here)
     }
     let code = scope {
         let stop = std.tasks.scope_token()
@@ -688,6 +689,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     }
     if code == RELAUNCH {
         // The window is closed and what it kept is saved, so the new build takes this one's place.
+        if std.os.target() is .Windows { return if nako_windows.start_again() { 0 } else { 1 } }
         let _ = try std.sys.exec_replace(own.program, [own.program.clone()], std.sys.Env.snapshot())
         return 1
     }

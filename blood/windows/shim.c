@@ -308,6 +308,59 @@ int64_t nako_windows_program(uint8_t *into, size_t cap) {
     return n > 0 && n < 2048 ? narrow(path, into, cap) : 0;
 }
 
+// Copies out a file built into the program, or with no room only says its size. 0 when there is none.
+int64_t nako_windows_built_in(const uint8_t *name, size_t n, uint8_t *into, size_t cap) {
+    wchar_t *called = wide(name, n);
+    HRSRC at = called ? FindResourceW(NULL, called, (LPCWSTR)RT_RCDATA) : NULL;
+    free(called);
+    DWORD size = at ? SizeofResource(NULL, at) : 0;
+    const void *bytes = size ? LockResource(LoadResource(NULL, at)) : NULL;
+    if (!bytes) return 0;
+    if (cap >= size) memcpy(into, bytes, size);
+    return size;
+}
+
+// Where the running program goes while a new one takes its place. Windows won't delete it before it ends.
+static int old_name(wchar_t *path, wchar_t *old) {
+    DWORD n = GetModuleFileNameW(NULL, path, 2048);
+    return n > 0 && n < 2040 && swprintf(old, 2048, L"%ls.old", path) > 0;
+}
+
+// Puts a copy of `from` where this program is. When that fails, this program stays.
+int32_t nako_windows_swap(const uint8_t *from, size_t n) {
+    wchar_t path[2048], old[2048], *new = wide(from, n);
+    int ok = 0;
+    if (new && old_name(path, old)) {
+        SetFileAttributesW(old, FILE_ATTRIBUTE_NORMAL);
+        if (MoveFileExW(path, old, MOVEFILE_REPLACE_EXISTING)) {
+            ok = CopyFileW(new, path, FALSE);
+            if (ok) SetFileAttributesW(old, FILE_ATTRIBUTE_HIDDEN);
+            else MoveFileExW(old, path, MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    free(new);
+    return ok;
+}
+
+// Removes what the last swap left. 1 once nothing is left.
+int32_t nako_windows_tidy(void) {
+    wchar_t path[2048], old[2048];
+    if (!old_name(path, old)) return 1;
+    SetFileAttributesW(old, FILE_ATTRIBUTE_NORMAL);
+    return DeleteFileW(old) || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
+// Starts the program now at this one's path.
+int32_t nako_windows_start_again(void) {
+    wchar_t path[2048], line[2056];
+    DWORD n = GetModuleFileNameW(NULL, path, 2048);
+    if (n == 0 || n >= 2048 || swprintf(line, 2056, L"\"%ls\"", path) < 0) return 0;
+    STARTUPINFOW how = { .cb = sizeof how }; PROCESS_INFORMATION made;
+    if (!CreateProcessW(path, line, NULL, NULL, FALSE, 0, NULL, NULL, &how, &made)) return 0;
+    CloseHandle(made.hThread); CloseHandle(made.hProcess);
+    return 1;
+}
+
 int32_t nako_windows_light(void) {
     DWORD on = 1, size = sizeof on;
     LSTATUS r = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &on, &size);

@@ -15,6 +15,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "monocypher.h"
+#include "monocypher-ed25519.h"
 
 enum { T_START = -8, T_TEST_CA = -9 };
 enum { T_TIMEOUT = -1, T_FAILED = -2, T_UNKNOWN_CA = -3, T_HOST = -4, T_EXPIRED = -5, T_BAD_CERT = -6 };
@@ -323,8 +325,14 @@ int32_t nako_tls_free(uint64_t h, int32_t polite) {
     return fd;
 }
 
-// The app doesn't update itself on Windows yet, so no update counts as signed.
+// Whether `key` (Ed25519) made both signatures of a minisign file: `sig` over the BLAKE2b-512 of `data`,
+// and `whole` over `sig` and the note that comes with it. 1 when it did.
 int32_t nako_tls_signed(const uint8_t *data, size_t n, const uint8_t *key, size_t key_n, const uint8_t *sig, size_t sig_n, const uint8_t *whole, size_t whole_n, const uint8_t *note, size_t note_n) {
-    (void)data; (void)n; (void)key; (void)key_n; (void)sig; (void)sig_n; (void)whole; (void)whole_n; (void)note; (void)note_n;
-    return 0;
+    uint8_t hash[64], both[64 + 4096];
+    if (key_n != 32 || sig_n != 64 || whole_n != 64 || note_n > 4096) return 0;
+    crypto_blake2b(hash, sizeof hash, data, n);
+    if (crypto_ed25519_check(sig, key, hash, sizeof hash) != 0) return 0;
+    memcpy(both, sig, 64);
+    if (note_n) memcpy(both + 64, note, note_n);
+    return crypto_ed25519_check(whole, key, both, 64 + note_n) == 0;
 }

@@ -6,11 +6,15 @@ namespace nako_desktop
 priv const UPDATE_LIST: str = ""
 /// `release/android.sh` publishes the phone's builds here.
 priv const PHONE_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-android-nightly/latest.json"
+/// `release/windows.sh` publishes the Windows app here.
+priv const WINDOWS_LIST: str = "https://github.com/QuillDev/nako/releases/download/blood-windows-nightly/latest.json"
 /// Whose builds are trusted: the key in `clients/pubkey.txt`.
 priv const UPDATE_KEY: str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU1N0MwMzQzQUJENkM5MDAKUldRQXlkYXJRd044VmRKRFFxQk5teUpjL1VjMXlzTE9XM095c1ZQa1Q3bjNUR3loVUVjL21MT0oK"
 /// The Rust app's builds are signed with the same key, so ours have a name of their own, in the list and in the archive.
 priv const PLATFORM: str = "blood-linux-x64"
 priv const PHONE_PLATFORM: str = "blood-android-arm64"
+priv const WINDOWS_PLATFORM: str = "blood-windows-x64"
+priv const WINDOWS_PROGRAM: str = "Nako.exe"
 priv const PROGRAM: str = "nako-desktop-blood"
 priv const MOST_UPDATE: u64 = 268_435_456
 priv const FIRST_CHECK_NS: u64 = 5_000_000_000
@@ -28,23 +32,18 @@ priv struct Build { version: Option<str>, url: str, signature: str, size: Option
 @derive(std.Json)
 priv struct BuildList { version: str, notes: Option<str>, platforms: Map<str, Build> = Map.new() }
 
-/// Where this program is, which build it is, and what it may take updates from. A phone's `program` only names the folder for downloads.
+/// Where this program is, which build it is, and what it may take updates from. On a phone and in Windows `program` only names the folder for downloads.
 pub struct Install { pub list: str, pub key: str, pub program: str, pub version: str, pub phone: bool, pub auto: bool, pub test_tls: bool }
 
-/// The version `release/windows.sh` left beside the program.
-priv fn version_beside() -> Option<str> needs { std.sys.Fs, nako_windows.C } {
-    if !(std.os.target() is .Windows) { return .None }
-    let said = (try std.sys.Fs.read_text(std.path.join(std.path.parent(nako_windows.program()) ?? ".", "VERSION"))).ok() ?? return .None
-    if said.trim().len() > 0 { .Some(said.trim()) } else { .None }
-}
+/// The version `windows/build.sh` put inside the program.
+priv fn built_version() -> Option<str> needs { nako_windows.C } { if nako_windows.built_in("VERSION") is .Some(raw) { .Some(std.text.from_utf8_lossy(raw).trim()) } else { .None } }
 
 pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, nako_windows.C, std.sys.Env, std.sys.Fs } {
     let phone = nako_phone.C.here() == 1
-    let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
+    let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else if std.os.target() is .Windows { std.path.join(std.path.join(config_folder(), "update"), "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
     Install {
-        // Windows can't check an update's signature yet, so it takes none.
-        list: if std.os.target() is .Windows { "" } else { std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else { UPDATE_LIST.clone() }) }, key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
-        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? version_beside() ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
+        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else if std.os.target() is .Windows { WINDOWS_LIST.clone() } else { UPDATE_LIST.clone() }), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
+        program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? built_version() ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
     }
 }
 
@@ -171,7 +170,7 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
         Refused { message, .. } => fail Refused { message },
         std.json.Bad { .. } => fail Refused { message: "The update server sent something unexpected" },
     }
-    let .Some(build) = list.platforms.lookup(if own.phone { PHONE_PLATFORM } else { PLATFORM }) else { return .Latest }
+    let .Some(build) = list.platforms.lookup(if own.phone { PHONE_PLATFORM } else if std.os.target() is .Windows { WINDOWS_PLATFORM } else { PLATFORM }) else { return .Latest }
     let version = (build.version ?? list.version).trim().clone()
     if !is_newer(version, own.version) { return .Latest }
     let notes = build.notes ?? list.notes ?? ""
@@ -186,10 +185,12 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
     if !note.split("\t").contains("version:$version") { fail Refused { message: "The update was signed for another version" } }
     // The same key signs the Rust app's APK, so the signed name must be this app's.
     if own.phone && !note.split("\t").contains("file:nako-$version-$PHONE_PLATFORM.apk") { fail Refused { message: "The update is for another app" } }
-    let program = if own.phone { zip } else { unzip_one(zip, PROGRAM)? }
+    if std.os.target() is .Windows && !note.split("\t").contains("file:nako-$version-$WINDOWS_PLATFORM.zip") { fail Refused { message: "The update is for another app" } }
+    let program = if own.phone { zip } else { unzip_one(zip, if std.os.target() is .Windows { WINDOWS_PROGRAM } else { PROGRAM })? }
     let name = staged_name(version)
     let to = std.path.join(folder, name)
     tidy(folder, "")
+    if std.os.target() is .Windows { let _ = try std.sys.Fs.make_dir_all(folder) }
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$to.part"), .CreateNew, 0o755)?
         defer std.sys.Fs.close_quiet(move fd)
@@ -201,18 +202,21 @@ priv fn find_update(own: Install, manual: bool, had: Option<AppUpdate>, news: st
 }
 
 pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std.sync.Channel<News>)
-    needs { nako_phone.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
+    needs { nako_phone.C, nako_windows.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup }
 {
     if own.list.len() == 0 { return }
     tidy(std.path.parent(own.program) ?? return, "")
     let had: Option<AppUpdate> = .None
     let wait = FIRST_CHECK_NS
+    let tidied = false
     loop {
         let ask: Option<UpdateAsk> = match asks.recv_timeout(wait) {
             .Ok(next) => .Some(next.clone()),
             .Err(why) => if why is .Closed { return } else { .None },
         }
         wait = CHECK_EVERY_NS
+        // The build this one replaced may take a moment to end.
+        if !tidied { tidied = nako_windows.tidy() }
         if ask is .Some(.Install { path }) {
             if own.phone {
                 // The owner may still say no, so the build stays ready. Android stops the app when it replaces it.
@@ -220,7 +224,7 @@ pub fn answer_updates(own: Install, asks: std.sync.Channel<UpdateAsk>, news: std
                 let _ = news.send(News.AppUpdated(if opened && had is .Some(ready) { ready.clone() } else { AppUpdate.Failed("Couldn't open Android's installer") }))
                 continue
             }
-            let done = (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_)
+            let done = if std.os.target() is .Windows { nako_windows.swap(path) } else { (try std.sys.Fs.rename(path, own.program)).ok() is .Some(_) }
             let _ = news.send(if done { News.Relaunch } else { News.AppUpdated(.Failed("Couldn't put the update in place")) })
             continue
         }

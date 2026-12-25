@@ -79,10 +79,10 @@ Blood skips a pure test when nothing it uses has changed.
 
 ## What is built
 
-- The proxy holds Slack and Discord and takes the GitHub and Drive webhooks. Portal still connects to the server directly.
+- The proxy holds Slack and Discord and takes the GitHub and Drive webhooks. It can also pass the Portal's connections on (`NAKO_BLOOD_FRONT_PORTAL_PORT`), and one made while the server is down waits up to a minute for the next.
 - One server runs at a time. An update waits for its running work, then replaces it. Messages wait in the proxy meanwhile.
 - One runner type holds the running turns of scheduled jobs, Slack, Discord, Portal and members' chats. Each platform keeps its own details beside a turn.
-- Only scheduled jobs use the common message and let the runner start and finish their turns. The others still check permissions, start, join, finish and save turns in their own code.
+- The runner decides whether a message starts a turn, joins the running one or waits. Only scheduled jobs use the common message and let it start and finish their turns. The others still check permissions, start, finish and save turns in their own code.
 - Many decisions still read the database, and so do their tests.
 
-Next, in order: those steps into the runner, then Portal through the proxy, then two servers during an update. Update this list in the change that finishes each part.
+Next, in order: those steps into the runner, then two servers during an update. Update this list in the change that finishes each part.

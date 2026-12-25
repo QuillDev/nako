@@ -231,7 +231,8 @@ Run `python3 compare/browser.py <server binary>` after changing it. It starts it
 
 - `gateway/front.blood` numbers what arrives. The server asks for what is held, confirms it, and only then acts on it. `server/front.blood` has the routes and passes webhooks on until the server takes them.
 - Updates don't restart it, so a change to it only takes effect when `nako-front.service` is restarted. That loses what it holds.
-- Run `python3 compare/front.py <server binary>` after changing it. It restarts and kills the server while made-up messages arrive.
+- `NAKO_BLOOD_FRONT_PORTAL_PORT` opens a second port that passes the Portal's connections on to the server byte for byte (`server/relay.blood`). Point the web server there instead of at `NAKO_BLOOD_PORT`.
+- Run `python3 compare/front.py <server binary>` after changing it, and `compare/relay.py` for the Portal's port. The first restarts and kills the server while made-up messages arrive.
 
 ## Private local API
 

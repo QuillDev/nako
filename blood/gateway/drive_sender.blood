@@ -1,0 +1,34 @@
+/// The one chat a Drive file has. Everyone who comments on the file shares it, because Google lets only people with access comment.
+/// Its permissions belong to the file, not to whoever commented.
+namespace nako_gateway
+
+/// Stands for everyone who can comment. A chat has one user, and here it is never a person.
+pub const DRIVE_USER: str = "commenters"
+
+/// The comments behind a turn. `text` is what the turn was asked.
+pub struct DriveSeen { pub file: str, pub text: str }
+
+/// None while comments may not start turns.
+pub fn drive_chat(c: Config, file: str) -> Option<str> {
+    if !c.module_enabled("drive_comments") || !workspace_enabled(c) || !text_matches("[A-Za-z0-9_-]+", file) { return .None }
+    .Some("$file:comments")
+}
+
+priv fn drive_audience(c: Config, chat: str, kind: str, user: str) -> Audience {
+    if kind != "thread" || user != DRIVE_USER || drive_chat(c, chat_channel(chat)) != Option<str>.Some(chat.clone()) { return .Nobody }
+    .Team(Teammate { scope: "team", account_id: .None, accounts: .None, draft_only: false, team_workspace: true, profile: default_profile(c) })
+}
+
+priv fn is_drive_ask(ask: TurnAsk) -> bool {
+    let seen = ask.drive ?? return false
+    seen.text.len() > 0 && seen.text == ask.text && chat_channel(ask.session.chat_id ?? "") == seen.file
+}
+
+/// Tools that only do work outside the file, or tell of the owner's private life.
+priv const DRIVE_DISABLED: str = "send_message slack_message cronjob_manage spawn_thread skill_manage mcp_signin preset_manage group_create group_update group_thread_update group_delete group_add group_remove user_location wake_owner computer_use desktop machine_desktop machine_terminal skydive_control skydive_report drive_comments_watch review_watch review_done"
+
+priv fn drive_disabled(c: Config) -> Vec<str> {
+    let out = DRIVE_DISABLED.split(" ")
+    for tool in ["write", "write_context", "edit_context", "share_context", "link_context"] { out.push("${erp_prefix(c)}$tool") }
+    out
+}

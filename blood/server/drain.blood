@@ -15,7 +15,7 @@ priv fn signals_heard(signals: std.sys.SignalWatcher) -> u64 needs { std.sys.Sig
 priv fn pause_portal_turns(desk: std.sync.Shared<std.sync.Mutex<Desk>>) { desk.with_mutex { mut d => d.runner.pause_all() } }
 
 /// Watches for the stop signals beside a server's own tick. With `resume` off nothing can be saved for later, so the first signal stops at once.
-pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, resume: bool, limit_ms: u64): http.Ticker
+pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, drive_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, resume: bool, limit_ms: u64): http.Ticker
     needs { http.Ticker, nako_agent.tools.ToolState, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
     fn on_tick(now_ms: u64) -> http.TickAction {
@@ -31,6 +31,7 @@ pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync
             nako_gateway.drain_cron(news)
             nako_gateway.pause_turns(slack_turns)
             nako_gateway.pause_turns(discord_turns)
+            nako_gateway.pause_turns(drive_turns)
             pause_portal_turns(desk)
         }
         let action = http.Ticker.on_tick(now_ms)
@@ -39,7 +40,7 @@ pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync
         let quiet = desk.with_mutex({ mut d => d.runner.live.len() == 0 && d.news.len() == 0 }) && nako_gateway.cron_idle(news)
         // Slack and Discord are heard until nothing else runs, so the time without them is only the restart itself.
         if quiet && nako_gateway.chats_quiet(slack_turns, slack_state, discord_turns, discord_state) { nako_gateway.stop_listening() }
-        let idle = quiet && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat)
+        let idle = quiet && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat) && nako_gateway.turns_idle(drive_turns)
         if idle { http.TickAction.Stop } else { action }
     }
 }

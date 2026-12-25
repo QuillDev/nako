@@ -176,6 +176,7 @@ priv fn run_own_tool(mut live: Run<SlackLive>, call: nako_agent.db.ToolCall) -> 
         live.with.used = t.used
         return said
     }
+    if call.name == ANSWER_TOOL && offers_tool(live.with.plan, call.name) { return answer_comment(live.with.plan, call.arguments) }
     call_help_tool(HelpTurn { home: live.with.home.clone(), plan: live.with.plan.clone(), sent: live.with.sent.clone(), offer: live.with.offer.clone(), worker: live.with.worker }, call.name, call.arguments)
 }
 
@@ -371,8 +372,8 @@ priv fn start_turn(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.J
     needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
 {
     let c = get_config()?
-    let event: Option<ChatEvent> = if task.owner || task.discord is .Some(_) { .None } else { .Some(task.event.clone()) }
-    let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: task.user.clone(), text: task.text.clone(), row: said, event, discord: task.discord.clone() })?
+    let event: Option<ChatEvent> = if task.owner || task.discord is .Some(_) || task.drive is .Some(_) { .None } else { .Some(task.event.clone()) }
+    let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: task.user.clone(), text: task.text.clone(), row: said, event, discord: task.discord.clone(), drive: task.drive.clone() })?
     if plan.owner != task.owner { fail Refused { why: "Chat unavailable" } }
     let sent = SentMessage { inputs: saved.inputs.clone(), missed: task.files.missed, ..task.sent.clone() }
     let offer: Option<HelpOffer> = if plan.owner || plan.isolated { .None } else { take_help_offer(plan, sent)? }
@@ -465,7 +466,7 @@ priv fn prepare_run(setup: SlackSetup, c: Config, l: Launch, key: str, model: na
 /// event, so only a correction may join another message's turn.
 priv fn slack_standing(task: SlackTask, on: SlackLive, shared: bool) -> Standing {
     if shared { return if on.plan.ask.requester != task.user || on.waiting.len() > 0 || on.route.len() > 0 { .Other } else { .Same } }
-    if task.owner || task.discord is .Some(_) || task.correction { .Same } else { .Alone }
+    if task.owner || task.discord is .Some(_) || task.drive is .Some(_) || task.correction { .Same } else { .Alone }
 }
 
 priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, task: SlackTask) -> SlackAccepted
@@ -473,7 +474,7 @@ priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.
 {
     let row = nako_agent.db.get_session(task.session)? ?? fail Refused { why: "Chat unavailable" }
     let discord = task.discord is .Some(_)
-    if row.source != (if discord { "discord" } else { "slack" }) || (row.chat_id ?? "") != task.chat || (for_person(row, task.user).user_id ?? "") != task.user { fail Refused { why: "Chat unavailable" } }
+    if row.source != (if task.drive is .Some(_) { "drive" } else if discord { "discord" } else { "slack" }) || (row.chat_id ?? "") != task.chat || (for_person(row, task.user).user_id ?? "") != task.user { fail Refused { why: "Chat unavailable" } }
     let sender = nako_agent.db.Sender { kind: "user", id: .Some(task.user.clone()) }
     if task.text == "/stop" {
         for n in std.mem.take(mut all.queue) {
@@ -594,7 +595,7 @@ pub fn pause_turns(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) {
     }
 }
 
-priv fn turns_idle(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
+pub fn turns_idle(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
     turns.with_mutex { mut t => t.runner.live.len() == 0 && t.moves.len() == 0 && t.switches.len() == 0 && t.done.len() == 0 }
 }
 

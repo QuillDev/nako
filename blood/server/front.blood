@@ -93,8 +93,8 @@ priv fn port_setting(name: str) -> Option<u16> needs { std.sys.Env } fails { Mis
 }
 
 /// Runs until the process is stopped. Without a port there is nothing to do, so the service just ends.
-pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.ConnectorProxies)
-    needs { nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.ConnectorProxies, site: Site)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
     fails { Missing, std.sys.IoError, http.RouteConflict }
 {
     let port = front_port()? ?? return
@@ -127,6 +127,7 @@ pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.Connect
         crew.push_linear(fork { nako_gateway.hold_slack(slack, slack_news, at, home, over.token()) })
         crew.push_linear(fork { nako_gateway.hold_discord(discord, discord_news, at, home, over.token()) })
         provide { nako_gateway.ChatWire.Live("") } { crew.push_linear(fork { pass_hooks(hooks, main, over.token()) }) }
+        crew.push_linear(fork { hold_drive(site, main, token, over.token()) })
         if portal is .Some(open) { crew.push_linear(fork { keep_relay(open, held, main, over.token()) }) }
         if private is .Some(open) { crew.push_linear(fork { keep_relay(open, held, local, over.token()) }) }
         // Only a failed server gets here. A stop signal ends the process as it is.

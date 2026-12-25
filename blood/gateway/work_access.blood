@@ -84,10 +84,11 @@ pub fn google_chat_active(home: str, s: nako_agent.db.Session) -> bool needs { s
 // The database thread
 
 /// Whether this turn's sender may use their connected accounts now.
-priv fn may_work(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+priv fn may_work(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
     let .Some(w) = ctx.work else { return false }
     if ctx.platform == "slack" { return turn_allowed(slack, ctx.turn) ?? false }
     if ctx.platform == "discord" { return turn_allowed(discord, ctx.turn) ?? false }
+    if ctx.platform == "drive" { return turn_allowed(drive, ctx.turn) ?? false }
     if ctx.platform != "portal" { return false }
     let s = nako_agent.db.get_session(ctx.session)? ?? return false
     if s.account_id != w.account || s.ended_at is .Some(_) || is_machine_chat(s.chat_id ?? "") { return false }
@@ -126,13 +127,13 @@ priv fn take_write(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, id: str, 
     }
 }
 
-priv fn answer_work_ask(ask: HostAsk, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer needs { sql.Db } {
+priv fn answer_work_ask(ask: HostAsk, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer needs { sql.Db } {
     let yes = try {
         match ask {
-            .MayWork { ctx } => may_work(ctx, slack, discord)?,
+            .MayWork { ctx } => may_work(ctx, slack, discord, drive)?,
             .MayWrite { ctx } => {
-                if ctx.platform == "slack" && may_work(ctx, slack, discord)? { if ask_write(slack, ctx.turn) is .Some(id) { return .Wait { platform: "write", id } } }
-                ctx.platform != "slack" && may_work(ctx, slack, discord)?
+                if ctx.platform == "slack" && may_work(ctx, slack, discord, drive)? { if ask_write(slack, ctx.turn) is .Some(id) { return .Wait { platform: "write", id } } }
+                ctx.platform != "slack" && may_work(ctx, slack, discord, drive)?
             }
             .HoldWrite { key, value, event } => hold_write(key, value, event)?,
             .EndWrite { key, value, next } => { end_hold(key, value, next)?; true }

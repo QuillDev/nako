@@ -1,0 +1,179 @@
+/// Drive comments from the judge to their answers. A file has one chat, which works like a to-do list. A comment starts a turn, or joins
+/// the running one, and the oldest is done first. Each request stays saved until it is answered or closed, so a restart loses none.
+namespace nako_gateway
+
+/// A comment the judge passed on. `text` is how the turn reads it, and `item` names it there. `due` is when it was written, or
+/// when to try it again, in milliseconds, and `tries` how many turns were given it.
+pub struct DriveRequest { pub file: str, pub comment: str, pub item: str, pub name: str, pub text: str, pub due: i64 = 0, pub tries: u64 = 0 }
+
+/// Comments waiting for an answer, and answers waiting to be posted.
+pub const DRIVE_ASKED: str = "comment_watch:default:asked:"
+pub const DRIVE_ANSWERS: str = "comment_watch:default:answer:"
+
+priv const DRIVE_RETRY_MS: i64 = 60_000
+priv const DRIVE_TRIES: u64 = 3
+
+/// A turn and the comments it was given.
+priv struct DriveRun { id: str, file: str, items: Vec<str> }
+
+pub struct DriveState { runs: Vec<DriveRun> = [], count: u64 = 0, looked: u64 = 0 }
+
+pub fn DriveRequest.json(r: DriveRequest) -> std.json.Value {
+    json_object(["file", "comment", "item", "name", "text", "due", "tries"], [json_str(r.file), json_str(r.comment), json_str(r.item), json_str(r.name), json_str(r.text), std.json.Value.from_i64(r.due), std.json.Value.from_i64(r.tries.to_i64())])
+}
+
+priv fn read_drive_request(v: std.json.Value) -> Option<DriveRequest> {
+    .Some(DriveRequest {
+        file: json_text(v, "file") ?? return .None, comment: json_text(v, "comment") ?? return .None, item: json_text(v, "item") ?? return .None, name: json_text(v, "name") ?? "",
+        text: json_text(v, "text") ?? return .None, due: json_get(v, "due").as_i64() ?? 0, tries: json_get(v, "tries").as_u64() ?? 0,
+    })
+}
+
+/// What to give out now, by file and in the order it was asked. A file whose turn runs takes a new comment at once.
+priv fn ready_requests(saved: Vec<DriveRequest>, runs: Vec<DriveRun>, now: i64) -> Vec<Vec<DriveRequest>> {
+    let open = saved.clone()
+    open.retain { r => !runs.any({ on => on.items.contains(r.item) }) }
+    open.sort_by { a, b => if a.due == b.due { std.text.cmp(a.item, b.item) } else { a.due.cmp(b.due) } }
+    let out: Vec<Vec<DriveRequest>> = []
+    let done: Vec<str> = []
+    for first in open {
+        if done.contains(first.file) { continue }
+        done.push(first.file.clone())
+        if first.due <= now || runs.any({ on => on.file == first.file }) { out.push([r.clone() for r in open if r.file == first.file]) }
+    }
+    out
+}
+
+/// What the turn is asked. `again` says some of it may be half done.
+priv fn drive_text(c: Config, batch: Vec<DriveRequest>) -> str {
+    let parts = [r.text.clone() for r in batch]
+    if batch.any({ r => r.tries > 0 }) { parts.push(c.prompt("drive.again")) }
+    std.text.join(parts, "\n\n")
+}
+
+@derive(Eq)
+priv enum DriveEnd { Post { text: str }, Close, Retry }
+
+/// What becomes of a request its turn left open. A turn with one open request may answer it by simply saying so.
+priv fn end_request(r: DriveRequest, open: u64, done: SlackDone) -> DriveEnd {
+    let good = done.outcome == "success"
+    if good && done.text.starts_with("NO_REPLY") { return .Close }
+    if good && open == 1 && done.text != "" { return .Post { text: done.text.clone() } }
+    if r.tries < DRIVE_TRIES { return .Retry }
+    .Post { text: if done.outcome == "failure" && done.text != "" { done.text.clone() } else { COULD_NOT.clone() } }
+}
+
+priv fn saved_request(item: str) -> Option<DriveRequest> needs { sql.Db } fails { sql.Error } {
+    let raw = nako_agent.db.get_kv("$DRIVE_ASKED$item")? ?? return .None
+    read_drive_request(parse_json(raw) ?? std.json.Value.Null)
+}
+
+priv fn save_request(r: DriveRequest) needs { sql.Db } fails { sql.Error } { nako_agent.db.set_kv("$DRIVE_ASKED${r.item}", r.json().encode())? }
+
+/// Closes a request, with an answer to post unless `text` is empty. The same answer is only ever saved once.
+priv fn close_request(file: str, comment: str, item: str, text: str) needs { sql.Db } fails { sql.Error } {
+    if text != "" {
+        let hash = sha256_hex(text)
+        nako_agent.db.set_kv("$DRIVE_ANSWERS$item:${hash[0..12]}", json_object(["file", "comment", "item", "text"], [json_str(file), json_str(comment), json_str(item), json_str(text)]).encode())?
+    }
+    nako_agent.db.delete_kv("$DRIVE_ASKED$item")?
+}
+
+priv fn drive_session(chat: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if nako_agent.db.find_by_chat("drive", chat, "default")? is .Some(row) { return row.id.clone() }
+    let made = nako_agent.db.NewSession { source: "drive", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some(DRIVE_USER.clone()) }
+    try { nako_agent.db.create_session(made)?.id.clone() } catch { _ => fail Refused { why: "Couldn't open the chat" } }
+}
+
+/// Gives one file's comments to its chat. They start a turn there, or join the one that runs.
+priv fn give_requests(mut s: DriveState, c: Config, chat: str, batch: Vec<DriveRequest>, now: i64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent } fails { sql.Error, Refused } {
+    s.count += 1
+    let id = "drive-${s.count}"
+    let file = batch[0].file.clone()
+    let text = drive_text(c, batch)
+    let task = SlackTask {
+        id: id.clone(), session: drive_session(chat)?, chat: chat.clone(), text: text.clone(), user: DRIVE_USER.clone(), owner: false, correction: false,
+        event: ChatEvent { team: "", internal: false, draft: .None, workspace: .None }, drive: .Some(DriveSeen { file: file.clone(), text: text.clone() }),
+        sent: SentMessage { id: batch[0].item.clone(), workspace: .None, bot: .None, thread: .None, channel_type: .None, text },
+    }
+    // A turn a restart cut off starts again from its requests, not from this record.
+    nako_agent.db.delete_kv("$RESUME${task.session}")?
+    let items = [r.item.clone() for r in batch]
+    let took = try SlackAgent.accept(task)
+    // Busy here means nothing was taken, so the next look tries again.
+    if took is .Ok(how) && how is .Later { return }
+    let retry = took is .Err(_)
+    for r in batch { save_request(DriveRequest { tries: r.tries + 1, due: if retry { now + DRIVE_RETRY_MS } else { r.due }, ..r.clone() })? }
+    if took is .Err(e) { std.sys.Stdio.eprintln("drive: comments couldn't start a turn: ${e.why}"); return }
+    let on = s.runs.find_index({ r => r.file == file })
+    if took is .Ok(how) && how is .Queued && on is .Some(i) { s.runs[i].items.append_cloned(items) } else { s.runs.push(DriveRun { id, file, items }) }
+}
+
+/// Starts or adds the saved requests that are due. A file another live server works on is left to it.
+priv fn start_saved(mut s: DriveState, server: str) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, SlackAgent } fails { sql.Error, Refused } {
+    let saved: Vec<DriveRequest> = []
+    for row in nako_agent.db.kv_with_prefix(DRIVE_ASKED)? {
+        if read_drive_request(parse_json(row.value) ?? std.json.Value.Null) is .Some(r) { saved.push(r.clone()) } else { nako_agent.db.delete_kv(row.key)? }
+    }
+    if saved.len() == 0 { return }
+    let c = get_config()?
+    let now = now_ms().to_i64()
+    for given in ready_requests(saved, s.runs, now) {
+        let chat = drive_chat(c, given[0].file) ?? { for r in given { close_request(r.file, r.comment, r.item, "")? }; continue }
+        if nako_agent.db.find_by_chat("drive", chat, "default")? is .Some(on) && held_elsewhere(server, on.id) { continue }
+        let batch: Vec<DriveRequest> = []
+        // One that Nako died on this often would only do so again.
+        for r in given { if r.tries >= DRIVE_TRIES { close_request(r.file, r.comment, r.item, COULD_NOT)? } else { batch.push(r.clone()) } }
+        if batch.len() > 0 { give_requests(mut s, c, chat, batch, now)? }
+    }
+}
+
+/// Closes or keeps what finished turns left open.
+priv fn end_runs(mut s: DriveState) needs { sql.Db, std.sys.Clock, SlackAgent } fails { sql.Error, Refused } {
+    while SlackAgent.next_done() is .Some(done) {
+        // Nothing waits for a turn an ended command started. It answers with the tool.
+        let at = s.runs.find_index({ r => r.id == done.id }) ?? continue
+        let run = s.runs[at].clone()
+        let _ = (try s.runs.remove(at)).ok()
+        // The next server starts a paused one again.
+        if done.paused { continue }
+        let allowed = drive_chat(get_config()?, run.file).is_some()
+        let open: Vec<DriveRequest> = []
+        for item in run.items { if saved_request(item)? is .Some(r) { open.push(r.clone()) } }
+        for r in open {
+            match if allowed { end_request(r, open.len(), done) } else { DriveEnd.Close } {
+                .Post { text } => close_request(r.file, r.comment, r.item, text)?,
+                .Close => close_request(r.file, r.comment, r.item, "")?,
+                .Retry => save_request(DriveRequest { due: now_ms().to_i64() + DRIVE_RETRY_MS, ..r.clone() })?,
+            }
+        }
+    }
+}
+
+// The tool
+
+pub const ANSWER_TOOL: str = "answer_comment"
+priv const ANSWER_ABOUT: str = "Reply under one comment on this Drive file. Pass the id from its request and the reply. Use it once for each request, as soon as that one is done. NO_REPLY as the text closes a request without a reply. It can also add to an earlier answer."
+priv const ANSWER_SCHEMA: str = r#"{"type":"object","properties":{"request":{"type":"string","minLength":1},"text":{"type":"string","minLength":1}},"required":["request","text"]}"#
+
+priv fn answer_spec() -> nako_agent.tools.ToolSpec { nako_agent.tools.ToolSpec { name: ANSWER_TOOL.clone(), description: ANSWER_ABOUT.clone(), schema: ANSWER_SCHEMA.clone() } }
+
+/// The comment thread an answer goes to. Only comments on the turn's own file have one. `logged` finds a request already closed.
+priv fn answer_thread(file: str, r: Option<DriveRequest>, logged: Option<str>) -> Option<str> {
+    match r { .Some(on) => if on.file == file { .Some(on.comment.clone()) } else { .None }, .None => logged }
+}
+
+priv fn answer_comment(p: TurnPlan, args: std.json.Value) -> std.json.Value needs { sql.Db } {
+    let item = json_text(args, "request") ?? ""
+    let text = nako_agent.text.trim(json_text(args, "text") ?? "")
+    if item == "" || text == "" { return tool_error("Give the request's id and the reply") }
+    let file: str = chat_channel(p.ask.session.chat_id ?? "").clone()
+    try {
+        sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+            let logged = sql"SELECT thread_id FROM platform_events WHERE platform = 'drive' AND kind = 'message' AND channel = $file AND message_id = $item LIMIT 1".scalar_opt<str>()?
+            let comment = answer_thread(file, saved_request(item)?, logged) ?? return tool_error("This file has no request with that id")
+            close_request(file, comment, item, if text.starts_with("NO_REPLY") { "" } else { text })?
+            json_object(["ok"], [.Bool { value: true }])
+        } }?
+    } catch { _ => tool_error("The database failed. Nothing was posted.") }
+}

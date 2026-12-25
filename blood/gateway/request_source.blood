@@ -37,7 +37,7 @@ priv fn origin_text(v: std.json.Value, key: str) -> str fails { Refused } { json
 pub fn read_request_origin(raw: str) -> RequestOrigin fails { Refused } {
     let v = parse_json(raw) ?? fail bad_origin()
     let source = origin_text(v, "source")?
-    if source != "portal" && source != "slack" && source != "discord" { fail bad_origin() }
+    if source != "portal" && source != "slack" && source != "discord" && source != "drive" { fail bad_origin() }
     for key in ["channelType", "nakoAsk", "noticeId"] { if !text_or_missing(v, key) { fail bad_origin() } }
     if json_has(v, "currentOnly") && !json_flag(v, "currentOnly") { fail bad_origin() }
     let profile: Option<Option<str>> = .None

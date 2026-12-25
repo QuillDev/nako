@@ -69,10 +69,17 @@ priv fn read_proxies(secure: nako_agent.model.Secure) -> nako_gateway.ConnectorP
 }
 
 /// Reads the front's settings, which are the server's own, and runs it.
-priv fn start_front() needs { nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict } {
+priv fn start_front() needs { nako_sqlite.C, nako_tls.C, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { Missing, std.sys.IoError, http.RouteConflict, regex.Refused } {
     let home = std.path.parent(setting("NAKO_BLOOD_DB")?) ?? "."
     let port = std.num.parse_u64(setting("NAKO_BLOOD_PORT")?) ?? fail Missing { name: "NAKO_BLOOD_PORT" }
-    run_front(home, port.to_u16(), setting("NAKO_BLOOD_TOKEN")?, read_proxies(read_reach(home, true)?.secure)?)?
+    // Only what reading the Drive settings and Google's queue needs.
+    let reach = read_reach(home, false)?
+    let at = read_proxies(reach.secure)?
+    let site = Site {
+        background: false, db: setting("NAKO_BLOOD_DB")?, server: "", peer_token: "", read_only: true, origin: "", home: home.clone(), user_home: "", own_host: "", preview_host: "", rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "",
+        speech: SpeechRules.compile()?, doc_store: doc_store(home), doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?, environments: .None, reach, hex: .None, proxies: at.clone(),
+    }
+    run_front(home, port.to_u16(), setting("NAKO_BLOOD_TOKEN")?, at, site)?
 }
 
 priv fn read_setup() -> Setup needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.os.Errno, Missing, BadCommand, regex.Refused } {
@@ -165,6 +172,8 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
         defer nako_gateway.SlackLine.release(move slack)
         let discord = nako_gateway.DiscordLine.new()
         defer nako_gateway.DiscordLine.release(move discord)
+        let drive = nako_gateway.DriveLine.new()
+        defer nako_gateway.DriveLine.release(move drive)
         let host = nako_gateway.HostLine.new()
         defer nako_gateway.HostLine.release(move host)
         let host_calls = host.calls
@@ -218,7 +227,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
                     defer std.sync.Shared.release_with(move room, { move m => drop_room(move m, wires, setup.site.reach.secure.test_ca) })
                     let browser = browser_settings(nako_gateway.get_config()?.root, setup.site.home, setup.site.reach.secure)
                     provide { nako_agent.tools.HostTools.Local(room, wires, browser, setup.site, realm, host_calls) } {
-                        serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, chats, cron, run_jobs, crews, line)?
+                        serve_all(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
                     }
                     if realm.with_mutex({ mut r => r.local_failed }) { return 1 }
                 }
@@ -254,11 +263,14 @@ priv fn local_servers() -> u64 needs { sql.Db } fails { sql.Error, nako_gateway.
     nako_agent.mcp.read_servers(nako_gateway.get_config()?.root).filter({ s => s.enabled && s.url == "" }).len()
 }
 
+/// How many model calls and tools of Drive comment turns run at once.
+priv const DRIVE_WORKERS: u64 = 4
+
 /// Sizes every crew to the threads this process may have, counting only what is turned on.
 priv fn plan_crews(background: bool, chats: nako_gateway.ConnectorKeys, jobs: bool, servers: u64, private: bool, nakopass: bool) -> nako_gateway.Crews needs { std.tasks.Tasks, nako_agent.tools.ToolState } fails { TooFewThreads } {
     let limit = std.tasks.Tasks.carrier_limit()
     let on: u64 = (if chats.slack { 1u64 } else { 0u64 }) + (if chats.discord { 1u64 } else { 0u64 })
-    let fixed = OTHER_THREADS + (if background { STARTERS } else { 0 }) + (if private { 1 } else { 0 }) + (if nakopass { 1 } else { 0 })
+    let fixed = OTHER_THREADS + (if background { STARTERS + DRIVE_WORKERS + 1 } else { 0 }) + (if private { 1 } else { 0 }) + (if nakopass { 1 } else { 0 })
     let kept = fixed + servers + SPARE_THREADS
     let least = kept + nako_gateway.least_threads(on, jobs)
     if limit < least { fail TooFewThreads { limit, need: least } }
@@ -269,7 +281,7 @@ priv fn plan_crews(background: bool, chats: nako_gateway.ConnectorKeys, jobs: bo
 }
 
 /// Runs Slack and Discord beside the server. They start in their own function because Blood 0.0.20 refuses to build this many tasks in one.
-priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
+priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
     needs { std.os.Libc, nako_tls.C, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
@@ -289,6 +301,9 @@ priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.C
     let discord_stop = discord.stop
     let discord_seat = discord.seat
     let discord_state = discord.state
+    let drive_jobs = drive.jobs
+    let drive_news = drive.turn_news
+    let drive_workers = if setup.background && !setup.site.read_only { DRIVE_WORKERS } else { 0 }
     let cron_calls = cron.calls
     let cron_jobs = cron.jobs
     let cron_turn_news = cron.turn_news
@@ -303,14 +318,16 @@ priv fn serve_all(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.C
         defer Vec.drain_with(move chat_crew, { move w => w.join_ok() })
         chat_crew.push_linear(fork { nako_gateway.run_slack(slack_news, slack_calls, slack_work, slack_jobs, slack_turn_news, slack_state, slack_stop, slack_seat, slack_on, proxies, home, crews.chat) })
         chat_crew.push_linear(fork { nako_gateway.run_discord(discord_news, discord_calls, discord_work, discord_jobs, discord_turn_news, discord_state, discord_stop, discord_seat, discord_on, proxies, home, crews.chat) })
+        chat_crew.push_linear(fork { nako_gateway.run_drive(drive_jobs, drive_news, drive_workers) })
         chat_crew.push_linear(fork { nako_gateway.run_cron(home, run_jobs, cron_calls, cron_jobs, cron_turn_news, host_news, cron_stop, crews.cron) })
         defer nako_gateway.close_slack(slack.calls, slack.work, slack.jobs, slack.turns, slack.stop, setup.site.home, true)
         defer nako_gateway.close_discord(discord.calls, discord.work, discord.jobs, discord.turns, discord.stop, setup.site.home, true)
+        defer nako_gateway.close_drive(drive.jobs, drive.turns, setup.site.home, true)
         defer nako_gateway.close_cron(cron.calls, cron.jobs, cron.turns, host.news, cron.stop)
         // `serve` closes these too, but it can fail before it gets that far.
         defer readers.close()
         provide { SlowWorker(setup.site, realm, line) } { chat_crew.push_linear(fork { readers.run() }) }
-        serve(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, chats, cron, run_jobs, crews, line)?
+        serve(setup, signals, jobs, news, replies, checks, written, desk, realm, hub, launches, readers, agy_calls, host, slack, discord, drive, chats, cron, run_jobs, crews, line)?
     }
 }
 
@@ -360,7 +377,7 @@ priv fn help_beside(agy_calls: std.os.Fd, realm: std.sync.Shared<std.sync.Mutex<
 }
 
 /// Starts every task, then serves until a stop signal.
-priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
+priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, replies: std.sync.Channel<nako_gateway.ReplyWork>, checks: std.sync.Channel<nako_gateway.ReplyCheck>, written: std.sync.Channel<nako_gateway.ReplyWritten>, desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, launches: std.sync.Channel<nako_agent.mcp.Launch>, readers: ReaderCrew, agy_calls: std.os.Fd, host: nako_gateway.HostLine, slack: nako_gateway.SlackLine, discord: nako_gateway.DiscordLine, drive: nako_gateway.DriveLine, chats: nako_gateway.ConnectorKeys, cron: nako_gateway.CronLine, run_jobs: bool, crews: nako_gateway.Crews, line: std.sync.Channel<PeerWork>)
     needs { std.os.Libc, nako_tls.C, nako_sqlite.C, sql.Db, PortalStore, std.sys.Host, http.HostLookup, http.SseHub, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
     fails { sql.Error, nako_gateway.Refused, std.sys.IoError, std.os.Errno, http.RouteConflict }
 {
@@ -401,10 +418,10 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
                 if setup.site.server != "" && realm.with_mutex({ mut r => r.handover.lease }) >= 0 { serve_here(setup.site.home, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 })? }
                 let (server, handle) = bind_or_take(setup.held, http.ServerConfig { port: setup.port, tick_ms: .Some(25), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
                 defer http.ServerHandle.release(move handle)
-                provide { nako_gateway.ConnectorTick(slack.news, slack.calls, slack.work, slack.jobs, slack.turn_news, slack.turns, slack.state, slack.looked, slack.stop, slack.seat, discord.news, discord.calls, discord.work, discord.jobs, discord.turn_news, discord.turns, discord.state, discord.looked, discord.stop, discord.seat, crews.chat, chat_setup, host.news) } {
-                    provide { nako_gateway.HostTick(host.calls, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, setup.site.reach, setup.background) } {
+                provide { nako_gateway.ConnectorTick(slack.news, slack.calls, slack.work, slack.jobs, slack.turn_news, slack.turns, slack.state, slack.looked, slack.stop, slack.seat, discord.news, discord.calls, discord.work, discord.jobs, discord.turn_news, discord.turns, discord.state, discord.looked, discord.stop, discord.seat, drive.jobs, drive.turn_news, drive.turns, drive.state, crews.chat, chat_setup, host.news) } {
+                    provide { nako_gateway.HostTick(host.calls, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, drive.turns, setup.site.reach, setup.background) } {
                         provide { nako_gateway.CronTick(cron.calls, cron.jobs, cron.turn_news, cron.turns, host.news, slack.turns, slack.state, slack.stop, discord.turns, discord.state, discord.stop, chat_setup) } {
-                            provide { Handover(realm, setup.site, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 }, hub, host.news, slack.turns, slack.state, slack.seat, discord.turns, discord.state, discord.seat) } { provide { Drainer(signals, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? } }
+                            provide { Handover(realm, setup.site, setup.port, match setup.local { .Some(l) => l.listens, .None => 0 }, hub, host.news, slack.turns, slack.state, slack.seat, discord.turns, discord.state, discord.seat, drive.turns) } { provide { Drainer(signals, desk, host.news, slack.turns, slack.state, discord.turns, discord.state, discord.seat, drive.turns, setup.background && !setup.site.read_only, setup.drain_ms) } { http.BoundServer.run(move server)? } }
                         }
                     }
                 }
@@ -413,6 +430,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
                 if realm.with_mutex({ mut r => r.handover.hears }) && (try nako_gateway.save_place(slack.state, discord.seat)) is .Err(_) { std.sys.Stdio.eprintln("chats: the place in Slack and Discord couldn't be saved") }
                 nako_gateway.close_slack(slack.calls, slack.work, slack.jobs, slack.turns, slack.stop, setup.site.home, true)
                 nako_gateway.close_discord(discord.calls, discord.work, discord.jobs, discord.turns, discord.stop, setup.site.home, true)
+                nako_gateway.close_drive(drive.jobs, drive.turns, setup.site.home, true)
             }
         }
     }

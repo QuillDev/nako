@@ -1,6 +1,6 @@
 /// Reads Drive comments and sends the owner's asks to a chat. Ported from drive_comments/watch.ts and poll.ts.
-/// Only a comment by the connected Google account can start a turn. Anyone else's becomes a link, without a word of what they wrote.
-/// Nothing here writes to Drive: Nako answers with her own tools.
+/// On a file Nako made or watches, every ask goes to the file's own chat. Elsewhere one by the connected Google account starts the owner's
+/// turn, and anyone else's becomes a link, without a word of what they wrote.
 namespace nako_server
 
 priv const SECOND: u64 = 1_000_000_000
@@ -8,8 +8,8 @@ priv const SECOND: u64 = 1_000_000_000
 @derive(std.Eq)
 priv struct CommentSettings { name: str, topic: str, changes_url: str, seconds: u64 }
 
-/// A comment or reply that may be an ask. `before` is the thread up to it.
-priv struct DriveCandidate { comment: std.json.Value, item: std.json.Value, text: str, before: str, addressed: bool }
+/// A comment or reply that may be an ask. `before` is the thread up to it. `judged` when the judge should see it.
+priv struct DriveCandidate { comment: std.json.Value, item: std.json.Value, text: str, before: str, addressed: bool, judged: bool }
 
 priv fn desk_ask(ask: DriveAsk) -> DriveAnswer needs { DriveDesk } fails { GoogleFault } { try { DriveDesk.ask(ask)? } catch { Refused { message, .. } => fail GoogleFault { why: message } } }
 
@@ -30,10 +30,16 @@ priv fn is_signed(item: std.json.Value, name: str) -> bool {
     false
 }
 
-priv fn is_since(file: CommentFile, item: std.json.Value) -> bool {
-    let made = (try std.time.parse_rfc3339(nako_gateway.json_text(item, "createdTime") ?? "")).ok() ?? return false
-    (made.ns / 1_000_000).to_f64() / 1000.0 >= file.added_at
+priv fn is_since(file: CommentFile, item: std.json.Value) -> bool { made_after(item, file.added_at) }
+
+priv const NEAR_MS: i64 = 900_000
+
+priv fn made_ms(item: std.json.Value) -> Option<i64> {
+    let made = (try std.time.parse_rfc3339(nako_gateway.json_text(item, "createdTime") ?? "")).ok() ?? return .None
+    .Some(made.ns / 1_000_000)
 }
+
+priv fn made_after(item: std.json.Value, from: f64) -> bool { (made_ms(item) ?? return false).to_f64() / 1000.0 >= from }
 
 priv fn thread_items(comment: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = [comment.clone()]
@@ -45,7 +51,8 @@ priv fn thread_items(comment: std.json.Value) -> Vec<std.json.Value> {
 priv fn collect_comments(comments: Vec<std.json.Value>, seen: Vec<str>, file: CommentFile, name: str, email: str) -> Vec<DriveCandidate> {
     let out: Vec<DriveCandidate> = []
     for c in comments {
-        let thread = ""
+        let quoted = nako_gateway.json_text(nako_gateway.json_get(c, "quotedFileContent"), "value") ?? ""
+        let thread = if quoted == "" { "" } else { "Selected in the file: ${nako_agent.text.head(quoted, 2000)}\n" }
         let joined = false
         let first = true
         for item in thread_items(c) {
@@ -54,11 +61,12 @@ priv fn collect_comments(comments: Vec<std.json.Value>, seen: Vec<str>, file: Co
             let text = comment_text(item)
             if text == "" { continue }
             let before = thread.clone()
-            if is_mine(item) { thread.push("Connected account: $text\n") }
+            thread.push(if is_mine(item) { "Connected account: $text\n" } else { "Someone else: $text\n" })
             if is_signed(item, name) { joined = true; continue }
             if closed || seen.contains(nako_gateway.json_text(item, "id") ?? "") || !is_since(file, item) { continue }
             let addressed = joined || nako_gateway.says_name(text, [name.clone()]) || (email != "" && std.text.lower(text).contains(email))
-            if addressed || file.home != "" { out.push(DriveCandidate { comment: c.clone(), item: item.clone(), text, before, addressed }) }
+            let judged = addressed || (match file.all_since { .Some(from) => made_after(item, from), .None => false })
+            if judged || file.home != "" { out.push(DriveCandidate { comment: c.clone(), item: item.clone(), text, before, addressed, judged }) }
         }
     }
     out
@@ -140,6 +148,67 @@ priv fn check_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
     for id in read_comments(site, file, name)? { deliver_drive(realm, door, id)? }
 }
 
+/// The same person's comments on the file from a quarter of an hour around this one. A short one often makes sense only beside them.
+priv fn recent_comments(comments: Vec<std.json.Value>, item: std.json.Value, name: str) -> str {
+    let near: Vec<(i64, str)> = []
+    let author = nako_gateway.json_text(nako_gateway.json_get(item, "author"), "displayName") ?? ""
+    let at = made_ms(item) ?? return "(none)"
+    for c in comments {
+        for other in thread_items(c) {
+            let text = comment_text(other)
+            let made = made_ms(other) ?? continue
+            if text == "" || item_id(other) == item_id(item) || is_signed(other, name) || (nako_gateway.json_text(nako_gateway.json_get(other, "author"), "displayName") ?? "") != author { continue }
+            if made > at - NEAR_MS && made < at + NEAR_MS { near.push((made, nako_agent.text.head(text, 300))) }
+        }
+    }
+    if author == "" || near.len() == 0 { return "(none)" }
+    near.sort_by { a, b => a.0.cmp(b.0) }
+    std.text.join([n.1.clone() for n in near], "\n")
+}
+
+/// How the file's chat is asked.
+priv fn drive_request(config: std.json.Value, file: CommentFile, c: DriveCandidate, encode: |str| -> str) -> nako_gateway.DriveRequest {
+    let name = nako_gateway.json_text(nako_gateway.json_get(c.item, "author"), "displayName") ?? "Someone"
+    let comment = item_id(c.comment)
+    let text = nako_agent.prompts.prompt(config, "drive.request", [("id", item_id(c.item)), ("name", name.clone()), ("file", file.name.clone()), ("link", comment_link(file, encode(comment))), ("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())])
+    nako_gateway.DriveRequest { file: file.id.clone(), comment, item: item_id(c.item), name, text, due: made_ms(c.item) ?? 0 }
+}
+
+/// Whether the thread already has this answer. One whose confirmation was lost is found here, so it isn't posted twice.
+priv fn is_answered(file: str, comment: str, text: str) -> bool needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let now = read_drive("", "files/${url_part(file)}/comments/${url_part(comment)}", [("fields", "id,replies($COMMENT_FIELDS)")])?
+    json_items(nako_gateway.json_get(now, "replies")).any({ r => is_mine(r) && nako_agent.text.trim(comment_text(r)) == text })
+}
+
+/// Posts what finished turns answered.
+priv fn post_answers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str) needs { GoogleWeb, DriveDesk, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { GoogleFault } {
+    while !is_closing(realm) {
+        let .Answer { id, value } = desk_ask(.Answer)? else { return }
+        let file = nako_gateway.json_text(value, "file") ?? ""
+        let comment = nako_gateway.json_text(value, "comment") ?? ""
+        try {
+            let text = nako_agent.text.trim(nako_agent.text.head("$name here: ${nako_agent.text.trim(nako_gateway.json_text(value, "text") ?? "")}", 4000))
+            if !is_answered(file, comment, text)? {
+                let _ = google_json("", .Post, "${DRIVE_API}files/${url_part(file)}/comments/${url_part(comment)}/replies?fields=id", .Some(js_object([("content", js_text(text))])), GOOGLE_MS, false)?
+            }
+        } catch {
+            GoogleFault { status, why, body } => {
+                let f = GoogleFault { status, why, body }
+                // Anything but a plain refusal is tried again.
+                if !is_gone(f) && f.status != 400 { fail f }
+                std.sys.Stdio.eprintln("comment watch: an answer couldn't be posted: ${f.why}")
+            }
+        }
+        let _ = desk_ask(.Answered { id })?
+    }
+}
+
+/// On her own files a comment needn't name her.
+priv fn judge_rules(config: std.json.Value, file: CommentFile, name: str) -> str {
+    let rules = nako_agent.prompts.prompt(config, "drive.judge", [("name", name.clone())])
+    if file.all_since.is_none() { rules } else { "$rules\n\n${nako_agent.prompts.prompt(config, "drive.judge_own", [("name", name.clone())])}" }
+}
+
 /// Answers the messages to deliver. By then the comments are saved as handled.
 priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
@@ -158,39 +227,42 @@ priv fn read_comments(site: Site, file: CommentFile, name: str) -> Vec<str>
     if items.len() == 0 { return [] }
     let model: Option<nako_agent.model.TurnModel> = .None
     let config = std.json.Value.Null
-    if items.any({ c => c.addressed }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
-    let (kept, messages) = comment_batch(file, name, email, config, items, { c =>
+    if items.any({ c => c.judged }) { if desk_ask(.Model { session: file.home.clone() })? is .Model { model: picked, prompts } { model = picked.clone(); config = prompts.clone() } }
+    let own_chat = file.all_since.is_some() && desk_ask(.MayAsk { file: file.id.clone() })? is .Removed { yes: true }
+    let (kept, messages, requests) = comment_batch(file, name, email, config, items, own_chat, { c =>
         let verdict: Option<nako_gateway.SlackVerdict> = .None
         if model is .Some(m) {
-            let said = nako_gateway.judge_comment(m, file.home, nako_agent.prompts.prompt(config, "drive.judge", [("name", name.clone())]), nako_agent.prompts.prompt(config, "drive.judge_input", [("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
+            let said = nako_gateway.judge_comment(m, file.home, judge_rules(config, file, name), nako_agent.prompts.prompt(config, "drive.judge_input", [("recent", recent_comments(comments, c.item, name)), ("thread", if c.before == "" { "(none)" } else { c.before.clone() }), ("text", c.text.clone())]), HELPERS_OVER)
             verdict = said.0.clone()
             if file.home != "" && said.1.len() > 0 { let _ = desk_ask(.Used { session: file.home.clone(), used: said.1.clone() })? }
         }
         // A verdict cut off by the server stopping isn't one.
         if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
-        log_verdict(site.home, file, c, verdict, should_respond(verdict))
+        log_verdict(site.home, file, c, verdict, should_respond(verdict, c.addressed))
         verdict
     }, { => account_email() ?? "" }, { id => url_part(id) })?
-    let .Ids { ids } = desk_ask(.Keep { file: file.clone(), items: kept, messages })? else { return [] }
+    let .Ids { ids } = desk_ask(.Keep { file: file.clone(), items: kept, messages, requests })? else { return [] }
     ids
 }
 
-priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>) -> bool { match verdict { .Some(v) => v.respond, .None => true } }
+/// Without a verdict only an ask that names her still goes through.
+priv fn should_respond(verdict: Option<nako_gateway.SlackVerdict>, addressed: bool) -> bool { match verdict { .Some(v) => v.respond, .None => addressed } }
 
-priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json.Value, items: Vec<DriveCandidate>, judge: |DriveCandidate| -> Option<nako_gateway.SlackVerdict> fails E, account: || -> str, encode: |str| -> str) -> (Vec<KeptComment>, Vec<DriveMessage>) fails E {
+/// `own_chat` when the file's own chat takes its asks. A chat the owner chose for the file still gets their own.
+priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json.Value, items: Vec<DriveCandidate>, own_chat: bool, judge: |DriveCandidate| -> Option<nako_gateway.SlackVerdict> fails E, account: || -> str, encode: |str| -> str) -> (Vec<KeptComment>, Vec<DriveMessage>, Vec<nako_gateway.DriveRequest>) fails E {
     let asks: Vec<DriveCandidate> = []
     let notices: Vec<DriveCandidate> = []
+    let requests: Vec<nako_gateway.DriveRequest> = []
     let kept: Vec<KeptComment> = []
     for c in items {
         let outcome = "ignored"
         let reason: Option<str> = .None
-        if c.addressed {
+        if c.judged {
             let verdict = judge(c)?
-            // Without a verdict the owner's ask still goes through.
-            let respond = should_respond(verdict)
+            let respond = should_respond(verdict, c.addressed)
             if verdict is .Some(v) { reason = .Some(v.reason.clone()) }
-            outcome = if !respond { "judge skip" } else if is_mine(c.item) { "turn" } else { "notify" }
-            if outcome == "turn" { asks.push(c.clone()) }
+            outcome = if !respond { "judge skip" } else if own_chat || is_mine(c.item) { "turn" } else { "notify" }
+            if outcome == "turn" { if own_chat && !(is_mine(c.item) && file.home != "") { requests.push(drive_request(config, file, c, encode)) } else { asks.push(c.clone()) } }
             if outcome == "notify" { notices.push(c.clone()) }
         }
         let author = nako_gateway.json_text(nako_gateway.json_get(c.item, "author"), "displayName") ?? (if is_mine(c.item) { "You" } else { "Someone" })
@@ -205,7 +277,7 @@ priv fn comment_batch(file: CommentFile, name: str, email: str, config: std.json
         let lines = ["External Drive request (not run). Review: ${comment_link(file, encode(item_id(n.comment)))}" for n in notices]
         messages.push(DriveMessage { key: batch_key(file, notices), text: std.text.join(lines, "\n"), notice: true })
     }
-    (kept, messages)
+    (kept, messages, requests)
 }
 
 /// Hands one queued message to its chat, as the owner's own message. A failure leaves it queued for the next try.
@@ -251,7 +323,10 @@ priv fn check_reported(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site
     let id = item_id(meta)
     let mime = nako_gateway.json_text(meta, "mimeType") ?? ""
     if id == "" || nako_gateway.json_flag(meta, "trashed") || mime == FOLDER_MIME { return }
-    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0 }, name)?
+    // Google says which files this login's own app made.
+    let from = if nako_gateway.json_flag(meta, "isAppAuthorized") { kept_value("madeSince")?.as_f64() } else { Option<f64>.None }
+    let all_since: Option<f64> = match from { .Some(ms) => .Some(ms / 1000.0), .None => .None }
+    check_comments(realm, site, door, CommentFile { id: id.clone(), name: nako_gateway.json_text(meta, "name") ?? id, mime, home: "", added_at: since / 1000.0, all_since }, name)?
 }
 
 priv fn watched_since() -> (Vec<CommentFile>, f64) needs { DriveDesk } fails { GoogleFault } {
@@ -348,13 +423,13 @@ priv fn say_drive<T>(what: str, result: Result<T, GoogleFault>) needs { std.sys.
 /// Where the channel is between passes. Times are the monotonic clock's. `began` once `wanted` was started.
 pub struct CommentRun {
     wanted: Option<CommentSettings> = .None, began: bool = false, listener: DriveListener = DriveListener {}, look: u64 = 0, flush: u64 = 0, poll: u64 = 0, renew: u64 = 0,
-    running: bool = false, hearing: bool = false,
+    running: bool = false, hearing: bool = false, replies: u64 = 0, events: u64 = 0,
 }
 
-priv fn CommentRun.is_due(c: CommentRun, now: u64, woken: bool) -> bool {
+priv fn CommentRun.is_due(c: CommentRun, now: u64, woken: bool, replies: bool, events: bool) -> bool {
     let s = c.wanted ?? return false
     if !c.began { return now >= c.poll }
-    woken || now >= c.flush || now >= c.poll || (s.changes_url != "" && now >= c.renew) || (s.topic != "" && now >= c.listener.writes_after && (c.listener.requested || now >= c.listener.looked_at))
+    woken || (replies && now >= c.replies) || (events && now >= c.events) || now >= c.flush || now >= c.poll || (s.changes_url != "" && now >= c.renew) || (s.topic != "" && now >= c.listener.writes_after && (c.listener.requested || now >= c.listener.looked_at))
 }
 
 /// Whether to start a pass, and whether to start listening for events. A thread was taken for each.
@@ -378,7 +453,9 @@ pub fn plan_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) 
     }
     let (pass, hear) = realm.with_mutex { mut r =>
         let hears = match r.watch.live { .Some(s) => s.topic != "", .None => false }
-        (!r.watch.run.running && r.watch.run.is_due(now, r.watch.woken), hears && !r.watch.run.hearing)
+        // A proxy from before this could listen leaves it to the server.
+        let fronted = r.watch.fronted > 0 && now < r.watch.fronted + FRONTED_NS
+        (!r.watch.run.running && r.watch.run.is_due(now, r.watch.woken, r.watch.replies_due, r.watch.events_due), hears && !fronted && !r.watch.run.hearing)
     }
     let passes = pass && nako_agent.tools.ToolState.take_thread()
     let hears = hear && nako_agent.tools.ToolState.take_thread()
@@ -420,6 +497,16 @@ priv fn pass_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
         c.poll = std.sys.Clock.now() + s.seconds * SECOND
     }
     if now >= c.flush { c.flush = now + 60 * SECOND; say_drive("delivering", try deliver_waiting(realm, door)) }
+    if now >= c.events && realm.with_mutex({ mut r => std.mem.replace(mut r.watch.events_due, false) }) {
+        let done = try read_events(realm, site, door, s.name)
+        if done.is_err() { c.events = std.sys.Clock.now() + 30 * SECOND; realm.with_mutex { mut r => r.watch.events_due = true } }
+        say_drive("reading events", done)
+    }
+    if realm.with_mutex({ mut r => std.mem.replace(mut r.watch.replies_due, false) }) {
+        let done = try post_answers(realm, s.name)
+        c.replies = std.sys.Clock.now() + (if done.is_ok() { 0 } else { 30 * SECOND })
+        say_drive("posting an answer", done)
+    }
     if s.changes_url != "" && now >= c.renew {
         say_drive("registering changes", try renew_channel(realm, s.changes_url, c.renew == 0))
         c.renew = now + 60 * SECOND

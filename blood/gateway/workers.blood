@@ -188,7 +188,7 @@ priv fn return_findings(mut all: SlackTurns, live: Run<SlackLive>, outcome: str,
 /// Queues a message until its chat is free. Its sender is checked again then.
 priv fn queue_task(mut all: SlackTurns, task: SlackTask) {
     all.count += 1
-    let event: Option<ChatEvent> = if task.owner || task.discord is .Some(_) { .None } else { .Some(task.event.clone()) }
+    let event: Option<ChatEvent> = if task.owner || task.discord is .Some(_) || task.drive is .Some(_) { .None } else { .Some(task.event.clone()) }
     all.queue.push(SlackNext { id: "work-${all.count}", session: task.session.clone(), user: task.user.clone(), chat: task.chat.clone(), event, task: .Some(task.clone()) })
 }
 

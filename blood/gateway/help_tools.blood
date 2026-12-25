@@ -376,6 +376,7 @@ priv fn help_specs(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> {
         nako_agent.tools.ToolSpec { name: "request_owner_help", description: HELP_ABOUT.clone(), schema: HELP_SCHEMA.clone() },
         draft_spec(),
         links_spec(),
+        answer_spec(),
     ]
     all.retain { s => p.adds.contains(s.name) }
     // Behind search, so a shared thread's tool list stays the same whoever speaks.

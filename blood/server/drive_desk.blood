@@ -10,9 +10,11 @@ priv const GIVE_UP_MS: i64 = 3_600_000
 priv const SENT_KEPT_MS: i64 = 7_776_000_000
 
 /// A file to check. `home` is its chosen chat, or "" for a chat of its own.
-priv struct CommentFile { id: str, name: str, mime: str, home: str, added_at: f64 }
+priv struct CommentFile { id: str, name: str, mime: str, home: str, added_at: f64,
+    /// Set for a file Nako made or was asked to watch: comments since then are judged even when they don't name her.
+    all_since: Option<f64> = .None }
 
-/// A new comment as the log keeps it. `outcome` is "turn", "notify", "judge skip" or "ignored".
+/// A new comment as the log keeps it. `outcome` is "turn", "replied", "notify", "judge skip" or "ignored".
 priv struct KeptComment { id: str, thread: str, text: str, author: str, addressed: bool, outcome: str, reason: Option<str> }
 
 /// `key` names the batch, so a retry never sends it twice. A notice starts no turn.
@@ -30,7 +32,12 @@ priv enum DriveAsk {
     Model { session: str },
     Used { session: str, used: Vec<nako_gateway.ModelUse> },
     /// Logs the comments, queues what goes to the chat and marks them handled, all at once.
-    Keep { file: CommentFile, items: Vec<KeptComment>, messages: Vec<DriveMessage> },
+    Keep { file: CommentFile, items: Vec<KeptComment>, messages: Vec<DriveMessage>, requests: Vec<nako_gateway.DriveRequest> },
+    /// Whether comments on this file may start turns.
+    MayAsk { file: str },
+    /// The oldest answer that still has to be posted, and that it was.
+    Answer,
+    Answered { id: str },
     Checked { files: Vec<str>, error: Option<str> },
     Get { key: str },
     Set { key: str, value: Option<str> },
@@ -40,6 +47,8 @@ priv enum DriveAsk {
     Send { id: str },
     /// `why` is empty once the chat has it.
     Sent { id: str, why: str },
+    /// The company's own Google domains, from the settings.
+    Domains,
     Watches,
     Watch { file: WatchedFile },
     Unwatch { id: str },
@@ -47,7 +56,7 @@ priv enum DriveAsk {
 
 priv enum DriveAnswer {
     Done, Files { files: Vec<CommentFile>, since: Option<f64> }, Ids { ids: Vec<str> }, Model { model: Option<nako_agent.model.TurnModel>, prompts: std.json.Value },
-    Value { value: Option<str> }, Rows { rows: Vec<(str, str)> }, Turn { session: str, text: str }, Watches { files: Vec<CommentWatch> }, Watching { file: CommentWatch }, Removed { yes: bool },
+    Value { value: Option<str> }, Rows { rows: Vec<(str, str)> }, Turn { session: str, text: str }, Watches { files: Vec<CommentWatch> }, Watching { file: CommentWatch }, Removed { yes: bool }, Answer { id: str, value: std.json.Value },
     No { status: u16, why: str },
 }
 
@@ -77,6 +86,10 @@ pub fn tick_drive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, now
     for (id, ask) in realm.with_mutex({ mut r => std.mem.replace(mut r.watch.asks, []) }) {
         let told = answer_drive(ask, realm, site, now_ms)
         realm.with_mutex { mut r => r.watch.answers.insert(id, told.clone()) }
+    }
+    if realm.with_mutex({ mut r => now_ms >= r.watch.looked_ms + 1000 }) {
+        let due = (nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS) ?? []).len() > 0
+        realm.with_mutex { mut r => r.watch.looked_ms = now_ms; r.watch.replies_due = due }
     }
 }
 
@@ -108,9 +121,10 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
                 nako_agent.db.set_kv("${COMMENTS}listeningSince", "${work_now()}")?
                 nako_agent.db.set_kv("${COMMENTS}listeningFor", was)?
             }
+            if drive_kv("madeSince")?.is_none() { nako_agent.db.set_kv("${COMMENTS}madeSince", "${work_now()}")? }
         }
         .Files => return .Files {
-            files: [CommentFile { id: f.id.clone(), name: f.name.clone(), mime: f.mime_type.clone(), home: f.home.clone(), added_at: f.added_at } for f in watched_files()?],
+            files: [CommentFile { id: f.id.clone(), name: f.name.clone(), mime: f.mime_type.clone(), home: f.home.clone(), added_at: f.added_at, all_since: .Some(f.added_at) } for f in watched_files()?],
             since: (try std.num.parse_f64(drive_kv("listeningSince")? ?? "")).ok(),
         },
         .Seen { file } => { finish_batch(file)?; return .Ids { ids: seen_comments(file)? } }
@@ -123,7 +137,16 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
                 cache_read: u.tokens.cache_read, cache_write: u.tokens.cache_write ?? 0, reasoning: u.tokens.reasoning ?? 0, cacheable: false,
             })?
         },
-        .Keep { file, items, messages } => return .Ids { ids: keep_comments_read(file, items, messages)? },
+        .MayAsk { file } => return .Removed { yes: nako_gateway.drive_chat(nako_gateway.get_config()?, file).is_some() },
+        .Answer => {
+            let rows = nako_agent.db.kv_with_prefix(nako_gateway.DRIVE_ANSWERS)?
+            if rows.len() > 0 { return .Answer { id: rows[0].key[nako_gateway.DRIVE_ANSWERS.len()..].clone(), value: std.json.Value.parse(rows[0].value) ?? std.json.Value.Null } }
+        }
+        .Answered { id } => nako_agent.db.delete_kv("${nako_gateway.DRIVE_ANSWERS}$id")?,
+        .Keep { file, items, messages, requests } => {
+            for r in requests { nako_agent.db.set_kv("${nako_gateway.DRIVE_ASKED}${r.item}", r.json().encode())? }
+            return .Ids { ids: keep_comments_read(file, items, messages)? }
+        }
         .Checked { files, error } => for id in files {
             nako_agent.db.set_kv("$WATCH_CHECK$id", js_object([("checked_at", json_float(nako_agent.db.now())), ("error", nako_gateway.json_opt(error))]).encode())?
         },
@@ -137,6 +160,10 @@ priv fn take_drive_ask(ask: DriveAsk, mut posted: Vec<nako_gateway.PortalPost>, 
         .Waiting => return .Ids { ids: waiting_messages(CHANNEL)? },
         .Send { id } => return send_waiting(id, mut posted)?,
         .Sent { id, why } => if why == "" { end_message(id)? } else { give_up(id, why, mut posted)? },
+        .Domains => {
+            let settings = nako_gateway.json_get(nako_gateway.get_config()?.module("google"), "settings")
+            return .Ids { ids: [std.text.lower(d) for d in nako_gateway.string_list(nako_gateway.json_get(settings, "workspace_domains")) ?? []] }
+        }
         .Watches => return .Watches { files: shown_watches()? },
         .Watch { file } => return .Watching { file: save_watch(file)? },
         .Unwatch { id } => return .Removed { yes: remove_watch(id)? },

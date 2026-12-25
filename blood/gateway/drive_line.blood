@@ -1,0 +1,60 @@
+/// The turns Drive comments start. They have workers of their own, as Slack's and Discord's do.
+namespace nako_gateway
+
+/// What the workers and the database thread share.
+pub linear struct DriveLine {
+    jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>,
+    turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, state: std.sync.Shared<std.sync.Mutex<DriveState>>,
+}
+
+pub fn DriveLine.new() -> DriveLine {
+    DriveLine { jobs: std.sync.Channel.unbounded(), turn_news: std.sync.Channel.unbounded(), turns: std.sync.Shared.new_mutex(SlackTurns {}), state: std.sync.Shared.new_mutex(DriveState {}) }
+}
+
+pub fn DriveLine.release(move l: DriveLine) {
+    let DriveLine { jobs, turn_news, turns, state } = move l
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move turn_news)
+    std.sync.Shared.release_mutex(move turns)
+    std.sync.Shared.release_mutex(move state)
+}
+
+/// Runs the turns' model calls and tools until `close_drive`. It blocks, so give it its own task.
+pub fn run_drive(jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, workers: u64)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools, nako_agent.model.ClaudePool, nako_agent.model.AgyDesk }
+{
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move t => t.join_ok() })
+        for _ in 0..workers { crew.push_linear(fork { nako_agent.turn.work(jobs, turn_news) }) }
+    }
+}
+
+/// Stops the turns from the database thread. With `resume` the next run goes on with them.
+pub fn close_drive(jobs: std.sync.Channel<nako_agent.turn.Job>, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, home: str, resume: bool)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
+{
+    stop_slack_turns(turns, home, resume)
+    jobs.close()
+}
+
+priv const DRIVE_LOOK_NS: u64 = 1_000_000_000
+
+/// Does the ready work of comment turns on the database thread. Never blocks.
+pub fn tick_drive_turns(jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, state: std.sync.Shared<std.sync.Mutex<DriveState>>, setup: SlackSetup)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    let s = state.with_mutex { mut held => std.mem.replace(mut held, DriveState {}) }
+    provide { SlackAgent.Local(turns, jobs, turn_news, setup.clone()) } {
+        let saved = try {
+            end_runs(mut s)?
+            let now = std.sys.Clock.now()
+            // The next server starts what is still saved.
+            let stopping = nako_agent.tools.ToolState.stopped(nako_agent.turn.DRAINING) || nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)
+            if !stopping && now >= s.looked + DRIVE_LOOK_NS { s.looked = now; start_saved(mut s, setup.server)? }
+            true
+        } catch { _ => false }
+        if !saved { std.sys.Stdio.eprintln("drive: comment turns couldn't be saved or started") }
+    }
+    state.with_mutex { mut held => held = s.clone() }
+}

@@ -99,6 +99,7 @@ pub fn audience(c: Config, source: str, chat: Option<str>, kind: Option<str>, se
 priv fn audience_from(data: AccessData, c: Config, source: str, chat: Option<str>, kind: Option<str>, sender: Option<str>, event: Option<ChatEvent>) -> Audience
     needs { AccessRows } fails { sql.Error, Refused }
 {
+    if source == "drive" { return if event is .None { drive_audience(c, chat ?? "", kind ?? "", sender ?? "") } else { .Nobody } }
     if source != "slack" && source != "discord" { return .Nobody }
     let user: str = (sender ?? "").clone()
     let key = chat ?? ""

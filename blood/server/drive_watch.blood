@@ -8,7 +8,7 @@ priv const WATCH_ENTRY: str = "Give a Drive link and a home thread"
 priv const GOOGLE_TOKEN: str = "https://oauth2.googleapis.com/token"
 /// The TypeScript gives up on a call to its gateway after this long.
 priv const WATCH_NS: u64 = 180_000_000_000
-priv const DRIVE_FIELDS: str = "id,name,mimeType,parents,owners(emailAddress,displayName),modifiedTime,version,headRevisionId,lastModifyingUser(emailAddress,displayName),webViewLink,exportLinks,md5Checksum,size,trashed"
+priv const DRIVE_FIELDS: str = "id,name,mimeType,parents,owners(emailAddress,displayName),modifiedTime,version,headRevisionId,lastModifyingUser(emailAddress,displayName),webViewLink,exportLinks,md5Checksum,size,trashed,isAppAuthorized"
 
 @derive(std.Json)
 priv struct WatchedFile { id: str, name: str, mime_type: str, home: str, added_at: f64 }
@@ -34,6 +34,10 @@ pub struct WatchDesk { priv tickets: Map<u64, Proof>, priv saves: Vec<WatchSave>
     priv run: CommentRun = CommentRun {},
     /// Files being checked and messages being sent.
     priv held: Vec<str> = [],
+    /// Answers from finished turns wait to be posted.
+    /// Files the proxy passed events on for wait to be read. `fronted` is when it last said it listens to Google's queue, 0 before.
+    priv events_due: bool = true, priv fronted: u64 = 0,
+    priv replies_due: bool = false, priv looked_ms: u64 = 0,
 }
 
 pub fn WatchDesk.new() -> WatchDesk { WatchDesk { tickets: Map.new(), saves: [], told: Map.new(), answers: Map.new() } }
@@ -129,14 +133,14 @@ pub fn save_watches(realm: std.sync.Shared<std.sync.Mutex<Realm>>, token: str) n
     }
 }
 
-/// Adds a file, or moves one already watched to the new chat.
+/// Adds a file, or moves one already watched to the new chat. Without a chat, one already watched stays where it is.
 priv fn save_watch(file: WatchedFile) -> CommentWatch needs { sql.Db } fails { sql.Error, Refused } {
     let saved = sql.tx_write { mut tx =>
         provide { sql.InTx(tx.id()) } {
             let rows = watched_files()?
             let next = file.clone()
             let at = rows.find_index({ f => f.id == file.id })
-            if at is .Some(i) { next.added_at = rows[i].added_at; rows[i] = next.clone() } else { rows.push(next.clone()) }
+            if at is .Some(i) { next.added_at = rows[i].added_at; if next.home == "" { next.home = rows[i].home.clone() }; rows[i] = next.clone() } else { rows.push(next.clone()) }
             nako_agent.db.set_kv(WATCHED, std.json.encode(rows))?
             next
         }
@@ -209,8 +213,8 @@ priv fn find_drive_file(link: str, home: str, realm: std.sync.Shared<std.sync.Mu
 
 // The tool
 
-priv const WATCH_ABOUT: str = "Assign a Portal chat to a Google Drive file. Mentions and follow-ups elsewhere in Drive get a chat per file. Only requests from the connected Google account start turns. list shows explicit watches; add takes a Drive link or file id and defaults to this chat; remove returns to automatic routing."
-priv const WATCH_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove"]},"file":{"description":"Drive link or file id, for add and remove","type":"string"},"home":{"description":"Portal session id of the home thread; defaults to this chat","type":"string"}},"required":["action"]}"#
+priv const WATCH_ABOUT: str = "Watch a Google Drive file's comments when someone asks. Every new comment on it is judged, even without your name, and requests go to one chat for the file that can look things up and edit that file. Files you made are watched already. Elsewhere only mentions and follow-ups count: the connected Google account's start the owner's turns, and anyone else's go to the owner as a link. list shows explicit watches; add takes a Drive link or file id; remove returns to automatic routing."
+priv const WATCH_SCHEMA: str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["list","add","remove"]},"file":{"description":"Drive link or file id, for add and remove","type":"string"},"home":{"description":"Portal session id of a chat that should get the owner's own comments instead","type":"string"}},"required":["action"]}"#
 
 pub fn use_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolContext, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value
     needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
@@ -237,9 +241,8 @@ priv fn run_watch(site: Site, args: std.json.Value, ctx: nako_agent.tools.ToolCo
         return js_object([("removed", .Bool { value: gone })])
     }
     if action != "add" { fail refuse("Unknown action") }
-    let given = nako_agent.tools.arg_text(args, "home")
-    let home = if given == "" { ctx.session.clone() } else { given }
-    if !(provide { nako_sqlite.OpenAs(site.db, true) } { is_owner_thread(home)? }) { fail refuse("The home thread has to be a portal chat; pass `home` with a portal session id") }
+    let home = nako_agent.tools.arg_text(args, "home")
+    if home != "" && !(provide { nako_sqlite.OpenAs(site.db, true) } { is_owner_thread(home)? }) { fail refuse("The home thread has to be a portal chat; pass `home` with a portal session id") }
     let .Watching { file } = DriveDesk.ask(.Watch { file: find_drive_file(link, home, realm, site)? })? else { fail offline() }
     js_object([("watching", std.json.Value.parse(std.json.encode(file)) ?? std.json.Value.Null)])
 }

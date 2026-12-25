@@ -1,0 +1,65 @@
+namespace nako_gateway
+
+priv fn drive_ask(item: str, at_s: i64, file: str = "deck", tries: u64 = 0) -> DriveRequest {
+    DriveRequest { file: file.clone(), comment: "c-$item", item: item.clone(), name: "Pat", text: "ask $item", due: at_s * 1000, tries }
+}
+
+/// Plays comments made at these seconds, with turns that take `turn_s`. Answers how many comments each turn was given.
+priv fn turns_for(times: Vec<i64>, turn_s: i64) -> Vec<u64> {
+    let turns: Vec<u64> = []
+    let runs: Vec<DriveRun> = []
+    let given: Set<str> = Set.new()
+    let ends: i64 = 0
+    for now in 0..3000 {
+        if runs.len() > 0 && now.to_i64() >= ends { runs = [] }
+        let saved: Vec<DriveRequest> = []
+        for i in 0..times.len() { if times[i] <= now.to_i64() && !given.contains("$i") { saved.push(drive_ask("$i", times[i])) } }
+        for batch in ready_requests(saved, runs, now.to_i64() * 1000) {
+            for r in batch { let _ = given.insert(r.item.clone()) }
+            let items = [r.item.clone() for r in batch]
+            if runs.len() == 0 { runs.push(DriveRun { id: "t", file: "deck", items }); turns.push(batch.len()); ends = now.to_i64() + turn_s }
+            else { runs[0].items.append_cloned(items); turns[turns.len() - 1] += batch.len() }
+        }
+    }
+    turns
+}
+
+test "a real review's quick comments share a few turns, and each is given out once" {
+    // When the comments of two real reviews came, in seconds.
+    assert turns_for([0, 4, 17, 78, 89, 105, 132, 590, 784], 180) == [7, 1, 1]
+    assert turns_for([0, 250, 296, 383, 394, 563, 983, 1008, 1159, 1317, 1339], 180) == [1, 4, 1, 3, 2]
+}
+
+test "a comment is given out at once, oldest first, and joins its own file's running turn" {
+    let saved: Vec<DriveRequest> = [drive_ask("b", 10), drive_ask("a", 0), drive_ask("x", 5, "sheet")]
+    let first = ready_requests(saved, [], 10_000)
+    assert first.len() == 2 && [r.item.clone() for r in first[0]] == ["a", "b"] && [r.item.clone() for r in first[1]] == ["x"]
+    let on: Vec<DriveRun> = [DriveRun { id: "t", file: "deck", items: ["a", "b"] }, DriveRun { id: "u", file: "sheet", items: ["x"] }]
+    saved.push(drive_ask("late", 11))
+    let more = ready_requests(saved, on, 11_000)
+    assert more.len() == 1 && [r.item.clone() for r in more[0]] == ["late"]
+    // One to try again later doesn't start a turn early.
+    assert ready_requests([drive_ask("again", 90)], [], 11_000).len() == 0
+}
+
+test "a turn's closing words answer its only open request, and never several" {
+    let done = SlackDone { id: "t", session: "s", outcome: "success", text: "The first forecast." }
+    let ask = drive_ask("a", 0, "deck", 1)
+    assert end_request(ask, 1, done) == .Post { text: "The first forecast." }
+    assert end_request(ask, 2, done) == .Retry
+    assert end_request(ask, 2, SlackDone { text: "NO_REPLY", ..done.clone() }) == .Close
+    let failed = SlackDone { outcome: "failure", text: COULD_NOT.clone(), ..done.clone() }
+    assert end_request(ask, 1, failed) == .Retry
+    assert end_request(DriveRequest { tries: 3, ..ask.clone() }, 1, failed) == .Post { text: COULD_NOT.clone() }
+}
+
+test "an answer goes under its own comment, and never to another file's" {
+    assert answer_thread("deck", .Some(drive_ask("a", 0)), .None) == Option<str>.Some("c-a")
+    assert answer_thread("deck", .Some(drive_ask("a", 0, "sheet")), .None) is .None
+    assert answer_thread("deck", .None, .Some("c-old")) == Option<str>.Some("c-old") && answer_thread("deck", .None, .None) is .None
+}
+
+test "saved requests are read back whole" {
+    let r = drive_ask("a", 5, "deck", 2)
+    assert (read_drive_request(r.json()) ?? drive_ask("no", 0)).json().encode() == r.json().encode()
+}

@@ -1,0 +1,36 @@
+namespace nako_gateway
+
+priv fn drive_config() -> Config fails { Refused } { read_config(TEST_CONFIG.replace("\"modules\":{", "\"modules\":{\"drive_comments\":{\"enabled\":true},"))? }
+
+priv fn drive_turn_ask(chat: str, file: str) -> TurnAsk {
+    let row = nako_agent.db.Session { source: "drive", ..sample_row(DRIVE_USER, chat, "thread") }
+    TurnAsk { session: row, requester: DRIVE_USER.clone(), text: "round these", row: 1, event: .None, drive: .Some(DriveSeen { file: file.clone(), text: "round these" }) }
+}
+
+test "a file has one chat with the shared access, and none once comments are off" {
+    provide { AccessRows.Memory } {
+        let c = drive_config()?
+        let chat = drive_chat(c, "deck") ?? ""
+        let audience = platform_audience(test_access(), c, drive_turn_ask(chat, "deck"))?
+        assert audience is .Team { who } && who.account_id is .None && who.profile is .Some(p) && p.permissions == "read"
+        let elsewhere: Option<Audience> = try platform_audience(test_access(), c, drive_turn_ask("deck:elsewhere", "deck"))
+        assert elsewhere is .None
+        let off = read_config(TEST_CONFIG)?
+        let closed: Option<Audience> = try platform_audience(test_access(), off, drive_turn_ask(chat, "deck"))
+        assert drive_chat(off, "deck") is .None && closed is .None
+    }
+}
+
+test "a file's turn can look things up and answer comments, but has no tool that only works elsewhere" {
+    provide { AccessRows.Memory } {
+        let c = drive_config()?
+        let ask = drive_turn_ask(drive_chat(c, "deck") ?? "", "deck")
+        let .Team { who } = platform_audience(test_access(), c, ask)? else { fail bad_origin() }
+        let plan = team_plan_from(test_access(), c, ask, who, false, "", .None, [])?
+        assert !plan.owner && offers_tool(plan, ANSWER_TOOL)
+        for name in ["send_message", "cronjob_manage", "spawn_thread", "secret_share", "mcp__erp__write"] { assert plan.disabled.contains(name) }
+        for name in ["terminal", "search_context", "web_search", "mcp__erp__read"] { assert !plan.disabled.contains(name) }
+        let mixed: Option<TurnPlan> = try team_plan_from(test_access(), c, drive_turn_ask("deck:comments", "another"), who, false, "", .None, [])
+        assert mixed is .None
+    }
+}

@@ -45,7 +45,7 @@ priv fn send_windows_on(realm: std.sync.Shared<std.sync.Mutex<Realm>>) {
     realm.with_mutex { mut r => for s in mut r.sockets { s.close(1012, "Nako was updated") } }
 }
 
-pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, port: u16, local: u16, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>): http.Ticker
+pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, port: u16, local: u16, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, slack_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, drive_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>): http.Ticker
     needs { http.Ticker, sql.Db, Gateway, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     fn on_tick(now_ms: u64) -> http.TickAction {
@@ -115,7 +115,7 @@ pub layer Handover(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, po
         send_windows_on(realm)
         if left == 0 { return action }
         if Gateway.busy().len() > 0 { realm.with_mutex { mut r => r.handover.busy_at = now } }
-        let done = now >= left + LINGER_NS && now >= realm.with_mutex({ mut r => r.handover.busy_at }) + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat)
+        let done = now >= left + LINGER_NS && now >= realm.with_mutex({ mut r => r.handover.busy_at }) + LAST_WORDS_NS && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat) && nako_gateway.turns_idle(drive_turns)
         if done { std.sys.Stdio.eprintln("handover: done here, stopping"); http.TickAction.Stop } else { action }
     }
 }

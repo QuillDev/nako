@@ -1,0 +1,39 @@
+/// The proxy's part of Drive comments: it takes Google's events off their queue and passes each to the server that has the work now.
+/// Nothing in an event is read here. Google keeps one until it is acknowledged, so none is lost while every server is down.
+namespace nako_server
+
+/// Whether the current server took it. An empty `message` only says that the proxy listens.
+priv fn pass_event(message: str, to: Goal, token: str) -> bool needs { std.sys.Fs, nako_gateway.ChatWire } {
+    try {
+        let req = http.ClientRequest.post("http://127.0.0.1:${to.now()}/modules/drive_comments/events").with_text_body(message).with_bearer(token)?.with_timeout(http.ClientTimeout { total_ms: 10_000 })
+        nako_gateway.ChatWire.ask(req)?.status == 204
+    } catch { _ => false }
+}
+
+/// Passes on one batch, and acknowledges what the server took.
+priv fn pass_events(topic: str, to: Goal, token: str) needs { GoogleWeb, std.sys.Fs, std.sys.Clock, nako_gateway.ChatWire, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let queue = queue_of(topic)
+    let batch = queue_call("$queue:pull", js_object([("maxMessages", std.json.Value.from_i64(50))]))?
+    let taken: Vec<str> = []
+    for m in json_items(nako_gateway.json_get(batch, "receivedMessages")) {
+        if pass_event(nako_gateway.json_get(m, "message").encode(), to, token) { taken.push(nako_gateway.json_text(m, "ackId") ?? "") }
+    }
+    if taken.len() > 0 { let _ = queue_call("$queue:acknowledge", js_object([("ackIds", nako_gateway.json_strings(taken))]))? }
+}
+
+/// Listens while the module is on, has a topic and a server is there. The settings are read again before each wait.
+priv fn hold_drive(site: Site, to: Goal, token: str, over: std.tasks.CancelToken)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let wait: u64 = 0
+    provide { nako_gateway.ChatWire.Live(""), GoogleWeb.Https(site) } {
+        while !over.wait_timeout(wait) {
+            wait = 5 * SECOND
+            let topic = match comment_settings(site) { .Some(s) => s.topic.clone(), .None => "" }
+            if topic == "" || !pass_event("", to, token) { continue }
+            let done = try pass_events(topic, to, token)
+            wait = if done.is_ok() { SECOND } else { 30 * SECOND }
+            say_drive("passing events on", done)
+        }
+    }
+}

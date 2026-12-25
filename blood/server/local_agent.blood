@@ -765,7 +765,7 @@ priv fn tell_job_ends(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
     notes.append_move(nako_agent.tools.take_notices())
     for note in notes {
         // Slack and Discord run their own turns.
-        if note.platform == "slack" || note.platform == "discord" { posts.with_mutex { mut n => n.ended.push(note.clone()) }; continue }
+        if note.platform == "slack" || note.platform == "discord" || note.platform == "drive" { posts.with_mutex { mut n => n.ended.push(note.clone()) }; continue }
         try {
             let row = nako_agent.db.live_session(note.session)? ?? continue
             // Told once the other server is done in this chat.

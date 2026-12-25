@@ -3,7 +3,7 @@ namespace nako_server
 
 @derive(Copy, std.Eq)
 pub enum Route {
-    PeerCall, DriveChanged, ReviewEvent, Health, Sessions, Open, Create, Send, SendNow, Stop, Archive, Delete, Pin, Snooze, Title, Command, Answer, Me, Search, Ws,
+    PeerCall, DriveChanged, DriveEvent, ReviewEvent, Health, Sessions, Open, Create, Send, SendNow, Stop, Archive, Delete, Pin, Snooze, Title, Command, Answer, Me, Search, Ws,
     Groups, NewGroup, Overview, EditGroup, RemoveGroup, Spawn, Broadcast, ArchiveIdle, SetGroup, SetMeta,
     LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
     Errors, Timings, Timeline, Votes, Vote, Inbox, PushSubscribe, Picks, SavePreset, RemovePreset, ToggleFavorite,
@@ -27,9 +27,10 @@ pub enum Route {
     LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
 }
 
-priv const ROUTES: [(http.Method, str, Route); 211] = [
+priv const ROUTES: [(http.Method, str, Route); 212] = [
     (.Post, "/call", .PeerCall),
     (.Post, "/modules/drive_comments/changes", .DriveChanged),
+    (.Post, "/modules/drive_comments/events", .DriveEvent),
     (.Post, "/modules/review/github", .ReviewEvent),
     (.Get, "/api/health", .Health),
     (.Get, "/api/sessions", .Sessions),
@@ -470,6 +471,10 @@ priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, re
 {
     if route is .Health { return .Reply(ok_reply()) }
     if route is .DriveChanged { return .Reply(answer_drive_change(req, realm)?) }
+    if route is .DriveEvent {
+        if !has_token(req, token) { fail Refused { status: 404, message: "" } }
+        return .Reply(answer_drive_event(req, realm)?)
+    }
     if route is .PeerCall { return answer_peer(req, request_id, realm, site.peer_token)? }
     if is_local_route(route) {
         if !has_token(req, token) { fail Refused { status: 404, message: "" } }

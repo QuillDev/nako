@@ -14,6 +14,8 @@ pub struct SlackTask {
     pub event: ChatEvent,
     /// Set for a Discord message, which has no Slack event.
     pub discord: Option<DiscordSeen> = .None,
+    /// Set for Drive comments, which have no Slack event either.
+    pub drive: Option<DriveSeen> = .None,
     /// The message as the platform delivered it.
     pub sent: SentMessage,
     pub files: Incoming = Incoming {},

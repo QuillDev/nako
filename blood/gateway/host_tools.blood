@@ -95,9 +95,10 @@ priv fn busy_chats(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> Vec<Bu
 }
 
 /// Noted right after both have started what was due.
-priv fn note_busy(news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) {
+priv fn note_busy(news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) {
     let all = busy_chats(slack)
     all.append_move(busy_chats(discord))
+    all.append_move(busy_chats(drive))
     news.with_mutex { mut n => n.chats = all.clone() }
 }
 
@@ -214,10 +215,10 @@ priv fn unrestricted(ctx: nako_agent.tools.ToolContext) -> bool {
 }
 
 /// Whether the owner's own turn made this call. A teammate's, a turn on someone's connected accounts and one that may run only a few tools never count.
-priv fn owner_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
-    if !unrestricted(ctx) || !may_call(ctx, slack, discord, news)? { return false }
+priv fn owner_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
+    if !unrestricted(ctx) || !may_call(ctx, slack, discord, drive, news)? { return false }
     let row: Option<nako_agent.db.Session> = if ctx.platform == "portal" { nako_agent.db.get_session(ctx.session)? } else { .None }
-    owner_source(ctx, from_teammate(ctx, slack, discord), row)
+    owner_source(ctx, from_teammate(ctx, slack, discord, drive), row)
 }
 
 priv fn owner_source(ctx: nako_agent.tools.ToolContext, teammate: bool, row: Option<nako_agent.db.Session>) -> bool {
@@ -235,13 +236,16 @@ pub fn is_owner_turn(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tools.To
 }
 
 /// Whether a call comes from a teammate's Slack or Discord turn.
-priv fn from_teammate(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
+priv fn from_teammate(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
+    // A file's chat never has the owner's access, whoever commented.
+    if ctx.platform == "drive" { return true }
     if ctx.platform != "slack" && ctx.platform != "discord" { return false }
     !(if ctx.platform == "slack" { owner_turn(slack, ctx.turn) } else { owner_turn(discord, ctx.turn) })
 }
 
 /// A teammate searches what the owner's Portal does, but their own logins replace the shared copies.
-priv fn context_reader(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> ContextReader {
+priv fn context_reader(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> ContextReader {
+    if ctx.platform == "drive" { return drive.with_mutex { mut t => find_reader(t, ctx.turn) } }
     if ctx.platform != "slack" && ctx.platform != "discord" { return ContextReader { members: ctx.platform == "portal", erp: ctx.work is .Some(w) && w.erp != "", github: ctx.work is .Some(o) && o.github != "" } }
     if ctx.platform == "slack" { slack.with_mutex { mut t => find_reader(t, ctx.turn) } } else { discord.with_mutex { mut t => find_reader(t, ctx.turn) } }
 }
@@ -255,10 +259,11 @@ priv fn find_reader(t: SlackTurns, key: str) -> ContextReader {
 }
 
 /// Asked before every call. A Slack or Discord call must come from a turn whose sender still has access, a scheduled job's from its own running turn, and any other from the owner's Portal.
-priv fn may_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
+priv fn may_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> bool needs { sql.Db } fails { sql.Error } {
     let live: Option<bool> = match ctx.platform {
         "slack" => turn_allowed(slack, ctx.turn),
         "discord" => turn_allowed(discord, ctx.turn),
+        "drive" => turn_allowed(drive, ctx.turn),
         "cron" => .Some(news.with_mutex { mut n => running_job(n.cron, ctx.turn) }),
         _ => .None,
     }
@@ -270,7 +275,7 @@ priv fn may_call(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.s
 
 priv fn call_allowed(ctx: nako_agent.tools.ToolContext, turn: Option<bool>, row: Option<nako_agent.db.Session>, member: bool) -> bool {
     match ctx.platform {
-        "slack" | "discord" | "cron" => turn ?? false,
+        "slack" | "discord" | "drive" | "cron" => turn ?? false,
         _ => portal_call(ctx, row, member),
     }
 }
@@ -381,21 +386,21 @@ priv fn host_read(name: str, ctx: nako_agent.tools.ToolContext, allowed: bool) -
     name == "session_search" && !ctx.added.any({ s => s.name == name })
 }
 
-priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> HostAnswer
+priv fn start_call(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> HostAnswer
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { sql.Error, Refused }
 {
-    if host_read(name, ctx, may_call(ctx, slack, discord, news)?)? { return .Read }
+    if host_read(name, ctx, may_call(ctx, slack, discord, drive, news)?)? { return .Read }
     if name == DRAFT_TOOL { return start_draft(ctx, up, slack)? }
     if name == LINKS_TOOL { return start_links(args, ctx, up, news, slack, discord)? }
-    if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, news) } }
-    if name == "search_context" { return .Search { reader: context_reader(ctx, slack, discord) } }
+    if ctx.added.any({ s => s.name == name }) { return .Wait { platform: "own", id: ask_own(name, args, ctx, slack, discord, drive, news) } }
+    if name == "search_context" { return .Search { reader: context_reader(ctx, slack, discord, drive) } }
     if name == "spawn_thread" {
         if (nako_agent.db.get_session(ctx.session)? ?? fail Refused { why: "Chat unavailable" }).account_id != "default" {
             let id = random_hex(16) ?? fail Refused { why: "No random numbers are available" }
             news.with_mutex { mut n => n.workers.push(WorkerAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), args: args.clone() }) }
             return .Wait { platform: "worker", id }
         }
-        if from_teammate(ctx, slack, discord) {
+        if from_teammate(ctx, slack, discord, drive) {
             return .Done { value: if ctx.platform == "slack" { slack.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } else { discord.with_mutex({ mut t => call_spawn(mut t, ctx.turn, args) }) } }
         }
         return .Spawn { plan: plan_spawn(args, ctx)? }
@@ -513,11 +518,12 @@ priv fn take_worker(news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, dr
     }
 }
 
-priv fn ask_own(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> str {
+priv fn ask_own(name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>) -> str {
     let id = news.with_mutex { mut n => n.count += 1; "own-${n.count}" }
     let ask = OwnAsk { id: id.clone(), turn: ctx.turn.clone(), session: ctx.session.clone(), name: name.clone(), args: args.clone() }
     if ctx.platform == "slack" { slack.with_mutex { mut t => t.own.push(ask.clone()) } }
     else if ctx.platform == "discord" { discord.with_mutex { mut t => t.own.push(ask.clone()) } }
+    else if ctx.platform == "drive" { drive.with_mutex { mut t => t.own.push(ask.clone()) } }
     else { news.with_mutex { mut n => n.own.push(ask.clone()) } }
     id
 }
@@ -531,9 +537,10 @@ priv fn take_own(mut all: Vec<OwnAsk>, id: str, drop: bool) -> Option<HostAnswer
     .Some(HostAnswer.Done { value: result ?? tool_error(UNSURE_OWN) })
 }
 
-priv fn find_own(slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
+priv fn find_own(slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, id: str, drop: bool) -> HostAnswer {
     if slack.with_mutex({ mut t => take_own(mut t.own, id, drop) }) is .Some(said) { return said }
     if discord.with_mutex({ mut t => take_own(mut t.own, id, drop) }) is .Some(said) { return said }
+    if drive.with_mutex({ mut t => take_own(mut t.own, id, drop) }) is .Some(said) { return said }
     if news.with_mutex({ mut n => take_own(mut n.own, id, drop) }) is .Some(said) { return said }
     .Done { value: tool_error(UNSURE_OWN) }
 }
@@ -574,20 +581,20 @@ priv fn send_result(mut sends: Vec<HostSend>, platform: str, id: str, up: bool, 
 }
 
 /// Answers the tools' questions on the database thread. Never blocks.
-pub fn tick_host(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, up: HostUp)
+pub fn tick_host(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, drive: std.sync.Shared<std.sync.Mutex<SlackTurns>>, up: HostUp)
     needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
 {
     while calls.try_recv() is .Ok(c) {
         let HostCall { ask, back } = move c
         let said: HostAnswer = match ask {
-            .Result { platform, id } => if platform == "own" { find_own(slack, discord, news, id, false) } else if platform == "draft" { take_draft(slack, id) } else if platform == "write" { take_write(slack, id, false) } else if platform == "secret" { take_secret(news, id, false) } else if platform == "worker" { take_worker(news, id, false) } else if platform == "cron" { take_run(news, id, false) } else if platform == "slack" { take_result(slack, platform, id, up.slack, false) } else { take_result(discord, platform, id, up.discord, false) },
-            .Drop { platform, id } => if platform == "own" { find_own(slack, discord, news, id, true) } else if platform == "draft" { .Done { value: .Null } } else if platform == "write" { take_write(slack, id, true) } else if platform == "secret" { take_secret(news, id, true) } else if platform == "worker" { take_worker(news, id, true) } else if platform == "cron" { take_run(news, id, true) } else if platform == "slack" { take_result(slack, platform, id, up.slack, true) } else { take_result(discord, platform, id, up.discord, true) },
-            .MayWork { .. } | .MayWrite { .. } | .HoldWrite { .. } | .EndWrite { .. } => answer_work_ask(ask, slack, discord),
+            .Result { platform, id } => if platform == "own" { find_own(slack, discord, drive, news, id, false) } else if platform == "draft" { take_draft(slack, id) } else if platform == "write" { take_write(slack, id, false) } else if platform == "secret" { take_secret(news, id, false) } else if platform == "worker" { take_worker(news, id, false) } else if platform == "cron" { take_run(news, id, false) } else if platform == "slack" { take_result(slack, platform, id, up.slack, false) } else { take_result(discord, platform, id, up.discord, false) },
+            .Drop { platform, id } => if platform == "own" { find_own(slack, discord, drive, news, id, true) } else if platform == "draft" { .Done { value: .Null } } else if platform == "write" { take_write(slack, id, true) } else if platform == "secret" { take_secret(news, id, true) } else if platform == "worker" { take_worker(news, id, true) } else if platform == "cron" { take_run(news, id, true) } else if platform == "slack" { take_result(slack, platform, id, up.slack, true) } else { take_result(discord, platform, id, up.discord, true) },
+            .MayWork { .. } | .MayWrite { .. } | .HoldWrite { .. } | .EndWrite { .. } => answer_work_ask(ask, slack, discord, drive),
             .MayDraft { .. } | .ConfirmDraft { .. } | .ClaimDraft { .. } | .SaveDraft { .. } | .EndDraft { .. } => answer_draft_ask(ask, slack),
-            .IsOwner { ctx } => .Done { value: .Bool { value: owner_call(ctx, slack, discord, news) ?? false } },
+            .IsOwner { ctx } => .Done { value: .Bool { value: owner_call(ctx, slack, discord, drive, news) ?? false } },
             .Notify { target, text } => try { start_notice(target, text, up, slack, discord, news)? } catch { Refused { why } => .Done { value: tool_error(why) }, _ => .Done { value: tool_error("The database failed.") } },
             .Origin { session, origin } => try { write_task_origin(session, origin)?; .Done { value: .Null } } catch { _ => .Done { value: tool_error("The database failed.") } },
-            .Call { name, args, ctx } => try { start_call(name, args, ctx, up, slack, discord, news)? } catch {
+            .Call { name, args, ctx } => try { start_call(name, args, ctx, up, slack, discord, drive, news)? } catch {
                 Refused { why } => .Done { value: tool_error(why) }
                 _ => { std.sys.Stdio.eprintln("tools: the database failed"); .Done { value: tool_error("The database failed.") } }
             },
@@ -606,15 +613,15 @@ priv fn take_told(slack: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, di
 }
 
 /// Adds the tools' work to a server's own tick.
-pub layer HostTick(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, slack_stop: std.tasks.CancelSource, discord_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, discord_stop: std.tasks.CancelSource, reach: nako_agent.model.Reach, background: bool): http.Ticker
+pub layer HostTick(calls: std.sync.Channel<HostCall>, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, slack_stop: std.tasks.CancelSource, discord_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, discord_stop: std.tasks.CancelSource, drive_turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, reach: nako_agent.model.Reach, background: bool): http.Ticker
     needs { http.Ticker, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState }
 {
     fn on_tick(now_ms: u64) -> http.TickAction {
         for post in take_told(slack_state, discord_state) { news.with_mutex { mut n => n.posted.push(post.clone()) } }
         for note in news.with_mutex({ mut n => std.mem.take(mut n.ended) }) {
-            if note.platform == "slack" { slack_turns.with_mutex { mut t => t.ended.push(note.clone()) } } else { discord_turns.with_mutex { mut t => t.ended.push(note.clone()) } }
+            if note.platform == "slack" { slack_turns.with_mutex { mut t => t.ended.push(note.clone()) } } else if note.platform == "drive" { drive_turns.with_mutex { mut t => t.ended.push(note.clone()) } } else { discord_turns.with_mutex { mut t => t.ended.push(note.clone()) } }
         }
-        tick_host(calls, news, slack_turns, discord_turns, read_up(slack_state, slack_stop, discord_state, discord_stop, reach, background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)))
+        tick_host(calls, news, slack_turns, discord_turns, drive_turns, read_up(slack_state, slack_stop, discord_state, discord_stop, reach, background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)))
         http.Ticker.on_tick(now_ms)
     }
 }

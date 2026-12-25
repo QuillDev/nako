@@ -399,6 +399,39 @@ pub fn hear_comments(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, 
     }
 }
 
+/// Longer than one wait for events takes, so the proxy is only given up on when it is really gone.
+priv const FRONTED_NS: u64 = 300_000_000_000
+
+/// An event the proxy took from Google's queue, or an empty body when it only says that it listens. The proxy acknowledges the event to Google
+/// after this answer, so the file is saved first.
+pub fn answer_drive_event(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let message = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? std.json.Value.Null
+    let id = event_file(message)
+    // Google may leave the subscription an event came from out of its list, so its name is kept, as `receive_events` does.
+    let from = nako_gateway.json_text(nako_gateway.json_get(message, "attributes"), "ce-source") ?? ""
+    let start = "//workspaceevents.googleapis.com/"
+    let topic = realm.with_mutex { mut r => match r.watch.live { .Some(s) => s.topic.clone(), .None => "" } }
+    if topic != "" && from.starts_with(start) && is_google_name("subscriptions", from[start.len()..]) {
+        nako_agent.db.set_kv("${COMMENTS}source:${queue_of(topic)}:${from[start.len()..]}", js_text(from[start.len()..].clone()).encode())?
+    }
+    if id != "" { nako_agent.db.set_kv("${COMMENTS}event:$id", js_text("${std.sys.Clock.now()}").encode())? }
+    realm.with_mutex { mut r => r.watch.fronted = std.sys.Clock.now(); if id != "" { r.watch.events_due = true } }
+    http.Response.empty(204)
+}
+
+/// Reads the files saved events name. One that fails stays for the next pass, and so does one named again meanwhile.
+priv fn read_events(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, door: nako_gateway.PortalDoor, name: str)
+    needs { GoogleWeb, DriveDesk, nako_gateway.ReplyModel, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { GoogleFault }
+{
+    let failed: Option<GoogleFault> = .None
+    for (key, value) in kept_rows("event:")? {
+        if is_closing(realm) { return }
+        if (try check_named(realm, site, door, key["event:".len()..].clone(), name)) is .Err(f) { failed = .Some(f.clone()); continue }
+        if kept_value(key)?.encode() == value.encode() { keep_value(key, .None)? }
+    }
+    if failed is .Some(f) { fail f.clone() }
+}
+
 // The change channel
 
 /// Asks Google to call the public address, and asks again a day before that ends.

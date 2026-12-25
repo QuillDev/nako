@@ -47,7 +47,7 @@ priv fn keep_portal_work(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sq
     notes.append_move(nako_agent.tools.take_notices())
     for note in notes {
         // Slack and Discord saved theirs when they closed.
-        if note.platform == "slack" || note.platform == "discord" { continue }
+        if note.platform == "slack" || note.platform == "discord" || note.platform == "drive" { continue }
         try {
             let row = nako_agent.db.live_session(note.session)? ?? continue
             if row.account_id != "default" { tell_member(desk, row, note)? } else { keep_owner_note(row, note)? }
@@ -147,7 +147,7 @@ priv fn resume_portal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
             let saved = nako_gateway.parse_json(nako_agent.db.get_kv(key)? ?? continue)?
             // Slack and Discord go on with their own.
             let platform = nako_gateway.json_text(saved, "platform") ?? ""
-            if platform == "slack" || platform == "discord" { continue }
+            if platform == "slack" || platform == "discord" || platform == "drive" { continue }
             let found = nako_agent.db.get_session(session)?
             if found is .Some(row) && (desk.with_mutex({ mut d => d.runner.live.contains(session) }) || (setup.server != "" && nako_agent.db.claim_holder(row, setup.server)?.is_some())) {
                 desk.with_mutex { mut d => d.cut_off.push(session.clone()) }

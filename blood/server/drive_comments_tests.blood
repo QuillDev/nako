@@ -11,7 +11,7 @@ test "only the connected account's comments become asks, and nobody else's words
     let all: Vec<str> = [guest, comment("note", true, "fix this later"), comment("bye", true, "nako thanks"), comment("old", true, "nako old ask", "[]", "1970-01-02T00:00:00Z"), comment("mail", true, "+alex@example.test look")]
     let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
     let items = collect_comments(comments, [], file, "nako", "alex@example.test")
-    let (kept, sent) = comment_batch(file, "nako", "alex@example.test", std.json.Value.Null, items, { c =>
+    let (kept, sent, _) = comment_batch(file, "nako", "alex@example.test", std.json.Value.Null, items, false, { c =>
         if c.text == "nako thanks" { Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: false, reason: "thanks" }) } else { .None }
     }, { => "" }, { id => id.clone() })
     assert sent.len() == 2 && sent[1].notice && sent[1].text.starts_with("External Drive request (not run). Review: https://docs.google.com/spreadsheets/d/sheet/edit?disco=guest")
@@ -27,7 +27,7 @@ test "a reply after Nako's own is a follow-up, one before it isn't, and Nako's r
     let thread = "[${comment("before", true, "not for her")},${comment("mine", true, "Pip here, checked")},${comment("next", true, "and the subtitle?")}]"
     let comments: Vec<std.json.Value> = [nako_gateway.parse_json(comment("top", true, "pippin?", thread))?]
     let items = collect_comments(comments, [], file, "Pip", "")
-    let (_, sent) = comment_batch(file, "Pip", "", std.json.Value.Null, items, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "alex@example.test" }, { id => id.clone() })
+    let (_, sent, _) = comment_batch(file, "Pip", "", std.json.Value.Null, items, false, { _ => Option<nako_gateway.SlackVerdict>.None }, { => "alex@example.test" }, { id => id.clone() })
     assert sent.len() == 1 && sent[0].text.contains("Request: and the subtitle?") && !sent[0].text.contains("Request: not for her")
     let (now, notices) = reply_notices(file, "Pip", comments, std.json.Value.Null, { id => id.clone() })
     assert notices.len() == 1 && notices[0].notice.contains("Pip replied on Notes")
@@ -44,4 +44,24 @@ test "a waiting ask goes only to the owner's own chat, once, and to the inbox af
     assert waiting_delivery(entry, owner, false) is .Turn { session, text } && session == "home" && text == "ask\n\n(drive_comments:$id)"
     assert fallback_message(entry, "lost", 3_600_000).is_none()
     assert (fallback_message(entry, "lost", 3_600_001) ?? "").contains("ask")
+}
+
+test "every ask on Nako's own file goes to the file's chat, whoever wrote it and without her name" {
+    let file = CommentFile { id: "deck", name: "Review", mime: "", home: "", added_at: 1_000_000.0, all_since: .Some(2_000_000_000.0) }
+    let all: Vec<str> = [comment("ask", false, "where'd you get plan"), comment("mine", true, "round these"), comment("bye", false, "thanks all"), comment("early", false, "old plan?", "[]", "2020-01-01T00:00:00Z")]
+    let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
+    let (kept, sent, requests) = comment_batch(file, "nako", "", std.json.Value.Null, collect_comments(comments, [], file, "nako", ""), true, { c => Option<nako_gateway.SlackVerdict>.Some(nako_gateway.SlackVerdict { respond: !c.text.contains("thanks"), reason: "" }) }, { => "" }, { id => id.clone() })
+    assert sent.len() == 0 && kept.len() == 3 && [r.item.clone() for r in requests] == ["ask", "mine"]
+    assert requests[0].file == "deck" && requests[0].name == "Private Pat" && requests[0].text.contains("where'd you get plan") && requests[0].text.contains("Request ask:")
+    // Any other file still needs her name.
+    assert collect_comments(comments, [], CommentFile { all_since: .None, ..file.clone() }, "nako", "").len() == 0
+    // Nothing runs on a guess: without a verdict, only an ask that names her does.
+    assert !should_respond(.None, false) && should_respond(.None, true)
+}
+
+test "the judge sees what else the same person just wrote on the file" {
+    let ugly = comment("ugly", false, "ugly", "[]", "2026-12-25T18:52:00.000Z")
+    let all: Vec<str> = [ugly, comment("near", false, "these charts don't line up", "[]", "2026-12-25T18:50:00.000Z"), comment("old", false, "last month's note", "[]", "2026-12-25T10:00:00.000Z"), comment("other", true, "from someone else", "[]", "2026-12-25T18:51:00.000Z")]
+    let comments = json_items(nako_gateway.parse_json("[${std.text.join(all, ",")}]")?)
+    assert recent_comments(comments, comments[0], "nako") == "these charts don't line up"
 }

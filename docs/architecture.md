@@ -51,8 +51,9 @@ The proxy reads only enough of a raw message to know which chat it belongs to, t
 ## Restarts
 
 1. The new server starts beside the old one.
-2. The proxy sends new work to the new server. A chat with a running turn stays with the old one until that turn ends.
-3. The old server hands over background work, which only one instance may do at a time, then finishes its turns and stops.
+2. Once it answers, the proxy sends it all new traffic, and open windows reconnect to it. A message or stop for a turn the old server still runs is passed back to that server.
+3. Slack and Discord move next. Background work, which only one instance may do at a time, moves when the old server's running jobs end. Neither holds up new traffic.
+4. The old server stops once its turns and jobs are done.
 
 An unconfirmed message goes to the next server. A confirmed one is never sent again, so nothing is answered twice. The proxy holds messages in memory only. If it stops, what it held is lost.
 

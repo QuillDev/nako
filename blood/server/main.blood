@@ -158,7 +158,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
         let realm = std.sync.Shared.new_mutex(Realm.new())
         defer std.sync.Shared.release_mutex(move realm)
         let build = own_build()
-        realm.with_mutex { mut r => r.hub.build = .Some(build.clone()); r.handover.lease = lease; r.handover.on = setup.background && setup.site.server != "" }
+        realm.with_mutex { mut r => r.hub.build = .Some(build.clone()); r.handover.lease = lease; r.handover.hears = lease >= 0; r.handover.on = setup.background && setup.site.server != "" }
         let hub = std.sync.Shared.new_mutex(nako_agent.mcp.Hub.new(setup.background && !waits, setup.site.reach.secure))
         defer std.sync.Shared.release_with(move hub, { move m => nako_agent.mcp.drop_hub(std.sync.Mutex.into_inner(move m)) })
         let slack = nako_gateway.SlackLine.new()
@@ -191,7 +191,7 @@ priv fn run_server() -> u8 needs { std.os.Libc, nako_tls.C, std.sys.Host, http.H
                 if sample_cpu() is .Some(first) { realm.with_mutex { mut r => r.cpu.push(first.clone()) } }
                 provide { nako_sqlite.OpenAs(setup.db, read_only), http.SseHub.None, nako_agent.tools.ToolState.Memory(nako_agent.tools.host_env()), nako_agent.tools.CodeWorkers.Memory, nako_agent.tools.Servers.Mcp(hub, launches, setup.site.home.clone()), nako_agent.tools.HostTools.Gateway(host_calls, setup.db, setup.site.doc_store, setup.site.reach, nako_gateway.PortalDoor { port: setup.port, token: setup.token.clone() }), nako_agent.model.ClaudePool.Memory, nako_agent.model.AgyDesk.Memory(agy, agy_address) } {
                     if setup.site.server != "" { nako_agent.model.ClaudePool.share_logins() }
-                    if waits { nako_agent.tools.ToolState.stop(nako_agent.turn.HANDED_OVER); nako_gateway.drain_cron(host.news) }
+                    if waits { nako_agent.tools.ToolState.stop(nako_agent.turn.EASING); nako_agent.tools.ToolState.stop(nako_agent.turn.HANDED_OVER); nako_gateway.drain_cron(host.news) }
                     if read_only { let parts = nako_agent.db.missing_schema()?; if parts.len() > 0 { fail OldSchema { file: setup.db, parts } } } else { nako_agent.db.migrate()? }
                     // bsqlite answers Busy to a connection's first write when another process has used the file since it
                     // was opened. Writing now spends that on startup instead of on someone's request.
@@ -410,7 +410,7 @@ priv fn serve(setup: Setup, signals: std.sys.SignalWatcher, jobs: std.sync.Chann
                 }
                 // Before the shared jobs are stopped, so no turn here can start another.
                 nako_gateway.close_cron(cron.calls, cron.jobs, cron.turns, host.news, cron.stop)
-                if realm.with_mutex({ mut r => r.handover.lease }) >= 0 && (try nako_gateway.save_place(slack.state, discord.seat)) is .Err(_) { std.sys.Stdio.eprintln("chats: the place in Slack and Discord couldn't be saved") }
+                if realm.with_mutex({ mut r => r.handover.hears }) && (try nako_gateway.save_place(slack.state, discord.seat)) is .Err(_) { std.sys.Stdio.eprintln("chats: the place in Slack and Discord couldn't be saved") }
                 nako_gateway.close_slack(slack.calls, slack.work, slack.jobs, slack.turns, slack.stop, setup.site.home, true)
                 nako_gateway.close_discord(discord.calls, discord.work, discord.jobs, discord.turns, discord.stop, setup.site.home, true)
             }

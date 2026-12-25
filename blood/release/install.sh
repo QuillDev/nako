@@ -67,7 +67,7 @@ update_pair() {
   if [[ -d $dest/scripts/systemd-pair ]]; then cp "$dest"/scripts/systemd-pair/* "$units/"; systemctl --user daemon-reload; fi
   systemctl --user reset-failed "nako-server@$new.service" 2>/dev/null || true
   systemctl --user start "nako-server@$new.service" || true
-  # The old server first finishes a running job or check, which can take a while.
+  # The new server takes new traffic as soon as it answers.
   for ((i = 0; i < 2400; i++)); do
     is_on "$new" || break
     if [[ $(serving) == "$(slot_ports "$new")" ]] && curl -fsS --max-time 3 "$health" >/dev/null 2>&1; then

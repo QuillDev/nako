@@ -643,7 +643,7 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 
     fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
         // The next request belongs to the server that took over.
-        if realm.with_mutex({ mut r => r.handover.left > 0 }) && _meta.match_status != 101 { head.headers.set("Connection", "close") ?? () }
+        if realm.with_mutex({ mut r => r.handover.moved > 0 }) && _meta.match_status != 101 { head.headers.set("Connection", "close") ?? () }
         for pair in HEADERS { if !head.headers.contains(pair.0) { head.headers.set(pair.0, pair.1) ?? () } }
     }
 

@@ -118,7 +118,7 @@ priv fn held_elsewhere(shown: Map<str, Vec<PeerAskRow>>, holders: Map<str, str>)
 
 /// Shows the turns the other servers have, and ends those they no longer do.
 priv fn show_peer_turns(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let (all, shown, tells) = realm.with_mutex { mut r => (r.asks.turns.clone(), r.hub.mirrored.keys(), r.handover.lease >= 0) }
+    let (all, shown, tells) = realm.with_mutex { mut r => (r.asks.turns.clone(), r.hub.mirrored.keys(), r.handover.moved == 0) }
     let known: Map<str, str> = Map.new()
     for server in all.keys() {
         for t in all.lookup(server) ?? [] {
@@ -156,7 +156,7 @@ pub fn show_peer_asks(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site,
     if fresh { show_peer_turns(realm)? }
     let ids: Vec<str> = [h.request.id.clone() for h in open]
     let text = std.json.encode(ids)
-    realm.with_mutex { mut r => if r.asks.sent != text { r.asks.sent = text.clone(); r.hub.peer_requests(open, r.handover.lease >= 0) } }
+    realm.with_mutex { mut r => if r.asks.sent != text { r.asks.sent = text.clone(); r.hub.peer_requests(open, r.handover.moved == 0) } }
     if !due { return }
     let peers = other_servers(site.home, site.server)
     realm.with_mutex { mut r =>

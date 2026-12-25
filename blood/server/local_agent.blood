@@ -957,9 +957,10 @@ pub layer Gateway.Local(desk: std.sync.Shared<std.sync.Mutex<Desk>>, realm: std.
             tell_job_ends(desk, jobs, posts, setup)
             open_workers(desk, posts)
             answer_own_asks(desk, posts)
-            if setup.background { resume_portal(desk, jobs, setup) }
+            let background = setup.background && !nako_agent.tools.ToolState.stopped(nako_agent.turn.HANDED_OVER)
+            if background { resume_portal(desk, jobs, setup) }
             start_member_work(desk, jobs, setup)
-            if setup.background { answer_members(desk, setup, replies, checks, written) }
+            if background { answer_members(desk, setup, replies, checks, written) }
             show_posts(desk, posts)
             show_secrets(desk, posts)
             return desk.with_mutex({ mut d => take_news(mut d) })

@@ -164,7 +164,7 @@ priv fn ModuleBoard.follow(mut b: ModuleBoard, wants: Vec<OwnWant>, now: u64) ->
 
 /// How many modules to start now. A thread was taken for each, and `run_own` picks them up.
 pub fn plan_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> u64 needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
-    if !site.background { return 0 }
+    if !does_background(site) { return 0 }
     let now = std.sys.Clock.now()
     if realm.with_mutex({ mut r => now < r.own.look }) { return 0 }
     realm.with_mutex { mut r => r.own.look = now + OWN_LOOK }

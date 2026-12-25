@@ -197,6 +197,9 @@ pub fn Turn.pause(mut t: Turn) { t.pausing = true }
 /// Stopped in the tool state once the server is stopping. A turn that begins after that only saves what it was asked.
 pub const DRAINING: str = "server-draining"
 
+/// Stopped in the tool state once this server gave its once-per-home work to the next one. Its running turns still finish.
+pub const HANDED_OVER: str = "server-handed-over"
+
 /// Starts the turn, or leaves it for the next start while the server is stopping.
 pub fn Turn.begin(mut t: Turn) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
     if nako_agent.tools.ToolState.stopped(DRAINING) { t.pause() }

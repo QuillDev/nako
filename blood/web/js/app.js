@@ -54,11 +54,12 @@ const js = {
   nako_web_begin(id) { job = jobs.get(id) ?? { id, replies: [], now: performance.now() }; job.at = 0; job.waiting = false; jobs.set(id, job) },
   nako_web_end() { const again = job.waiting; if (!again) jobs.delete(job.id); job = null; return again ? 1 : 0 },
   nako_web_send(mp, mn, up, un, kp, kn, bp, bn) {
-    const method = words(mp, mn), url = words(up, un), kind = words(kp, kn), body = method === 'GET' ? undefined : bytes(bp, bn).slice()
+    const method = words(mp, mn), url = words(up, un), kind = words(kp, kn), body = method !== 'POST' ? undefined : bytes(bp, bn).slice()
     if (!url.startsWith(`${location.origin}/`)) return -1
     const got = step(async () => {
       const r = await fetch(url, { method, body, headers: kind ? { 'Content-Type': kind } : {}, redirect: 'error', cache: 'no-store' })
-      return { status: r.status, body: new Uint8Array(await r.arrayBuffer()) }
+      // A HEAD reply has no body, so its length stands in for one.
+      return { status: r.status, body: method === 'HEAD' ? encoder.encode(r.headers.get('Content-Length') ?? '') : new Uint8Array(await r.arrayBuffer()) }
     })
     if (!got) return 0
     reply = got.body
@@ -81,12 +82,7 @@ const js = {
     return reply.length
   },
   nako_web_pasted: (out, room) => hand(encoder.encode(host.held.files.join('\n')), out, room),
-  nako_web_save(p, n, bp, bn) {
-    const url = URL.createObjectURL(new Blob([bytes(bp, bn).slice()]))
-    Object.assign(document.createElement('a'), { href: url, download: words(p, n) }).click()
-    setTimeout(() => URL.revokeObjectURL(url), 60_000)
-    return 1
-  },
+  nako_web_download(p, n, np, nn) { Object.assign(document.createElement('a'), { href: words(p, n), download: words(np, nn) }).click() },
   nako_web_link(p, n) {
     const url = words(p, n), chosen = /\.pdf$/i.test(url) && files.get(url)
     if (!chosen && !/^https?:\/\//.test(url)) return 0

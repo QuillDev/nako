@@ -12,6 +12,8 @@ pub struct Dictating {
     pub secs: u64 = 0,
     /// How loud it is now, from 0 to 1.
     pub level: f32 = 0.0,
+    /// Whether that is quieter than the last level that differed.
+    pub falling: bool = false,
     /// Whether to send the message once the words arrive, and the draft it was asked for.
     pub send: bool = false,
     pub draft: str = "",
@@ -23,6 +25,8 @@ priv struct Transcript { transcript: str }
 pub const RATE: u64 = 16_000
 pub const MOST_BYTES: u64 = 19_200_000
 priv const TICK_NS: u64 = 80_000_000
+/// 10 ms of sound. In Windows the Rust app shows the loudness of the last piece it was handed, about this long.
+priv const NEWEST: u64 = RATE / 100 * 2
 priv const TRANSCRIBE_MS: u64 = 120_000
 
 priv enum Stopped { Finished, Cancelled }
@@ -70,21 +74,35 @@ priv fn show_sound(id: u64, mut pcm: std.bytes.Bytes, from: u64, news: std.sync.
 
 /// Records into `pcm` until told to stop.
 priv fn record(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>) -> Stopped
-    needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Refused }
+    needs { std.sys.Process, std.sys.Clock, nako_windows.C } fails { std.sys.IoError, Refused }
 {
+    if std.os.target() is .Windows {
+        if !nako_windows.open_mic(RATE) { fail Refused { message: "Could not open microphone" } }
+        defer nako_windows.close_mic()
+        return hear_mic(id, mut pcm, asks, news) { mut pcm => nako_windows.read_mic(TICK_NS / 1_000_000, mut pcm) }?
+    }
     let mic = std.sys.spawn_stdout_raw(microphone(), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Null, own_group: true, reset_sigpipe: true })?
     defer std.sys.ReadPipeChild.abort(move mic)
+    hear_mic(id, mut pcm, asks, news) { mut pcm =>
+        try { mic.read_within(mut pcm, TICK_NS)? > 0 } catch { e => e.kind is .TimedOut }
+    }?
+}
+
+/// Has `read` add what it hears within a tick to `pcm`, until told to stop. `read` returns false when the microphone is gone.
+priv fn hear_mic(id: u64, mut pcm: std.bytes.Bytes, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>, read: |mut std.bytes.Bytes| -> bool) -> Stopped
+    needs { std.sys.Clock } fails { Refused }
+{
     let told: u64 = 0
     let from: u64 = 0
     loop {
         if told_to_stop(asks) is .Some(how) { return how }
-        let got = try { mic.read_within(mut pcm, TICK_NS)? } catch {
-            e => { if !(e.kind is .TimedOut) { fail e }; continue },
-        }
-        if got == 0 { fail Refused { message: "The microphone stopped" } }
+        let had = pcm.len()
+        if !read(mut pcm) { fail Refused { message: "The microphone stopped" } }
+        if pcm.len() == had { continue }
         let now = std.sys.Clock.now()
         if now - told < TICK_NS { continue }
         told = now
+        if std.os.target() is .Windows { from = std.num.max(from, pcm.len() - pcm.len() % 2 - std.num.min(NEWEST, pcm.len() - pcm.len() % 2)) }
         from = show_sound(id, mut pcm, from, news)
     }
 }
@@ -141,7 +159,7 @@ pub fn transcribe(server: Server, pcm: std.bytes.Bytes) -> str
 }
 
 pub fn answer_voice(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<VoiceAsk>, news: std.sync.Channel<News>)
-    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process }
+    needs { nako_phone.C, Wire, std.sys.Clock, std.sys.Process, nako_windows.C }
 {
     while (try asks.recv()).ok() is .Some(ask) {
         let .Start { id } = ask else { continue }
@@ -205,7 +223,12 @@ priv fn recording_row(s: State, mut v: ui.View<Msg>) needs { Theme } {
     words_in(mut v, "time", "${s.speech.secs / 60}:${if rest < 10 { "0" } else { "" }}$rest", 11.0, SANS_MEDIUM, TEXT)
     v.row("wave", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 2.0, align: .Center }) { mut v =>
         let heights: [f32; 18] = [4.0, 9.0, 5.0, 16.0, 26.0, 12.0, 21.0, 7.0, 4.0, 5.0, 12.0, 19.0, 28.0, 16.0, 7.0, 14.0, 5.0, 4.0]
-        for i in 0..18u64 { v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (s.speech.level * heights[i]).round()), style: v.style(ui.Style { bg: ink(MUTED), radius: 1.0 }) }) }
+        // Quick to rise and slower to fall.
+        let motion = ui.motion.Spring { duration: if s.speech.falling { 0.3 } else { 0.1 }, bounce: 0.0 }
+        for i in 0..18u64 {
+            v.rect("bar-$i", ui.Box { w: .Fixed(2.0), h: .Fixed(2.0 + (s.speech.level * heights[i]).round()), style: v.style(ui.Style { bg: ink(MUTED), radius: 1.0, transition: .Curve(motion) }) })
+            v.spring_size()
+        }
     }
 }
 

@@ -107,7 +107,11 @@ pub enum News {
     /// How a sound or video stands, and a frame of it.
     Playing { id: u64, now: Heading },
     Film { id: u64, art: Pixels },
-    Saved { path: str },
+    /// A download from a chat: `path` names the file there, and `to` where it was saved.
+    Sized { path: str, size: Option<u64> },
+    Loading { path: str, got: u64, size: Option<u64> },
+    Saved { path: str, to: str },
+    NotSaved { path: str, error: str, gone: bool },
     /// `page` is missing when the file could not be read.
     /// A drawn page of a PDF. `no_tool` says this machine can't draw any.
     Paper { path: str, at: u64, pages: u64, art: Option<Pixels>, no_tool: bool },

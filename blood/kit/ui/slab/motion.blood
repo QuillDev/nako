@@ -93,6 +93,13 @@ pub fn Sprung.from(spring: Option<ui.motion.Spring>, from: ui.motion.Pose, to: f
     }
 }
 
+/// Glides from `from` at `t_ns` to `to`, as a mouse wheel's notch does.
+@budget(max_heap_allocs: 0)
+pub fn Sprung.glide(from: ui.motion.Pose, to: f32, t_ns: u64) -> ui.engine.Sprung {
+    let (seg, span) = ui.motion.glide(from, to, 1.0)
+    ui.engine.Sprung { seg, start_ns: t_ns, end_ns: ui.sat_add_u64(t_ns, (span * NS_PER_S).to_u64()) }
+}
+
 /// The pose at `t_ns`: where it left until then, its target once settled.
 @budget(max_heap_allocs: 0)
 pub fn Sprung.at(s: ui.engine.Sprung, t_ns: u64) -> ui.motion.Pose {

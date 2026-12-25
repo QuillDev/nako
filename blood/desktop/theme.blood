@@ -133,8 +133,21 @@ pub fn follow_phone(looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) 
     }
 }
 
+/// How often to ask Windows which theme it is in.
+priv const LOOK_AGAIN_NS: u64 = 2_000_000_000
+
 /// Reports the desktop's preference now and whenever it changes.
-pub fn follow_system(from: Desktop, looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs } {
+pub fn follow_system(from: Desktop, looks: std.sync.Channel<bool>, stop: std.tasks.CancelToken) needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, nako_windows.C } {
+    if std.os.target() is .Windows {
+        let was = nako_windows.light()
+        let _ = looks.send(was)
+        while !stop.is_cancelled() {
+            let _ = stop.wait_timeout(LOOK_AGAIN_NS)
+            let now = nako_windows.light()
+            if now != was { was = now; let _ = looks.send(now) }
+        }
+        return
+    }
     let _ = looks.send(system_light(from))
     if !from.on_bus { return }
     let _ = try {

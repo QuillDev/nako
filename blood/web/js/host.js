@@ -29,7 +29,7 @@ export function createHost(canvas, typed, draw, memory, addFiles, wake) {
   canvas.addEventListener('pointerup', e => point(EV.up, e, [0, 2, 1][e.button] << 16))
   canvas.addEventListener('contextmenu', e => e.preventDefault())
   // Browsers send a trackpad pinch as a wheel with Control held.
-  canvas.addEventListener('wheel', e => { e.preventDefault(); if (e.ctrlKey) { pinch -= e.deltaY * [1, 16, innerHeight][e.deltaMode] * 0.01; at = [e.clientX, e.clientY]; return wake() } push(EV.scroll, 0, 0, -e.deltaY * [1, 16, innerHeight][e.deltaMode] * 16) }, { passive: false })
+  canvas.addEventListener('wheel', e => { e.preventDefault(); if (e.ctrlKey) { pinch -= e.deltaY * [1, 16, innerHeight][e.deltaMode] * 0.01; at = [e.clientX, e.clientY]; return wake() } push(EV.scroll, e.deltaMode || (e.wheelDeltaY && e.wheelDeltaY % 120 === 0) ? 0 : 1 << 22, 0, -e.deltaY * [1, 40, innerHeight * 0.875][e.deltaMode] * 16) }, { passive: false })
   addEventListener('focus', () => { typed.focus({ preventScroll: true }); push(EV.focus) })
   addEventListener('blur', () => push(EV.blur))
   addEventListener('keydown', e => {

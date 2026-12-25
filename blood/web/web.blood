@@ -18,7 +18,8 @@ pub shareable extern service Js {
     fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_web_pick";
     fn pasted(mut out: [u8]) -> i32 = "nako_web_pasted";
     fn keep(name: [u8], body: [u8]) -> i32 = "nako_web_keep";
-    fn save(name: [u8], bytes: [u8]) -> i32 = "nako_web_save";
+    /// Has the browser download `url` as `name`.
+    fn download(url: [u8], name: [u8]) = "nako_web_download";
     fn link(url: [u8]) -> i32 = "nako_web_link";
     /// Tells the server which chat is open.
     fn watch(text: [u8]) = "nako_web_watch";
@@ -71,7 +72,7 @@ priv fn listed(bytes: Option<Vec<u8>>) -> Option<Vec<str>> { if words(bytes) is 
 priv layer Fetch: nako_desktop.Wire needs { Js } {
     fn send(server: nako_desktop.Server, move request: http.ClientRequest) -> nako_desktop.WireReply fails { nako_desktop.Refused } {
         let kind = request.headers.get("Content-Type") ?? ""
-        let method: str = if request.method is .Get { "GET" } else { "POST" }
+        let method: str = match request.method { .Get => "GET", .Head => "HEAD", _ => "POST" }
         let status = match request.body {
             .Empty => Js.send(method, request.url, kind, [])
             .Bytes { data } => Js.send(method, request.url, kind, data)
@@ -95,7 +96,6 @@ priv layer Tab: nako_desktop.Place needs { Js } {
         if size > 0 && size.to_u64() > most { return .None }
         whole(size) { mut out => Js.file(path, mut out) }
     }
-    fn save(name: str, bytes: Vec<u8>) -> Option<str> { if Js.save(name, bytes) == 1 { .Some(name.clone()) } else { .None } }
     fn pick(what: nako_desktop.Picking) -> Option<Vec<str>> {
         let picture: i32 = if what is .Picture { 1 } else { 0 }
         let none: [u8; 0] = []
@@ -104,6 +104,23 @@ priv layer Tab: nako_desktop.Place needs { Js } {
     /// The browser shows a PDF itself.
     fn paper(pdf: Vec<u8>, at: u64, side: u64) -> nako_desktop.PaperDrawn { .NoTool }
     fn pasted() -> Vec<str> { let none: [u8; 0] = []; listed(whole(Js.pasted(mut none)) { mut out => Js.pasted(mut out) }) ?? [] }
+}
+
+/// The browser streams the file to disk itself.
+priv layer Links: nako_desktop.Loads needs { Js, nako_desktop.Wire } {
+    fn size(server: nako_desktop.Server, path: str) -> Option<u64> fails { nako_desktop.Refused } {
+        let said = nako_desktop.Wire.send(server, http.ClientRequest.head("${server.url}$path"))?
+        if said.status < 200 || said.status > 299 { fail nako_desktop.not_given(said.status) }
+        (try std.num.parse_u64(std.text.from_utf8_lossy(said.body))).ok()
+    }
+    fn save(line: std.sync.Shared<std.sync.Mutex<nako_desktop.Server>>, server: nako_desktop.Server, news: std.sync.Channel<nako_desktop.News>, file: nako_desktop.FileRef) -> str fails { nako_desktop.Refused } {
+        let path = nako_desktop.file_url(file, true)
+        let said = nako_desktop.Wire.send(server, http.ClientRequest.head("${server.url}$path"))?
+        if said.status < 200 || said.status > 299 { fail nako_desktop.not_given(said.status) }
+        Js.download("${server.url}$path", nako_desktop.file_name(file.path))
+        ""
+    }
+    fn show(path: str) -> bool { false }
 }
 
 priv enum Work { Ask(nako_desktop.Ask), File(nako_desktop.FileAsk), Tab(nako_desktop.TabAsk), Desk(nako_desktop.DeskAsk), Words { id: u64, pcm: Vec<u8> }, Check, Leave { server: nako_desktop.Server } }
@@ -134,7 +151,7 @@ priv struct Main { r: ui.app.Runner<ui.app.Main, nako_desktop.Msg>, s: nako_desk
 priv linear struct App { ch: Channels, main: Main }
 
 /// Runs one ask on lines of its own. What it says counts only when every reply it wanted was there.
-priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
     let said: std.sync.Channel<nako_desktop.News> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move said)
     Js.begin(job.id)
@@ -157,7 +174,7 @@ priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, n
     true
 }
 
-priv fn take_job(ch: Channels, mut m: Main, move work: Work) needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+priv fn take_job(ch: Channels, mut m: Main, move work: Work) needs { Js, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
     let job = Job { id: m.next, turn: nako_desktop.server_on(ch.line).turn, work }
     m.next += 1
     if !run_job(ch, job) { m.jobs.push(move job) }
@@ -221,7 +238,7 @@ priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
     }
 }
 
-priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs { Js, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
     if ask is .Start { id } { m.rec = Recording { id }; Js.record(1); return }
     if m.rec.id == 0 { return }
     Js.record(0)
@@ -229,8 +246,8 @@ priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs 
     if ask is .Finish { take_job(ch, mut m, .Words { id: had.id, pcm: had.pcm.clone() }) }
 }
 
-priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
-    let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates }
+priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_desktop.Wire, nako_desktop.Loads, nako_desktop.Place, std.sys.Clock } {
+    let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, saves: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates }
     let done = nako_desktop.turn_window(l, mut m.r, mut m.s, mut m.k)
     while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
     while ch.pages.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
@@ -291,7 +308,7 @@ pub fn open(origin: [u8]) -> u64 {
 /// One turn. Returns 0 once the app is over.
 @export("nako_web_turn")
 pub fn step(app: u64) -> u32 {
-    provide { Js, ui.WindowHost, Page, Fetch, Tab } {
+    provide { Js, ui.WindowHost, Page, Fetch, Links, Tab } {
         std.hot.with_box_mut<App, u32>(app) { mut a => turn(a.ch, mut a.main) }
     }
 }
@@ -299,7 +316,7 @@ pub fn step(app: u64) -> u32 {
 /// Runs a waiting job again, now that the page has another of its replies.
 @export("nako_web_ready")
 pub fn ready(app: u64, id: u32) {
-    provide { Js, Page, Fetch, Tab } {
+    provide { Js, Page, Fetch, Links, Tab } {
         std.hot.with_box_mut<App, ()>(app) { mut a =>
             let now = nako_desktop.server_on(a.ch.line).turn
             let left: Vec<Job> = []
@@ -325,7 +342,7 @@ pub fn heard(app: u64, text: [u8]) {
 
 @export("nako_web_linked")
 pub fn linked(app: u64, on: u32) {
-    provide { Js, Page, Fetch, Tab } {
+    provide { Js, Page, Fetch, Links, Tab } {
         std.hot.with_box_mut<App, ()>(app) { mut a =>
             let _ = a.ch.news.send(nako_desktop.News.Linked { linked: on == 1 })
             // A socket refused for its login looks like any other drop, so ask.

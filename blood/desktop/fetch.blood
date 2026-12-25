@@ -1,0 +1,213 @@
+/// Saving a file from a chat, and the view for files the app can't show.
+namespace nako_desktop
+
+pub enum FetchPhase { Ready, Loading, Saved { to: str }, Failed { error: str, gone: bool } }
+
+/// The file on show and how its download stands. `size` is missing until the server says.
+pub struct Fetching { pub path: str = "", pub size: Option<u64> = .None, pub got: u64 = 0, pub phase: FetchPhase = .Ready }
+
+pub const GONE: str = "This file is no longer available."
+priv const NOT_LOADED: str = "Could not download this file."
+priv const TOLD_EVERY_NS: u64 = 100_000_000
+
+/// Where a download being written says how far it is.
+pub service Loads {
+    /// How large the file at `path` on the server is, when it says.
+    fn size(server: Server, path: str) -> Option<u64> fails { Refused };
+    /// Saves it and returns where it went, or nothing when the browser takes over.
+    fn save(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, file: FileRef) -> str fails { Refused };
+    /// Shows a saved file in its folder.
+    fn show(path: str) -> bool;
+}
+
+/// Why the server wouldn't give a file, for the user.
+pub fn not_given(status: u32) -> Refused {
+    Refused { message: if status == 404 { GONE } else if status == 401 { "Sign in again to download this file." } else { NOT_LOADED }, status }
+}
+
+priv fn open_load(server: Server, move ask: http.ClientRequest) -> http.HttpStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    if !may_dial(server.url, server.test_tls) { fail Refused { message: ONLY_HERE } }
+    let signed = move ask
+    try { for header in login_headers(server) { signed.headers.set(header.0, header.1)? } } catch { _ => fail Refused { message: NOT_LOADED } }
+    let opened = try nako_tls.open(signed, http.StreamConfig { allow_http: true, allow_private_ips: true })
+    match move opened { .Ok(stream) => stream, .Err(e) => fail Refused { message: trouble(e) } }
+}
+
+priv fn length_of(stream: http.HttpStream) -> Option<u64> { if stream.header("Content-Length") is .Some(n) { (try std.num.parse_u64(n)).ok() } else { .None } }
+
+pub layer Loads.Machine(move folder: str): Loads needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup, nako_phone.C, nako_windows.C } {
+    fn size(server: Server, path: str) -> Option<u64> fails { Refused } {
+        let stream = open_load(server, http.ClientRequest.head("${server.url}$path"))?
+        defer http.HttpStream.close(move stream)
+        if !stream.is_ok() { fail not_given(stream.status().to_u32()) }
+        length_of(stream)
+    }
+    fn save(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, file: FileRef) -> str fails { Refused } {
+        let ask = http.ClientRequest.get("${server.url}${file_url(file, true)}").with_max_response_bytes(1u64 << 50).with_timeout(http.ClientTimeout { total_ms: 3_600_000, idle_ms: 60_000 })
+        let stream = open_load(server, move ask)?
+        defer http.HttpStream.close(move stream)
+        if !stream.is_ok() { fail not_given(stream.status().to_u32()) }
+        let size = length_of(stream)
+        let name = file_name(file.path)
+        if nako_phone.C.here() == 1 { return save_on_phone(line, server, news, file, mut stream, size, name)? }
+        let to = free_name(folder, if std.os.target() is .Windows { windows_name(name) } else { name }) ?? fail Refused { message: "Could not save to $folder" }
+        let part = "$to.part"
+        let saved = try {
+            write_load(line, server, news, file, mut stream, size, part)?
+            std.sys.Fs.rename(part, to)?
+            Refused { message: "" }
+        } catch {
+            std.sys.IoError { .. } => Refused { message: "Could not save to $folder" },
+            _ => Refused { message: NOT_LOADED },
+        }
+        if saved.message.len() > 0 { let _ = try std.sys.Fs.remove(part); fail saved }
+        to
+    }
+    fn show(path: str) -> bool {
+        if std.os.target() is .Windows { return nako_windows.show_file(path.replace("/", "\\")) }
+        let ran = (try std.sys.run_bytes(std.sys.Command { program: "xdg-open", args: [std.path.parent(path) ?? "."], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 10_000_000_000 }, 0)).ok()
+        ran is .Some(out) && (out.timed_out || out.status is .Code { code: 0 })
+    }
+}
+
+/// Android keeps the downloads folder to itself, so it is handed the whole file.
+priv fn save_on_phone(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, file: FileRef, mut stream: http.HttpStream, size: Option<u64>, name: str) -> str
+    needs { nako_phone.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { Refused }
+{
+    let all = std.bytes.Bytes.new()
+    let told: u64 = 0
+    try {
+        while stream.next_chunk()? is .Some(chunk) {
+            if all.len() + chunk.len() > MAX_FILE { fail Refused { message: "This file is too large to download here." } }
+            all.push_bytes(chunk)
+            let now = std.sys.Clock.now()
+            if now - told > TOLD_EVERY_NS { told = now; tell(line, server, news, News.Loading { path: file.path.clone(), got: all.len(), size }) }
+        }
+    } catch { Refused { message, status } => fail Refused { message, status }, _ => fail Refused { message: NOT_LOADED } }
+    if nako_phone.C.save(std.bytes.of_str(name), all.view_of()) != 1 { fail Refused { message: "Could not save to Downloads" } }
+    "Downloads/$name"
+}
+
+priv fn write_load(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, file: FileRef, mut stream: http.HttpStream, size: Option<u64>, part: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } fails { std.sys.IoError, http.ClientError }
+{
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o644)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let got: u64 = 0
+    let told: u64 = 0
+    while stream.next_chunk()? is .Some(chunk) {
+        std.sys.Fs.write_all(fd, chunk)?
+        got += chunk.len()
+        let now = std.sys.Clock.now()
+        if now - told > TOLD_EVERY_NS { told = now; tell(line, server, news, News.Loading { path: file.path.clone(), got, size }) }
+    }
+}
+
+/// A path in `folder` that neither a file nor another download has.
+priv fn free_name(folder: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        let dot = name.rfind(".") ?? name.len()
+        let to = std.path.join(folder, name)
+        let n: u64 = 1
+        while std.sys.Fs.exists(to)? || std.sys.Fs.exists("$to.part")? {
+            to = std.path.join(folder, "${cut(name, 0, dot)} ($n)${cut(name, dot, name.len())}")
+            n += 1
+        }
+        Option<str>.Some(to)
+    } catch { std.sys.IoError { .. } => Option<str>.None }
+}
+
+pub fn open_fetch(mut s: State, file: FileRef) {
+    // One that is still arriving goes on where it was.
+    if s.fetch.path != file.path || !(s.fetch.phase is .Loading) {
+        s.fetch = Fetching { path: file.path.clone() }
+        s.file_asks.push(.Size { file: file.clone() })
+    }
+    s.modal = .Fetch { file: file.clone() }
+}
+
+pub fn start_fetch(mut s: State, file: FileRef) {
+    if s.fetch.path == file.path && s.fetch.phase is .Loading { return }
+    let seen = s.modal is .Fetch { .. }
+    if !seen { s.modal = .None }
+    s.fetch = Fetching { path: file.path.clone(), size: if s.fetch.path == file.path { s.fetch.size } else { .None }, phase: .Loading }
+    s.file_asks.push(.Save { file: file.clone() })
+}
+
+pub fn heard_size(mut s: State, path: str, size: Option<u64>) { if s.fetch.path == path { s.fetch.size = size } }
+
+pub fn heard_load(mut s: State, path: str, got: u64, size: Option<u64>) {
+    if s.fetch.path != path || !(s.fetch.phase is .Loading) { return }
+    s.fetch.got = got
+    if size is .Some(_) { s.fetch.size = size }
+}
+
+/// Without the view open, the line over the chat says how it went.
+pub fn heard_saved(mut s: State, path: str, to: str) {
+    if s.fetch.path == path { s.fetch.phase = if to.len() > 0 { .Saved { to: to.clone() } } else { .Ready } }
+    if to.len() > 0 && !(s.modal is .Fetch { file } && file.path == path) { s.note = "Saved to $to" }
+}
+
+pub fn heard_not_saved(mut s: State, path: str, error: str, gone: bool) {
+    if s.fetch.path == path { s.fetch.phase = .Failed { error: error.clone(), gone } }
+    if !(s.modal is .Fetch { file } && file.path == path) { s.error = error.clone() }
+}
+
+priv fn tenths(n: u64, unit: u64) -> str { let t = (n + unit / 20) / (unit / 10); "${t / 10}.${t % 10}" }
+
+pub fn size_words(n: u64) -> str {
+    if n >= 999_950_000 { "${tenths(n, 1_000_000_000)} GB" } else if n >= 999_500 { "${tenths(n, 1_000_000)} MB" } else if n >= 1000 { "${(n + 500) / 1000} KB" } else { "$n bytes" }
+}
+
+/// How much has arrived, in the unit of the whole.
+pub fn part_words(got: u64, size: u64) -> str {
+    if size >= 999_950_000 { "${tenths(got, 1_000_000_000)} of ${size_words(size)}" } else if size >= 999_500 { "${tenths(got, 1_000_000)} of ${size_words(size)}" } else if size >= 1000 { "${(got + 500) / 1000} of ${size_words(size)}" } else { "$got of ${size_words(size)}" }
+}
+
+priv fn fetch_button(s: State, mut v: ui.View<Msg>, key: str, label: str, icon: bool, move msg: Msg) {
+    let rgb: u32 = if icon { 0xdb2777 } else { 0x26262c }
+    let lit = ui.Color.over_srgb(ui.Color.from_rgb(rgb, 1.0), ui.Color.from_rgb(0xffffff, 1.0), 0.1)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 18.0, pad: ui.Insets.xy(18.0, 0.0), bg: .Some(ui.Color.from_rgb(rgb, 1.0)), hover_bg: .Some(lit) }) }) { mut v =>
+        v.on_click(move msg)
+        if icon { v.image_styled("icon", ui.Size { w: 16.0, h: 16.0 }, s.icons.lookup("white arrow_down_to_line") ?? ui.ImageId.none(), v.style(ui.Style {})) }
+        v.text("text", label, v.style(ui.Style { color: .Some(ui.Color.from_rgb(if icon { 0xffffff } else { 0xececef }, 1.0)), font: ui.Font.sized(13.0, SANS_MEDIUM) }))
+    }
+}
+
+pub fn draw_fetch(s: State, mut v: ui.View<Msg>, file: FileRef) needs { Theme } {
+    let f = s.fetch.clone()
+    let w = v.width()
+    let under: str = match f.phase {
+        .Ready => if f.size is .Some(n) { size_words(n) } else { "" },
+        .Loading => if f.size is .Some(n) { part_words(f.got, n) } else { size_words(f.got) },
+        .Saved { .. } => "Saved to Downloads",
+        .Failed { error, .. } => error.clone(),
+    }
+    v.stack("fetch", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, if Theme.light() { 0.985 } else { 0.975 })) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.col("middle", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.xy(24.0, 0.0) }) { mut v =>
+            v.image_styled("icon", ui.Size { w: 56.0, h: 56.0 }, s.icons.lookup("white file") ?? ui.ImageId.none(), v.style(ui.Style { opacity: 0.55 }))
+            v.spacer("a", .Fixed(1.0), .Fixed(18.0))
+            v.text("name", file_name(file.path), v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xececef, 1.0)), font: ui.Font.sized(16.0, SANS_MEDIUM) }))
+            v.spacer("b", .Fixed(1.0), .Fixed(6.0))
+            v.row("line", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center }) { mut v => v.text("under", under, v.style(ui.Style { color: .Some(ui.Color.from_rgb(0x8e8e99, 1.0)), font: ui.Font.sized(13.0, SANS) })) }
+            v.spacer("c", .Fixed(1.0), .Fixed(22.0))
+            // As tall in every state, so nothing above it moves.
+            v.row("foot", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center }) { mut v =>
+                match f.phase {
+                    .Loading => v.row("bar", ui.Box { w: .Fixed(220.0), h: .Fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(ui.Color.from_rgb(0x26262c, 1.0)) }) }) { mut v =>
+                        let part: f32 = if f.size is .Some(n) && n > 0 { std.num.min((f.got.to_f64() / n.to_f64()).to_f32(), 1.0) } else { 0.0 }
+                        if part > 0.0 { v.rect("done", ui.Box { w: .Fixed(std.num.max(220.0 * part, 4.0)), h: .Fixed(4.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(ui.Color.from_rgb(0xdb2777, 1.0)) }) }) }
+                    },
+                    .Saved { to } => fetch_button(s, mut v, "show", "Show in folder", false, .ShowFolder(to.clone())),
+                    .Failed { gone, .. } => if !gone { fetch_button(s, mut v, "save", "Download", true, .Save(file.clone())) },
+                    .Ready => fetch_button(s, mut v, "save", "Download", true, .Save(file.clone())),
+                }
+            }
+        }
+        draw_round(s, mut v, "close", 36.0, "close", 16.0, "Close", w - 48.0, 12.0, .CloseModal)
+    }
+}

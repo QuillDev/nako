@@ -35,7 +35,8 @@ pub fn this_install(test_tls: bool) -> Install needs { nako_phone.C, std.sys.Env
     let phone = nako_phone.C.here() == 1
     let program = if phone { std.path.join(std.sys.Env.var("TMPDIR") ?? ".", "app") } else { (try std.sys.Fs.read_link("/proc/self/exe")).ok() ?? "" }
     Install {
-        list: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else { UPDATE_LIST.clone() }), key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
+        // Windows can't check an update's signature yet, so it takes none.
+        list: if std.os.target() is .Windows { "" } else { std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_URL") ?? (if phone { PHONE_LIST.clone() } else { UPDATE_LIST.clone() }) }, key: std.sys.Env.var_non_empty("NAKO_BLOOD_UPDATE_KEY") ?? UPDATE_KEY.clone()
         program, version: std.sys.Env.var_non_empty("NAKO_BLOOD_VERSION") ?? APP_VERSION.clone(), phone, auto: (std.sys.Env.var("NAKO_BLOOD_NO_AUTO_UPDATE") ?? "").len() == 0, test_tls
     }
 }

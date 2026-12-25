@@ -294,6 +294,7 @@ pub fn draw_modal(s: State, mut v: ui.View<Msg>) needs { Theme } {
     if s.modal is .Update { draw_update(s, mut v); return }
     if s.modal is .Log { draw_log(s, mut v); return }
     if s.modal is .Preview { file } { draw_preview(s, mut v, file); return }
+    if s.modal is .Fetch { file } { draw_fetch(s, mut v, file); return }
     if s.modal is .Player { draw_player(s, mut v); return }
     if s.modal is .Page { file } { draw_html(s, mut v, file); return }
     if s.modal is .Picture { files, at } { draw_pictures(s, mut v, files, at); return }

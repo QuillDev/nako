@@ -1,4 +1,4 @@
-/// Client https and wss on the system's OpenSSL. Building needs its headers (libssl-dev).
+/// Client https and wss on the system's OpenSSL, or on Schannel in Windows. Building for Linux needs OpenSSL's headers (libssl-dev).
 Package {
     name: "nako_tls"
     version: "0.1.0"
@@ -6,5 +6,6 @@ Package {
     ffi: Ffi {
         symbols: ["nako_tls_*"]
         linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["ssl", "crypto"] }
+        windows: Link { c_sources: ["shim_win.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["secur32", "crypt32", "ws2_32"] }
     }
 }

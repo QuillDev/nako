@@ -128,6 +128,9 @@ uint64_t blood_linux_window_display(uint64_t host, UiDisplayMetrics *out, uint64
 // QuadInst.flags, ImageInst.flags and StrokeInst.meta[2]: this bit puts the instance on the overlay layer.
 #define UI_FLAG_OVERLAY 4u
 #define UI_ATLAS_DIM    2048u
+#define UI_COLORS_DIM   1024u
+// The top two bits of GlyphInst.clip_ix, otherwise the backdrop polarity: this glyph is in the color sheet.
+#define UI_GLYPH_EMOJI  3u
 #define UI_NO_CLIP      0xFFFFFFFFu
 
 // Optional AT-SPI D-Bus accessibility bridge (a11y_linux.c -> shell_linux.c).
@@ -176,6 +179,9 @@ uint32_t       ui_text_shape_band(
 // The atlas rows written since the last call, [*y0, *y1); false when there are none.
 bool           ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1);
 const uint8_t *ui_text_atlas(const UiText *t);
+// The same for the sheet of emoji, RGBA and UI_COLORS_DIM wide.
+bool           ui_text_take_colors(UiText *t, uint32_t *y0, uint32_t *y1);
+const uint8_t *ui_text_colors(const UiText *t);
 float          ui_text_measure(UiText *t, float scale, const uint8_t *text, uint64_t text_len, float size_pt, uint32_t weight, const uint8_t *family, uint64_t family_len);
 // out[0..4] = ascent, descent (positive), leading, cap height in points.
 bool           ui_text_font_metrics(UiText *t, float size_pt, uint32_t face, float out[4]);
@@ -230,6 +236,12 @@ uint64_t ui_gpu_render_scene(
 // IconRuns: caller runs still shape first for MAX_GLYPHS priority, while the icon glyphs draw
 // before caller glyphs within each layer and draw band. Consumed even on early return.
 void     ui_gpu_set_icon_run_prefix(UiGpu *g, uint32_t count);
+// Has the next frame reach the window even when its picture is the same, as after an expose.
+void     ui_gpu_show_again(UiGpu *g);
+// Whether the last frame was the same picture and so was not presented.
+bool     ui_gpu_skipped(const UiGpu *g);
+// Whether the processor does the drawing.
+bool     ui_gpu_on_cpu(const UiGpu *g);
 bool     ui_gpu_register_face(UiGpu *g, uint32_t face, const uint8_t *spec, uint64_t spec_len, uint32_t weight);
 uint32_t ui_gpu_upload_image(UiGpu *g, uint32_t image, const uint8_t *rgba, uint64_t len, uint32_t w, uint32_t h);
 void     ui_gpu_release_image(UiGpu *g, uint32_t image);

@@ -530,21 +530,26 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t ser, uint32_t t, 
     // BTN_LEFT, BTN_RIGHT and BTN_MIDDLE are in the order EV_DOWN numbers them.
     if (button >= 0x110u && button <= 0x112u) push_button(s, state == WL_POINTER_BUTTON_STATE_PRESSED ? EV_DOWN : EV_UP, button - 0x110u, s->ptr_x, s->ptr_y);
 }
-// Wayland scrolls down by positive points; the Mac's deltas run the other way, a wheel notch at 24.
+// Wayland scrolls down by positive points; the Mac's deltas run the other way.
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis, wl_fixed_t v) {
     (void)p; (void)t;
     LinuxShell *s = d;
     if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL) return;
-    double dy = -wl_fixed_to_double(v) * (s->axis_fine ? 1.0 : 2.4);
-    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = clamp_fp16(dy), .t_ns = mono_ns() });
+    // Without a count of notches, one is taken to be 10 points, as most compositors send.
+    double dy = s->axis_fine ? -wl_fixed_to_double(v) : -(s->axis_steps ? (double)s->axis_steps : wl_fixed_to_double(v) / 10.0) * WHEEL_NOTCH;
+    s->axis_steps = 0;
+    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .mods = s->axis_fine ? UI_WHEEL_PRECISE : 0u, .b = clamp_fp16(dy), .t_ns = mono_ns() });
 }
-static void ptr_frame(void *d, struct wl_pointer *p) { (void)d; (void)p; }
+static void ptr_frame(void *d, struct wl_pointer *p) { (void)p; ((LinuxShell *)d)->axis_steps = 0; }
 static void ptr_source(void *d, struct wl_pointer *p, uint32_t source) {
     (void)p;
     ((LinuxShell *)d)->axis_fine = source == WL_POINTER_AXIS_SOURCE_FINGER || source == WL_POINTER_AXIS_SOURCE_CONTINUOUS;
 }
 static void ptr_stop(void *d, struct wl_pointer *p, uint32_t t, uint32_t axis) { (void)d; (void)p; (void)t; (void)axis; }
-static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) { (void)d; (void)p; (void)axis; (void)v; }
+static void ptr_discrete(void *d, struct wl_pointer *p, uint32_t axis, int32_t v) {
+    (void)p;
+    if (axis == WL_POINTER_AXIS_VERTICAL_SCROLL) ((LinuxShell *)d)->axis_steps = v;
+}
 static const struct wl_pointer_listener ptr_l = {
     .enter = ptr_enter, .leave = ptr_leave, .motion = ptr_motion, .button = ptr_button, .axis = ptr_axis,
     .frame = ptr_frame, .axis_source = ptr_source, .axis_stop = ptr_stop, .axis_discrete = ptr_discrete,

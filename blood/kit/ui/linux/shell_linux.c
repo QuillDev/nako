@@ -415,6 +415,7 @@ UI_LINUX_INTERNAL void ui_linux_push(LinuxShell *s, HostEvent ev) {
 UI_LINUX_INTERNAL void ui_linux_request_repaint(LinuxShell *s) {
     if (!s) return;
     bool wake = false;
+    ui_gpu_show_again(s->gpu);
     pthread_mutex_lock(&s->mu);
     if (!atomic_load_explicit(&s->dead, memory_order_acquire) && ui_shell_core_is_visible(&s->core)) {
         wake = !s->repaint_pending && s->w_pt > 0u && s->h_pt > 0u;
@@ -850,6 +851,17 @@ uint64_t blood_linux_post_event(uint64_t host, uint64_t kind, uint64_t mods, int
     return ok ? 1u : 0u;
 }
 
+// Whether all that waits is scrolling and pointer moves that the next animation frame can take along.
+// Drawing one for each as well is too much without a graphics card.
+static bool holds_for_tick(LinuxShell *s, bool drive_ticks, uint64_t now) {
+    if (!drive_ticks || now >= s->next_tick_ns || !ui_gpu_on_cpu(s->gpu)) return false;
+    pthread_mutex_lock(&s->mu);
+    bool hold = s->head != s->tail && !s->quit_pending && !s->repaint_pending;
+    for (uint32_t i = s->head; hold && i != s->tail; i = (i + 1u) % INBOX_CAP) hold = s->inbox[i].kind == EV_SCROLL || s->inbox[i].kind == EV_MOVE;
+    pthread_mutex_unlock(&s->mu);
+    return hold;
+}
+
 uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, uint64_t ev_cap) {
     BORROW_SHELL(s, host);
     if (!s || !ev_buf || ev_cap == 0) return 0;
@@ -881,11 +893,14 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     bool drive_ticks = linux_live_drive_ticks(s->animating, s->live_frame_limit, s->live_quit_sent, !ui_shell_core_is_visible(&s->core), is_dead);
     pthread_mutex_unlock(&s->mu);
     if (drive_ticks && s->next_tick_ns == 0uLL) s->next_tick_ns = now;
+wait:
+    empty = empty || holds_for_tick(s, drive_ticks, now);
     if (empty && !ui_shell_core_is_closing(&s->core)) {
         int timeout = wait_ms > 2000u ? 2000 : (int)wait_ms;
         if (drive_ticks) {
             int t = ms_until(s->next_tick_ns, now);
-            if (t < timeout) timeout = t;
+            // Waking in between would move the clock on, and draw a frame of its own.
+            if (t < timeout || (wait_ms > 0u && ui_gpu_on_cpu(s->gpu))) timeout = t;
         }
         if (s->rep_active) {
             int t = ms_until(s->rep_next_ns, now);
@@ -910,6 +925,10 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
             if (xcb_connection_has_error(s->xcb)) shell_die(s);
         }
     }
+    if (wait_ms > 0u && !s->dead && holds_for_tick(s, drive_ticks, mono_ns())) {
+        now = mono_ns();
+        goto wait;
+    }
     now = mono_ns();
     if (s->rep_active && now >= s->rep_next_ns) {
         if (s->rep_rate <= 0) {
@@ -921,8 +940,9 @@ uint64_t blood_linux_poll(uint64_t host, uint64_t wait_ms, HostEvent *ev_buf, ui
     }
     if (drive_ticks && now >= s->next_tick_ns) {
         push(s, (HostEvent){ .kind = EV_TICK, .t_ns = now });
-        s->next_tick_ns = now + TICK_NS;
+        s->next_tick_ns = now + (ui_gpu_on_cpu(s->gpu) ? SLOW_TICK_NS : TICK_NS);
     }
+    if (holds_for_tick(s, drive_ticks, now)) return 0;
     return drain_inbox(s, ev_buf, ev_cap);
 }
 
@@ -1443,7 +1463,7 @@ static uint64_t present_scene(
     }
     if (!offscreen_only) {
         bool active = (flags & 1uLL) != 0;
-        if (active && !s->animating) s->next_tick_ns = mono_ns() + TICK_NS;
+        if (active && !s->animating) s->next_tick_ns = mono_ns() + (ui_gpu_on_cpu(s->gpu) ? SLOW_TICK_NS : TICK_NS);
         s->animating = active;
     }
     if (s->kind == UI_SURFACE_WAYLAND) {
@@ -1485,7 +1505,7 @@ static uint64_t present_scene(
     );
     linux_oob_filter_free(&oob_owned);
     // No frame, no commit: the compositor will never answer this request.
-    if (us == 0 && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
+    if ((us == 0 || ui_gpu_skipped(s->gpu)) && s->kind == UI_SURFACE_WAYLAND) wayland_drop_frame(s);
     if (s->kind == UI_SURFACE_WAYLAND && wl_display_flush(s->wl_dpy) < 0 && errno != EAGAIN) {
         shell_die(s);
     }
@@ -1535,6 +1555,7 @@ uint64_t blood_linux_set_visible(uint64_t host, uint64_t visible) {
     bool want_visible = visible != 0;
     if (!s || s->dead || s->kind == UI_SURFACE_HEADLESS || ui_shell_core_is_visible(&s->core) == want_visible) return 0;
     ui_shell_core_set_visible(&s->core, want_visible);
+    ui_gpu_show_again(s->gpu);
     if (s->kind == UI_SURFACE_XCB) {
         x11_set_visible(s);
         return 1;

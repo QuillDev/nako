@@ -22,6 +22,7 @@ UI_LINUX_DEP_LIB("freetype");
 #include FT_TRUETYPE_TABLES_H
 #include <hb.h>
 #include <hb-ft.h>
+#include "emoji_linux.h"
 
 #define FONT_CACHE   96u
 // The glyph map is open-addressed; GLYPH_BITS sizes it, a power of two.
@@ -33,6 +34,7 @@ UI_LINUX_DEP_LIB("freetype");
 #define GLYPH_MAX_PX 256u
 // The fallback face takes the slot after the last registrable one.
 #define FALLBACK_SLOT UI_FACE_SLOTS
+#define EMOJI_SLOT    (UI_FACE_SLOTS + 1u)
 
 // Where a face slot's glyphs come from: a font file and the face inside it.
 typedef struct {
@@ -66,8 +68,20 @@ typedef struct {
     uint32_t gid;
     uint32_t cluster;
     float    adv, dx, dy;
-    bool     fb;
+    bool     fb, emoji;
 } Shaped;
+
+// A run as it was last shaped: 'n' glyphs, then the 'len' bytes they came from. 'font' is the face's key.
+#define SHAPE_BITS 12u
+#define SHAPE_WAYS 4u
+#define SHAPE_MAX_BYTES (4u << 20)
+typedef struct {
+    uint64_t hash, last_use;
+    uint32_t font, len, n;
+    float    width_px;
+    bool     fb;
+    Shaped  *glyphs;
+} ShapedRun;
 
 struct UiText {
     FT_Library   ft;
@@ -80,10 +94,18 @@ struct UiText {
     uint8_t     *atlas;
     uint32_t     shelf_x, shelf_y, shelf_h;
     uint32_t     dirty_y0, dirty_y1;
+    // Emoji keep their colors, in an RGBA sheet of their own.
+    UiEmoji      emoji;
+    uint8_t     *colors;
+    uint32_t     color_x, color_y, color_h;
+    uint32_t     color_y0, color_y1;
     // Set when a glyph did not fit: the next frame starts the atlas over before it shapes.
     bool         atlas_full;
     hb_buffer_t *buf;
     Shaped       shaped[SHAPE_CAP];
+    ShapedRun    runs[1u << SHAPE_BITS];
+    uint64_t     run_clock;
+    size_t       run_bytes;
 };
 
 static float srgb_to_lin(uint8_t c) {
@@ -139,7 +161,22 @@ static void forget_glyphs(UiText *t) {
     memset(t->atlas, 0, (size_t)UI_ATLAS_DIM * UI_ATLAS_DIM);
     t->shelf_x = 1; t->shelf_y = 1; t->shelf_h = 0;
     t->dirty_y0 = 0; t->dirty_y1 = UI_ATLAS_DIM;
+    memset(t->colors, 0, (size_t)UI_COLORS_DIM * UI_COLORS_DIM * 4u);
+    t->color_x = 1; t->color_y = 1; t->color_h = 0;
+    t->color_y0 = 0; t->color_y1 = UI_COLORS_DIM;
     t->atlas_full = false;
+}
+
+static size_t run_size(uint32_t n, uint32_t len) { return (size_t)n * sizeof(Shaped) + len; }
+
+static void forget_run(UiText *t, ShapedRun *r) {
+    if (r->glyphs) t->run_bytes -= run_size(r->n, r->len);
+    free(r->glyphs);
+    memset(r, 0, sizeof(*r));
+}
+
+static void forget_runs(UiText *t) {
+    for (uint32_t i = 0; i < 1u << SHAPE_BITS; i++) forget_run(t, &t->runs[i]);
 }
 
 static void drop_font(SizedFont *f) {
@@ -152,8 +189,9 @@ UiText *ui_text_create(float scale) {
     UiText *t = calloc(1, sizeof(UiText));
     if (!t) return NULL;
     t->atlas = calloc((size_t)UI_ATLAS_DIM * UI_ATLAS_DIM, 1);
+    t->colors = calloc((size_t)UI_COLORS_DIM * UI_COLORS_DIM, 4);
     t->buf = hb_buffer_create();
-    if (!t->atlas || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
+    if (!t->atlas || !t->colors || !hb_buffer_allocation_successful(t->buf) || FT_Init_FreeType(&t->ft) != 0 || !FcInit()) {
         ui_text_destroy(t);
         return NULL;
     }
@@ -171,6 +209,7 @@ UiText *ui_text_create(float scale) {
         ui_text_destroy(t);
         return NULL;
     }
+    ui_emoji_open(t->ft, &t->emoji);
     forget_glyphs(t);
     return t;
 }
@@ -180,9 +219,12 @@ void ui_text_destroy(UiText *t) {
     for (uint32_t i = 0; i < FONT_CACHE; i++) {
         if (t->fonts[i].used) drop_font(&t->fonts[i]);
     }
+    forget_runs(t);
+    ui_emoji_close(&t->emoji);
     if (t->buf) hb_buffer_destroy(t->buf);
     if (t->ft) FT_Done_FreeType(t->ft);
     free(t->atlas);
+    free(t->colors);
     free(t);
 }
 
@@ -224,6 +266,7 @@ bool ui_text_register_face(UiText *t, uint32_t face, const uint8_t *spec, uint64
         if (t->fonts[i].used && (t->fonts[i].key >> 16) == face) drop_font(&t->fonts[i]);
     }
     t->atlas_full = true;
+    forget_runs(t);
     t->faces[face] = found;
     return found.set;
 }
@@ -300,19 +343,86 @@ static SizedFont *get_font(UiText *t, uint32_t slot, uint16_t size_milli) {
     return f;
 }
 
+// The entry for 'key', new when it isn't used yet. NULL when the map is full.
+static GlyphEntry *find_glyph(UiText *t, uint64_t key) {
+    uint32_t home = (uint32_t)((key * 0x9E3779B97F4A7C15uLL) >> (64u - GLYPH_BITS));
+    for (uint32_t probe = 0; probe < 64u; probe++) {
+        GlyphEntry *e = &t->glyphs[(home + probe) & (GLYPH_CAP - 1u)];
+        if (!e->used || e->key == key) return e;
+    }
+    // 64 occupied probes is a saturated map, not a missing glyph: start over on the next frame.
+    t->atlas_full = true;
+    return NULL;
+}
+
+// Emoji 'gid' at px_q4 quarter pixels, scaled from the font's own picture into the color sheet.
+static const GlyphEntry *raster_emoji(UiText *t, uint32_t px_q4, uint32_t gid, uint32_t subbin) {
+    uint64_t key = ((uint64_t)((EMOJI_SLOT << 16) | px_q4) << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
+    GlyphEntry *e = find_glyph(t, key);
+    if (!e || e->used) return e;
+    float k = 1.0f;
+    bool ok = ui_emoji_load(t->emoji.ft, gid, (float)px_q4 * 0.25f, &k);
+    const FT_GlyphSlot slot = t->emoji.ft->glyph;
+    const FT_Bitmap *bm = &slot->bitmap;
+    float left = (float)slot->bitmap_left * k + 0.25f * (float)subbin, top = -(float)slot->bitmap_top * k;
+    int x0 = (int)floorf(left), y0 = (int)floorf(top);
+    int gw = ok ? (int)ceilf(left + (float)bm->width * k) - x0 : 0, gh = ok ? (int)ceilf(top + (float)bm->rows * k) - y0 : 0;
+    if (gw <= 0 || gh <= 0 || gw > (int)GLYPH_MAX_PX || gh > (int)GLYPH_MAX_PX) {
+        *e = (GlyphEntry){ .key = key, .used = true };
+        return e;
+    }
+    if (t->color_x + (uint32_t)gw + 1u >= UI_COLORS_DIM) {
+        t->color_x = 1u;
+        t->color_y += t->color_h + 1u;
+        t->color_h = 0u;
+    }
+    if (t->color_y + (uint32_t)gh + 1u >= UI_COLORS_DIM) { t->atlas_full = true; return NULL; }
+    float lin[256];
+    for (uint32_t i = 0; i < 256u; i++) lin[i] = srgb_to_lin((uint8_t)i);
+    for (int y = 0; y < gh; y++) {
+        float sy0 = fmaxf(((float)(y0 + y) - top) / k, 0.0f), sy1 = fminf(((float)(y0 + y + 1) - top) / k, (float)bm->rows);
+        for (int x = 0; x < gw; x++) {
+            float sx0 = fmaxf(((float)(x0 + x) - left) / k, 0.0f), sx1 = fminf(((float)(x0 + x + 1) - left) / k, (float)bm->width);
+            // The average of what this pixel covers, in linear light.
+            float sum[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+            for (int v = (int)sy0; (float)v < sy1; v++) {
+                float hv = fminf(sy1, (float)v + 1.0f) - fmaxf(sy0, (float)v);
+                const uint8_t *row = bm->buffer + (ptrdiff_t)(bm->pitch >= 0 ? v : (int)bm->rows - 1 - v) * abs(bm->pitch);
+                for (int u = (int)sx0; (float)u < sx1; u++) {
+                    const uint8_t *p = row + u * 4;
+                    if (!p[3]) continue;
+                    float a = (fminf(sx1, (float)u + 1.0f) - fmaxf(sx0, (float)u)) * hv * (float)p[3] / 255.0f;
+                    for (int c = 0; c < 3; c++) {
+                        uint32_t whole = ((uint32_t)p[2 - c] * 255u + p[3] / 2u) / p[3];
+                        sum[c] += a * lin[whole > 255u ? 255u : whole];
+                    }
+                    sum[3] += a;
+                }
+            }
+            uint8_t *out = t->colors + ((size_t)(t->color_y + (uint32_t)y) * UI_COLORS_DIM + t->color_x + (uint32_t)x) * 4u;
+            for (int c = 0; c < 3; c++) {
+                float l = sum[3] > 0.0f ? sum[c] / sum[3] : 0.0f;
+                out[c] = (uint8_t)lrintf(fminf(l <= 0.0031308f ? l * 12.92f : 1.055f * powf(l, 1.0f / 2.4f) - 0.055f, 1.0f) * 255.0f);
+            }
+            out[3] = (uint8_t)lrintf(fminf(sum[3] * k * k, 1.0f) * 255.0f);
+        }
+    }
+    *e = (GlyphEntry){
+        .key = key, .x = (uint16_t)t->color_x, .y = (uint16_t)t->color_y, .w = (uint16_t)gw, .h = (uint16_t)gh,
+        .bx = (int16_t)x0, .by = (int16_t)-y0, .used = true,
+    };
+    if (t->color_y < t->color_y0) t->color_y0 = t->color_y;
+    if (t->color_y + (uint32_t)gh > t->color_y1) t->color_y1 = t->color_y + (uint32_t)gh;
+    t->color_x += (uint32_t)gw + 1u;
+    if ((uint32_t)gh > t->color_h) t->color_h = (uint32_t)gh;
+    return e;
+}
+
 static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t subbin) {
     // slot and size 25 bits | glyph 24 | subpixel bin 2.
     uint64_t key = ((uint64_t)f->key << 26) | ((uint64_t)(gid & 0xFFFFFFu) << 2) | (uint64_t)(subbin & 3u);
-    uint32_t home = (uint32_t)((key * 0x9E3779B97F4A7C15uLL) >> (64u - GLYPH_BITS));
-    uint32_t ix = GLYPH_CAP;
-    for (uint32_t probe = 0; probe < 64u; probe++) {
-        uint32_t i = (home + probe) & (GLYPH_CAP - 1u);
-        if (!t->glyphs[i].used) { ix = i; break; }
-        if (t->glyphs[i].key == key) return &t->glyphs[i];
-    }
-    // 64 occupied probes is a saturated map, not a missing glyph: start over on the next frame.
-    if (ix == GLYPH_CAP) { t->atlas_full = true; return NULL; }
-    GlyphEntry *e = &t->glyphs[ix];
+    GlyphEntry *e = find_glyph(t, key);
+    if (!e || e->used) return e;
 
     FT_Vector delta = { (FT_Pos)(subbin * 16u), 0 };
     FT_Set_Transform(f->ft, NULL, &delta);
@@ -358,19 +468,20 @@ static const GlyphEntry *raster(UiText *t, SizedFont *f, uint32_t gid, uint32_t 
     return e;
 }
 
-// Shapes 'len' bytes into t->shaped; a glyph 'f' lacks comes from the fallback face. Answers the
-// glyph count and, through width_px, their whole advance.
-static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px) {
+// Shapes s[at, end) into t->shaped from 'from' on; a glyph 'f' lacks comes from the fallback face.
+// Answers where they end and adds their whole advance to width_px.
+static uint32_t shape_plain(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, uint32_t at, uint32_t end, uint32_t from, float *width_px) {
+    if (at >= end) return from;
     hb_buffer_clear_contents(t->buf);
     // HarfBuzz's UTF-8 entry points take int lengths; a run longer than int can hold is cut there.
     int hb_len = len > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)len;
-    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, 0, hb_len);
+    hb_buffer_add_utf8(t->buf, (const char *)s, hb_len, at, (int)(end > 0x7FFFFFFFu ? 0x7FFFFFFFu : end) - (int)at);
     hb_buffer_guess_segment_properties(t->buf);
     hb_shape(f->hb, t->buf, NULL, 0);
     unsigned int count = 0;
     const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
     const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
-    uint32_t n = count < SHAPE_CAP ? (uint32_t)count : SHAPE_CAP;
+    uint32_t n = count < SHAPE_CAP - from ? (uint32_t)count : SHAPE_CAP - from;
     float w = 0.0f;
     for (uint32_t i = 0; i < n; i++) {
         Shaped g = {
@@ -385,10 +496,63 @@ static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, 
                 g = (Shaped){ .gid = fg, .cluster = g.cluster, .adv = (float)fb->ft->glyph->advance.x / 64.0f, .fb = true };
             }
         }
-        t->shaped[i] = g;
+        t->shaped[from + i] = g;
         w += g.adv;
     }
-    *width_px = w;
+    *width_px += w;
+    return from + n;
+}
+
+// Shapes 'len' bytes into t->shaped, emoji with their own font. Answers the glyph count and, through
+// width_px, their whole advance.
+static uint32_t shape_new(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px) {
+    *width_px = 0.0f;
+    uint32_t n = 0, done = 0, at = 0, size = 0;
+    float k = (float)(f->key & 0xFFFFu) * 0.25f / (t->emoji.hb ? t->emoji.upem : 1.0f);
+    while (ui_emoji_next(&t->emoji, t->buf, s, len, &at, &size)) {
+        n = shape_plain(t, f, fb, s, len, done, at, n, width_px);
+        ui_emoji_shape(&t->emoji, t->buf, s, len, at, size);
+        unsigned int count = 0;
+        const hb_glyph_info_t *info = hb_buffer_get_glyph_infos(t->buf, &count);
+        const hb_glyph_position_t *pos = hb_buffer_get_glyph_positions(t->buf, &count);
+        for (unsigned int i = 0; i < count && n < SHAPE_CAP; i++) {
+            t->shaped[n] = (Shaped){
+                .gid = info[i].codepoint, .cluster = info[i].cluster, .adv = (float)pos[i].x_advance * k,
+                .dx = (float)pos[i].x_offset * k, .dy = (float)pos[i].y_offset * k, .emoji = true,
+            };
+            *width_px += t->shaped[n++].adv;
+        }
+        done = at += size;
+    }
+    return shape_plain(t, f, fb, s, len, done, len, n, width_px);
+}
+
+// shape_new, or what it answered for these bytes before. A face's key names its slot and pixel size.
+static uint32_t shape(UiText *t, SizedFont *f, SizedFont *fb, const uint8_t *s, uint32_t len, float *width_px) {
+    uint64_t h = 0xcbf29ce484222325uLL ^ f->key;
+    for (uint32_t i = 0; i < len; i++) h = (h ^ s[i]) * 0x100000001b3uLL;
+    ShapedRun *set = &t->runs[(uint32_t)(h ^ (h >> 32)) & ((1u << SHAPE_BITS) - SHAPE_WAYS)], *r = set;
+    for (uint32_t i = 0; i < SHAPE_WAYS; i++) {
+        ShapedRun *e = &set[i];
+        if (e->glyphs && e->hash == h && e->font == f->key && e->len == len && e->fb == (fb != NULL) && memcmp(e->glyphs + e->n, s, len) == 0) {
+            e->last_use = ++t->run_clock;
+            memcpy(t->shaped, e->glyphs, (size_t)e->n * sizeof(Shaped));
+            *width_px = e->width_px;
+            return e->n;
+        }
+        if (e->last_use < r->last_use) r = e;
+    }
+    uint32_t n = shape_new(t, f, fb, s, len, width_px);
+    size_t size = run_size(n, len);
+    if (size == 0u || size > SHAPE_MAX_BYTES / 16u) return n;
+    if (t->run_bytes + size > SHAPE_MAX_BYTES) forget_runs(t);
+    forget_run(t, r);
+    Shaped *keep = malloc(size);
+    if (!keep) return n;
+    memcpy(keep, t->shaped, (size_t)n * sizeof(Shaped));
+    memcpy(keep + n, s, len);
+    *r = (ShapedRun){ .hash = h, .last_use = ++t->run_clock, .font = f->key, .len = len, .n = n, .width_px = *width_px, .fb = fb != NULL, .glyphs = keep };
+    t->run_bytes += size;
     return n;
 }
 
@@ -402,13 +566,13 @@ typedef struct {
     float       shift_x, shift_y, loose;
 } Emit;
 
-static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx, float base_px, float dy) {
+static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, bool emoji, float gx, float base_px, float dy) {
     if (em->n >= em->cap || !isfinite(gx) || !isfinite(base_px) || !isfinite(dy)) return;
     float fl = floorf(gx);
     uint32_t subbin = (uint32_t)floorf((gx - fl) * 4.0f) & 3u;
-    const GlyphEntry *e = raster(t, f, gid, subbin);
+    const GlyphEntry *e = emoji ? raster_emoji(t, f->key & 0xFFFFu, gid, subbin) : raster(t, f, gid, subbin);
     if (!e || e->w == 0 || e->h == 0) return;
-    float inv = 1.0f / (float)UI_ATLAS_DIM;
+    float inv = 1.0f / (float)(emoji ? UI_COLORS_DIM : UI_ATLAS_DIM);
     GlyphInst *g = &em->out[em->n++];
     // At rest a glyph is the raster of its quarter-pixel bin on a whole pixel, and its baseline is
     // on a whole pixel. A run in motion is that same raster moved by its shift, between pixels
@@ -425,7 +589,7 @@ static void emit_glyph(UiText *t, Emit *em, SizedFont *f, uint32_t gid, float gx
     g->size = (blood_f16x2){ (_Float16)e->w, (_Float16)e->h };
     g->uv_pos = (blood_f16x2){ (_Float16)((float)e->x * inv), (_Float16)((float)e->y * inv) };
     g->uv_size = (blood_f16x2){ (_Float16)((float)e->w * inv), (_Float16)((float)e->h * inv) };
-    g->clip_ix = em->clip_ix;
+    g->clip_ix = emoji ? em->clip_ix | (UI_GLYPH_EMOJI << 30) : em->clip_ix;
 }
 
 // Shaped glyphs [i0, i1) from pen x_px on the baseline base_px.
@@ -433,7 +597,7 @@ static void emit_range(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, uint32_
     float pen = x_px;
     for (uint32_t i = i0; i < i1; i++) {
         const Shaped *g = &t->shaped[i];
-        emit_glyph(t, em, g->fb ? fb : f, g->gid, pen + g->dx, base_px, g->dy);
+        emit_glyph(t, em, g->fb ? fb : f, g->gid, g->emoji, pen + g->dx, base_px, g->dy);
         pen += g->adv;
     }
 }
@@ -466,7 +630,7 @@ static void emit_line(UiText *t, Emit *em, SizedFont *f, SizedFont *fb, const ui
     if (keep < n && ell) {
         float pen = ox;
         for (uint32_t i = 0; i < keep; i++) pen += t->shaped[i].adv;
-        emit_glyph(t, em, f, ell, pen, base, 0.0f);
+        emit_glyph(t, em, f, ell, false, pen, base, 0.0f);
     }
 }
 
@@ -633,6 +797,19 @@ const uint8_t *ui_text_atlas(const UiText *t) {
     return t ? t->atlas : NULL;
 }
 
+bool ui_text_take_colors(UiText *t, uint32_t *y0, uint32_t *y1) {
+    if (!t || t->color_y1 <= t->color_y0) return false;
+    *y0 = t->color_y0;
+    *y1 = t->color_y1;
+    t->color_y0 = UI_COLORS_DIM;
+    t->color_y1 = 0;
+    return true;
+}
+
+const uint8_t *ui_text_colors(const UiText *t) {
+    return t ? t->colors : NULL;
+}
+
 // Matches ui.engine.size_pt_to_milli in pkg/ui/gpu/abi.blood for finite sizes; invalid/non-finite sizes return 0.
 static uint16_t ft_size_milli(float size_pt) {
     if (!(size_pt > 0.0f) || !isfinite(size_pt)) return 0u;
@@ -730,6 +907,16 @@ bool ui_text_take_dirty(UiText *t, uint32_t *y0, uint32_t *y1) {
 const uint8_t *ui_text_atlas(const UiText *t) {
     (void)t;
     errno = ENOSYS;
+    return NULL;
+}
+
+bool ui_text_take_colors(UiText *t, uint32_t *y0, uint32_t *y1) {
+    (void)t; (void)y0; (void)y1;
+    return false;
+}
+
+const uint8_t *ui_text_colors(const UiText *t) {
+    (void)t;
     return NULL;
 }
 

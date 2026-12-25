@@ -162,6 +162,8 @@ pub struct Ephemera {
     scroll: Vec<ui.engine.ScrollAt>
     scroll_cap: u64
     scroll_clock: u64
+    /// Pixels a point. Scrolled content is shown on whole pixels, so that a scroll only moves it.
+    grain: f32 = 1.0
 }
 
 pub fn Ephemera.with_capacity(cap: u64) -> ui.engine.Ephemera {
@@ -487,8 +489,34 @@ priv fn scroll_set(mut e: ui.engine.Ephemera, id: ui.Id, y: ui.engine.Sprung, t_
 @budget(max_heap_allocs: 0)
 pub fn Ephemera.scroll_by(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64) -> bool {
     if !std.f32.is_finite(dy) { return false }
-    let to = ui.engine.clamp(e.scroll_at(id, t_ns).x + dy, ui.nonneg_f32(most))
+    let to = ui.engine.clamp(e.scroll_of(id) + dy, ui.nonneg_f32(most))
     scroll_set(mut e, id, ui.engine.Sprung.rest(to), t_ns)
+}
+
+/// Glides `dy` past where the scroll was already headed, as a mouse wheel's notch does.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.glide_by(mut e: ui.engine.Ephemera, id: ui.Id, dy: f32, most: f32, t_ns: u64) -> bool {
+    if !std.f32.is_finite(dy) { return false }
+    let was = e.scroll_of(id)
+    let to = ui.engine.clamp(was + dy, ui.nonneg_f32(most))
+    if to == was { return false }
+    scroll_set(mut e, id, ui.engine.Sprung.glide(e.scroll_at(id, t_ns), to, t_ns), t_ns)
+}
+
+/// The content moved under the scroll, so it comes to rest at `to`. A glide goes on: moved along
+/// with the content when `whole`, or sent to the new place.
+@budget(max_heap_allocs: 0)
+pub fn Ephemera.scroll_moved_to(mut e: ui.engine.Ephemera, id: ui.Id, to: f32, whole: bool, t_ns: u64) -> bool {
+    let i = scroll_slot(e, id)
+    if i >= e.scroll.len() || !e.scroll[i].y.busy(t_ns) { return scroll_set(mut e, id, ui.engine.Sprung.rest(to), t_ns) }
+    let y = e.scroll[i].y
+    if whole {
+        let by = to - y.seg.target
+        y.seg.target = to
+        y.seg.x0 += by
+        return scroll_set(mut e, id, y, t_ns)
+    }
+    scroll_set(mut e, id, ui.engine.Sprung.glide(y.at(t_ns), to, t_ns), t_ns)
 }
 
 /// A trackpad pan by `dy` over a view `view` tall: past either end of `0..most` the content

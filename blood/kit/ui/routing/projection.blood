@@ -404,7 +404,7 @@ pub fn commit(decl: ui.engine.Decl, laid: ui.engine.Laid, eph: ui.engine.Ephemer
                 p_dx = p_pres.x - laid.target[p_ix].x
                 p_dy = p_pres.y - laid.target[p_ix].y
                 if decl.kind[p_ix] is ui.engine.Kind.Scroll {
-                    p_dy = p_dy - eph.scroll_at(decl.id[p_ix], t_ns).x
+                    p_dy = p_dy - std.f32.floor(eph.scroll_at(decl.id[p_ix], t_ns).x * eph.grain + 0.5) / eph.grain
                 }
                 p_alpha = shown.alpha[p_ix]
                 let clips = decl.clips_children(p_ix)

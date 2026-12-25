@@ -1294,7 +1294,7 @@ UI_LINUX_INTERNAL void pump_x11(LinuxShell *s) {
                     uint32_t button = bp->detail == 1 ? 0u : (bp->detail == 3 ? 1u : 2u);
                     push_button(s, type == XCB_BUTTON_PRESS ? EV_DOWN : EV_UP, button, bp->event_x / effective_scale(s), bp->event_y / effective_scale(s));
                 } else if (type == XCB_BUTTON_PRESS && (bp->detail == 4 || bp->detail == 5)) {
-                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? 24 : -24) * 16, .t_ns = mono_ns() });
+                    ui_linux_push(s, (HostEvent){ .kind = EV_SCROLL, .b = (bp->detail == 4 ? WHEEL_NOTCH : -WHEEL_NOTCH) * 16, .t_ns = mono_ns() });
                 }
             }
         } else if (type == XCB_ENTER_NOTIFY || type == XCB_LEAVE_NOTIFY) {

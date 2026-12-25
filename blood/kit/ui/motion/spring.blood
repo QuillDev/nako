@@ -26,6 +26,8 @@ pub enum Form {
     /// Overdamped: offset `x_slow e^(slow t) + x_fast e^(fast t)`; `slow` and `fast` are the two
     /// negative roots, `slow` the nearer zero.
     Over { slow: f32, fast: f32, x_slow: f32, x_fast: f32 },
+    /// No spring: offset `x_from (1 - y(t / span))` along the curve `cubic-bezier(0.42, y1, 0.58, 1)`, then still.
+    Ease { x_from: f32, y1: f32, span: f32 },
 }
 
 /// One spring segment: it left `(x0, v0)` toward `target`, and `form` is the offset's closed form.
@@ -170,8 +172,50 @@ pub fn pose(seg: Segment, t: f32) -> Pose {
                 let dv2: f32 = dx2 * fast
                 taper_pose(dx1 + dx2, dv1 + dv2, safe_target, t)
             },
+            Form.Ease { x_from, y1, span } => {
+                if !(t < span) { return Pose { x: safe_target, v: 0.0 } }
+                let (y, slope) = ease_at(y1, t / span)
+                finite_pose(safe_target + x_from * (1.0 - y), 0.0 - x_from * slope / span, safe_target)
+            },
         }
     }
+}
+
+/// How far along the curve is `x` of the way through its time, and its slope there.
+priv fn ease_at(y1: f32, x: f32) -> (f32, f32) {
+    let cx: f32 = 1.26
+    let bx: f32 = 3.0 * (0.58 - 0.42) - cx
+    let ax: f32 = 1.0 - cx - bx
+    // Time never runs backwards on this curve, so halving always finds the spot.
+    let lo: f32 = 0.0
+    let hi: f32 = 1.0
+    for _ in 0..22u64 {
+        let mid = (lo + hi) * 0.5
+        if ((ax * mid + bx) * mid + cx) * mid < x { lo = mid } else { hi = mid }
+    }
+    let p = (lo + hi) * 0.5
+    let cy = 3.0 * y1
+    let by = 3.0 * (1.0 - y1) - cy
+    let ay = 1.0 - cy - by
+    (((ay * p + by) * p + cy) * p, ((3.0 * ay * p + 2.0 * by) * p + cy) / ((3.0 * ax * p + 2.0 * bx) * p + cx))
+}
+
+/// A mouse wheel's glide, as Chromium's and Rune's: 200 ms for 120 pixels or less, down to 100 ms
+/// for 480 or more. One that starts moving keeps its speed, and takes no longer than that speed allows.
+pub fn glide(from: Pose, target: f32, scale: f32) -> (Segment, f32) {
+    let left = target - from.x
+    if !std.f32.is_finite(left) || (left * scale).abs() < 0.01 { return (rest_segment(target), 0.0) }
+    let far = (left * scale).abs()
+    let frames: f32 = if far <= 120.0 { 12.0 } else if far >= 480.0 { 6.0 } else { 12.0 - (far - 120.0) / 60.0 }
+    let span = frames / 60.0
+    let moving = (from.v * scale).abs() >= 0.01
+    if moving {
+        let bound = left / from.v * 2.5
+        if bound > 0.0 && bound < span { span = bound }
+    }
+    if span < 0.001 { return (rest_segment(target), 0.0) }
+    let y1: f32 = if moving { 0.42 * from.v * span / left } else { 0.0 }
+    (Segment { target, x0: from.x, v0: from.v, form: Form.Ease { x_from: from.x - target, y1, span } }, span)
 }
 
 /// The pose `t` seconds after leaving `x0` with velocity `v0` toward
@@ -234,6 +278,8 @@ priv fn raw_envelopes(seg: Segment, t: f32) -> (f32, f32) {
             let p2: f32 = if e2 > 0.0 { x_fast.abs() * e2 } else { 0.0 };
             (p1 + p2, p1 * slow.abs() + p2 * fast.abs())
         },
+        // It overshoots a little at most, and is still once its time is up.
+        Form.Ease { x_from, y1, span } => if t >= span { (0.0, 0.0) } else { (x_from.abs() * 2.0, x_from.abs() * (3.0 + y1.abs() * 3.0) / span) },
     }
 }
 
@@ -271,6 +317,7 @@ priv fn time_scale(form: Form) -> f32 {
         Form.Under { decay, omega: _, x_cos: _, x_sin: _, v_cos: _, v_sin: _ } => 1.0 / decay,
         Form.Critical { decay, x_const: _, x_lin: _, v_const: _, v_lin: _ } => 1.0 / decay,
         Form.Over { slow, fast: _, x_slow: _, x_fast: _ } => -1.0 / slow,
+        Form.Ease { x_from: _, y1: _, span } => span,
     }
 }
 

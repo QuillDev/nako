@@ -63,6 +63,8 @@ pub enum Modal {
     Picture { files: Vec<FileRef>, at: u64 },
     Player,
     Preview { file: FileRef },
+    /// A file the app can't show.
+    Fetch { file: FileRef },
     /// An HTML file or PDF, which the browser shows under a bar of ours.
     Page { file: FileRef },
     SwitchModel { session: str, pick: ModelSelection, message: str },
@@ -188,6 +190,9 @@ pub enum Msg {
     /// Closes a preview and goes to the message its file is in.
     ShowInChat,
     Save(FileRef),
+    /// Opens the view a file can be downloaded from.
+    Fetch(FileRef),
+    ShowFolder(str),
     OpenMenu { session: str, x: f32, y: f32 },
     SnoozedMenu { session: str, x: f32, y: f32 },
     Window(ui.WindowAct),
@@ -482,6 +487,7 @@ pub struct State {
     pub snippets: Map<str, str> = Map.new(),
     pub waves: Map<str, Vec<u8>> = Map.new(),
     pub file_asks: Vec<FileAsk> = [],
+    pub fetch: Fetching = Fetching {},
     /// Pictures in the open chat. `asked` also holds the ones still loading or broken.
     pub pictures: Map<str, Picture> = Map.new(),
     pub asked: Set<str> = Set.new(),
@@ -1116,14 +1122,21 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
                 if c.id == f.session { c.status = f.status.clone(); c.finished = f.unread && f.session != s.open }
             }
             s.rows = build_rows(s.chats, s.prefs.nest_chats)
-            if f.session == dive_session(s) { return [read_dive(s, f.session)] }
+            let known = s.chats.find_index({ c => c.id == f.session })
+            // A new chat isn't listed yet, and a group moves up when one of its chats does.
+            let asks: Vec<Ask> = if known is .Some(i) && s.chats[i].group is .None { [] } else { [Ask.List] }
+            if f.session == dive_session(s) { asks.push(read_dive(s, f.session)); return asks }
             // The server sends a chat's own events only to a window that has it open, so this is how the thread in the box hears of them.
-            if s.dock.mini.len() > 0 && f.session == s.dock.mini { return [read_mini(s), Ask.Overview { group: s.dock.group.clone() }] }
+            if s.dock.mini.len() > 0 && f.session == s.dock.mini { asks.append_move([read_mini(s), Ask.Overview { group: s.dock.group.clone() }]); return asks }
             // The request itself goes only to windows the server knows are watching, which a new chat's may not be yet.
-            if s.open.len() > 0 && f.session == s.open && (f.status ?? "") == "needs you" && s.page.requests.len() == 0 { return [refresh(s)] }
-            return []
+            if s.open.len() > 0 && f.session == s.open && (f.status ?? "") == "needs you" && s.page.requests.len() == 0 { asks.push(refresh(s)) }
+            return asks
         },
-        "sessions.changed" => return [Ask.List, Ask.Snoozed],
+        "sessions.changed" => {
+            let asks: Vec<Ask> = [Ask.List, Ask.Snoozed]
+            if s.open.len() > 0 && s.page.session == s.open && !s.page.running { asks.push(refresh(s)) }
+            return asks
+        },
         "model.changed" => if f.session == s.open { return [Ask.ChatModel { session: f.session.clone() }] },
         "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
         "providers.changed" => if s.tab == "providers" { load_tab(mut s) },
@@ -1290,7 +1303,10 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Playing { id, now } => heard_player(mut s, id, now),
         .Film { id, art } => if s.player is .Some(p) && p.id == id { s.film_px = .Some(move art) },
         .Previewed { path, sheet, page } => if s.modal is .Preview { file } && file.path == path && s.preview.sheet == sheet { s.preview = Preview { failed: page is .None, page, sheet } },
-        .Saved { path } => s.note = "Saved to $path",
+        .Sized { path, size } => heard_size(mut s, path, size),
+        .Loading { path, got, size } => heard_load(mut s, path, got, size),
+        .Saved { path, to } => heard_saved(mut s, path, to),
+        .NotSaved { path, error, gone } => heard_not_saved(mut s, path, error, gone),
         .Picked { paths } => if s.files_for == box_name(s) { attach(mut s, paths) },
         .Wave { path, levels } => { redraw_file(mut s, path); s.waves.insert(path, levels) },
         .Peeked { path, text } => { redraw_file(mut s, path); s.snippets.insert(path, text) },
@@ -1377,7 +1393,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .Speaking { id, secs, level } => if id == s.speech.id && (s.speech.phase is .Starting || s.speech.phase is .Recording) {
             s.speech.phase = .Recording
             s.speech.secs = secs
-            s.speech.level = level
+            if level != s.speech.level { s.speech.falling = level < s.speech.level; s.speech.level = level }
         },
         .Heard { id, text } => if id == s.speech.id && s.speech.phase is .Transcribing { if take_words(mut s, text) { return act(mut s, .Submit) } },
         .NotHeard { id, error } => if id == s.speech.id { s.speech = Dictating { id }; s.error = move error },
@@ -1408,7 +1424,7 @@ pub fn learn(mut s: State, move item: News) -> Vec<Ask> needs { std.sys.Clock } 
         .TrayPressed { what, token } => return tray_pressed(mut s, what, move token),
         .AlertClicked { session, token } => { s.raise = .Some(token); if s.screen == .Main { return open_target(mut s, .Chat(session)) } },
         // Only the test button waits for an answer.
-        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", "Desktop notification was not delivered") },
+        .AlertFailed => if s.tab == "notifications" { settle(mut s, "alert", if std.os.target() is .Windows { "Desktop alerts aren't available on Windows yet." } else { "Desktop notification was not delivered" }) },
         .AlertShown => if s.tab == "notifications" { settle(mut s, "alert", "") },
         .ResetDone { key, usage, error } => { reset_done(mut s, key, usage, error); return missing_usage(s) },
         .UsageRead { turn, provider, usage, error } => usage_read(mut s, turn, provider, usage, error),
@@ -1688,7 +1704,9 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .MovePreview(on) => if s.preview.page is .Some(p) { s.preview.from = if on { std.num.min(s.preview.from + 1, columns_of(p.rows).len()) } else { s.preview.from - std.num.min(s.preview.from, 1) } },
         .OpenSheet(sheet) => if s.modal is .Preview { file } { s.preview.sheet = sheet; s.file_asks.push(.Open { file: file.clone(), sheet }) },
         .ShowInChat => show_in_chat(mut s),
-        .Save(file) => { s.modal = .None; s.file_asks.push(.Save { file }) },
+        .Save(file) => start_fetch(mut s, file),
+        .Fetch(file) => open_fetch(mut s, file),
+        .ShowFolder(path) => s.file_asks.push(.ShowFolder { path }),
         .Window(what) => { s.grabbed = .None; s.window_asks.push(what) },
         .CloseWindow => s.closing = true,
         .Grab(at) => s.grabbed = at,

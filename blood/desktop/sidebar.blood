@@ -73,19 +73,20 @@ pub fn build_rows(chats: Vec<Chat>, nest: bool) -> Vec<Row> needs { std.sys.Cloc
         add_tree(mut rows, mut placed, parents, i, 0)
     }
     // A tree sits where its newest chat would, and the server lists the newest first.
-    let labels: Vec<str> = ["today", "yesterday", "this week", "this month", "older"]
-    let bucket: Vec<str> = []
-    for c in chats { bucket.push(age_bucket(c.started_at)) }
-    for label in labels {
-        let headed = false
-        for i in 0..chats.len() {
-            if placed[i] || bucket[i] != label { continue }
-            if !headed { rows.push(.Label { text: label.clone() }); headed = true }
-            if chats[i].group is .Some(group) { add_group(mut rows, mut placed, chats, group) } else {
-                add_tree(mut rows, mut placed, parents, root_ix(chats, parents, i), 0)
-            }
-        }
+    let newest: Vec<f64> = Vec.filled(chats.len(), 0.0)
+    for i in 0..chats.len() { let root = root_ix(chats, parents, i); newest[root] = std.num.max(newest[root], chats[i].started_at) }
+    // Sections come in the order the list first reaches them.
+    let labels: Vec<str> = []
+    let sections: Vec<Vec<Row>> = []
+    for i in 0..chats.len() {
+        if placed[i] { continue }
+        let root = root_ix(chats, parents, i)
+        let label = age_bucket(if chats[i].group is .Some(_) { chats[i].started_at } else { newest[root] })
+        let at = labels.find_index({ l => l == label }) ?? labels.len()
+        if at == labels.len() { labels.push(label.clone()); sections.push([.Label { text: label }]) }
+        if chats[i].group is .Some(group) { add_group(mut sections[at], mut placed, chats, group) } else { add_tree(mut sections[at], mut placed, parents, root, 0) }
     }
+    for section in mut sections { rows.append_move(std.mem.replace(mut section, [])) }
     rows
 }
 

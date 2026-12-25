@@ -2,5 +2,5 @@
 namespace nako_android
 
 @export("nako_android_main") pub fn start() -> i32 {
-    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, std.sys.ProcSys } { nako_desktop.run_app().to_i32() }
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, ui.WindowHost, nako_tls.C, nako_media.C, nako_tray.C, nako_phone.C, nako_windows.C, std.sys.ProcSys } { nako_desktop.run_app().to_i32() }
 }

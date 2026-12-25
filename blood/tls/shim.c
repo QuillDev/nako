@@ -137,14 +137,15 @@ static int again(SSL *s, int r, int64_t until) {
     }
 }
 
-// Returns a session, or a negative reason, when the caller keeps `fd`. `fd` must be non-blocking.
+// Returns 1 and puts the session in `out`, or returns a negative reason when the caller keeps `fd`. `fd` must be non-blocking.
+// The session has a place of its own because Android marks the top of an address, which makes it look negative.
 // `test_ca` names one more authority to trust. It is refused unless the peer is on this machine.
-int64_t nako_tls_open(int32_t fd, const uint8_t *host, size_t len, const uint8_t *test_ca, size_t ca_len) {
+int32_t nako_tls_open(int32_t fd, const uint8_t *host, size_t len, const uint8_t *test_ca, size_t ca_len, uint64_t *out, size_t outs) {
     char name[256];
     pthread_once(&once, setup);
     ERR_clear_error();
     if (!ctx) return why_not;
-    if (len == 0 || len >= sizeof name || memchr(host, 0, len)) return T_START;
+    if (outs < 1 || len == 0 || len >= sizeof name || memchr(host, 0, len)) return T_START;
     SSL_CTX *use = ctx;
     if (ca_len > 0 && peer_is_local(fd)) {
         char path[1024];
@@ -172,7 +173,8 @@ int64_t nako_tls_open(int32_t fd, const uint8_t *host, size_t len, const uint8_t
     static const unsigned char h1[] = "\x08http/1.1";
     if (ok != 1 || SSL_set_alpn_protos(s, h1, 9) != 0) { SSL_free(s); return T_START; }
     SSL_set_connect_state(s);
-    return (int64_t)(intptr_t)s;
+    out[0] = (uint64_t)(uintptr_t)s;
+    return 1;
 }
 
 int32_t nako_tls_handshake(uint64_t h, int64_t wait_ms) {

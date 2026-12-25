@@ -27,6 +27,7 @@ object Phone {
     @JvmStatic external fun window(surface: Surface?, w: Int, h: Int, scale: Float)
     @JvmStatic external fun event(kind: Int, mods: Int, a: Int, b: Int)
     @JvmStatic external fun light(on: Boolean)
+    @JvmStatic external fun front(on: Boolean)
     @JvmStatic external fun back()
 
     @Volatile var activity: BloodActivity? = null

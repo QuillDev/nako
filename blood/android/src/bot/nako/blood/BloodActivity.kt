@@ -63,6 +63,16 @@ class BloodActivity : Activity() {
         Phone.light(!dark(c))
     }
 
+    override fun onResume() {
+        super.onResume()
+        Phone.front(true)
+    }
+
+    override fun onStop() {
+        Phone.front(false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
         if (Phone.activity === this) Phone.activity = null
         super.onDestroy()

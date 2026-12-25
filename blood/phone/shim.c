@@ -9,3 +9,4 @@ int nako_phone_typing(int on) { (void)on; return 0; }
 int nako_phone_light(void) { return 0; }
 int nako_phone_leave(void) { return 0; }
 int nako_phone_backs(void) { return 0; }
+int nako_phone_front(void) { return 1; }

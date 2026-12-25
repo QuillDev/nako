@@ -3,7 +3,7 @@ namespace nako_desktop
 
 /// The app's windows.
 @derive(Copy, std.Eq)
-pub enum Win { Main, Panel }
+pub enum Win { Main, Panel, Note }
 
 pub enum PanelOp {
     /// Puts the cursor in the message box.
@@ -38,7 +38,7 @@ priv const SAME_CLICK_NS: u64 = 600_000_000
 
 pub fn panel_size() -> ui.app.Size { ui.app.Size { w: CARD_W + 2.0 * panel_margin(), h: CARD_H + 2.0 * panel_margin() } }
 
-priv fn can_here(s: State, name: str, what: str) -> bool { s.offered.any({ m => m.name == name && m.client is .Some(c) && c.can.contains(what) }) }
+pub fn can_here(s: State, name: str, what: str) -> bool { s.offered.any({ m => m.name == name && m.client is .Some(c) && c.can.contains(what) }) }
 
 /// Whether the window should exist, shown or not.
 pub fn has_panel(s: State) -> bool { s.programs.running.any({ n => can_here(s, n, "chat") }) }

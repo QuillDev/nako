@@ -321,7 +321,7 @@ pub struct Lines {
     pub asks: view std.sync.Channel<Ask>,
     pub pages: view std.sync.Channel<Ask>,
     pub news: view std.sync.Channel<News>,
-    pub watch: view std.sync.Channel<str>,
+    pub watch: view std.sync.Channel<OpenChat>,
     pub links: view std.sync.Channel<str>,
     pub files: view std.sync.Channel<FileAsk>,
     pub saves: view std.sync.Channel<FileAsk>,
@@ -337,7 +337,7 @@ pub struct Lines {
 
 /// What the window's loop remembers from one turn to the next.
 pub struct Kept {
-    wired: u64 = 0, written: Written = Written {}, saved_at: u64 = 0, first: (f32, f32), widths: Widths = Widths {}, watched: str = "", opened: bool = false,
+    wired: u64 = 0, written: Written = Written {}, saved_at: u64 = 0, first: (f32, f32), widths: Widths = Widths {}, watched: OpenChat = OpenChat {}, opened: bool = false,
     looked: u64 = 0, unseen: u64 = 0, hidden: bool = false, counted: u64 = 0, prepared: u64 = 0, bottom: f32 = 0.0,
 }
 
@@ -409,6 +409,14 @@ priv fn turn_panel(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut w
     changed
 }
 
+/// The window over a module's figure. Returns whether anything changed.
+priv fn turn_note(mut r: ui.app.Runner<Win, Msg>, mut s: State) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let .Some(slot) = r.find_slot(Win.Note) else { s.notes = Notes {}; return false }
+    let .Some(lw) = move r.take_slot(slot) else { return false }
+    defer r.restore_slot(slot, move lw)
+    prepare_note(mut s, mut lw)
+}
+
 /// One turn of the window's loop. Returns the exit code once it is over.
 pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k: Kept) -> Option<u8> needs { ui.WindowHost, std.sys.Clock, Place } {
     let going = r.next(mut s,
@@ -418,8 +426,11 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
             if has_panel(s) {
                 sh.window_with(Win.Panel, "Nako", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: panel_size(), origin: .Some(ui.app.Point { x: s.panel.origin.x.to_f32(), y: s.panel.origin.y.to_f32() }), focus: .Activating, visible: s.panel.of.len() > 0 } })
             }
+            if teller(s) is .Some(_) {
+                sh.window_with(Win.Note, "Nako status", ui.app.WindowSpec { theme: if is_light(s) { .Light } else { .Dark }, kind: .FloatingPanel { size: note_size(s), origin: .Some(ui.app.Point { x: s.notes.origin.x.to_f32(), y: s.notes.origin.y.to_f32() }), focus: .NoKey, visible: shows_note(s) } })
+            }
         },
-        { id, s, mut v => provide { Theme.Of(is_light(s)) } { if id == Win.Panel { draw_panel(s, mut v) } else { draw(s, mut v) } } },
+        { id, s, mut v => provide { Theme.Of(is_light(s)) } { if id == Win.Panel { draw_panel(s, mut v) } else if id == Win.Note { draw_note(s, mut v) } else { draw(s, mut v) } } },
         { mut s, move msg, mut cmds => update(l.asks, l.pages, mut s, move msg, mut cmds) })
     if !going { return .Some(if s.relaunch { RELAUNCH } else { 0 }) }
     if !k.opened {
@@ -482,7 +493,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
     if s.linked && dictation_preparing(s) && now - k.prepared > PREPARING_NS { k.prepared = now; s.tab_asks.push(.Read { part: "dictation", path: "/api/dictation" }) }
     if now - k.saved_at > SAVE_NS { k.saved_at = now; write_saved(mut s, mut k.written) }
     let beside = dive_session(s)
-    let watching: str = if beside.len() > 0 { beside } else { s.open.clone() }
+    let watching = OpenChat { session: if beside.len() > 0 { beside } else { s.open.clone() }, looking: is_looking(s) }
     if watching != k.watched { k.watched = watching; let _ = l.watch.send(k.watched.clone()) }
     if s.link is .Some(url) { let _ = l.links.send(url.clone()); s.link = .None }
     if prepare(l.asks, l.pages, mut r, mut s, mut k.widths) { changed = true }
@@ -519,6 +530,7 @@ pub fn turn_window(l: Lines, mut r: ui.app.Runner<Win, Msg>, mut s: State, mut k
         if s.loading_older { changed = true }
     }
     if turn_panel(l, mut r, mut s, mut k.widths) { changed = true }
+    if turn_note(mut r, mut s) { changed = true }
     if changed { r.invalidate_all() }
     k.bottom = follow_newest(mut r, mut s, k.bottom)
     .None
@@ -562,7 +574,7 @@ pub fn run_app() -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks, u
     defer std.sync.Channel.release(move pages)
     let news: std.sync.Channel<News> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move news)
-    let watch: std.sync.Channel<str> = std.sync.Channel.new(0)
+    let watch: std.sync.Channel<OpenChat> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move watch)
     let links: std.sync.Channel<str> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move links)

@@ -525,9 +525,13 @@ priv fn socket_url(server: Server) -> str {
     "ws://${cut(server.url, "http://".len(), server.url.len())}/ws"
 }
 
+/// The open chat, and whether the owner has it in front of them.
+@derive(std.Eq)
+pub struct OpenChat { pub session: str = "", pub looking: bool = false }
+
 /// Tells the server which chat is open, so it can skip alerts for it.
-pub fn watch_text(session: str) -> str {
-    std.json.encode(WatchBody { watch: if session.len() > 0 { .Some(session.clone()) } else { .None }, looking: session.len() > 0 })
+pub fn watch_text(w: OpenChat) -> str {
+    std.json.encode(WatchBody { watch: if w.session.len() > 0 { .Some(w.session.clone()) } else { .None }, looking: w.looking && w.session.len() > 0 })
 }
 
 /// The live connection. `http` makes the plain ones, and `nako_tls` the secure ones.
@@ -591,7 +595,7 @@ priv fn Socket.end(move l: Socket) needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 }
 
 /// Reads one connection until it drops or `stop`.
-priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, watch: std.sync.Channel<str>, stop: std.tasks.CancelToken, mut open: str)
+priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, news: std.sync.Channel<News>, watch: std.sync.Channel<OpenChat>, stop: std.tasks.CancelToken, mut open: OpenChat)
     needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
     fails { Refused }
 {
@@ -603,10 +607,11 @@ priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Serve
     let pinged = heard
     let seen = std.time.wall_ns()
     while !stop.is_cancelled() && server_on(line).turn == server.turn {
-        while watch.try_recv() is .Ok(session) {
-            open = session.clone()
+        while watch.try_recv() is .Ok(next) {
+            let moved = next.session != open.session
+            open = next.clone()
             conn.say(watch_text(open))?
-            tell(line, server, news, News.Watched { session: open.clone() })
+            if moved { tell(line, server, news, News.Watched { session: open.session.clone() }) }
         }
         let now = std.sys.Clock.now()
         // Time passed without this running, so the machine slept or the phone put the app away. The connection may be gone: start over.
@@ -626,11 +631,11 @@ priv fn follow_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Serve
     }
 }
 
-/// Follows /ws until `stop`, reconnecting when it drops. `watch` carries the open chat's id.
-pub fn follow_events(line: std.sync.Shared<std.sync.Mutex<Server>>, news: std.sync.Channel<News>, watch: std.sync.Channel<str>, stop: std.tasks.CancelToken)
+/// Follows /ws until `stop`, reconnecting when it drops. `watch` carries the open chat.
+pub fn follow_events(line: std.sync.Shared<std.sync.Mutex<Server>>, news: std.sync.Channel<News>, watch: std.sync.Channel<OpenChat>, stop: std.tasks.CancelToken)
     needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.Tls, http.HostLookup, std.tasks.Tasks }
 {
-    let open: str = ""
+    let open = OpenChat {}
     // The bad certificate already reported, and for which login, so it is said once and not at every retry.
     let said: str = ""
     let said_turn: u64 = 0

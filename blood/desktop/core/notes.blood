@@ -1,0 +1,86 @@
+/// What a module's figure shows about the owner's chats: how many run or wait, and what just happened.
+namespace nako_desktop
+
+/// Something that happened in a chat. `asks` marks one that waits for the owner.
+pub struct ChatNews { pub session: str, pub title: str, pub body: str, pub asks: bool }
+
+@derive(Copy, std.Eq)
+pub struct Tally { pub needs: u64 = 0, pub look: u64 = 0, pub working: u64 = 0 }
+
+/// Counts each chat once. `own` is the one in the figure's panel, and `seen` the one being looked at.
+pub fn tally_of(chats: Vec<Chat>, own: str, seen: str) -> Tally {
+    let t = Tally {}
+    for c in chats {
+        if c.id == own { continue }
+        let status = c.status ?? ""
+        let group = c.group_status ?? ""
+        if status == "needs you" || status == "failed" || group == "needs_you" { t.needs += 1 } else if status == "working" || group == "working" { t.working += 1 } else if (c.finished || (c.notifications && c.unread)) && c.id != seen { t.look += 1 }
+    }
+    t
+}
+
+/// Adds news behind what is showing. A chat has one place, and one that waits for the owner goes next.
+pub fn add_news(mut queue: Vec<ChatNews>, news: ChatNews) {
+    if queue.len() > 0 && queue[0].session == news.session { queue[0] = news.clone(); return }
+    queue.retain { n => n.session != news.session }
+    let at = queue.len()
+    if news.asks { at = std.num.min(at, 1); while at < queue.len() && queue[at].asks { at += 1 } }
+    let _ = try queue.insert(at, news.clone())
+}
+
+/// Whether the owner still hasn't dealt with it.
+pub fn is_news(chats: Vec<Chat>, news: ChatNews) -> bool {
+    for c in chats { if c.id == news.session { return c.finished || (c.status ?? "") == "needs you" } }
+    true
+}
+
+pub const NOTE_W: f32 = 368.0
+pub const NOTE_H: f32 = 158.0
+pub const TALLY_W: f32 = 160.0
+pub const TALLY_H: f32 = 28.0
+pub const NOTE_GAP: f32 = 8.0
+/// How far down the picture the counts end, just above the figure's head.
+priv const OVER_HEAD: f32 = 58.0
+
+/// Puts a window `w` by `h` above the figure's head, inside the screen `(x, y, w, h)` when she is on it.
+pub fn place_note(at: Corner, screen: (f32, f32, f32, f32), w: f32, h: f32) -> Corner {
+    let middle = at.x.to_f32() + PICTURE / 2.0
+    let px = middle - w / 2.0
+    let py = at.y.to_f32() + OVER_HEAD - h
+    let (sx, sy, sw, sh) = screen
+    let feet = at.y.to_f32() + PICTURE - 1.0
+    if middle >= sx && middle < sx + sw && feet >= sy && feet < sy + sh {
+        // With no room above her, it goes beside her.
+        if py < sy { py = sy; if h > TALLY_H { px = if middle > sx + sw / 2.0 { middle - REACH - w } else { middle + REACH } } }
+        px = std.num.max(std.num.min(px, sx + sw - w), sx)
+    }
+    Corner { x: px.to_i64(), y: py.to_i64() }
+}
+
+priv fn chat_with(id: str, status: str, finished: bool, group: str = "") -> Chat {
+    Chat { id: id.clone(), title: id.clone(), started_at: 0.0, status: if status.len() > 0 { .Some(status.clone()) } else { .None }, finished, group: .None, group_status: if group.len() > 0 { .Some(group.clone()) } else { .None }, spawned_from: .None }
+}
+
+test "chats are counted as running, to look at or waiting, without her own and the one being read" {
+    let chats: Vec<Chat> = [chat_with("a", "working", false), chat_with("b", "working", false), chat_with("c", "done", true), chat_with("d", "done", false), chat_with("e", "needs you", false), chat_with("f", "failed", true), chat_with("g", "", false, "working"), chat_with("own", "working", false), chat_with("open", "done", true)]
+    assert tally_of(chats, "own", "open") == Tally { needs: 2, look: 1, working: 3 }
+    assert tally_of(chats, "own", "").look == 2
+}
+
+test "what waits for the owner goes next, and a chat's newer news replaces its older" {
+    let queue: Vec<ChatNews> = []
+    for (id, body, asks) in [("a", "1", false), ("b", "2", false), ("c", "3", true), ("d", "4", true), ("b", "5", false), ("a", "6", false)] { add_news(mut queue, ChatNews { session: id.clone(), title: "", body: body.clone(), asks }) }
+    assert std.text.join([n.body.clone() for n in queue], "") == "6345"
+}
+
+test "the note stays by her head and on her screen" {
+    let screen: (f32, f32, f32, f32) = (0.0, 0.0, 1920.0, 1040.0)
+    let above = place_note(Corner { x: 700, y: 480 }, screen, 160.0, 28.0)
+    assert above.x == 900 && above.y == 510
+    let edge = place_note(Corner { x: 1500, y: 480 }, screen, 368.0, 194.0)
+    assert edge.x + 368 <= 1920
+    let high = place_note(Corner { x: 1200, y: -40 }, screen, 368.0, 194.0)
+    assert high.y == 0 && high.x + 368 <= 1480 - 110
+    let other = place_note(Corner { x: 2600, y: 480 }, screen, 160.0, 28.0)
+    assert other.x == 2800
+}

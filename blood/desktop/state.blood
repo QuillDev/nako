@@ -218,6 +218,7 @@ pub enum Msg {
     Module(ModuleOp),
     /// In the chat beside a module's program.
     Panel(PanelOp),
+    Note(NoteOp),
     Service(ServiceOp),
     Master(MasterOp),
     Context(ContextOp),
@@ -417,6 +418,7 @@ pub struct State {
     pub offered: Vec<ModuleInfo> = [],
     pub programs: Programs = Programs {},
     pub panel: Panel = Panel {},
+    pub notes: Notes = Notes {},
     /// Set when `blocks` no longer match the page, so the window rebuilds them before drawing.
     pub stale: bool = true,
     pub expanded: Set<str> = Set.new(),
@@ -1087,8 +1089,9 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
             return on_event(mut s, session, kind, f.payload ?? Payload { row_id: .None, live: .None })
         },
         "status" => {
+            let read_now = f.session == s.open && is_looking(s)
             for c in mut s.chats {
-                if c.id == f.session { c.status = f.status.clone(); c.finished = f.unread && f.session != s.open }
+                if c.id == f.session { c.status = f.status.clone(); c.finished = f.unread && !read_now }
             }
             s.rows = build_rows(s.chats, s.prefs.nest_chats)
             let known = s.chats.find_index({ c => c.id == f.session })
@@ -1111,7 +1114,10 @@ priv fn on_frame(mut s: State, move f: Frame) -> Vec<Ask> needs { std.sys.Clock 
         "secrets.changed" => if s.tab == "secrets" { load_tab(mut s) },
         "providers.changed" => if s.tab == "providers" { load_tab(mut s) },
         "mcp.changed" => if s.tab == "mcp" { load_tab(mut s) },
-        "alert" => if s.prefs.alerts && !s.focused && (s.panel.of.len() == 0 || f.session != panel_session(s)) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) },
+        "alert" => {
+            hear_news(mut s, f.session, f.title, f.body)
+            if s.prefs.alerts && !s.focused && (s.panel.of.len() == 0 || f.session != panel_session(s)) { s.alerts.push(Alert { session: f.session.clone(), title: f.title.clone(), body: f.body.clone() }) }
+        },
         "session.moved" => {
             for item in mut s.outbox { if item.session == f.from { item.session = f.to.clone() } }
             for name in s.prefs.programs.keys() { let p = program_here(s, name); if p.session == f.from { p.session = f.to.clone(); s.prefs.programs.insert(name.clone(), p); s.panel.stale = true } }
@@ -1723,6 +1729,7 @@ pub fn act(mut s: State, move msg: Msg) -> Vec<Ask> needs { std.sys.Clock } {
         .Service(op) => act_service(mut s, move op),
         .Module(op) => return act_module(mut s, move op),
         .Panel(op) => return act_panel(mut s, move op),
+        .Note(op) => return act_note(mut s, move op),
         .Unfold(key) => {
             s.set.unfolded = if s.set.unfolded == key { "" } else { key }
             let _ = s.set.typed.remove("menu-filter")

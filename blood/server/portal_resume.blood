@@ -5,12 +5,12 @@ namespace nako_server
 priv struct LastWords { id: i64, role: str, sender_type: Option<str>, sender_id: Option<str> }
 
 /// Saves who a stopped turn was for. A teammate's work keeps where it answers, so their access is checked again first. A command isn't run again.
-priv fn keep_portal_turn(session: str, live: Live) needs { sql.Db } fails { sql.Error } {
+priv fn keep_portal_turn(session: str, live: nako_gateway.Run<Live>) needs { sql.Db } fails { sql.Error } {
     if live.turn.options.command is .Some(_) { return }
     let row = nako_agent.db.get_session(session)? ?? return
     let names: Vec<str> = ["accountId", "platform", "chatId", "userId"]
     let values: Vec<std.json.Value> = [nako_gateway.json_str(row.account_id), nako_gateway.json_str(row.source), nako_gateway.json_opt(row.chat_id), nako_gateway.json_str(row.user_id ?? "owner")]
-    if live.member is .Some(m) && m.route != "" { names.push("continuation"); values.push(nako_gateway.json_str(m.route)) }
+    if live.with.member is .Some(m) && m.route != "" { names.push("continuation"); values.push(nako_gateway.json_str(m.route)) }
     nako_agent.db.set_kv("${nako_gateway.RESUME}$session", nako_gateway.json_object(names, values).encode())?
 }
 
@@ -109,7 +109,7 @@ priv fn resume_portal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.syn
             let platform = nako_gateway.json_text(saved, "platform") ?? ""
             if platform == "slack" || platform == "discord" { continue }
             let found = nako_agent.db.get_session(session)?
-            if found is .Some(row) && (desk.with_mutex({ mut d => d.turns.contains(session) }) || (setup.server != "" && nako_agent.db.claim_holder(row, setup.server)?.is_some())) {
+            if found is .Some(row) && (desk.with_mutex({ mut d => d.runner.live.contains(session) }) || (setup.server != "" && nako_agent.db.claim_holder(row, setup.server)?.is_some())) {
                 desk.with_mutex { mut d => d.cut_off.push(session.clone()) }
                 continue
             }

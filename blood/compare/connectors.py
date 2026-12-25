@@ -155,6 +155,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 if h[0] & 15 != 1: continue
                 v = json.loads(d); frames[name].append(v)
                 if v.get("op") == 2: self.tell({"op": 0, "s": 1, "t": "READY", "d": {"session_id": "S1", "resume_gateway_url": "wss://x", "user": {"id": "900"}}})
+                if v.get("op") == 6: self.tell({"op": 0, "s": (v["d"].get("seq") or 0) + 1, "t": "RESUMED", "d": {}})
                 if v.get("op") == 1: self.tell({"op": 11})
         except (OSError, ValueError): pass
         finally:
@@ -206,7 +207,7 @@ try:
     srv = start({**on, "NAKO_BLOOD_SLACK_API": "http://192.0.2.1:80/slack"}); code = srv.wait(15); check("tokens never go to a proxy on another machine", code != 0 and "on this machine" in log(), log())
     srv = start(env); until("a server without proxies", up); time.sleep(0.5); check("without proxies nothing connects, even with both modules on", not slack and not socks, [slack, list(socks)]); srv.send_signal(signal.SIGTERM); srv.wait(15)
 
-    srv = start(on); until("the server", up); until("both connections", lambda: "slack" in socks and any(f.get("op") == 2 for f in frames["discord"])); time.sleep(0.3)
+    srv = start(on); until("the server", up); until("both connections", lambda: "slack" in socks and any(f.get("op") in (2, 6) for f in frames["discord"])); time.sleep(0.3)
     check("each call carries its own token", {a for m, _, a in slack if m == "apps.connections.open"} == {"Bearer fake-app"} and {a for m, _, a in slack if m != "apps.connections.open"} == {"Bearer fake-bot"}, slack)
     # The gateway log before Nako has posted anywhere: seeded messages, one with a saved channel name.
     def web_get(path): return json.loads(urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{web}/api/{path}", headers={"authorization": "Bearer made-up"}), timeout=30).read())
@@ -678,14 +679,14 @@ try:
     n = len(discord); cleared = module("discord", settings={"my_account": ""}); run("zmediscord", "Told you in Discord."); time.sleep(1); check("once it is cleared, DM me fails instead of using the home channel", isinstance(cleared, list) and not mine("discord") and len(discord) == n and "error" in results("zmediscord"), [mine("discord"), discord[n:], results("zmediscord")])
     # Discord stopped with its account, so the rest needs a fresh start.
     check("no token is in the log so far", "fake-" not in log(), log()); put("config:default", config); srv.send_signal(signal.SIGTERM); srv.wait(40); socks.clear(); frames["discord"].clear()
-    srv = start(on); until("the server again", up); until("both connections again", lambda: "slack" in socks and any(f.get("op") == 2 for f in frames["discord"])); time.sleep(0.5)
+    srv = start(on); until("the server again", up); until("both connections again", lambda: "slack" in socks and any(f.get("op") in (2, 6) for f in frames["discord"])); time.sleep(0.5)
 
     # Turns a restart cuts off, following slack-channels.test.ts.
     SCRIPTS["zpause"] = [(3, "Picked it up again.")]; left_over = lambda: db("select key from kv where key like 'resume_turn:%'")
     def restart(meanwhile=lambda: None):
         global srv
         srv.send_signal(signal.SIGTERM); srv.wait(40); kept = [json.loads(v) for (v,) in db("select value from kv where key like 'resume_turn:%'")]; meanwhile(); socks.clear(); frames["discord"].clear()
-        srv = start(on); until("the restarted server", up); until("both connections after the restart", lambda: "slack" in socks and any(f.get("op") == 2 for f in frames["discord"])); return kept
+        srv = start(on); until("the restarted server", up); until("both connections after the restart", lambda: "slack" in socks and any(f.get("op") in (2, 6) for f in frames["discord"])); return kept
     put("config:default", room); put("access:default:slack-users", ["UOWNER", "UMATE", "UTAG"])
     asked.clear(); n = len(posts()); say("UMATE", "C1", "<@UBOT> zpause november"); until("the turn to cut off", lambda: asked); time.sleep(0.3); kept = restart(); until("the resumed answer", lambda: len(posts()) > n, 20); time.sleep(4)
     check("a teammate's work goes on after a restart, once, as them", posts()[n:] == [("C1", None, "Picked it up again.")] and len(asked) == 2 and asked[1]["model"] == "team-model" and "MIRA-GRANT" in json.dumps(told(asked[1])) and [k["userId"] for k in kept] == ["UMATE"] and "continuation" in kept[0] and not left_over(), [posts()[n:], len(asked), kept, log()[-600:]])
@@ -734,7 +735,7 @@ try:
         heard = until("Slack's late message to be acknowledged", acked) if name == "Slack" else True
         code = srv.wait(40); early = len(asked), sent()[n:]; kept = [json.loads(v)["platform"] for (v,) in db("select value from kv where key like 'resume_turn:%'")]; socks.clear(); frames["discord"].clear(); srv = start(on); until("the server after a late message", up); until("the answer to the late message", lambda: len(sent()) > n, 20); time.sleep(3)
         check(f"a {name} message that comes in while the server stops is answered once, after the next start", heard and code == 0 and early == (0, []) and kept == [name.lower()] and [t for _, t in sent()[n:]] == ["Caught it."] and len(asked) == 1 and not left_over(), [heard, code, early, kept, sent()[n:], len(asked), log()[-600:]])
-        until("both connections after the late message", lambda: "slack" in socks and any(f.get("op") == 2 for f in frames["discord"]))
+        until("both connections after the late message", lambda: "slack" in socks and any(f.get("op") in (2, 6) for f in frames["discord"]))
     on["NAKO_DRAIN_TIMEOUT_S"] = "0"; restart()
     asked.clear(); n = len(posts()); restart(); time.sleep(3); check("a restart with nothing running resumes nothing", not asked and len(posts()) == n, [len(asked), posts()[n:]])
     put("access:default:slack-users", ["UOWNER", "UMATE"]); put("config:default", config)
@@ -748,7 +749,7 @@ try:
     def moved(name, change):
         """Changes the settings, and waits for the next connection. Answers how many were ever open at once meanwhile."""
         old = opened_now[name][:]; most[name] = len(old); frames[name].clear(); change(config["modules"][name]); put("config:default", config)
-        until(f"{name} to connect again", lambda: opened_now[name] and opened_now[name][0] not in old and (name == "slack" or any(f.get("op") == 2 for f in frames[name]))); time.sleep(0.5); return most[name]
+        until(f"{name} to connect again", lambda: opened_now[name] and opened_now[name][0] not in old and (name == "slack" or any(f.get("op") in (2, 6) for f in frames[name]))); time.sleep(0.5); return most[name]
     n = len(discord); at_once = moved("discord", lambda m: m.update(enabled=True)); tell("MESSAGE_CREATE", id="7801", channel_id="101", content="zdiscord today?", author={"id": "202", "username": "sky"}); until("Discord's answer", lambda: len(discord) > n); time.sleep(1)
     check("turning Discord back on connects it once, and it answers", at_once == 1 and [(c, b["content"]) for _, c, b in discord[n:]] == [("101", "7 parcels")], [at_once, discord[n:], log()[-500:]])
     SCRIPTS["zmove"] = [(5, "Too late to say.")]; n = len(posts()); ts = say("UMATE", "C1", "<@UBOT> zcount before the move"); until("the answer before the move", lambda: len(posts()) > n)

@@ -73,10 +73,10 @@ test "work waiting at a restart is kept once, hidden, and one turn goes on with 
             assert SlackAgent.accept(task)? is .Started
             let _ = must_job(jobs)?
             turns.with_mutex { mut t =>
-                let live = t.live.remove(task.session) ?? fail Refused { why: "no turn" }
-                live.route = worker_route(live.plan, live.sent)
+                let live = t.runner.live.remove(task.session) ?? fail Refused { why: "no turn" }
+                live.with.route = worker_route(live.with.plan, live.with.sent)
                 return_findings(mut t, live, "success", "Seven boxes.")
-                t.live.insert(task.session.clone(), move live)
+                t.runner.live.insert(task.session.clone(), move live)
             }
             stop_slack_turns(turns, "/home", true)
             stop_slack_turns(turns, "/home", true)

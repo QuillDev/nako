@@ -6,14 +6,14 @@ priv const RESTARTED: str = "[Nako restarted while you were replying. Continue w
 
 /// Saves who a stopped turn was for, in the TypeScript's shape. In a shared thread that is whoever spoke last, never an earlier
 /// speaker with more access. A command isn't run again.
-priv fn keep_for_restart(l: SlackLive) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+priv fn keep_for_restart(l: Run<SlackLive>) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
     if l.turn.options.command is .Some(_) { return }
     let row = nako_agent.db.get_session(l.session)? ?? return
-    let user = l.plan.ask.requester.clone()
-    let sent = l.sent.clone()
-    let route: str = if l.plan.owner { "" } else if l.route.len() > 0 { l.route.clone() } else { worker_route(l.plan, l.sent) }
-    for task in l.waiting {
-        let saved = save_incoming(l.home, row.id, task.text, task.files, task.owner, !task.owner)?
+    let user = l.with.plan.ask.requester.clone()
+    let sent = l.with.sent.clone()
+    let route: str = if l.with.plan.owner { "" } else if l.with.route.len() > 0 { l.with.route.clone() } else { worker_route(l.with.plan, l.with.sent) }
+    for task in l.with.waiting {
+        let saved = save_incoming(l.with.home, row.id, task.text, task.files, task.owner, !task.owner)?
         drop_uploads(saved.dirs)
         let said = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(saved.text.clone()), prompt_images: saved.images.clone(), display_kind: .Some("steer"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(task.user.clone()) }) })?.id
         user = task.user.clone()

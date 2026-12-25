@@ -12,13 +12,7 @@ priv fn signals_heard(signals: std.sys.SignalWatcher) -> u64 needs { std.sys.Sig
 }
 
 /// Pauses the owner's and members' running turns. Later ones start paused.
-priv fn pause_portal_turns(desk: std.sync.Shared<std.sync.Mutex<Desk>>) {
-    for session in desk.with_mutex({ mut d => d.turns.keys() }) {
-        let .Some(live) = take_turn(desk, session) else { continue }
-        live.turn.pause()
-        desk.with_mutex { mut d => d.turns.insert(session.clone(), move live) }
-    }
-}
+priv fn pause_portal_turns(desk: std.sync.Shared<std.sync.Mutex<Desk>>) { desk.with_mutex { mut d => d.runner.pause_all() } }
 
 /// Watches for the stop signals beside a server's own tick. With `resume` off nothing can be saved for later, so the first signal stops at once.
 pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, slack_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.SlackState>>>, discord_turns: std.sync.Shared<std.sync.Mutex<nako_gateway.SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<nako_gateway.DiscordState>>>, discord_seat: std.sync.Shared<std.sync.Mutex<nako_gateway.Seat>>, resume: bool, limit_ms: u64): http.Ticker
@@ -42,7 +36,7 @@ pub layer Drainer(signals: std.sys.SignalWatcher, desk: std.sync.Shared<std.sync
         let action = http.Ticker.on_tick(now_ms)
         if until == 0 { return action }
         if heard > 0 || now_ms >= until { std.sys.Stdio.eprintln("shutdown: stopping running tools now"); return http.TickAction.Stop }
-        let quiet = desk.with_mutex({ mut d => d.turns.len() == 0 && d.news.len() == 0 }) && nako_gateway.cron_idle(news)
+        let quiet = desk.with_mutex({ mut d => d.runner.live.len() == 0 && d.news.len() == 0 }) && nako_gateway.cron_idle(news)
         // Slack and Discord are heard until nothing else runs, so the time without them is only the restart itself.
         if quiet && nako_gateway.chats_quiet(slack_turns, slack_state, discord_turns, discord_state) { nako_gateway.stop_listening() }
         let idle = quiet && nako_gateway.slack_idle(slack_turns, slack_state) && nako_gateway.discord_idle(discord_turns, discord_state, discord_seat)

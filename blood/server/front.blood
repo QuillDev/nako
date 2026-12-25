@@ -82,11 +82,13 @@ priv layer FrontApi(token: str, slack: std.sync.Shared<std.sync.Mutex<nako_gatew
 }
 
 /// The port the front has, or none when this Nako runs without one.
-pub fn front_port() -> Option<u16> needs { std.sys.Env } fails { Missing } {
-    let said = std.sys.Env.var("NAKO_BLOOD_FRONT_PORT") ?? ""
+pub fn front_port() -> Option<u16> needs { std.sys.Env } fails { Missing } { port_setting("NAKO_BLOOD_FRONT_PORT")? }
+
+priv fn port_setting(name: str) -> Option<u16> needs { std.sys.Env } fails { Missing } {
+    let said = std.sys.Env.var(name) ?? ""
     if said == "" { return .None }
     let port = std.num.parse_u64(said) ?? 0
-    if port == 0 || port > 65_535 { fail Missing { name: "NAKO_BLOOD_FRONT_PORT to a port" } }
+    if port == 0 || port > 65_535 { fail Missing { name: "$name to a port" } }
     .Some(port.to_u16())
 }
 
@@ -96,6 +98,7 @@ pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.Connect
     fails { Missing, std.sys.IoError, http.RouteConflict }
 {
     let port = front_port()? ?? return
+    let portal = port_setting("NAKO_BLOOD_FRONT_PORTAL_PORT")?
     let (server, handle) = http.BoundServer.bind(http.ServerConfig { port, tick_ms: .Some(1000), drain_ms: 1000, config: http.Config { max_body: MAX_BODY } })?
     defer http.ServerHandle.release(move handle)
     let start = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
@@ -118,6 +121,7 @@ pub fn run_front(home: str, main_port: u16, token: str, at: nako_gateway.Connect
         crew.push_linear(fork { nako_gateway.hold_slack(slack, slack_news, at, home, over.token()) })
         crew.push_linear(fork { nako_gateway.hold_discord(discord, discord_news, at, home, over.token()) })
         provide { nako_gateway.ChatWire.Live("") } { crew.push_linear(fork { pass_hooks(hooks, main_port, over.token()) }) }
+        if portal is .Some(open) { crew.push_linear(fork { keep_relay(open, main_port, over.token()) }) }
         // Only a failed server gets here. A stop signal ends the process as it is.
         defer { over.cancel(); nako_gateway.end_link("slack"); nako_gateway.end_link("discord") }
         provide { FrontApi(token, slack, slack_news, discord, discord_news, hooks), http.Ticker.None, http.PipeLane.None, http.WorkerLane.None, http.SseHub.None } { http.BoundServer.run(move server)? }

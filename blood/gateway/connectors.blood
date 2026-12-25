@@ -417,8 +417,8 @@ priv fn clear_turns(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) needs { 
     stop_slack_turns(turns, "", false)
     turns.with_mutex { mut t =>
         t.heard_all = false
-        for m in std.mem.take(mut t.moves) { drop_uploads(m.live.uploads) }
-        for l in std.mem.take(mut t.switches) { drop_uploads(l.uploads) }
+        for m in std.mem.take(mut t.moves) { drop_uploads(m.live.with.uploads) }
+        for l in std.mem.take(mut t.switches) { drop_uploads(l.with.uploads) }
         t.done.clear()
         t.checks.clear()
         for id in t.writes.keys() { t.writes.insert(id.clone(), .Some(false)) }

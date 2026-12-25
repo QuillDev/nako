@@ -1,0 +1,169 @@
+/// Passes the Portal's connections on to Nako as they are, so pages, streams and sockets all work the same through the proxy.
+/// A connection that comes while Nako is down waits for the next one.
+namespace nako_server
+
+priv const RELAY_LISTENER: u64 = 0
+priv const RELAY_CHUNK: u64 = 65_536
+/// A side that takes nothing is read no further than this, so a slow reader can't fill the memory.
+priv const RELAY_ROOM: u64 = 1_048_576
+priv const RELAY_RETRY_NS: u64 = 100_000_000
+/// How long a new connection waits for a Nako.
+priv const RELAY_WAIT_NS: u64 = 60_000_000_000
+priv const MAX_LINKS: u64 = 4096
+
+/// One end of a connection. `raw` is -1 while there is none. `out` is still to be sent there.
+priv struct End { raw: i32 = -1, out: std.bytes.Bytes, sent: u64 = 0, ended: bool = false, shut: bool = false, watched: std.sys.Interest = std.sys.Interest.empty() }
+
+priv struct Link { caller: End, nako: End, dialing: bool = false, due: u64 = 0, until: u64 }
+
+priv fn End.left(e: End) -> u64 { e.out.len() - e.sent }
+
+/// Whether everything the other side said was passed on and it has ended.
+priv fn is_done(l: Link) -> bool { l.caller.shut && l.nako.shut }
+
+/// What to wait for on `e`: more to read while the other side keeps up, and room to send what is left.
+priv fn wanted(e: End, other: End, connected: bool) -> std.sys.Interest {
+    let reads = connected && !e.ended && other.left() < RELAY_ROOM
+    let writes = e.left() > 0
+    if reads && writes { return std.sys.Interest.of(.Readable).with(.Writable) }
+    if reads { return std.sys.Interest.of(.Readable) }
+    if writes { return std.sys.Interest.of(.Writable) }
+    std.sys.Interest.empty()
+}
+
+priv fn watch(mut poll: std.sys.Poller, mut e: End, token: u64, want: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    if e.raw < 0 || e.watched == want { return }
+    let none = std.sys.Interest.empty()
+    if want == none { std.sys.Poll.deregister(mut poll, e.raw)? }
+    else if e.watched == none { std.sys.Poll.register(mut poll, e.raw, std.sys.Token { raw: token }, want)? }
+    else { std.sys.Poll.modify(mut poll, e.raw, std.sys.Token { raw: token }, want)? }
+    e.watched = want
+}
+
+priv fn drop_end(mut poll: std.sys.Poller, mut e: End) needs { std.sys.Net, std.sys.Poll } {
+    if e.raw < 0 { return }
+    std.sys.Poll.deregister(mut poll, e.raw) ?? ()
+    std.sys.Net.close_quiet(move std.os.from_raw(e.raw))
+    e.raw = -1
+    e.watched = std.sys.Interest.empty()
+}
+
+/// Reads what `from` said for `to`. False when the connection broke.
+priv fn take_in(mut from: End, mut to: End) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(from.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { if std.sys.Net.recv_upto(fd, mut to.out, RELAY_CHUNK)? == 0 { from.ended = true }; true } catch { err => err.kind is .WouldBlock }
+}
+
+/// Sends what waits, then passes on that the other side ended. False when the connection broke.
+priv fn send_out(mut e: End, other_ended: bool) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(e.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    if e.left() > 0 {
+        let ok = try { e.sent += std.sys.Net.send_from(fd, e.out, e.sent)?; true } catch { err => err.kind is .WouldBlock }
+        if !ok { return false }
+        if e.left() == 0 { e.out = std.bytes.Bytes.new(); e.sent = 0 }
+    }
+    if other_ended && e.left() == 0 && !e.shut { std.sys.Net.shutdown_write(fd) ?? (); e.shut = true }
+    true
+}
+
+/// Dials Nako. False while nothing answers there.
+priv fn dial_nako(mut l: Link, port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let started = std.sys.Net.connect_start(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?)?
+        match move started {
+            .Connected { fd } => { l.nako.raw = std.os.into_raw(move fd); l.dialing = false }
+            .InProgress { fd } => { l.nako.raw = std.os.into_raw(move fd); l.dialing = true }
+        }
+        true
+    } catch { _ => false }
+}
+
+priv fn finish_dial(mut l: Link) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(l.nako.raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Net.connect_finish(fd)).is_ok()
+}
+
+/// Moves one connection along after `ready`. False once it is over.
+priv fn move_link(mut poll: std.sys.Poller, mut l: Link, id: u64, port: u16, now: u64, caller_ready: bool, nako_ready: bool) -> bool needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    if l.nako.raw < 0 {
+        if now >= l.until { return false }
+        if now >= l.due { l.due = now + RELAY_RETRY_NS; let _ = dial_nako(mut l, port) }
+    }
+    if l.dialing && nako_ready {
+        l.dialing = false
+        if !finish_dial(mut l) { drop_end(mut poll, mut l.nako); l.due = now + RELAY_RETRY_NS }
+    }
+    let connected = l.nako.raw >= 0 && !l.dialing
+    if connected {
+        if caller_ready && !l.caller.ended && l.nako.left() < RELAY_ROOM && !take_in(mut l.caller, mut l.nako) { return false }
+        if nako_ready && !l.nako.ended && l.caller.left() < RELAY_ROOM && !take_in(mut l.nako, mut l.caller) { return false }
+        if !send_out(mut l.nako, l.caller.ended) || !send_out(mut l.caller, l.nako.ended) || is_done(l) { return false }
+    }
+    let to_nako = if l.dialing { std.sys.Interest.of(.Writable) } else { wanted(l.nako, l.caller, connected) }
+    let to_caller = wanted(l.caller, l.nako, connected)
+    watch(mut poll, mut l.nako, id * 2 + 1, to_nako)?
+    watch(mut poll, mut l.caller, id * 2, to_caller)?
+    true
+}
+
+priv fn drop_links(mut poll: std.sys.Poller, mut links: Map<u64, Link>) needs { std.sys.Net, std.sys.Poll } {
+    let ids = links.keys()
+    for id in ids {
+        let .Some(l) = links.remove(id) else { continue }
+        drop_end(mut poll, mut l.caller)
+        drop_end(mut poll, mut l.nako)
+    }
+}
+
+/// Keeps the Portal's port open and relays it to Nako's. A failure is logged and the port is opened again, since the rest of the proxy goes on.
+pub fn keep_relay(port: u16, to: u16, over: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    while !over.is_cancelled() {
+        try {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse_ip("127.0.0.1", port)?, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("nako front: the Portal is on http://127.0.0.1:$port")
+            run_relay(listener, to, over)?
+        } catch { _ => std.sys.Stdio.eprintln("nako front: the Portal's port $port can't be used") }
+        if over.wait_timeout(1_000_000_000) { return }
+    }
+}
+
+/// Relays every connection on `listener` to Nako's port until `over`.
+pub fn run_relay(listener: std.os.Fd, port: u16, over: std.tasks.CancelToken) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: RELAY_LISTENER }, std.sys.Interest.of(.Readable))?
+    let links: Map<u64, Link> = Map.new()
+    defer drop_links(mut poll, mut links)
+    let last: u64 = 0
+    let ready: Vec<std.sys.PollEvent> = []
+    while !over.is_cancelled() {
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(RELAY_RETRY_NS))?
+        let now = std.sys.Clock.now()
+        let heard: Map<u64, (bool, bool)> = Map.new()
+        for e in ready {
+            if e.token.raw == RELAY_LISTENER {
+                while links.len() < MAX_LINKS {
+                    let fd = (try std.sys.Net.accept_nonblocking(listener)).ok() ?? break
+                    last += 1
+                    links.insert(last, Link { caller: End { raw: std.os.into_raw(move fd), out: std.bytes.Bytes.new() }, nako: End { out: std.bytes.Bytes.new() }, until: now + RELAY_WAIT_NS })
+                    heard.insert(last, (false, false))
+                }
+                continue
+            }
+            let was = heard.lookup(e.token.raw / 2) ?? (false, false)
+            heard.insert(e.token.raw / 2, if e.token.raw % 2 == 0 { (true, was.1) } else { (was.0, true) })
+        }
+        // Those still without a Nako are tried again too.
+        for id in links.keys() { if !heard.contains(id) && links.get_view(id) is .Some(l) && l.nako.raw < 0 { heard.insert(id, (false, false)) } }
+        for id in heard.keys() {
+            let .Some(l) = links.remove(id) else { continue }
+            let (a, b) = heard.lookup(id) ?? (false, false)
+            if move_link(mut poll, mut l, id, port, now, a, b) ?? false { links.insert(id, move l) } else { drop_end(mut poll, mut l.caller); drop_end(mut poll, mut l.nako) }
+        }
+    }
+}

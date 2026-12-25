@@ -35,8 +35,11 @@ pub enum CronAnswer { Done, Names { names: Vec<str> }, Rule { text: str }, Wait 
 
 pub linear struct CronCall { ask: CronAsk, back: std.sync.Sink<Option<CronAnswer>> }
 
+/// A job keeps nothing of its own beside its turn.
+priv struct CronJob {}
+
 /// `done` holds each ended turn's result until its job asks for it.
-pub struct CronTurns { runner: Runner = Runner {}, done: Map<str, CronResult> = Map.new() }
+pub struct CronTurns { runner: Runner<CronJob> = Runner {}, done: Map<str, CronResult> = Map.new() }
 
 pub linear struct CronLine {
     calls: std.sync.Channel<CronCall>, jobs: std.sync.Channel<nako_agent.turn.Job>, turn_news: std.sync.Channel<nako_agent.turn.News>,

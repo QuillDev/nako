@@ -1,0 +1,127 @@
+/// What Nako says out loud on a call, and how much of it the owner's app gets at a time. It only decides. A worker turns `lines` into
+/// sound and hands it to `add_sound`. Ported from `nakoVoice` in audio.ts.
+namespace nako_server
+
+/// Samples are 48 kHz mono, two bytes each.
+priv const BYTES_PER_MS: u64 = 96
+priv const REPEAT_NS: u64 = 4_000_000_000
+
+/// Something to say. It is dropped once the voice's round has moved on. `first` starts a new reply.
+pub struct VoiceLine { pub round: u64, pub text: str, pub first: bool, pub builtin: bool }
+
+/// A reply being said. One still being written grows `line`, and `said` is how far into it she is.
+priv struct Utterance { source: u64, line: str, said: u64 = 0, started: bool = false, done: bool = false, cut: bool = false, at: u64 = 0, builtin: bool = false }
+
+pub struct DiveVoice {
+    pub lines: Vec<VoiceLine> = [],
+    /// Counts interruptions.
+    pub round: u64 = 1,
+    /// Until when only the built-in voice is used, because the live one failed.
+    pub live_from: u64 = 0,
+    priv sound: Vec<u8> = [], priv now: Option<Utterance> = .None, priv ear: DiveEar,
+    priv played_until: u64 = 0, priv polled: u64 = 0, priv gap: u64 = 60_000_000,
+    /// Whether any of the current line has gone out.
+    priv audible: bool = false,
+}
+
+/// `live` when the owner set up an ElevenLabs voice.
+pub fn DiveVoice.new(live: bool, now: u64) -> DiveVoice { DiveVoice { ear: DiveEar.new(), polled: now, live_from: if live { 0 } else { u64.MAX } } }
+
+/// The complete sentences at the start of a text. The rest may still be on its way.
+priv fn whole_sentences(text: str) -> str { match dive_match(r"\A[\s\S]*[.!?…][\x22'”’)]*\s", text) { .Some(m) => m[0].clone(), .None => "" } }
+
+/// Square brackets would direct the voice instead of being read.
+priv fn voice_words(text: str) -> str {
+    let plain = nako_gateway.replace_matches(text, r"\A\s*(?:MEDIA|SECRET):[^\n]*|<signoff>[^\n]*|https?://\S+", regex.PcreOptions { case_insensitive: true }, { _ => " " })
+    plain = nako_gateway.replace_matches(plain, r"[^\p{L}\p{M}\p{N}\s.,!?…:;'’\x22“”%$€£&+/@()–—-]", regex.PcreOptions {}, { _ => " " })
+    nako_agent.text.trim(nako_gateway.replace_matches(plain, r"\s+", regex.PcreOptions {}, { _ => " " }))
+}
+
+priv fn DiveVoice.silence(mut v: DiveVoice) {
+    v.round += 1
+    v.lines = []
+    v.sound = []
+    v.played_until = 0
+}
+
+pub fn DiveVoice.interrupt(mut v: DiveVoice) {
+    if v.now is .Some(u) { v.now = .Some(Utterance { cut: true, ..u.clone() }) }
+    v.silence()
+}
+
+/// The owner's microphone, or none while it is off. She goes quiet as soon as they talk over her. The end of what they said before a
+/// reply doesn't cancel it.
+pub fn DiveVoice.hear(mut v: DiveVoice, pcm: Option<Vec<u8>>) {
+    match pcm { .None => v.ear.mute(), .Some(sound) => if v.ear.hears_owner(sound) && v.audible { v.interrupt() } }
+}
+
+priv fn DiveVoice.begin(mut v: DiveVoice, line: str, source: u64, now: u64) -> Utterance {
+    v.audible = false
+    Utterance { source, line: line.clone(), at: now, builtin: now < v.live_from }
+}
+
+priv fn DiveVoice.say_part(mut v: DiveVoice, mut u: Utterance, part: str) {
+    u.said += part.len()
+    let text = voice_words(part)
+    if text == "" || u.cut { return }
+    v.lines.push(VoiceLine { round: v.round, text, first: !u.started, builtin: u.builtin })
+    u.started = true
+}
+
+/// The first line of a reply so far. Each sentence is said once it is complete.
+pub fn DiveVoice.draft(mut v: DiveVoice, line: str, source: u64, ended: bool, now: u64) {
+    if line == "" { return }
+    let u = match v.now { .Some(old) if !old.done && old.source == source && line.starts_with(old.line) => old.clone(), _ => v.begin(line, source, now) }
+    u.line = line.clone()
+    let rest = line[u.said..].clone()
+    let part = whole_sentences(if ended { "$rest " } else { rest.clone() })
+    v.say_part(mut u, if part.len() > rest.len() { rest } else { part })
+    v.now = .Some(u)
+}
+
+/// A whole line. It finishes its draft or replaces what is playing.
+pub fn DiveVoice.speak(mut v: DiveVoice, line: str, now: u64) {
+    if v.now is .Some(old) && old.done && old.line == line && now < old.at + REPEAT_NS { return }
+    let u = match v.now { .Some(old) if !old.done && line.starts_with(old.line) => old.clone(), _ => { v.silence(); v.begin(line, 0, now) } }
+    u.line = line.clone()
+    u.done = true
+    u.at = now
+    let rest = line[u.said..].clone()
+    v.say_part(mut u, rest)
+    v.now = .Some(u)
+}
+
+/// The live voice failed. What it hadn't started to say goes to the built-in one, and so does the rest of this reply.
+pub fn DiveVoice.lost_live(mut v: DiveVoice, unsaid: Vec<VoiceLine>, until: u64) {
+    v.live_from = until
+    if v.now is .Some(u) { v.now = .Some(Utterance { builtin: true, ..u.clone() }) }
+    let next = [VoiceLine { builtin: true, ..l.clone() } for l in unsaid if l.round == v.round]
+    for l in v.lines { next.push(VoiceLine { builtin: true, ..l.clone() }) }
+    v.lines = next
+}
+
+pub fn DiveVoice.add_sound(mut v: DiveVoice, round: u64, sound: Vec<u8>) { if round == v.round { v.sound.append_cloned(sound) } }
+
+/// Sound for the owner's app. It comes faster than it plays, so this hands out just enough to last until the next poll.
+pub fn DiveVoice.read(mut v: DiveVoice, now: u64) -> Vec<u8> {
+    let ms: u64 = 1_000_000
+    v.gap = std.num.max(now - std.num.min(v.polled, now), v.gap / 10 * 9)
+    v.polled = now
+    // An app that stopped asking, like a hidden window, misses speech instead of getting it late.
+    if v.played_until != 0 && now > v.played_until + 1000 * ms {
+        let late = std.num.min((now - v.played_until) * 48 / ms * 2, v.sound.len())
+        v.sound = v.sound[late..].to_vec()
+    }
+    v.played_until = std.num.max(v.played_until, now)
+    let until = now + std.num.clamp(v.gap * 2, 120 * ms, 300 * ms)
+    let room = if until > v.played_until { (until - v.played_until) * 48 / ms * 2 } else { 0 }
+    let end = std.num.min(room, v.sound.len() - v.sound.len() % 2)
+    let out = v.sound[..end].to_vec()
+    if end > 0 {
+        v.audible = true
+        v.ear.played(out, (v.played_until - now).to_f64() / 1_000_000.0)
+    }
+    v.sound = v.sound[end..].to_vec()
+    v.played_until += end * ms / BYTES_PER_MS
+    out
+}

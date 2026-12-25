@@ -1,0 +1,309 @@
+/// Reads one Drive file whole and saves it in the document store. Ported from docs/sync-drive.ts and google.ts.
+namespace nako_server
+
+priv const DOC_MIME: str = "application/vnd.google-apps.document"
+priv const SHEET_MIME: str = "application/vnd.google-apps.spreadsheet"
+priv const SLIDES_MIME: str = "application/vnd.google-apps.presentation"
+priv const PPTX_MIME: str = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+priv const SHEET_PAGE: u64 = 2000
+priv const FORMULA_CELLS: u64 = 200_000
+
+/// What a file became: its text files, its pieces for search, and a deck's pages.
+priv struct PulledDoc { files: Vec<(str, str)>, chunks: Vec<DocChunk>, head: str, extra: Vec<(str, std.json.Value)> = [], pdf: Vec<u8> = [], slides: Vec<SlideNote> = [] }
+
+/// A file's bytes. A passing refusal is tried again for a while.
+priv fn google_file(login: str, url: str) -> Vec<u8> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let wait: u64 = 1
+    for go in 0..7 {
+        let got = try { GoogleWeb.fetch(login, url)? } catch { Refused { message, .. } => fail GoogleFault { why: message } }
+        if got.status >= 200 && got.status <= 299 { return got.body.clone() }
+        let said = std.text.from_utf8_lossy(got.body)
+        if go == 6 || !is_passing(got.status, said) { fail GoogleFault { status: got.status, why: got.why.clone(), body: said } }
+        let until = std.sys.Clock.now() + std.num.min<u64>(std.num.parse_u64(got.retry_after) ?? wait, 180) * 1_000_000_000
+        while std.sys.Clock.now() < until {
+            if nako_agent.tools.ToolState.stopped(HELPERS_OVER) { fail GoogleFault { why: "Nako is stopping" } }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        wait = std.num.min<u64>(wait * 2, 60)
+    }
+    fail GoogleFault { why: "Google couldn't be reached" }
+}
+
+/// JSON that can be larger than an ordinary answer, like a sheet's cells.
+priv fn google_big_json(login: str, url: str) -> std.json.Value needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    std.json.Value.parse(std.text.from_utf8_lossy(google_file(login, url)?)) ?? fail GoogleFault { why: "Google's answer couldn't be read" }
+}
+
+priv fn export_file(login: str, id: str, mime: str) -> Vec<u8> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_file(login, "${DRIVE_API}files/${url_part(id)}/export?${work_form([("mimeType", mime.clone())]).1}")?
+}
+
+priv fn download_file(login: str, id: str) -> Vec<u8> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    google_file(login, "${DRIVE_API}files/${url_part(id)}?${work_form([("alt", "media"), ("supportsAllDrives", "true")]).1}")?
+}
+
+priv fn folder_children(login: str, id: str) -> Vec<std.json.Value> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    read_pages(login, "files", [("q", "'${id.replace("'", "\\'")}' in parents and trashed = false"), ("fields", "nextPageToken,files($DRIVE_FIELDS)"), ("pageSize", "100"), ("supportsAllDrives", "true"), ("includeItemsFromAllDrives", "true")], "files")?
+}
+
+/// The deck as PDF from Google's export page, or from Drive when that fails.
+priv fn export_deck(login: str, id: str, link: str) -> Vec<u8> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let safe = link.starts_with("https://docs.google.com/") || link.starts_with("https://www.googleapis.com/")
+    let url = if safe { link.clone() } else { "https://docs.google.com/feeds/download/presentations/Export?id=${url_part(id)}&exportFormat=pdf" }
+    if (try google_file(login, url)).ok() is .Some(got) { if std.text.from_utf8_lossy(got.slice(0, std.num.min<u64>(got.len(), 5))) == "%PDF-" { return got.clone() } }
+    export_file(login, id, "application/pdf")?
+}
+
+// Google Docs
+
+/// What the Docs API says of the tabs, as saved, with each heading's id by its lowercase text.
+priv fn doc_structure(doc: std.json.Value, fallback: str) -> (std.json.Value, str, i64, str, Map<str, str>) {
+    let tabs: Vec<std.json.Value> = []
+    let left = json_items(nako_gateway.json_get(doc, "tabs"))
+    left.reverse()
+    while left.len() > 0 {
+        let tab = left[left.len() - 1].clone()
+        left.truncate(left.len() - 1)
+        let below = json_items(nako_gateway.json_get(tab, "childTabs"))
+        below.reverse()
+        left.append_move(below)
+        tabs.push(tab)
+    }
+    let headings: Map<str, str> = Map.new()
+    let shown: Vec<std.json.Value> = []
+    let sources: Vec<(str, str, std.json.Value)> = []
+    for t in tabs {
+        let about = nako_gateway.json_get(t, "tabProperties")
+        let title = nako_gateway.json_text(about, "title") ?? ""
+        sources.push((nako_gateway.json_text(about, "tabId") ?? "", if title == "" { "Tab" } else { title }, nako_gateway.json_get(nako_gateway.json_get(t, "documentTab"), "body")))
+    }
+    if tabs.len() == 0 { let title = nako_gateway.json_text(doc, "title") ?? ""; sources.push(("", if title == "" { "Document" } else { title }, nako_gateway.json_get(doc, "body"))) }
+    for (id, title, body) in sources {
+        let mine: Vec<std.json.Value> = []
+        for part in json_items(nako_gateway.json_get(body, "content")) {
+            let para = nako_gateway.json_get(part, "paragraph")
+            let heading = nako_gateway.json_text(nako_gateway.json_get(para, "paragraphStyle"), "headingId") ?? ""
+            if heading == "" { continue }
+            let text = nako_agent.text.trim(std.text.join([nako_gateway.json_text(nako_gateway.json_get(e, "textRun"), "content") ?? "" for e in json_items(nako_gateway.json_get(para, "elements"))], ""))
+            if text == "" { continue }
+            let key = std.text.lower(text)
+            if !headings.contains(key) { headings.insert(key, heading.clone()) }
+            mine.push(js_object([("text", js_text(text)), ("headingId", js_text(heading))]))
+        }
+        shown.push(js_object([("tabId", js_text(id)), ("title", js_text(title)), ("headings", nako_gateway.json_list(mine))]))
+    }
+    let revision = nako_gateway.json_text(doc, "revisionId") ?? ""
+    if doc.is_null() { revision = fallback.clone(); shown = [] }
+    let count = std.num.max<u64>(tabs.len(), 1).to_i64()
+    let first = if tabs.len() > 0 { sources[0].0.clone() } else { "" }
+    let ids = js_object([(k.clone(), js_text(headings.lookup(k) ?? "")) for k in headings.keys()])
+    let saved = js_object([("revisionId", js_text(revision)), ("tabCount", std.json.Value.from_i64(count)), ("primaryTabId", js_text(first)), ("headingIds", ids), ("tabs", nako_gateway.json_list(shown))])
+    (saved, if revision == "" { fallback.clone() } else { revision }, count, first, headings)
+}
+
+priv fn pull_google_doc(login: str, id: str, link: str, head: str, rules: ChunkRules) -> PulledDoc needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let text = end_line(std.text.from_utf8_lossy(export_file(login, id, "text/markdown")?))
+    // The export is enough when the Docs API refuses.
+    let about = google_big_json(login, "https://docs.googleapis.com/v1/documents/${url_part(id)}?includeTabsContent=true") ?? std.json.Value.Null
+    let (saved, revision, count, tab, headings) = doc_structure(about, head)
+    PulledDoc {
+        files: [("content.md", text.clone()), ("structure.json", pretty(saved))], chunks: chunk_markdown(rules, text, ChunkPlace { file: id.clone(), link: link.clone(), tab, headings }),
+        head: revision.clone(), extra: [("docsRevisionId", js_text(revision)), ("tabCount", std.json.Value.from_i64(count))],
+    }
+}
+
+priv fn end_line(s: str) -> str { if s == "" || s.ends_with("\n") { s.clone() } else { "$s\n" } }
+
+// Google Sheets
+
+priv fn cell_text(v: std.json.Value) -> str { if v.is_null() { "" } else { v.as_str() ?? v.encode() } }
+
+/// Rows from the first one on, for the ranges of `rows` rows and `columns` columns.
+priv fn sheet_values(login: str, id: str, title: str, rows: u64, columns: u64, formulas: bool) -> Vec<Vec<std.json.Value>> needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let last = column_name(std.num.min<u64>(std.num.max<u64>(columns, 1), 18_278))
+    let out: Vec<Vec<std.json.Value>> = []
+    let from: u64 = 1
+    while from <= rows {
+        let pairs: Vec<(str, str)> = [("valueRenderOption", if formulas { "FORMULA" } else { "FORMATTED_VALUE" })]
+        let starts: Vec<u64> = []
+        while from <= rows && starts.len() < 10 {
+            pairs.push(("ranges", "'${title.replace("'", "''")}'!A$from:$last${std.num.min<u64>(from + SHEET_PAGE - 1, rows)}"))
+            starts.push(from)
+            from += SHEET_PAGE
+        }
+        let said = google_big_json(login, "https://sheets.googleapis.com/v4/spreadsheets/${url_part(id)}/values:batchGet?${work_form(pairs).1}")?
+        let pages = json_items(nako_gateway.json_get(said, "valueRanges"))
+        for i in 0..std.num.min<u64>(pages.len(), starts.len()) {
+            let page = json_items(nako_gateway.json_get(pages[i], "values"))
+            if page.len() == 0 { continue }
+            while out.len() + 1 < starts[i] { out.push([]) }
+            for row in page { out.push(json_items(row)) }
+        }
+    }
+    out
+}
+
+priv fn csv_line(row: Vec<str>) -> str {
+    let cells: Vec<str> = []
+    for c in row { cells.push(if c.contains(",") || c.contains("\"") || c.contains("\n") || c.contains("\r") { "\"${c.replace("\"", "\"\"")}\"" } else { c.clone() }) }
+    "${std.text.join(cells, ",")}\n"
+}
+
+priv fn pull_sheet(login: str, id: str, head: str) -> PulledDoc needs { GoogleWeb, std.sys.Clock, nako_agent.tools.ToolState } fails { GoogleFault } {
+    let about = google_json(login, .Get, "https://sheets.googleapis.com/v4/spreadsheets/${url_part(id)}?${work_form([("fields", "spreadsheetId,properties(title),sheets(properties(sheetId,title,gridProperties))")]).1}", .None, GOOGLE_MS, true)?
+    let files: Vec<(str, str)> = []
+    let shown: Vec<std.json.Value> = []
+    let tabs: Vec<SheetTab> = []
+    let n: i64 = 0
+    for sheet in json_items(nako_gateway.json_get(about, "sheets")) {
+        n += 1
+        let p = nako_gateway.json_get(sheet, "properties")
+        let given = nako_gateway.json_text(p, "title") ?? ""
+        let title = if given == "" { "Sheet$n" } else { given }
+        let gid = if nako_gateway.json_get(p, "sheetId").is_null() { std.json.Value.from_i64(n - 1) } else { nako_gateway.json_get(p, "sheetId") }
+        let grid = nako_gateway.json_get(p, "gridProperties")
+        let (tall, broad) = (nako_gateway.json_get(grid, "rowCount").as_u64() ?? 0, nako_gateway.json_get(grid, "columnCount").as_u64() ?? 0)
+        let rows: Vec<Vec<str>> = [[cell_text(c) for c in row] for row in sheet_values(login, id, title, if tall == 0 { 1000 } else { tall }, if broad == 0 { 26 } else { broad }, false)?]
+        while rows.len() > 0 && !rows[rows.len() - 1].any({ c => !nako_agent.text.is_blank(c) }) { rows.truncate(rows.len() - 1) }
+        let wide: u64 = 0
+        for row in rows { wide = std.num.max<u64>(wide, row.len()) }
+        let formulas: Map<str, str> = Map.new()
+        if rows.len() > 0 && rows.len() * std.num.max<u64>(wide, 1) <= FORMULA_CELLS {
+            let found = sheet_values(login, id, title, rows.len(), wide, true)?
+            for r in 0..found.len() { for c in 0..found[r].len() { if found[r][c].as_str() is .Some(f) { if f.starts_with("=") { formulas.insert("${column_name(c + 1)}${r + 1}", f.clone()) } } } }
+        }
+        let slug = "tabs/${if n < 10 { "0" } else { "" }}${n}_${path_segment(title, 50)}__gid${cell_text(gid)}"
+        files.push(("$slug.csv", std.text.join([csv_line(row) for row in rows], "")))
+        let keys = formulas.keys()
+        keys.sort()
+        if keys.len() > 0 { files.push(("$slug.formulas.json", pretty(js_object([(k.clone(), js_text(formulas.lookup(k) ?? "")) for k in keys])))) }
+        shown.push(js_object([
+            ("sheetId", gid.clone()), ("title", js_text(title)), ("rowCount", std.json.Value.from_i64(rows.len().to_i64())), ("columnCount", std.json.Value.from_i64(wide.to_i64())),
+            ("csv_file", js_text("$slug.csv")), ("formulas_file", js_text(if keys.len() > 0 { "$slug.formulas.json" } else { "" })),
+        ]))
+        tabs.push(SheetTab { id: cell_text(gid), title, rows, formulas })
+    }
+    files.push(("sheet_meta.json", pretty(js_object([("tabs", nako_gateway.json_list(shown))]))))
+    PulledDoc { files, chunks: chunk_sheet(tabs, id), head: head.clone() }
+}
+
+// Any file
+
+/// Names one state of a deck, so its pages are drawn once for each.
+priv fn deck_key(meta: std.json.Value, head: str) -> str {
+    let parts: Vec<str> = []
+    for (mark, value) in [("v", cell_text(nako_gateway.json_get(meta, "version"))), ("m", nako_gateway.json_text(meta, "modifiedTime") ?? ""), ("r", head.clone())] { if value != "" { parts.push("$mark=$value") } }
+    std.text.join(parts, "|")
+}
+
+pub fn DocStore.read_file(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, login: str, doc: str, meta: std.json.Value, rules: ChunkRules) -> PulledDoc
+    needs { GoogleWeb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, std.sys.IoError }
+{
+    let id = nako_gateway.json_text(meta, "id") ?? ""
+    let mime = nako_gateway.json_text(meta, "mimeType") ?? ""
+    let name = nako_gateway.json_text(meta, "name") ?? id
+    let link = nako_gateway.json_text(meta, "webViewLink") ?? ""
+    let head = nako_gateway.json_text(meta, "headRevisionId") ?? ""
+    let at = ChunkPlace { link: link.clone(), headings: Map.new() }
+    if mime == DOC_MIME { return pull_google_doc(login, id, link, head, rules)? }
+    if mime == SHEET_MIME { return pull_sheet(login, id, head)? }
+    let kind = doc_kind(mime, name)
+    if mime == SLIDES_MIME {
+        let key = deck_key(meta, head)
+        let pdf: Vec<u8> = []
+        if slide_preview(s.root, doc) is .Some(p) { if key != "" && p.revision_key == key && p.pdf != "" { pdf = std.sys.Fs.read("${p.dir}/${p.pdf}") ?? [] } }
+        if pdf.len() == 0 { pdf = export_deck(login, id, nako_gateway.json_text(nako_gateway.json_get(meta, "exportLinks"), "application/pdf") ?? "") ?? [] }
+        let got = if pdf.len() > 0 { pdf_slides(s.pdf_pages(realm, pdf)?) } else { pptx_slides(export_file(login, id, PPTX_MIME)?) }
+        return PulledDoc { files: [("content.md", got.markdown.clone())], chunks: chunk_markdown(rules, got.markdown, at), head, pdf, slides: got.slides.clone() }
+    }
+    if kind == "other" { return PulledDoc { files: [], chunks: [DocChunk { location: "Metadata", link, content: "$name ($mime)" }], head } }
+    let raw = download_file(login, id)?
+    if kind == "slides" { let text = pptx_slides(raw).markdown; return PulledDoc { files: [("content.md", text.clone())], chunks: chunk_markdown(rules, text, at), head } }
+    if kind == "pdf" {
+        let pages = s.pdf_pages(realm, raw)?
+        let text = std.text.join(["--- Page $n ---\n$t" for (n, t) in pages], "\n\n")
+        return PulledDoc { files: [("content.txt", end_line(text))], chunks: chunk_pages(pages, id), head }
+    }
+    let text = std.text.from_utf8_lossy(raw)
+    if kind == "csv" { return PulledDoc { files: [("content.csv", text.clone())], chunks: chunk_csv(text, link), head } }
+    let md = std.text.lower(name).ends_with(".md") || mime == "text/markdown"
+    PulledDoc { files: [(if md { "content.md" } else { "content.txt" }, text.clone())], chunks: if md { chunk_markdown(rules, text, at) } else { chunk_lines(text, link) }, head }
+}
+
+/// Draws a deck's pages for the document viewer. They are swapped in whole.
+pub fn DocStore.keep_pages(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, doc: str, key: str, pulled: PulledDoc) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, BadCommand, std.sys.IoError } {
+    if slide_preview(s.root, doc) is .Some(p) { if p.revision_key == key { return } }
+    let pictures = s.pdf_pictures(realm, pulled.pdf)?
+    let shown = "${s.root}/previews"
+    std.sys.Fs.make_dir_all(shown)?
+    let fresh = "$shown/.staging-${nako_agent.tools.random_name()}"
+    std.sys.Fs.make_dir_all(fresh)?
+    defer { let _ = (try std.sys.Fs.remove_tree(fresh)).ok() }
+    std.sys.Fs.write("$fresh/deck.pdf", pulled.pdf)?
+    let slides: Vec<std.json.Value> = []
+    for i in 0..pictures.len() {
+        let n = "${i + 1}"
+        let asset = "slide-${"0".repeat(3 - std.num.min<u64>(n.len(), 3))}$n.png"
+        std.sys.Fs.write("$fresh/$asset", pictures[i])?
+        let note = pulled.slides.find({ t => t.index == i.to_i64() + 1 }) ?? SlideNote { index: 0, title: "", notes: "" }
+        slides.push(js_object([("index", std.json.Value.from_i64(i.to_i64() + 1)), ("title", js_text(note.title)), ("asset", js_text(asset)), ("notes", js_text(note.notes))]))
+    }
+    std.sys.write_text("$fresh/manifest.json", pretty(js_object([
+        ("doc_id", js_text(doc)), ("revision_key", js_text(key)), ("pdf_file", js_text("deck.pdf")), ("slide_count", std.json.Value.from_i64(slides.len().to_i64())), ("updated_at", js_text(now_iso())), ("slides", nako_gateway.json_list(slides)),
+    ])))?
+    let target = "$shown/${ref_key(doc)}"
+    let old = "$shown/.old-${nako_agent.tools.random_name()}"
+    let had = is_there(target)
+    if had { std.sys.Fs.rename(target, old)? }
+    try { std.sys.Fs.rename(fresh, target)? } catch { std.sys.IoError { kind, path } => { if had { let _ = (try std.sys.Fs.rename(old, target)).ok() }; fail std.sys.IoError { kind, path } } }
+    if had { let _ = (try std.sys.Fs.remove_tree(old)).ok() }
+}
+
+/// Learns the names of the folders above, and answers the path.
+priv fn learn_folders(login: str, account: str, parents: Vec<str>) -> str needs { GoogleWeb, sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    let at = if parents.len() > 0 { parents[0].clone() } else { "" }
+    let seen: Vec<str> = []
+    while at != "" && !seen.contains(at) && seen.len() < 12 {
+        seen.push(at.clone())
+        let above: Vec<str> = []
+        if stored_folder(account, at)? is .Some(f) { above = json_words(f.parents_json) } else {
+            let m = file_meta(login, at) ?? break
+            if nako_gateway.json_text(m, "mimeType") != .Some(FOLDER_MIME.clone()) { break }
+            above = file_parents(m)
+            keep_folder(account, at, nako_gateway.json_text(m, "name") ?? at, above, nako_gateway.json_flag(m, "trashed"))?
+        }
+        at = if above.len() > 0 { above[0].clone() } else { "" }
+    }
+    folder_path(account, parents)?
+}
+
+priv fn file_parents(meta: std.json.Value) -> Vec<str> { nako_gateway.string_list(nako_gateway.json_get(meta, "parents")) ?? [] }
+
+/// Reads a file that isn't a folder or trashed, and saves it.
+pub fn DocStore.pull(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, login: str, account: str, meta: std.json.Value, reason: str, rules: ChunkRules)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DirtyDoc, StoreFault, GoogleFault, std.sys.IoError, sql.Error }
+{
+    let id = nako_gateway.json_text(meta, "id") ?? fail GoogleFault { why: "Google named no file" }
+    let doc = drive_doc_id(account, id)
+    let parents = file_parents(meta)
+    let folder = learn_folders(login, account, parents)?
+    let pulled = s.read_file(realm, login, doc, meta, rules)?
+    let owners: Vec<str> = []
+    for o in json_items(nako_gateway.json_get(meta, "owners")) { let who = first_filled([nako_gateway.json_text(o, "emailAddress") ?? "", nako_gateway.json_text(o, "displayName") ?? ""]); if who != "" { owners.push(who) } }
+    let by = nako_gateway.json_get(meta, "lastModifyingUser")
+    let (mail, called) = (nako_gateway.json_text(by, "emailAddress") ?? "", nako_gateway.json_text(by, "displayName") ?? "")
+    let size = cell_text(nako_gateway.json_get(meta, "size"))
+    let commit = s.save(DocSave {
+        id: doc.clone(), account: account.clone(), remote: id.clone(), name: first_filled([nako_gateway.json_text(meta, "name") ?? "", id]), mime: nako_gateway.json_text(meta, "mimeType") ?? "", folder, parents, owners,
+        modifier: if mail != "" && called != "" { "$called <$mail>" } else { first_filled([mail, called]) }, modified: nako_gateway.json_text(meta, "modifiedTime") ?? "", version: cell_text(nako_gateway.json_get(meta, "version")),
+        head: pulled.head.clone(), md5: nako_gateway.json_text(meta, "md5Checksum") ?? "", size: (try std.num.parse_i64(size)).ok(), link: nako_gateway.json_text(meta, "webViewLink") ?? "",
+        files: pulled.files.clone(), chunks: pulled.chunks.clone(), reason: reason.clone(), extra: pulled.extra.clone(),
+    })?
+    if pulled.pdf.len() > 0 {
+        let key = deck_key(meta, pulled.head)
+        // The text is saved. Without pictures the viewer shows that.
+        let _: Option<()> = try s.keep_pages(realm, doc, if key == "" { "c=$commit" } else { key }, pulled)
+    }
+}
+
+priv fn first_filled(all: Vec<str>) -> str { for s in all { if s != "" { return s.clone() } }; "" }

@@ -1,0 +1,118 @@
+/// WebSocket connections for /ws. They leave the HTTP reactor on upgrade and are polled each tick.
+namespace nako_server
+
+priv const MAX_MESSAGE: u64 = 1_048_576
+/// A client this far behind is closed. It reconnects and reads the current state.
+priv const MAX_BACKLOG: u64 = 8_388_608
+
+pub struct Socket {
+    pub client: u64,
+    pub by: SocketLogin,
+    priv fd: i32,
+    priv rx: std.bytes.Bytes,
+    priv tx: std.bytes.Bytes,
+    priv part: std.bytes.Bytes,
+    priv closing: bool = false,
+    /// The longest message it may send, plus one.
+    priv most: u64 = MAX_MESSAGE,
+    /// Whether the message being read is text.
+    priv is_text: bool = true,
+}
+
+/// One whole message.
+pub struct Heard { pub text: bool, pub data: Vec<u8> }
+
+pub struct Received { pub client: u64, pub text: str }
+
+pub fn Socket.new(client: u64, by: SocketLogin, move conn: http.DetachedConn) -> Socket {
+    let (fd, rx) = http.DetachedConn.into_fd(move conn)
+    Socket { client, by: by.clone(), fd: std.os.into_raw(move fd), rx, tx: std.bytes.Bytes.new(), part: std.bytes.Bytes.new() }
+}
+
+priv fn read_some(raw: i32, mut into: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.recv_upto(fd, mut into, 65_536)?) } catch {
+        err => if err.kind is .WouldBlock { .None } else { .Some(0) },
+    }
+}
+
+/// How much was sent, or none when the socket failed.
+priv fn write_some(raw: i32, tx: std.bytes.Bytes) -> Option<u64> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    try { .Some(std.sys.Net.send_from(fd, tx, 0)?) } catch {
+        err => if err.kind is .WouldBlock { .Some(0) } else { .None },
+    }
+}
+
+pub fn Socket.send(mut s: Socket, text: str) {
+    if s.closing { return }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
+    if s.tx.len() > MAX_BACKLOG { s.close(1013, "Fell behind") }
+}
+
+pub fn Socket.close(mut s: Socket, code: u16, reason: str) {
+    if s.closing { return }
+    s.closing = true
+    let body = std.bytes.Bytes.new()
+    body.push_u16_be(code)
+    body.push_str(reason)
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+}
+
+/// Takes one whole message off the buffer, answering pings and closes on the way.
+priv fn next_message(mut s: Socket) -> Option<Heard> {
+    while !s.closing {
+        match http.ws_decode_frame(s.rx.view_of(), s.most) {
+            .Incomplete => return .None,
+            .TooLarge { .. } => s.close(1009, ""),
+            .Malformed => s.close(1002, ""),
+            .Frame { frame, consumed } => {
+                s.rx.consume(consumed)
+                if !frame.masked { s.close(1002, ""); return .None }
+                if frame.opcode == http.WS_OPCODE_CLOSE { s.close(1000, ""); return .None }
+                if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PONG, frame.payload, .None) }
+                if frame.opcode >= http.WS_OPCODE_CLOSE { continue }
+                if frame.opcode != http.WS_OPCODE_CONTINUATION { s.is_text = frame.opcode == http.WS_OPCODE_TEXT }
+                if s.part.len() + frame.payload.len() >= s.most { s.close(1009, ""); return .None }
+                s.part.push_bytes(frame.payload)
+                if !frame.fin { continue }
+                return .Some(Heard { text: s.is_text, data: std.bytes.Bytes.into_vec(std.mem.replace(mut s.part, std.bytes.Bytes.new())) })
+            }
+        }
+    }
+    .None
+}
+
+/// Reads what arrived. False once the connection is over.
+pub fn Socket.receive(mut s: Socket, mut out: Vec<Received>) -> bool needs { std.sys.Net } {
+    let heard: Vec<Heard> = []
+    let open = s.take(mut heard)
+    for h in heard { out.push(Received { client: s.client, text: std.bytes.to_str(h.data) ?? "" }) }
+    open
+}
+
+/// `receive` for messages of either kind.
+pub fn Socket.take(mut s: Socket, mut out: Vec<Heard>) -> bool needs { std.sys.Net } {
+    while !s.closing {
+        let got = read_some(s.fd, mut s.rx) ?? break
+        if got == 0 { return false }
+        while next_message(mut s) is .Some(m) { out.push(m.clone()) }
+    }
+    // Bytes that arrived with the upgrade are already buffered.
+    while next_message(mut s) is .Some(m) { out.push(m.clone()) }
+    true
+}
+
+/// Writes what the socket will take. False once the connection is over.
+pub fn Socket.flush(mut s: Socket) -> bool needs { std.sys.Net } {
+    while s.tx.len() > 0 {
+        let sent = write_some(s.fd, s.tx) ?? return false
+        if sent == 0 { return true }
+        s.tx.consume(sent)
+    }
+    !s.closing
+}
+
+pub fn Socket.drop(s: Socket) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(s.fd)) }

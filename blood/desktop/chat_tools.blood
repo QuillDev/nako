@@ -1,0 +1,252 @@
+/// What the chat header opens: background jobs, find in chat, and saved secrets shown in replies.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct Job { pub id: str, pub command: str, pub running: bool, pub exit_code: Option<i64> }
+
+@derive(std.Json)
+pub struct JobLog { pub lines: str }
+
+/// A job's output on show. `laid` is made once the window can measure it.
+pub struct ShownLog { pub id: str, pub text: str, pub laid: Vec<Laid> = [] }
+
+pub struct Finder {
+    pub open: bool = false,
+    pub text: str = "",
+    pub at: u64 = 0,
+    /// Set until the match has been scrolled into view.
+    pub go: bool = false,
+}
+
+/// The text's room is 60 less: the dialog's padding and the box's.
+pub const LOG_W: f32 = 640.0
+priv const JOBS_W: f32 = 340.0
+priv const DOT: str = "•"
+
+/// The secrets a reply shares, as `SECRET:NAME` lines, and the reply without them.
+pub fn take_secrets(text: str, mut names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    let fenced = false
+    for line in text.split("\n") {
+        let bare = line.trim()
+        if bare.starts_with("```") { fenced = !fenced }
+        if !fenced && bare.starts_with("SECRET:") {
+            let name = cut(bare, "SECRET:".len(), bare.len()).trim()
+            if is_secret_name(name) {
+                if !names.contains(name) { names.push(name) }
+                continue
+            }
+        }
+        if !fenced && bare.starts_with("<signoff>") && bare.ends_with("</signoff>") { continue }
+        out.push(line.clone())
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn is_secret_name(name: str) -> bool {
+    for i in 0..name.len() { let c = name.byte(i); if c >= 128 || (kind_at(name, i) != 1 && c != '-') { return false } }
+    name.len() > 0
+}
+
+/// Draws the blocks that share a secret again.
+pub fn touch_secret(mut s: State, name: str) {
+    for b in mut s.blocks { if b.secrets.contains(name) { s.revs += 1; b.rev = s.revs } }
+    for b in mut s.mini_blocks { if b.secrets.contains(name) { s.revs += 1; b.rev = s.revs } }
+}
+
+pub fn draw_shared(s: State, mut v: ui.View<Msg>, b: Block) needs { Theme } {
+    for name in b.secrets {
+        let value = s.revealed.lookup(name)
+        let card = v.style(ui.Style { bg: ink(CARD), radius: 14.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 8.0) })
+        v.col("secret-$name", ui.Box { max_w: 420.0, gap: 6.0, style: card }) { mut v =>
+            v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                icon_in(s, mut v, "key", "key_round_pink", 14.0, 1.0)
+                line_in(mut v, "name", name, 12.0, ui.FACE_MONO, TEXT)
+                if value is .Some(_) { icon_button(s, mut v, "hide", "eye_off", "Hide secret", .Conceal(name.clone())) } else { icon_button(s, mut v, "show", "eye", "Reveal secret", .Reveal { name: name.clone(), copy: false }) }
+                icon_button(s, mut v, "copy", "copy", "Copy $name", .Reveal { name: name.clone(), copy: true })
+            }
+            if value is .Some(text) {
+                v.col("value", ui.Box { style: v.style(ui.Style { bg: ink(SECOND), radius: 8.0, pad: ui.Insets.xy(8.0, 6.0) }) }) { mut v => words_in(mut v, "text", text, 12.0, ui.FACE_MONO, TEXT) }
+            }
+        }
+    }
+}
+
+priv fn dots(text: str) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < text.len() { out.push(DOT); at = std.text.next_grapheme(text, at) }
+    out
+}
+
+/// The byte of the real text that a place among the dots stands for.
+priv fn behind(text: str, at: u64) -> u64 {
+    let left = at / DOT.len()
+    let to: u64 = 0
+    while left > 0 && to < text.len() { to = std.text.next_grapheme(text, to); left -= 1 }
+    to
+}
+
+/// Edits `text` through the field of dots that stands in for it.
+pub fn edit_dots(mut text: str, mut field: ui.TextField, change: ui.FieldChange) {
+    let from = behind(text, change.selection.start())
+    let to = behind(text, change.selection.end())
+    let added: str = ""
+    match change.operation {
+        .Select => { field.select(change.selection.anchor, change.selection.caret); return },
+        .Type | .Commit | .Paste => added = ui.field_single_line(change.text),
+        .Backspace => if from == to && from > 0 { from = std.text.prev_grapheme(text, from) },
+        .ForwardDelete => if from == to && to < text.len() { to = std.text.next_grapheme(text, to) },
+        .Cut => (),
+        .Undo | .Redo => return,
+    }
+    let next = cut(text, 0, from)
+    next.push(added)
+    let caret = dots(next).len()
+    next.push(text[to..text.len()])
+    std.text.zeroize(mut text)
+    text = move next
+    field.set(dots(text))
+    field.select(caret, caret)
+}
+
+pub fn show_dots(mut s: State) { s.secret_dots.set(dots(s.secret)) }
+
+pub fn secret_field_id(s: State) -> ui.Id {
+    if s.modal is .ModuleSecret { .. } || s.modal is .Secret { .. } || is_provider_dialog(s.modal) {
+        let body = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all")
+        return (if s.modal is .CustomProvider(_) { body.child("key") } else { body }).child("entry").child(if s.secret_shown { "value" } else { "hidden" })
+    }
+    ui.Id.root().child("all").child("root").child("pane").child("dock").child("secret").child("entry").child(if s.secret_shown { "value" } else { "hidden" })
+}
+
+/// Whether find in chat matches a block.
+pub fn is_found(s: State, b: Block) -> bool {
+    if !s.find.open || b.of != s.page.session { return false }
+    let query = lower(s.find.text.trim())
+    if query.len() == 0 { return false }
+    match b.body {
+        .User { .. } | .Reply { .. } => lower(b.text).contains(query),
+        .Tools { steps } => steps.any({ t => lower(t.name).contains(query) || lower(t.context).contains(query) }),
+        _ => false,
+    }
+}
+
+pub fn found_keys(s: State) -> Vec<str> { [b.key.clone() for b in s.blocks if is_found(s, b)] }
+
+pub fn step_find(mut s: State, back: bool) {
+    let n = found_keys(s).len()
+    if n == 0 { return }
+    let at = std.num.min(s.find.at, n - 1)
+    s.find.at = if back { (at + n - 1) % n } else { (at + 1) % n }
+    s.find.go = true
+}
+
+/// Scrolls the current match into view, once it has been drawn.
+pub fn show_match(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if !s.find.go { return false }
+    let keys = found_keys(s)
+    if keys.len() == 0 { s.find.go = false; return false }
+    let key = keys[std.num.min(s.find.at, keys.len() - 1)].clone()
+    let id = transcript_id()
+    let .Some(pane) = scene.rect_of(id) else { return false }
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    for b in s.blocks {
+        if b.key != key { continue }
+        let .Some(r) = scene.rect_of(block_id(s, b)) else { return false }
+        s.find.go = false
+        if r.y >= pane.y && r.y + r.h <= pane.y + pane.h { return false }
+        return scene.eph.scroll_by(id, r.y - pane.y - 48.0, range.most, scene.now_ns)
+    }
+    false
+}
+
+pub fn find_id() -> ui.Id { ui.Id.root().child("all").child("root").child("pane").child("find").child("entry").child("text") }
+
+pub fn draw_find(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !s.find.open || s.open.len() == 0 { return }
+    let n = found_keys(s).len()
+    let bar = v.style(ui.Style { bg: ink(CARD), pad: ui.Insets { left: 22.0, top: 1.0, right: 8.0, bottom: 0.0 } })
+    v.row("find", ui.Box { h: .Fixed(31.0), gap: 4.0, align: .Center, style: bar }) { mut v =>
+        v.row("entry", ui.Box { gap: 0.0, align: .Center }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 14.0, 0.6)
+            v.field("text", "Find in chat...", s.find.text, ui.FieldSpec { h: .Fixed(24.0), style: v.style(ui.Style { bg: ink(CARD), color: ink(if s.find.text.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.FindText(move text) }
+            v.on_key(.Enter, ui.Mods {}, .FindStep(false))
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep(true))
+            v.on_key(.Escape, ui.Mods {}, .ToggleFind)
+        }
+        if s.find.text.trim().len() > 0 {
+            v.row("count", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => words_in(mut v, "text", if n == 0 { "No matches" } else { "${std.num.min(s.find.at, n - 1) + 1} of $n" }, 11.0, SANS, if n == 0 { DANGER } else { MUTED }) }
+        }
+        v.row("divider", ui.Box { w: .Fixed(5.0), justify: .Center }) { mut v => v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) }) }
+        step_button(s, mut v, "back", "chevron_up", "Previous match", n > 0, .FindStep(true), 0.6)
+        step_button(s, mut v, "next", "chevron_down", "Next match", n > 0, .FindStep(false), 0.6)
+        icon_button(s, mut v, "close", "close", "Close find", .ToggleFind, 0.6)
+    }
+    v.rect("find-edge", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) })
+}
+
+/// The buttons at the right of an open chat's header.
+pub fn draw_head_buttons(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.open.len() > 0 {
+        if group_of(s, s.open) is .Some(g) && g.lead_session is .Some(lead) && lead.len() > 0 && lead != s.open {
+            v.row("main", ui.Box { w: .Hug, max_w: 220.0, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.Pick(lead.clone()))
+                v.describe(0, "Back to ${g.name} main chat")
+                icon_in(s, mut v, "icon", "arrow_up", 12.0, 0.6)
+                dot_in(mut v, "dot", group_ink(g.color), 6.0)
+                words_in(mut v, "name", g.name, 12.0, SANS_MEDIUM, MUTED)
+            }
+        }
+        if s.me.role == "owner" && s.window_w < BOTH_W && has_files(s) { draw_files_button(s, mut v) }
+        if s.jobs.len() > 0 {
+            let running = [j.id.clone() for j in s.jobs if j.running].len()
+            v.row("jobs", ui.Box { w: .Hug, h: .Fixed(20.0), gap: 5.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 10.0, bg: ink(SECOND), border_w: 1.0, border: edge_on(SECOND, 0.08), pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(SECOND, 0.06) }) }) { mut v =>
+                v.on_click(.ShowJobs(true))
+                v.describe(0, "Background processes")
+                icon_in(s, mut v, "icon", if running > 0 { "terminal_pink" } else { "terminal" }, 12.0, if running > 0 { 1.0 } else { 0.6 })
+                words_in(mut v, "text", if running > 0 { "$running running" } else { "${s.jobs.len()} jobs" }, 11.0, SANS, TEXT)
+            }
+        }
+        icon_button(s, mut v, "find", "search", "Find in chat", .ToggleFind, 1.0, s.find.open)
+        icon_button(s, mut v, "refresh", "refresh", "Refresh chat", .RefreshChat)
+    }
+    if both_fit(s) && !files_shown(s) { draw_files_button(s, mut v) }
+    icon_button(s, mut v, "browser", "external", "Open in browser", .OpenOutside("${s.origin}/#/${if s.open.len() > 0 { "c/${s.open}" } else { "new" }}"))
+}
+
+pub fn draw_jobs(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !s.jobs_open || s.jobs.len() == 0 || s.tab.len() > 0 { return }
+    // The list hangs from its button, which other header buttons push left.
+    let after: f32 = if both_fit(s) && !files_shown(s) { 122.0 } else { 94.0 }
+    let right = v.width() - files_width(s, v.width()) - after
+    overlay(mut v, "jobs", CARD, 0.0, std.num.max(right - JOBS_W, 8.0), 37.0, JOBS_W, .ShowJobs(false)) { mut v =>
+        v.col("body", ui.Box { pad: ui.Insets.all(10.0) }) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fixed(std.num.min(s.jobs.len().to_f32() * 50.0 - 6.0, 260.0)), gap: 6.0 }) { mut v =>
+                for j in s.jobs {
+                    let code = j.exit_code ?? 0
+                    v.row(j.id, ui.Box { h: .Fixed(44.0), gap: 8.0, align: .Center, style: v.style(ui.Style { bg: ink(SECOND), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) }) }) { mut v =>
+                        dot_in(mut v, "dot", if j.running { PRIMARY } else if code == 0 { SUCCESS } else { DANGER }, 7.0)
+                        v.col("words", ui.Box { pad: ui.Insets { left: 0.0, top: 2.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                            line_in(mut v, "command", j.command.replace("\n", " "), 12.0, ui.FACE_MONO, TEXT)
+                            line_in(mut v, "state", if j.running { "running" } else { "exit $code" }, 11.0, SANS, MUTED)
+                        }
+                        ghost_button(mut v, "log", "Log", true, .OpenLog(j.id.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_log(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(log) = s.log else { return }
+    let lines: u64 = 0
+    for part in log.laid { if part is .Text { lines: rows, .. } { lines += rows.len() } }
+    let tall = std.num.min(std.num.max(lines, 1).to_f32() * 18.0 + 20.0, 380.0)
+    module_frame(s, mut v, "Process ${log.id}", "", LOG_W, false, true, { mut v =>
+        v.col("box", ui.Box { style: v.style(ui.Style { bg: ink(SECOND), radius: 8.0, clip_children: true }) }) { mut v =>
+            v.scroll("log", ui.Box { h: .Fixed(tall), pad: ui.Insets.all(10.0) }) { mut v => draw_laid(s, mut v, log.laid, TEXT, 18.0) }
+        }
+    }) { mut v => big_button(mut v, "close", "Close", BUTTON, true, .CloseModal) }
+}

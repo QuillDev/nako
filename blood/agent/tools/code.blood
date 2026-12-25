@@ -1,0 +1,246 @@
+/// Runs Python or Bun code in a process that keeps its variables between calls. execute_code's code can call Nako's tools back, and browser_exec's the browser helpers.
+namespace nako_agent.tools
+
+priv const CODE_OUTPUT_LIMIT: u64 = 50_000
+priv const WORKER_GONE: str = "worker has exited"
+
+/// `shots` are pictures its helpers saved.
+priv struct Ran { stdout: str, error: Option<str>, timed_out: bool = false, stderr: str = "", calls: u64 = 0, alive: bool = true, shots: Vec<str> = [] }
+
+/// `key` names the process, `mark` the logins it was started with, and `most` is how many calls the code may make. With a `page` it gets the browser helpers instead of the tools.
+priv struct CodeJob { key: str, language: str, code: str, seconds: i64, reset: bool = false, most: u64, cwd: str, env: Vec<str>, mark: str = "", page: Option<BrowserPage> = .None }
+
+pub fn runs_code(name: str) -> bool { name == "execute_code" || name == "browser_exec" }
+
+/// Bun from PATH, or where its installer puts it.
+priv fn find_bun() -> str needs { std.sys.Fs, ToolState } {
+    let found = which("bun")
+    if found != "" { return found }
+    let own = expand_path("~/.bun/bin/bun", "/")
+    if stat_of(own).is_some() { own } else { "" }
+}
+
+/// The parameter names of every tool, so Python code may pass them by position.
+priv fn param_names(ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+    let all = std.json.object()
+    for spec in all_specs(ctx.connected, is_owner_turn(ctx), ctx.replaced) {
+        if is_meta(spec.name) { continue }
+        let schema = std.json.Value.parse(spec.schema) ?? std.json.Value.Null
+        let names: Vec<str> = []
+        match schema.get("properties") ?? std.json.Value.Null { .Object { keys, .. } => for i in 0..keys.len() { names.push(keys.get(i).clone()) }, _ => {} }
+        all.push(spec.name, text_list(names))
+    }
+    for spec in ctx.added { if !all_specs(ctx.connected, is_owner_turn(ctx), ctx.replaced).any({ s => s.name == spec.name }) { all.push(spec.name, text_list([])) } }
+    if ctx.work is .Some(w) && is_own(w.erp) { for t in ERP_TOOLS { all.push("${w.erp_prefix}$t", text_list([])) } }
+    all.finish()
+}
+
+priv fn start_worker(ctx: ToolContext, job: CodeJob) -> CodeWorker needs { std.sys.Fs, std.sys.Process, ToolState, HostTools } fails { std.sys.IoError, NotStarted } {
+    let python = job.language == "python"
+    let dir = "${scratch_dir(ctx.root_home)?}/workers"
+    std.sys.Fs.make_dir_all(dir)?
+    let script = "$dir/${if python { "nako_worker.py" } else { "nako_worker.mjs" }}"
+    let body = if python { PYTHON_WORKER.clone() } else { BUN_WORKER.clone() }
+    // Another process may be starting from it right now.
+    if (std.sys.Fs.read_text(script) ?? "") != body { save_text(script, body)? }
+    let program = if python { which("python3") } else { find_bun() }
+    if program == "" { fail NotStarted { why: "${if python { "python3" } else { "bun" }} isn't installed on this machine" } }
+    let cmd = std.sys.command(program)
+    if python { std.sys.arg(mut cmd, "-u"); std.sys.arg(mut cmd, "-P") }
+    std.sys.arg(mut cmd, script)
+    cmd.cwd = job.cwd.clone()
+    let env = job.env.clone()
+    env.retain { entry => !entry.starts_with("PYTHONUNBUFFERED=") }
+    env.push("PYTHONUNBUFFERED=1")
+    cmd.env = .Some(move env)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Capture
+    let pipe = Pipe.new()
+    let o = std.json.object()
+    o.push("type", text("init"))
+    let helpers = std.json.Value.parse(HELPERS) ?? std.json.Value.Null
+    let names: Vec<str> = []
+    if job.page.is_some() { match helpers { .Object { keys, .. } => for i in 0..keys.len() { names.push(keys.get(i).clone()) }, _ => {} } }
+    o.push("params", if job.page.is_some() { helpers } else { param_names(ctx) })
+    o.push("globals", text_list(names))
+    pipe.queue("${o.finish().encode()}\n")
+    CodeWorker { child: std.sys.spawn_io(cmd, options)?, pipe, runs: 0 }
+}
+
+/// A finished tool call, as the line that answers it.
+priv fn answer_line(id: std.json.Value, key: str, value: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("type", text("tool_result"))
+    o.push("id", id)
+    o.push(key, value)
+    "${o.finish().encode()}\n"
+}
+
+priv struct CodeAsk { id: std.json.Value, name: str, args: std.json.Value }
+
+priv struct CodeAnswer { line: str, shot: str = "" }
+
+priv fn answer_ask(ask: CodeAsk, job: CodeJob, run: u64, ctx: ToolContext) -> CodeAnswer
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools }
+{
+    if job.page is .Some(page) {
+        let said = HostTools.browse(BrowserAsk { page: page.clone(), name: ask.name.clone(), args: ask.args.clone(), until: ctx.until, run })
+        return CodeAnswer { line: if said.raised is .Some(why) { answer_line(ask.id, "raise", text(why)) } else { answer_line(ask.id, "result", said.value) }, shot: said.shot.clone() }
+    }
+    CodeAnswer { line: answer_line(ask.id, "result", if ask.name == "execute_code" { error("execute_code cannot call itself") } else { call_tool(ask.name, ask.args, ctx) }) }
+}
+
+/// Answers the next waiting ask, then gives its thread back.
+priv fn answer_beside(asks: std.sync.Channel<CodeAsk>, job: CodeJob, run: u64, ctx: ToolContext, answers: std.sync.Channel<CodeAnswer>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools }
+{
+    if asks.try_recv() is .Ok(ask) { let _ = answers.send(answer_ask(ask, job, run, ctx)) }
+    ToolState.give_thread()
+}
+
+/// The process ended by itself or was killed. Says how, in a shell's numbers.
+priv fn exit_words(mut w: CodeWorker) -> str needs { std.sys.Process } {
+    let gone: Option<std.sys.Exit> = w.child.wait_within(1_000_000_000) ?? .None
+    let code: u64 = match gone { .Some(.Code { code }) => code.to_u64(), .Some(.Signal { number }) => 128 + number.to_u64(), _ => 137 }
+    "Worker exited with code $code"
+}
+
+priv fn take_answers(answers: std.sync.Channel<CodeAnswer>, mut w: CodeWorker, mut out: Ran) {
+    while answers.try_recv() is .Ok(reply) {
+        w.pipe.queue(reply.line)
+        if reply.shot != "" { out.shots.push(reply.shot.clone()) }
+    }
+}
+
+/// Runs one piece of code and answers its calls, several at once while threads are free.
+/// Stopping the turn doesn't end the code, as in the TypeScript, so its variables survive. The time limit, a reset and lost access do.
+priv fn run_code(mut w: CodeWorker, job: CodeJob, line: u64, run: u64, ctx: ToolContext) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools }
+{
+    // What it wrote between calls belongs to none.
+    w.pipe.move_bytes(mut w.child, 0)
+    w.pipe.errors = std.bytes.Bytes.new()
+    w.runs += 1
+    let o = std.json.object()
+    o.push("type", text("exec"))
+    o.push("id", int(w.runs))
+    o.push("code", text(job.code))
+    w.pipe.queue("${o.finish().encode()}\n")
+    let inner = ToolContext { until: std.num.min(ctx.until, std.sys.Clock.now() + job.seconds.to_u64() * 1_000_000_000), code_place: .None, ..ctx.clone() }
+    let answers: std.sync.Channel<CodeAnswer> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move answers)
+    // A task can't be handed an ask directly, so it picks it up here.
+    let asks: std.sync.Channel<CodeAsk> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move asks)
+    let out = Ran { stdout: "", error: .None }
+    let done = false
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move t => t.join_ok() })
+        while !done {
+            take_answers(answers, mut w, mut out)
+            w.pipe.move_bytes(mut w.child, 5_000_000)
+            while !done && w.pipe.take_line() is .Some(raw) {
+                let m = std.json.Value.parse(raw) ?? continue
+                let id = m.get("id") ?? std.json.Value.Null
+                if arg_text(m, "type") == "done" && id.as_i64() == .Some(w.runs) {
+                    out.stdout = arg_text(m, "stdout")
+                    out.error = arg_opt(m, "error")
+                    done = true
+                }
+                if arg_text(m, "type") != "tool" { continue }
+                out.calls += 1
+                if out.calls > job.most { w.pipe.queue(answer_line(id, "result", error("Tool call budget of ${job.most} exceeded"))); continue }
+                let ask = CodeAsk { id, name: arg_text(m, "name"), args: m.get("arguments") ?? std.json.object().finish() }
+                if ToolState.take_thread() { let _ = asks.send(ask); crew.push_linear(fork { answer_beside(asks, job, run, inner, answers) }) } else { let _ = answers.send(answer_ask(ask, job, run, inner)); take_answers(answers, mut w, mut out) }
+            }
+            if done { break }
+            let left: Option<std.sys.Exit> = w.child.try_wait() ?? .None
+            if std.sys.Clock.now() >= inner.until {
+                out.error = .Some("Timed out after ${job.seconds}s; the worker was restarted and its state is gone")
+                out.timed_out = true
+            } else if w.pipe.ended || left.is_some() {
+                out.error = .Some(exit_words(mut w))
+            } else if ToolState.code_stopped(run) || !CodeWorkers.is_open(line) {
+                let _ = (try std.sys.Process.kill(w.child.pid().to_u64(), 9)).ok()
+                out.error = .Some(exit_words(mut w))
+            } else { continue }
+            out.alive = false
+            done = true
+        }
+        // Browser helpers the code didn't wait for end with it.
+        ToolState.stop_run(run)
+    }
+    take_answers(answers, mut w, mut out)
+    w.pipe.move_bytes(mut w.child, 0)
+    out.stderr = std.text.from_utf8_lossy(w.pipe.errors.view_of())
+    out
+}
+
+/// Waits until every earlier call of the same reply is in line.
+priv fn wait_place(ctx: ToolContext) needs { std.sys.Clock, ToolState } {
+    let .Some(place) = ctx.code_place else { return }
+    while !ToolState.code_turn(place) && !ToolState.stopped(ctx.turn) { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Joins the line in the order the turn made its calls, though they start in tasks of their own.
+priv fn join_in_order(key: str, mark: str, reset: bool, ctx: ToolContext) -> CodeSeat needs { std.sys.Clock, ToolState, CodeWorkers } {
+    wait_place(ctx)
+    let seat = CodeWorkers.join(key, mark, reset)
+    if ctx.code_place is .Some(place) { ToolState.pass_code(place) }
+    move seat
+}
+
+priv fn execute_code(args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools } fails { std.sys.IoError }
+{
+    // Reached through tool_call from running code. It would wait for itself.
+    if ctx.until != NEVER { return error("execute_code cannot call itself") }
+    let language = arg_text(args, "language")
+    let work = work_env(ctx, ToolState.env())? ?? return error("Chat unavailable")
+    let job = CodeJob { env: work.env.clone(), mark: work.mark.clone(), key: "${work_key(ctx)}:$language", language, code: arg_text(args, "code"), seconds: arg_int(args, "timeout_s"), reset: arg_bool(args, "reset"), most: 50, cwd: ctx.cwd.clone() }
+    let ran = try { run_queued(job, ctx)? } catch { NotStarted { why } => return error(why), std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path } }
+    let o = std.json.object()
+    o.push("stdout", text(head_tail(nako_agent.vault.redact(ran.stdout, work.secrets), CODE_OUTPUT_LIMIT, "")))
+    o.push("error", match ran.error { .Some(why) => text(nako_agent.vault.redact(why, work.secrets)), .None => .Null })
+    if ran.timed_out { o.push("timed_out", yes_no(true)) }
+    o.push("stderr", text(nako_agent.vault.redact(ran.stderr, work.secrets)))
+    o.push("tool_calls", int(ran.calls.to_i64()))
+    o.finish()
+}
+
+/// Waits for the process named by the job, starts it if needed, and runs the code.
+priv fn run_queued(job: CodeJob, ctx: ToolContext) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools } fails { std.sys.IoError, NotStarted }
+{
+    let run = ToolState.begin_code(ctx.session)
+    defer ToolState.end_code(run)
+    let CodeSeat { line, seat, old } = join_in_order(job.key, job.mark, job.reset, ctx)
+    end_worker(move old)
+    while !call_over(ctx) && !ToolState.code_stopped(run) {
+        match move CodeWorkers.take(line, seat) {
+            .Wait => std.sys.Clock.sleep(std.time.millis(5)),
+            .Gone => fail NotStarted { why: WORKER_GONE },
+            .Yours { worker } => return use_worker(move worker, job, line, run, ctx)?,
+        }
+    }
+    CodeWorkers.leave(line, seat)
+    fail NotStarted { why: "Interrupted" }
+}
+
+priv fn use_worker(move held: Option<CodeWorker>, job: CodeJob, line: u64, run: u64, ctx: ToolContext) -> Ran
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, ToolState, CodeWorkers, Servers, HostTools } fails { std.sys.IoError, NotStarted }
+{
+    let ready: Option<CodeWorker> = match move held {
+        .Some(w) => .Some(move w),
+        .None => try { .Some(start_worker(ctx, job)?) } catch {
+            NotStarted { why } => { end_worker(CodeWorkers.close(line)); fail NotStarted { why } }
+            std.sys.IoError { kind, path } => { end_worker(CodeWorkers.close(line)); fail std.sys.IoError { kind, path } }
+        }
+    }
+    let .Some(w) = move ready else { fail NotStarted { why: WORKER_GONE } }
+    let ran = run_code(mut w, job, line, run, ctx)
+    if ran.alive { end_worker(CodeWorkers.give(line, move w)) } else { end_worker(CodeWorkers.close(line)); end_worker(.Some(move w)) }
+    ran
+}

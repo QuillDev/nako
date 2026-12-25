@@ -1,0 +1,78 @@
+/// The window's own titlebar: its buttons, and the parts that move and resize it.
+namespace nako_desktop
+
+/// How far a press on a titlebar travels before the window moves, so a double click still counts.
+priv const DRAG_FROM: f32 = 8.0
+/// How deep the edges that resize the window are, and how far a corner reaches along them.
+priv const EDGE: f32 = 5.0
+priv const CORNER: f32 = 16.0
+
+priv fn drag_reply(e: ui.InputEvent, from: Option<(f32, f32)>) -> ui.Reply<Msg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    match e.kind {
+        .Down { button, clicks } => if !(button is .Left) { .Pass } else if clicks == 2 { .Send(.Window(.Maximize)) } else { .Send(.Grab(.Some((x, y)))) },
+        .Move => if from is .Some(at) && std.num.max((x - at.0).abs(), (y - at.1).abs()) > DRAG_FROM { .Send(.Window(.Move)) } else { .Pass },
+        .Up { .. } | .Cancel => .Send(.Grab(.None)),
+        _ => .Pass,
+    }
+}
+
+/// Makes what was just drawn move the window. Buttons on it keep their presses.
+pub fn drags_window(s: State, mut v: ui.View<Msg>) {
+    if s.in_tab { return }
+    let from = s.grabbed
+    v.on_input { move e => drag_reply(e, from) }
+}
+
+priv fn draw_caption(mut v: ui.View<Msg>, key: str, label: str, hover: Option<ui.Color>, move msg: Msg, glyph: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: hover }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        glyph(mut v)
+    }
+}
+
+/// `below` keeps the buttons on whole points in a bar whose content sits a point low.
+pub fn draw_captions(s: State, mut v: ui.View<Msg>, below: f32 = 0.0) needs { Theme } {
+    if s.in_tab { return }
+    v.row("captions", ui.Box { w: .Hug, gap: 2.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: below } }) { mut v =>
+        draw_caption(mut v, "minimize", "Minimize", veil(0.06), .Window(.Minimize)) { mut v => v.rect("line", ui.Box { w: .Fixed(10.0), h: .Fixed(1.0), style: v.style(ui.Style { bg: ink(MUTED) }) }) }
+        draw_caption(mut v, "maximize", "Maximize", veil(0.06), .Window(.Maximize)) { mut v => v.rect("square", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: v.style(ui.Style { border_w: 1.0, border: ink(MUTED) }) }) }
+        draw_caption(mut v, "close", "Close", ink(0xe81123), .CloseWindow) { mut v => icon_in(s, mut v, "cross", "window_close", 10.0, 0.6) }
+    }
+}
+
+/// The titlebar of a screen without one of its own.
+pub fn draw_titlebar(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.row("titlebar", ui.Box { h: .Fixed(40.0), align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v => draw_captions(s, mut v) }
+    drags_window(s, mut v)
+}
+
+priv fn draw_edge(mut v: ui.View<Msg>, key: str, edges: u64, at: ui.Rect) {
+    if at.w <= 0.0 || at.h <= 0.0 { return }
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: at.x, top: at.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.row("grip", ui.Box { w: .Fixed(at.w), h: .Fixed(at.h) }) { mut _v => () }
+        v.on_input { move e => match e.kind { .Down { button, .. } => if button is .Left { .Send(.Window(.Resize { edges })) } else { .Pass }, _ => .Pass } }
+    }
+}
+
+/// Whether none of `edges` is against another window.
+priv fn is_free(s: State, edges: u64) -> bool { (s.window.tiled & edges) == 0 }
+
+/// Where nothing else draws borders, the window's own edges resize it.
+pub fn draw_edges(s: State, mut v: ui.View<Msg>) {
+    if !s.window.bare { return }
+    let w = v.width()
+    let h = v.height()
+    if is_free(s, 1) { draw_edge(mut v, "edge-top", 1, ui.Rect { x: CORNER, y: 0.0, w: w - 2.0 * CORNER, h: EDGE }) }
+    if is_free(s, 2) { draw_edge(mut v, "edge-bottom", 2, ui.Rect { x: CORNER, y: h - EDGE, w: w - 2.0 * CORNER, h: EDGE }) }
+    if is_free(s, 4) { draw_edge(mut v, "edge-left", 4, ui.Rect { x: 0.0, y: CORNER, w: EDGE, h: h - 2.0 * CORNER }) }
+    if is_free(s, 8) { draw_edge(mut v, "edge-right", 8, ui.Rect { x: w - EDGE, y: CORNER, w: EDGE, h: h - 2.0 * CORNER }) }
+    for (edges, x, y) in [(5u64, 0.0f32, 0.0f32), (9, w - CORNER, 0.0), (6, 0.0, h - CORNER), (10, w - CORNER, h - CORNER)] {
+        if !is_free(s, edges) { continue }
+        // Two thin strips, so a corner covers no more than the edges do.
+        draw_edge(mut v, "corner-$edges-flat", edges, ui.Rect { x, y: if y > 0.0 { h - EDGE } else { 0.0 }, w: CORNER, h: EDGE })
+        draw_edge(mut v, "corner-$edges-tall", edges, ui.Rect { x: if x > 0.0 { w - EDGE } else { 0.0 }, y, w: EDGE, h: CORNER })
+    }
+}

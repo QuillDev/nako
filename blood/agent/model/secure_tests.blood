@@ -1,0 +1,11 @@
+namespace nako_agent.model
+
+test "https is dialed only when it was turned on, and a test authority keeps everything on this machine" {
+    let off = Secure {}
+    let on = Secure { on: true }
+    let testing = Secure { on: true, test_ca: "/ca.crt" }
+    assert !may_dial(off, "https://api.openai.com/v1") && may_dial(off, "http://127.0.0.1:9/x")
+    assert may_dial(on, "https://api.openai.com/v1") && !may_dial(on, "ftp://api.openai.com")
+    assert may_dial(testing, "https://localhost:9/x") && may_dial(testing, "https://127.0.0.1:9/x")
+    for far in ["https://api.openai.com/v1", "http://api.openai.com/v1", "https://localhost.evil.test/", "https://localhost@evil.test/"] { assert !may_dial(testing, far) }
+}

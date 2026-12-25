@@ -1,0 +1,287 @@
+/// Turns Dive's commands into input for a personal computer. They become mouse and key events, waits, drawings or replies, never shell commands.
+namespace nako_server
+
+pub struct DiveDisplay { pub macos: bool, pub width: u64, pub height: u64 }
+
+/// What earlier commands left down, and where they left the pointer. `button` is "" when none is.
+pub struct DiveHeld { pub keys: Vec<(u64, str)>, pub button: str, pub x: f64, pub y: f64 }
+
+pub struct DiveStep { pub clear: bool = false, pub reply: str = "", pub draw: Option<std.json.Value> = .None, pub events: Vec<DeskEvent> = [], pub delay_ms: Option<f64> = .None }
+
+/// The command isn't one this server knows, or can't be done now.
+pub struct BadStep {}
+
+pub fn DiveHeld.new(d: DiveDisplay) -> DiveHeld { DiveHeld { keys: [], button: "", x: d.width.to_f64() / 2.0, y: d.height.to_f64() / 2.0 } }
+
+priv const PLAIN_KEYS: str = "1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./"
+priv const SHIFT_KEYS: str = "!@#$%^&*()_+  QWERTYUIOP{}  ASDFGHJKL:\"~ |ZXCVBNM<>?"
+priv const PENS: [str; 7] = ["pen", "pen2", "pen3", "pen4", "pen5", "pen6", "pen7"]
+
+priv fn js_round(x: f64) -> f64 { std.f64.floor(x + 0.5) }
+
+// Reading
+
+priv fn only_keys(v: std.json.Value, allowed: [str]) fails { BadStep } {
+    if v is .Object { keys, .. } { for i in 0..keys.len() { let key = keys.get(i).clone(); if key != "type" && !allowed.any({ a => a == key }) { fail BadStep {} } } } else { fail BadStep {} }
+}
+
+/// A number from `least` to `most`, or none when it was left out.
+priv fn amount_at(v: std.json.Value, key: str, least: f64, most: f64) -> Option<f64> fails { BadStep } {
+    let found = given_field(v, key) ?? return .None
+    let n = found.as_f64() ?? fail BadStep {}
+    if !found.is_number() || !(n >= least && n <= most) { fail BadStep {} }
+    .Some(n)
+}
+
+/// Text of up to `most` units, or none when it was left out.
+priv fn words_at(v: std.json.Value, key: str, most: u64) -> Option<str> fails { BadStep } {
+    let found = given_field(v, key) ?? return .None
+    let text = found.as_str() ?? fail BadStep {}
+    if nako_agent.text.units(text) > most { fail BadStep {} }
+    .Some(text)
+}
+
+priv fn side_at(v: std.json.Value) -> str fails { BadStep } {
+    let side = words_at(v, "button", 8)? ?? return ""
+    if side != "left" && side != "right" { fail BadStep {} }
+    side
+}
+
+/// A place on one axis: a number, or one measured from where the pointer is.
+priv fn axis_at(v: std.json.Value, key: str, from: f64) -> Option<f64> fails { BadStep } {
+    let found = given_field(v, key) ?? return .None
+    if !found.is_object() { return amount_at(v, key, -4096.0, 4096.0)? }
+    if given_field(found, "relative").is_some() {
+        only_axis(found, "relative")?
+        return .Some(from + (amount_at(found, "relative", -4096.0, 4096.0)? ?? 0.0))
+    }
+    only_axis(found, "absolute")?
+    .Some(amount_at(found, "absolute", -4096.0, 4096.0)? ?? fail BadStep {})
+}
+
+priv fn only_axis(v: std.json.Value, key: str) fails { BadStep } { if v is .Object { keys, .. } { if keys.len() != 1 || keys.get(0) != key { fail BadStep {} } } }
+
+// Doing
+
+priv fn on_screen(n: f64, size: u64) -> f64 fails { BadStep } {
+    let at = js_round(n)
+    if at < 0.0 || at >= size.to_f64() { fail BadStep {} }
+    at
+}
+
+priv fn to_wire(n: f64, size: u64) -> u64 { js_round(n * 65535.0 / (size.to_f64() - 1.0)).to_u64() }
+
+/// Moves the pointer. A missing axis stays where it is.
+priv fn point_at(d: DiveDisplay, v: std.json.Value, mut held: DiveHeld) -> Vec<DeskEvent> fails { BadStep } {
+    let x = axis_at(v, "x", held.x)?
+    let y = axis_at(v, "y", held.y)?
+    if x.is_none() && y.is_none() { return [] }
+    held.x = on_screen(x ?? held.x, d.width)?
+    held.y = on_screen(y ?? held.y, d.height)?
+    [DeskEvent.Motion { x: to_wire(held.x, d.width), y: to_wire(held.y, d.height) }]
+}
+
+priv fn press_button(side: str, down: bool, mut held: DiveHeld) -> DeskEvent fails { BadStep } {
+    if down == (held.button != "") || (held.button != "" && held.button != side) { fail BadStep {} }
+    held.button = if down { side.clone() } else { "" }
+    DeskEvent.Button { right: side == "right", down }
+}
+
+priv fn modifier_code(key: str, macos: bool) -> u64 fails { BadStep } {
+    match std.text.lower(key) {
+        "ctrl" | "control" => if macos { 97 } else { 29 },
+        "command" | "cmd" | "meta" | "win" => if macos { 29 } else { 125 },
+        "shift" => 42,
+        "option" | "alt" => 56,
+        _ => fail BadStep {},
+    }
+}
+
+priv fn named_code(key: str) -> Option<u64> {
+    match std.text.lower(key) {
+        "escape" | "esc" => .Some(1), "backspace" => .Some(14), "tab" => .Some(15), "enter" | "return" => .Some(28), "space" | " " => .Some(57),
+        "home" => .Some(102), "up" => .Some(103), "pageup" => .Some(104), "left" => .Some(105), "right" => .Some(106), "end" => .Some(107), "down" => .Some(108), "pagedown" => .Some(109), "delete" => .Some(111),
+        _ => .None,
+    }
+}
+
+/// Presses keys together and lets go in reverse. Ones already held stay down.
+priv fn key_chord(names: Vec<str>, d: DiveDisplay, held: DiveHeld) -> DiveStep fails { BadStep } {
+    let mods: Vec<u64> = []
+    for i in 0..names.len() - 1 { mods.push(modifier_code(names[i], d.macos)?) }
+    let key = names[names.len() - 1].clone()
+    let one = key.len() == 1 && key != " "
+    let shift = one && SHIFT_KEYS.contains(key)
+    if shift && !mods.contains(42) { mods.push(42) }
+    let place: Option<u64> = if one { (try (if shift { SHIFT_KEYS } else { PLAIN_KEYS }).find(key)).ok() } else { .None }
+    let code = match named_code(key) { .Some(n) => n, .None => match place { .Some(at) => at + 2, .None => modifier_code(key, d.macos)? } }
+    let down: Vec<u64> = [k.0 for k in held.keys]
+    if down.contains(code) || mods.contains(code) { fail BadStep {} }
+    for i in 0..mods.len() { for j in 0..i { if mods[i] == mods[j] { fail BadStep {} } } }
+    let codes = [m for m in mods if !down.contains(m)]
+    codes.push(code)
+    let events: Vec<DeskEvent> = []
+    for c in codes { events.push(DeskEvent.Key { code: c, down: true }) }
+    codes.reverse()
+    for c in codes { events.push(DeskEvent.Key { code: c, down: false }) }
+    DiveStep { events }
+}
+
+priv fn scroll_step(d: DiveDisplay, v: std.json.Value, mut held: DiveHeld) -> DiveStep fails { BadStep } {
+    only_keys(v, ["x", "y", "dx", "dy", "delta_x", "delta_y"])?
+    let (dx, dy) = (amount_at(v, "dx", -4096.0, 4096.0)?, amount_at(v, "dy", -4096.0, 4096.0)?)
+    let (ax, ay) = (amount_at(v, "delta_x", -4096.0, 4096.0)?, amount_at(v, "delta_y", -4096.0, 4096.0)?)
+    if (dx.is_some() && ax.is_some()) || (dy.is_some() && ay.is_some()) { fail BadStep {} }
+    // Freefall uses a lone y for the older vertical delta, negative for down.
+    let older = given_field(v, "x").is_none() && dx.is_none() && dy.is_none() && ax.is_none() && ay.is_none()
+    let lone = if older { match given_field(v, "y") { .Some(y) => if y.is_number() { amount_at(v, "y", -4096.0, 4096.0)? ?? 0.0 } else { 0.0 }, .None => 0.0 } } else { 0.0 }
+    let across = dx ?? ax ?? 0.0
+    let along = dy ?? ay ?? lone
+    if across == 0.0 && along == 0.0 { fail BadStep {} }
+    let events = if older { [] } else { point_at(d, v, mut held)? }
+    events.push(DeskEvent.Scroll { dx: 0.0 - across, dy: 0.0 - along })
+    DiveStep { events }
+}
+
+priv fn click_step(d: DiveDisplay, v: std.json.Value, mut held: DiveHeld) -> DiveStep fails { BadStep } {
+    only_keys(v, ["x", "y", "button", "count", "clicks"])?
+    let count = amount_at(v, "count", 1.0, 3.0)?
+    let clicks = amount_at(v, "clicks", 1.0, 3.0)?
+    let times = count ?? clicks ?? 1.0
+    if (count.is_some() && clicks.is_some()) || std.f64.floor(times) != times { fail BadStep {} }
+    let given = side_at(v)?
+    let side = if given == "" { "left" } else { given }
+    let events = point_at(d, v, mut held)?
+    for _ in 0..times.to_u64() { events.push(press_button(side, true, mut held)?); events.push(press_button(side, false, mut held)?) }
+    DiveStep { events }
+}
+
+/// Both ends of a drag name both axes.
+priv fn drag_end(v: std.json.Value, key: str) -> Option<std.json.Value> fails { BadStep } {
+    let end = given_field(v, key) ?? return .None
+    only_keys(end, ["x", "y"])?
+    if given_field(end, "type").is_some() || given_field(end, "x").is_none() || given_field(end, "y").is_none() { fail BadStep {} }
+    .Some(end)
+}
+
+priv fn drag_step(d: DiveDisplay, v: std.json.Value, mut held: DiveHeld) -> DiveStep fails { BadStep } {
+    only_keys(v, ["x", "y", "button", "from", "to"])?
+    let given = side_at(v)?
+    let side = if given == "" { "left" } else { given }
+    // Read even when `to` is used instead, so a bad one is refused either way.
+    let _ = axis_at(v, "x", 0.0)?
+    let _ = axis_at(v, "y", 0.0)?
+    let to = drag_end(v, "to")? ?? v.clone()
+    let events: Vec<DeskEvent> = match drag_end(v, "from")? { .Some(from) => point_at(d, from, mut held)?, .None => [] }
+    events.push(press_button(side, true, mut held)?)
+    // Without a target the button stays down for the moves and release that follow.
+    if given_field(to, "x").is_none() && given_field(to, "y").is_none() { return DiveStep { events } }
+    events.append_move(point_at(d, to, mut held)?)
+    events.push(press_button(side, false, mut held)?)
+    DiveStep { events }
+}
+
+/// The key in either field. An unused one arrives empty.
+priv fn key_at(v: std.json.Value) -> (str, str) fails { BadStep } { (words_at(v, "key", 32)? ?? "", words_at(v, "character", 32)? ?? "") }
+
+priv fn hold_step(d: DiveDisplay, v: std.json.Value, down: bool, mut held: DiveHeld) -> DiveStep fails { BadStep } {
+    if down { only_keys(v, ["key", "character", "button", "x", "y"])? } else { only_keys(v, ["key", "character", "button"])? }
+    let side = side_at(v)?
+    let (named, typed) = key_at(v)?
+    let key = if named != "" { named } else { typed }
+    let _ = axis_at(v, "x", 0.0)?
+    let _ = axis_at(v, "y", 0.0)?
+    if side != "" {
+        if key != "" { fail BadStep {} }
+        let events = if down { point_at(d, v, mut held)? } else { [] }
+        events.push(press_button(side, down, mut held)?)
+        return DiveStep { events }
+    }
+    if key == "" {
+        if down { fail BadStep {} }
+        held.keys = []
+        held.button = ""
+        return DiveStep { events: [DeskEvent.Release] }
+    }
+    let code = modifier_code(key, d.macos)?
+    // Held again, a key keeps its place in the list and takes the newer name.
+    let at = held.keys.find_index { k => k.0 == code }
+    if !down { held.keys.retain { k => k.0 != code } } else if at is .Some(i) { held.keys[i] = (code, key) } else { held.keys.push((code, key)) }
+    DiveStep { events: [DeskEvent.Key { code, down }] }
+}
+
+priv fn wait_step(v: std.json.Value, sleeps: bool) -> DiveStep fails { BadStep } {
+    only_keys(v, ["ms", "seconds", "duration"])?
+    let ms = amount_at(v, "ms", 0.0, std.f64.MAX)?
+    let seconds = amount_at(v, "seconds", 0.0, std.f64.MAX)?
+    let duration = amount_at(v, "duration", 0.0, std.f64.MAX)?
+    if (ms.is_some() && (seconds.is_some() || duration.is_some())) || (seconds.is_some() && duration.is_some()) { fail BadStep {} }
+    DiveStep { delay_ms: .Some(std.f64.min(2000.0, ms ?? 1000.0 * (seconds ?? duration ?? (if sleeps { 0.1 } else { 0.25 })))) }
+}
+
+/// Drawings go to the overlay and replies to whoever drives. Neither reaches the computer.
+priv fn overlay_step(kind: str, v: std.json.Value) -> DiveStep fails { BadStep } {
+    if kind == "annotations.clear" || kind == "computer.annotations.clear" || kind == "drawing.clear" { return DiveStep { clear: true } }
+    if kind == "computer.confirm.cancel" { return DiveStep {} }
+    let writes = kind == "text1" || kind == "computer.text1" || kind == "drawing.text1"
+    let ink = kind == "computer.ink"
+    if !writes && !ink && kind != "eraser" && !PENS.any({ p => p == kind }) { fail BadStep {} }
+    let tool = if ink { words_at(v, "tool", 16)? ?? fail BadStep {} } else { "" }
+    if ink && tool != "text1" && tool != "eraser" && !PENS.any({ p => p == tool }) { fail BadStep {} }
+    let text: Option<str> = if writes || ink { words_at(v, "text", 8192)? } else { .None }
+    if writes && text.is_none() { fail BadStep {} }
+    let _ = words_at(v, "color", 64)?
+    let _ = amount_at(v, "size", -std.f64.MAX, std.f64.MAX)?
+    if given_field(v, "points") is .Some(p) { if !p.is_array() || p.len() > 4096 { fail BadStep {} } }
+    let draw = std.json.object()
+    for key in ["type", "tool", "text", "points", "color", "size", "x", "y", "at", "origin"] {
+        if (key == "tool" && !ink) || (key == "text" && text.is_none()) { continue }
+        if given_field(v, key) is .Some(found) { draw.push(key, found) }
+    }
+    DiveStep { reply: if writes || tool == "text1" { text ?? "" } else { "" }, draw: .Some(draw.finish()) }
+}
+
+/// Reads one command. `held` is changed as it goes, so pass a copy and keep it only once the input was carried out.
+pub fn dive_step(d: DiveDisplay, v: std.json.Value, mut held: DiveHeld) -> DiveStep fails { BadStep } {
+    let kind = nako_gateway.json_text(v, "type") ?? fail BadStep {}
+    match kind {
+        "computer.move" => {
+            only_keys(v, ["x", "y"])?
+            if given_field(v, "x").is_none() || given_field(v, "y").is_none() { fail BadStep {} }
+            DiveStep { events: point_at(d, v, mut held)? }
+        }
+        "computer.click" => click_step(d, v, mut held)?,
+        "computer.drag" => drag_step(d, v, mut held)?,
+        "computer.scroll" => scroll_step(d, v, mut held)?,
+        "computer.text" => {
+            only_keys(v, ["text"])?
+            let text = words_at(v, "text", 8192)? ?? ""
+            if text == "" || text.contains("\0") { fail BadStep {} }
+            DiveStep { events: [DeskEvent.Text { value: text }] }
+        }
+        "computer.hold" => hold_step(d, v, true, mut held)?,
+        "computer.release" => hold_step(d, v, false, mut held)?,
+        "computer.press" => {
+            only_keys(v, ["key", "character"])?
+            let (named, typed) = key_at(v)?
+            if (named != "") == (typed != "") { fail BadStep {} }
+            key_chord([if named != "" { named } else { typed }], d, held)?
+        }
+        "computer.hotkey" => {
+            only_keys(v, ["keys", "name"])?
+            let named = given_field(v, "name")
+            if named is .Some(n) && n.as_str() != .Some("spotlight") { fail BadStep {} }
+            let given = given_field(v, "keys")
+            if given.is_some() == named.is_some() { fail BadStep {} }
+            let names: Vec<str> = if d.macos { ["cmd", "space"] } else { ["win"] }
+            if given is .Some(keys) {
+                names = nako_gateway.string_list(keys) ?? fail BadStep {}
+                if names.len() < 1 || names.len() > 5 || names.any({ n => n == "" || nako_agent.text.units(n) > 32 }) { fail BadStep {} }
+            }
+            key_chord(names, d, held)?
+        }
+        "computer.wait" => wait_step(v, false)?,
+        "computer.sleep" => wait_step(v, true)?,
+        _ => overlay_step(kind, v)?,
+    }
+}

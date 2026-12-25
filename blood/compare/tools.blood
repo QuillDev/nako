@@ -1,0 +1,27 @@
+/// Runs the calls in tool-cases.json with the Blood tools, printing what tools.ts prints.
+namespace nako_compare
+
+fn run_tools(cases: str, home: str, cwd: str)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.CodeWorkers, nako_agent.tools.Servers, nako_agent.tools.HostTools }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let specs: Vec<std.json.Value> = []
+    for spec in nako_agent.tools.request_specs(false) {
+        let o = std.json.object()
+        o.push("name", t(spec.name))
+        o.push("description", t(spec.description))
+        o.push("inputSchema", std.json.Value.parse(spec.schema)?)
+        specs.push(o.finish())
+    }
+    line(specs)?
+    let all = std.json.Value.parse(std.sys.Fs.read_text(cases)?)?
+    let ctx = nako_agent.tools.ToolContext { session: "s", root_home: home.clone(), cwd: cwd.clone() }
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        let name = (one.at(0) ?? std.json.Value.Null).as_str() ?? ""
+        // A third item names another chat.
+        let chat = nako_agent.tools.ToolContext { session: (one.at(2) ?? std.json.Value.Null).as_str() ?? "s", ..ctx.clone() }
+        line([t(name), nako_agent.tools.call_tool(name, one.at(1) ?? std.json.Value.Null, chat)])?
+    }
+    nako_agent.tools.stop_jobs()
+}

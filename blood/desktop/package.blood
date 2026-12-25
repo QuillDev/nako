@@ -1,0 +1,21 @@
+Package {
+    name: "nako_desktop"
+    version: "0.1.0"
+    entry: "nako_desktop.main"
+    deps: [
+        Dep { name: "ui", allow_ffi: true }
+        Dep { name: "ui.app", allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "nako_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nako_media", allow_ffi: true }
+        Dep { name: "nako_tray", allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "svg", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "xml", source: .Blood }
+        Dep { name: "zip", source: .Blood }
+    ]
+    // Only to provide nako_tls, nako_media and nako_tray. No C symbols of its own.
+    ffi: Ffi {}
+}

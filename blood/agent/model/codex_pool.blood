@@ -1,0 +1,146 @@
+/// Which of a home's ChatGPT logins answers, as agent/src/providers/codex.ts and account-pool.ts do. A chat stays on its login while that has room,
+/// a new one goes to the least used, and a login refused before it said anything hands over to the next.
+namespace nako_agent.model
+
+/// How to ask ChatGPT for one login's limits.
+pub struct CodexLook { home: str, id: str, proxy: str, secure: Secure, renews: bool }
+
+priv const CODEX_LIMITS_NS: u64 = 6_000_000_000
+
+/// Plans differ in which models they include.
+priv fn lacks_model(e: ModelError) -> bool { e.status == 400 && (e.body.contains("model_not_found") || e.body.contains("not supported when using Codex")) }
+
+/// Whether an error rules out this login but not the others.
+priv fn is_login_error(e: ModelError) -> bool { e.kind == .Http && (e.status == 401 || e.status == 402 || e.status == 429 || lacks_model(e)) }
+
+/// A login that can't be renewed is signed out, as far as its callers are concerned. A dropped connection or a broken login service isn't.
+priv fn signed_out(e: ModelError) -> ModelError {
+    if e.kind == .Other || (e.kind == .Http && e.status == 400) { ModelError { kind: .Http, status: 401, ..e.clone() } } else { e.clone() }
+}
+
+/// Why no ChatGPT login of the home can answer, or "".
+priv fn codex_problem(reach: Reach, login: Login) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let why = login_problem(reach, login)
+    if why == "" { return why }
+    for other in codex_choices(login.home) { if login_problem(reach, other) == "" { return "" } }
+    why
+}
+
+/// Every ChatGPT login in the home, the one in use first.
+priv fn codex_choices(home: str) -> Vec<Login> needs { std.sys.Fs } {
+    all_codex_in(std.json.Value.parse(std.sys.Fs.read_text("$home/auth.json") ?? "") ?? std.json.Value.Null, home) ?? []
+}
+
+/// What the pool and the chat's saved choice call a login. The TypeScript uses the same name.
+priv fn codex_source(home: str, id: str) -> str { "$home/auth.json#$id" }
+
+/// Asks ChatGPT for a login's limits and keeps them. None are kept when it can't be asked.
+priv fn learn_codex(source: str, ask: CodexLook, cancel: std.tasks.CancelToken)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool }
+{
+    let look = ClaudePool.look_of(source)
+    let reach = Reach { home: ask.home.clone(), proxy: ask.proxy.clone(), secure: ask.secure.clone(), renews: ask.renews }
+    let windows: Vec<UsageWindow> = try {
+        let login = saved_codex(ask.home, ask.id) ?? fail UsageFailed { why: "" }
+        [UsageWindow { percent: w.used_percent, label: w.label.clone(), resets_ms: moment(w.resets_at ?? ""), resets_at: w.resets_at.clone() } for w in codex_usage(reach, live_codex(reach, login)?, cancel)?.windows]
+    } catch { _ => [] }
+    ClaudePool.learned(source, look, windows, now_ms())
+}
+
+/// Each login's limits, asked for by the tasks of `look_at_logins`. Old ones are used as they are and added to `stale` to be looked at again.
+priv fn read_codex_usage(logins: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken, mut stale: Vec<ClaudeLogin>) -> Vec<Vec<UsageWindow>> needs { std.sys.Clock, std.tasks.Tasks, ClaudePool } {
+    let out: Vec<Option<Vec<UsageWindow>>> = [Option<Vec<UsageWindow>>.None for _ in logins]
+    let deadline = std.sys.Clock.now() + CODEX_LIMITS_NS
+    while true {
+        for i in 0..logins.len() {
+            if out[i].is_some() { continue }
+            match ClaudePool.usage(logins[i].source, now_ms()) {
+                .Known { windows } => out[i] = .Some(windows.clone()),
+                .Old { windows } => { out[i] = .Some(windows.clone()); stale.push(logins[i].clone()) }
+                .Unknown => ClaudePool.want_look(logins[i]),
+                .Looking => {}
+            }
+        }
+        if !out.any({ o => o.is_none() }) || std.sys.Clock.now() >= deadline || cancel.is_cancelled() { break }
+        let _ = cancel.wait_timeout(20_000_000)
+    }
+    [o.clone() ?? [] for o in out]
+}
+
+/// The login to ask next: the chat's own while it has room, else the least used, which the chat then keeps.
+priv fn pick_codex(route: Route, r: Request, available: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> ClaudeLogin needs { std.sys.Clock, std.tasks.Tasks, ClaudePool } {
+    let stale: Vec<ClaudeLogin> = []
+    let picked: Option<ClaudeLogin> = .None
+    if available.find({ l => l.source == route.pinned }) is .Some(own) {
+        let only: Vec<ClaudeLogin> = [own.clone()]
+        let ranked = rank_logins(only, read_codex_usage(only, cancel, mut stale), route.model)
+        if ranked.len() > 0 { picked = .Some(ranked[0].clone()) }
+    }
+    if picked.is_none() {
+        let ranked = rank_logins(available, read_codex_usage(available, cancel, mut stale), route.model)
+        if ranked.len() > 0 {
+            picked = .Some(ranked[0].clone())
+            if r.session != "" {
+                emit(.Note { note: .Login { key: nako_agent.db.pair_key("codex_account", route.login_home, r.session), first: ranked[0].source.clone(), eligible: [l.source.clone() for l in ranked] } })
+            }
+        }
+    }
+    // Queued before anything can end the attempt, or a login would stay marked as being looked at.
+    for old in stale { ClaudePool.want_look(old) }
+    // Paid credits can keep an account going past its limit.
+    picked ?? available[0].clone()
+}
+
+/// One request on one login, which is renewed first when it is about to expire, and once more when it is refused.
+priv fn stream_login(route: Route, reach: Reach, chosen: Login, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    let login = try { ready_login(reach, chosen)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+    let refused: Option<ModelError> = try { stream_once(Route { key: login.key.clone(), account: login.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?; .None } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes })
+    }
+    let .Some(e) = refused else { return }
+    if e.status != 401 || !can_renew(reach, login) { fail e.clone() }
+    let next = try { renew_codex(reach, login)? } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => fail signed_out(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+    stream_once(Route { key: next.key.clone(), account: next.account.clone(), ..route.clone() }, r, cancel) { e => emit(e) }?
+}
+
+/// Picks a login and asks it once.
+priv fn try_codex(route: Route, reach: Reach, r: Request, available: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> Attempt
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool }
+{
+    let pick = pick_codex(route, r, available, cancel) { e => emit(e) }
+    if cancel.is_cancelled() { return Attempt { login: .Some(pick), started: false, error: .Some(stopped_error()) } }
+    let id = match pick.chatgpt { .Some(c) => c.id.clone(), .None => "" }
+    let started = false
+    let error: Option<ModelError> = try {
+        let login = saved_codex(route.login_home, id) ?? fail http_error("openai-codex", 401, "This login was removed", .None)
+        stream_login(route, reach, login, r, cancel) { e => started = true; emit(e) }?
+        .None
+    } catch { ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes }) }
+    Attempt { login: .Some(pick), started, error }
+}
+
+/// Streams one reply with the home's ChatGPT logins.
+priv fn stream_codex(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { ModelError }
+{
+    let home = route.login_home.clone()
+    let reach = Reach { home: home.clone(), proxy: route.proxy.clone(), secure: route.secure.clone(), renews: route.renews }
+    let logins = codex_choices(home)
+    if logins.len() < 2 { stream_login(route, reach, codex_login(home) ?? fail renew_error("Sign in with your ChatGPT account"), r, cancel) { e => emit(e) }?; return }
+    let available: Vec<ClaudeLogin> = []
+    for l in logins { available.push(ClaudeLogin { source: codex_source(home, l.id), chatgpt: .Some(CodexLook { home: home.clone(), id: l.id.clone(), proxy: route.proxy.clone(), secure: route.secure.clone(), renews: route.renews }) }) }
+    let last = stopped_error()
+    while available.len() > 0 {
+        let tried = try_codex(route, reach, r, available, cancel) { e => emit(e) }
+        let .Some(error) = tried.error.clone() else { return }
+        let .Some(login) = tried.login.clone() else { fail error }
+        if !is_login_error(error) { fail error }
+        rest_login(login, route.model, error.status)
+        if tried.started || cancel.is_cancelled() { fail error }
+        last = error
+        available.retain { l => l.source != login.source }
+    }
+    fail last
+}

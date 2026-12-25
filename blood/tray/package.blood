@@ -1,0 +1,9 @@
+/// An icon in the system tray, over the session bus. libdbus is found while running, and building needs none of it.
+Package {
+    name: "nako_tray"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["nako_tray_*"]
+        linux: Link { c_sources: ["shim.c"], c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"], libs: ["dl"] }
+    }
+}

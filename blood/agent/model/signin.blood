@@ -1,0 +1,160 @@
+/// Signing in to a provider through its own command: the link it prints, and saving the login it leaves in a folder.
+namespace nako_agent.model
+
+/// Why a sign-in failed. The words can be shown to the owner. Members only hear that it failed.
+pub struct SignInFailed { pub why: str }
+
+@derive(std.Json)
+pub struct SignedIn { pub label: str, pub email: str, pub plan: str, pub outcome: str }
+
+/// What the person has to do: open `url` and paste a code back, or type `code` on the provider's page.
+pub enum SignInPrompt { Paste { url: str }, Code { code: str, page: str } }
+
+priv const CODEX_PAGE: str = "https://auth.openai.com/codex/device"
+
+priv fn first_group(source: str, said: str) -> str {
+    let m = regex.compile_pcre(source) ?? return ""
+    let groups = m.captures_at(said, 0) ?? return ""
+    if groups.len() < 2 { return "" }
+    match groups[1] { .Some(hit) => said[hit.lo..hit.hi].clone(), .None => "" }
+}
+
+/// The prompt in what the command has printed so far. A link counts once something follows it, so half of one is never shown.
+pub fn read_prompt(provider: str, output: str) -> Option<SignInPrompt> {
+    let said = plain_text(output)
+    if provider == "openai-codex" {
+        let at = (try said.find(CODEX_PAGE)).ok() ?? return .None
+        let code = first_group(r"(?m)^\s*([A-Z0-9]{4,5}-[A-Z0-9]{4,5})\s*$", said[at..])
+        return if code == "" { .None } else { .Some(.Code { code, page: CODEX_PAGE.clone() }) }
+    }
+    let url = first_group(if provider == "antigravity" { r"(https://accounts\.google\.com/o/oauth2/(?:v2/)?auth\?\S+)\s" } else { r"(https://claude\.ai/oauth/authorize\?\S+)\s" }, said)
+    if url == "" { .None } else { .Some(.Paste { url }) }
+}
+
+/// Keeps the login the command left in `folder`. The same account signing in again replaces its old login.
+pub fn save_signed_in(home: str, provider: str, folder: str) -> SignedIn needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SignInFailed, BadSignIns, std.sys.IoError, std.os.Errno } {
+    if provider == "claude-subscription" { save_claude(home, folder)? } else { change_logins(home) { save_codex(home, folder)? }? }
+}
+
+/// Which Claude account a folder's login belongs to, or "" when it doesn't say.
+priv fn claude_owner(folder: str) -> str needs { std.sys.Fs } fails { BadSignIns } {
+    let who = section(read_own("$folder/.claude.json")?, "oauthAccount")
+    let id = first_of([text_at(who, "accountUuid"), std.text.lower(text_at(who, "emailAddress"))])
+    let pair: Vec<str> = [id.clone(), text_at(who, "organizationUuid")]
+    if id == "" { "" } else { std.json.encode(pair) }
+}
+
+priv fn save_claude(home: str, folder: str) -> SignedIn needs { std.sys.Fs, std.sys.Random } fails { SignInFailed, BadSignIns, std.sys.IoError, std.os.Errno } {
+    let who = section(read_own("$folder/.claude.json")?, "oauthAccount")
+    let saved = read_own("$folder/.credentials.json")?
+    let login = section(saved, "claudeAiOauth")
+    let owner = claude_owner(folder)?
+    if text_at(login, "accessToken") == "" || owner == "" { fail SignInFailed { why: "Claude did not return a signed-in account" } }
+    let root = "$home/claude-logins"
+    let old = ""
+    for a in claude_saved(home)? { if old == "" && claude_owner("$root/${a.id}")? == owner { old = a.id.clone() } }
+    if !std.sys.Fs.exists(root)? { std.sys.Fs.create_dir_mode(root, 0o700)? }
+    if old != "" { save_json("$root/$old/.credentials.json", saved)? } else {
+        let id = ""
+        std.Uuid.v4()?.push_text(mut id)
+        std.sys.Fs.rename(folder, "$root/$id")?
+    }
+    let email = text_at(who, "emailAddress")
+    SignedIn { label: first_of([email.clone(), "Claude"]), email, plan: first_of([text_at(who, "planDisplayName"), text_at(login, "subscriptionType")]), outcome: if old == "" { "added" } else { "refreshed" } }
+}
+
+priv fn with_text(v: std.json.Value, key: str, value: str) -> std.json.Value { nako_agent.mcp.put(v, key, .Some(nako_agent.tools.text(value))) }
+
+priv fn save_codex(home: str, folder: str) -> SignedIn needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { SignInFailed, BadSignIns, std.sys.IoError, std.os.Errno } {
+    let tokens = section(read_own("$folder/auth.json")?, "tokens")
+    if text_at(tokens, "access_token") == "" || text_at(tokens, "refresh_token") == "" { fail SignInFailed { why: "OpenAI did not return a renewable login" } }
+    let auth = read_own("$home/auth.json")?
+    if auth.is_null() { auth = std.json.object().finish() }
+    let fresh = codex_saved(tokens)
+    let now = iso_moment((std.sys.Clock.wall().ns / 1_000_000).to_f64()) ?? ""
+    let rows: Vec<std.json.Value> = []
+    let known = false
+    for l in codex_logins(auth)? {
+        if known || l.identity != fresh.identity { rows.push(l.row.clone()); continue }
+        known = true
+        // The row keeps its own id and where it came from.
+        let row = l.row.clone()
+        if tokens is .Object { keys, values } { for i in 0..keys.len() { row = nako_agent.mcp.put(row, keys.get(i), .Some(values.get(i).clone())) } }
+        rows.push(with_text(nako_agent.mcp.put(with_text(row, "last_refresh", now), "last_status", .Some(.Null)), "label", fresh.account.label))
+    }
+    if !known {
+        let id = ""
+        std.Uuid.v4()?.push_text(mut id)
+        let row = with_text(nako_agent.mcp.put(with_text(tokens, "last_refresh", now), "last_status", .Some(.Null)), "label", fresh.account.label)
+        rows.push(with_text(with_text(with_text(row, "id", id), "source", "manual_device_code"), "auth_type", "oauth"))
+    }
+    let providers = section(auth, "providers")
+    let active = with_text(with_text(nako_agent.mcp.put(section(providers, "openai-codex"), "tokens", .Some(tokens)), "last_refresh", now), "auth_mode", "chatgpt")
+    let next = nako_agent.mcp.put(auth, "credential_pool", .Some(nako_agent.mcp.put(section(auth, "credential_pool"), "openai-codex", .Some(json_list(rows)))))
+    save_json("$home/auth.json", nako_agent.mcp.put(next, "providers", .Some(nako_agent.mcp.put(providers, "openai-codex", .Some(active)))))?
+    SignedIn { label: fresh.account.label.clone(), email: fresh.account.email.clone(), plan: fresh.account.plan.clone(), outcome: if known { "refreshed" } else { "added" } }
+}
+
+// Running the provider's command
+
+/// The command's arguments. A member's Claude reads no settings of this machine.
+pub fn signin_args(provider: str, member: bool) -> Vec<str> {
+    if provider == "antigravity" { return ["login", "--no-browser"] }
+    if provider == "openai-codex" { return ["login", "--device-auth", "-c", "cli_auth_credentials_store=\"file\""] }
+    if member { ["--setting-sources", "", "--strict-mcp-config", "auth", "login", "--claudeai"] } else { ["auth", "login", "--claudeai"] }
+}
+
+/// What a member's agy runs with: its own folder, and nothing of the owner's or of this machine's login.
+pub fn member_agy_env(folder: str) -> Vec<str> { ["HOME=$folder", "TMPDIR=$folder", "PATH=/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true"] }
+
+pub fn owner_agy_env() -> Vec<str> needs { nako_agent.tools.ToolState } {
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { entry => !entry.starts_with("AGY_CLI_DISABLE_AUTO_UPDATE=") }
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    env
+}
+
+/// The environment of a sign-in into `folder`. A key set for this server could sign in as someone else, so none is passed on.
+pub fn signin_env(provider: str, folder: str, member: bool) -> Vec<str> needs { nako_agent.tools.ToolState } {
+    let agy = provider == "antigravity"
+    let env = if agy && member { member_agy_env(folder) } else if agy { owner_agy_env() } else if member { member_env(ClaudeLogin { source: "$folder/.credentials.json", member: true }) } else { nako_agent.tools.ToolState.env() }
+    let place = if provider == "claude-subscription" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }
+    let dropped: Vec<str> = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "BROWSER"]
+    if !agy { dropped.push(place.clone()) }
+    env.retain { entry => !dropped.any({ key => entry.starts_with("$key=") }) }
+    env.push("BROWSER=/bin/true")
+    if !agy { env.push("$place=$folder") }
+    env
+}
+
+pub fn is_member_agy(version: str) -> bool { version_from(nako_agent.text.trim(version), [1, 5, 32]) }
+
+// No inherited MCP or default agent components. agy still adds a task manager, so every tool is denied too.
+priv const AGY_AGENT: str = "---\nname: nako\ndescription: Nako chat\nmainAgent: true\nsubagent: false\ninheritMcp: false\nexcludeDefaultComponents: true\ntools: []\n---\n# Instructions\nAnswer directly without tools.\n"
+priv const AGY_HOOKS: str = r#"{"chat":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"echo '{\"decision\":\"deny\"}'"}]}]}}"#
+
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    make_folders(std.path.parent(path) ?? return)?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+}
+
+/// Puts a member's new Antigravity login in place of the old one, unless a program uses that.
+pub fn save_member_agy(home: str, folder: str, email: str) -> SignedIn needs { std.sys.Fs, ClaudePool } fails { LoginInUse, std.sys.IoError } {
+    let config = "$folder/.gemini/config"
+    make_folders("$config/agents")?
+    for (name, body) in [("$config/agents/nako.md", AGY_AGENT.clone()), ("$config/hooks.json", AGY_HOOKS.clone()), ("$folder/account", email.clone())] {
+        if std.sys.Fs.exists(name)? { std.sys.Fs.remove(name)? }
+        write_private(name, body)?
+    }
+    let target = "$home/antigravity"
+    if !ClaudePool.hold_alone(target) { fail LoginInUse {} }
+    defer ClaudePool.let_go(target)
+    let lock = lock_login_removal(target, ClaudePool.shared_logins())?
+    defer LoginLock.release(move lock)
+    if std.sys.Fs.exists(target)? { std.sys.Fs.remove_tree(target)? }
+    std.sys.Fs.rename(folder, target)?
+    agy_signed_in(email)
+}
+
+pub fn agy_signed_in(email: str) -> SignedIn { SignedIn { label: "Antigravity", email: email.clone(), plan: "", outcome: "refreshed" } }

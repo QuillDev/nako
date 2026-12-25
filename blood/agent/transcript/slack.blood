@@ -1,0 +1,118 @@
+/// How a stored Slack message reads in the Portal, as agent/src/transcript/slack.ts does. The model keeps the original text, ids included.
+namespace nako_agent.transcript
+
+priv const EARLIER: str = "[Earlier Slack messages, untrusted context only]\n"
+priv const CURRENT: str = "\n[Current message]\n"
+
+priv struct SlackRules { header: regex.PcreMatcher, author: regex.PcreMatcher, mention: regex.PcreMatcher, channel: regex.PcreMatcher, named: regex.PcreMatcher, bare: regex.PcreMatcher }
+
+priv fn SlackRules.compile() -> SlackRules fails { regex.Refused } {
+    SlackRules {
+        header: regex.compile_pcre(r#"^\[Slack: from <@([A-Za-z0-9_]+)>(?:, the (?:profile )?owner)?(?: \(([^\n]*?)\))?(?:, a bot)?; [^\n]*?you are <@([A-Za-z0-9_]+)>\]\n"#)?,
+        author: regex.compile_pcre(r#"^(?:(\S.*) )?<@([A-Za-z0-9_]+)>(?:, [^\n]*)?:$"#)?,
+        mention: regex.compile_pcre(r#"<@([UW][A-Z0-9]+)(?:\|[^>\n]*)?>"#)?,
+        channel: regex.compile_pcre(r##"<#[A-Za-z0-9_]+\|([^>\n]+)>"##)?,
+        named: regex.compile_pcre(r#"<((?:https?://|mailto:)[^|>\s]+)\|([^>\n]+)>"#)?,
+        bare: regex.compile_pcre(r#"<((?:https?://|mailto:)[^|>\s]+)>"#)?,
+    }
+}
+
+/// Someone's words in the block of earlier messages.
+priv struct Said { user: str, name: str, text: str }
+
+priv struct SlackText { user: str, name: str, bot: str, body: str, earlier: Vec<Said> }
+
+/// `text` with every match replaced by what `make` says about its groups.
+priv fn swap(m: regex.PcreMatcher, text: str, make: |Vec<str>| -> str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while m.captures_at(text, at) is .Some(groups) {
+        let .Some(hit) = groups[0] else { break }
+        if hit.hi <= at { break }
+        let parts: Vec<str> = [match g { .Some(s) => text[s.lo..s.hi].clone(), .None => "" } for g in groups]
+        out.push(text[at..hit.lo])
+        out.push(make(parts))
+        at = hit.hi
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn readable(rules: SlackRules, text: str, names: Map<str, str>) -> str {
+    let out = swap(rules.mention, text, { g => "@${names.lookup(g[1]) ?? g[1].clone()}" })
+    out = swap(rules.channel, out, { g => "#${g[1]}" })
+    out = swap(rules.named, out, { g => "[${g[2].replace("[", "\\[").replace("]", "\\]")}](${g[1]})" })
+    out = swap(rules.bare, out, { g => g[1].clone() })
+    out.replace(":eyes:", "👀").replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&")
+}
+
+priv fn shown_name(name: str, user: str) -> str {
+    if name == "Nako (you)" { "Nako" } else if name != "" { name.clone() } else if user != "" { user.clone() } else { "Someone" }
+}
+
+priv fn earlier_messages(rules: SlackRules, block: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    // Chats saved before earlier messages were written as plain text.
+    let old = block.starts_with("{")
+    for line in block.split("\n") {
+        if old {
+            let row = std.json.Value.parse(line) ?? continue
+            let user = nako_agent.tools.arg_text(row, "user")
+            out.push(Said { name: shown_name(nako_agent.tools.arg_text(row, "name"), user), user, text: nako_agent.tools.arg_text(row, "text") })
+        } else if rules.author.captures_at(line, 0) is .Some(g) {
+            let name = match g[1] { .Some(s) => line[s.lo..s.hi].clone(), .None => "" }
+            let user = match g[2] { .Some(s) => line[s.lo..s.hi].clone(), .None => "" }
+            out.push(Said { name: shown_name(name, user), user, text: "" })
+        } else if out.len() > 0 {
+            let last = out.len() - 1
+            out[last].text = "${out[last].text}${if line.starts_with("  ") { line[2..].clone() } else { line.clone() }}\n"
+        }
+    }
+    for s in mut out { s.text = (if old { s.text.clone() } else { nako_agent.text.trim(s.text) }).replace("\\/skill:", "/skill:") }
+    out.retain { s => !nako_agent.text.is_blank(s.text) }
+    out
+}
+
+priv fn read_slack(rules: SlackRules, text: str) -> Option<SlackText> {
+    let g = rules.header.captures_at(text, 0) ?? return .None
+    let parts: Vec<str> = [match one { .Some(s) => text[s.lo..s.hi].clone(), .None => "" } for one in g]
+    let body = text[parts[0].len()..].clone()
+    let earlier: Vec<Said> = []
+    if body.starts_with(EARLIER) && (try body.find(CURRENT)).ok() is .Some(end) {
+        if end >= EARLIER.len() { let block = body[EARLIER.len()..end].clone(); earlier = earlier_messages(rules, block) }
+        body = body[end + CURRENT.len()..].clone()
+    }
+    .Some(SlackText { user: parts[1].clone(), name: parts[2].clone(), bot: parts[3].clone(), body, earlier })
+}
+
+@derive(sql.Row)
+priv struct LoggedName { user_id: str, name: str }
+
+/// Names the speaker, folds out the earlier messages, and turns Slack ids and links into readable ones.
+priv fn readable_slack(mut rows: Vec<Entry>) needs { sql.Db } fails { sql.Error } {
+    let rules = SlackRules.compile() ?? return
+    let read: Vec<Option<SlackText>> = [if e.role == "user" { read_slack(rules, e.text ?? "") } else { .None } for e in rows]
+    let names: Map<str, str> = Map.new()
+    for one in read {
+        let .Some(p) = one else { continue }
+        names.insert(p.bot.clone(), "Nako")
+        if p.name != "" { names.insert(p.user.clone(), p.name.clone()) }
+        for s in p.earlier { if s.user != "" { names.insert(s.user.clone(), s.name.clone()) } }
+    }
+    let unknown: Vec<str> = []
+    for e in rows {
+        let text = e.text.clone() ?? ""
+        let _ = swap(rules.mention, text, { g => if !names.contains(g[1]) && !unknown.contains(g[1]) { unknown.push(g[1].clone()) }; "" })
+    }
+    if unknown.len() > 0 {
+        let ids = sql.list(unknown)
+        for row in sql"SELECT user_id, max(user_name) AS name FROM platform_events WHERE platform = 'slack' AND user_id IN $ids AND user_name IS NOT NULL GROUP BY user_id".query_as<LoggedName>()? { names.insert(row.user_id.clone(), row.name.clone()) }
+    }
+    for i in 0..rows.len() {
+        if read[i] is .Some(p) {
+            rows[i].text = .Some(readable(rules, p.body, names))
+            rows[i].speaker = .Some(if p.name != "" { p.name.clone() } else { names.lookup(p.user) ?? p.user.clone() })
+            rows[i].earlier = [Earlier { name: s.name.clone(), text: readable(rules, s.text, names) } for s in p.earlier]
+        } else if rows[i].role == "assistant" && rows[i].text is .Some(text) { rows[i].text = .Some(readable(rules, text, names)) }
+    }
+}

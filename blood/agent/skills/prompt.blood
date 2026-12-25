@@ -1,0 +1,44 @@
+/// The system prompt: who Nako is, the rules for coworker requests, and the skills she can load.
+namespace nako_agent.skills
+
+/// Raise this only when chats already open must get a new prompt.
+priv const PROMPT_VERSION: i64 = 1
+
+priv fn skill_index(config: std.json.Value, skills: Vec<Skill>) -> str {
+    if skills.len() == 0 { return "" }
+    let groups: Vec<str> = []
+    for s in skills { let c = s.category ?? ""; if !groups.contains(c) { groups.push(c.clone()) } }
+    groups.sort_by { a, b => compare_names(a, b) }
+    let lines: Vec<str> = ["## Skills", nako_agent.prompts.prompt(config, "agent.skills"), "<available_skills>"]
+    for group in groups {
+        if group != "" { lines.push("  $group:") }
+        for s in skills { if (s.category ?? "") == group { lines.push("${if group == "" { "  " } else { "    " }}- ${s.name}: ${s.description}") } }
+    }
+    lines.push("</available_skills>")
+    std.text.join(lines, "\n")
+}
+
+/// `extra` goes last, word for word. `voice` stands in for SOUL.md, for a chat that isn't only the owner's.
+pub fn build_prompt(config: std.json.Value, root_home: str, extra: str, voice: Option<str> = .None) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let soul = "$root_home/SOUL.md"
+    let first: str = match voice { .Some(own) => own.clone(), .None => if std.sys.Fs.exists(soul)? { nako_agent.text.trim(read_lossy(soul)?) } else { "" } }
+    let parts: Vec<str> = [first, nako_agent.prompts.prompt(config, "safety.coworker_requests"), skill_index(config, list_skills(root_home)?), extra.clone()]
+    parts.retain { p => p != "" }
+    std.text.join(parts, "\n\n")
+}
+
+/// `stale` says the chat still holds an older prompt, so it must move to a new thread before it answers.
+pub struct ChatPrompt { pub text: str, pub stale: bool }
+
+/// A chat's prompt. It is saved on the first turn and stays the same after that, so providers can cache it.
+pub fn session_prompt(config: std.json.Value, session: str, account: str, root_home: str, extra: str, voice: Option<str> = .None) -> ChatPrompt needs { sql.Db, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let key = nako_agent.db.pair_key("nako_prompt", account, session)
+    if nako_agent.db.get_kv(key)?.is_none() {
+        let made = "nako-prompt:$PROMPT_VERSION\n${build_prompt(config, root_home, extra, voice)?}"
+        let _ = sql"INSERT INTO kv(key, value) VALUES($key, $made) ON CONFLICT(key) DO NOTHING".exec()?
+    }
+    let saved = nako_agent.db.get_kv(key)? ?? ""
+    let at = (try saved.find("\n")).ok() ?? 0
+    let current = saved.starts_with("nako-prompt:") && at >= 12 && (std.num.parse_i64(saved[12..at]) ?? 0) >= PROMPT_VERSION
+    ChatPrompt { text: if current { saved[at + 1..].clone() } else { build_prompt(config, root_home, extra, voice)? }, stale: !current }
+}

@@ -1,0 +1,298 @@
+/// Runs a tool call. Unknown tools, bad arguments and failures come back as `{ error }` for the model to read.
+namespace nako_agent.tools
+
+priv fn is_meta(name: str) -> bool { name == "tool_search" || name == "tool_describe" || name == "tool_call" }
+
+/// The built-in tools, and those of connected servers where the chat may use them, without the sources in `replaced`. A built-in name always wins.
+priv fn own_specs(connected: bool, replaced: Vec<str>) -> Vec<ToolSpec> needs { ToolState } {
+    let all = builtin_specs()
+    if !connected { return all }
+    for spec in ToolState.connected_specs() { if !replaced.contains(spec.source) && !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
+    all
+}
+
+/// Those and the host's, which come before a connected server's of the same name. `owner` includes the ones only the owner's turns have.
+priv fn all_specs(connected: bool, owner: bool, replaced: Vec<str>) -> Vec<ToolSpec> needs { ToolState, HostTools } {
+    let all = builtin_specs()
+    for spec in HostTools.specs() { if (owner || !spec.owner_only) && !all.any({ s => s.name == spec.name }) { all.push(ToolSpec { deferred: true, source: "", ..spec.clone() }) } }
+    for spec in own_specs(connected, replaced) { if !all.any({ s => s.name == spec.name }) { all.push(spec.clone()) } }
+    all
+}
+
+/// What is sent to the model: every eager tool by name, then the three that find and call the rest.
+pub fn request_specs(connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState } {
+    let eager: Vec<ToolSpec> = []
+    let meta: Vec<ToolSpec> = []
+    for spec in own_specs(connected, replaced) {
+        if is_meta(spec.name) { meta.push(spec.clone()) } else if !spec.deferred { eager.push(spec.clone()) }
+    }
+    eager.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    eager.append_move(move meta)
+    eager
+}
+
+/// The tools of a turn that every chat doesn't have.
+pub fn added_tools(specs: Vec<ToolSpec>) -> Vec<ToolSpec> {
+    let usual = builtin_specs()
+    [s.clone() for s in specs if s.source == "" && !usual.any({ u => u.name == s.name })]
+}
+
+/// Tools a provider with its own file, shell and web tools has no use for.
+pub const LOCAL_TOOLS: [str; 11] = ["read_file", "write_file", "patch", "search_files", "terminal", "process_manage", "web_search", "web_extract", "vision_analyze", "execute_code", "todo_list"]
+
+/// `specs` without the local ones. The three that find deferred tools go too when none are left to find.
+pub fn without_local(specs: Vec<ToolSpec>, connected: bool, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState, HostTools } {
+    let deferred = all_specs(connected, false, replaced).any({ s => s.deferred && !LOCAL_TOOLS.any({ n => n == s.name }) })
+    let out = specs.clone()
+    out.retain { s => !LOCAL_TOOLS.any({ n => n == s.name }) && (deferred || !is_meta(s.name)) }
+    out
+}
+
+priv fn find_spec(name: str, connected: bool, owner: bool, replaced: Vec<str>) -> Option<ToolSpec> needs { ToolState, HostTools } {
+    for spec in all_specs(connected, owner, replaced) { if spec.name == name { return .Some(spec.clone()) } }
+    .None
+}
+
+priv fn find_erp(ctx: ToolContext, name: str) -> Option<ToolSpec> needs { HostTools } {
+    for spec in HostTools.work_specs(ctx) { if spec.name == name { return .Some(spec.clone()) } }
+    .None
+}
+
+priv fn spaced(name: str) -> str {
+    let out = std.text.lower(name).replace("-", "_")
+    while out.contains("__") { out = out.replace("__", "_") }
+    out.replace("_", " ")
+}
+
+priv struct Scored { spec: ToolSpec, score: u64 }
+
+/// Deferred tools matching the most words. Name hits count double, and matching every word outranks any partial match.
+/// `more` are tools only this chat has.
+pub fn search_tools(query: str, limit: u64, connected: bool, disabled: Vec<str>, more: Vec<ToolSpec> = [], owner: bool = false, replaced: Vec<str> = []) -> Vec<ToolSpec> needs { ToolState, HostTools } {
+    let words = nako_agent.text.words(spaced(query))
+    let found: Vec<Scored> = []
+    let all_tools = all_specs(connected, owner, replaced)
+    all_tools.append_cloned(more)
+    for spec in all_tools {
+        if !spec.deferred || disabled.contains(spec.name) { continue }
+        let name = spaced(spec.name)
+        let all = "$name ${std.text.lower(spec.description)} ${if spec.source == "" { "builtin" } else { std.text.lower(spec.source) }}"
+        let hits: u64 = 0
+        let score: u64 = 0
+        for word in words { if all.contains(word) { hits += 1; score += if name.contains(word) { 2 } else { 1 } } }
+        if hits == 0 { continue }
+        if hits == words.len() { score += hits }
+        found.push(Scored { spec: spec.clone(), score })
+    }
+    found.sort_by { a, b => if a.score == b.score { std.text.cmp(a.spec.name, b.spec.name) } else { b.score.cmp(a.score) } }
+    let out: Vec<ToolSpec> = []
+    for hit in found { if out.len() < limit { out.push(hit.spec.clone()) } }
+    out
+}
+
+priv fn first_line(body: str) -> str {
+    let line = nako_agent.text.trim(body).split("\n")[0].clone()
+    if nako_agent.text.units(line) > 80 { "${nako_agent.text.head(line, 79)}…" } else { line }
+}
+
+priv fn tool_search(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+    let results: buf<std.json.Value> = std.buf.new()
+    let queries = args.get("queries") ?? std.json.Value.Null
+    let more = HostTools.work_specs(ctx)
+    more.append_cloned(ctx.added)
+    for i in 0..queries.len() {
+        let query = (queries.at(i) ?? std.json.Value.Null).as_str() ?? ""
+        let tools: buf<std.json.Value> = std.buf.new()
+        for spec in search_tools(query, arg_int(args, "limit").to_u64(), ctx.connected, ctx.disabled, more, is_owner_turn(ctx), ctx.replaced) {
+            let t = std.json.object()
+            t.push("name", text(spec.name))
+            t.push("description", text(first_line(spec.description)))
+            tools.push(t.finish())
+        }
+        let o = std.json.object()
+        o.push("query", text(query))
+        o.push("tools", .List { items: move tools })
+        results.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("results", .List { items: move results })
+    o.finish()
+}
+
+priv fn tool_describe(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { ToolState, HostTools } {
+    let names: Vec<str> = []
+    if args.get_view("names") is .Some(given) {
+        if given.as_str() is .Some(one) { names.push(one.clone()) }
+        if given.is_array() { for i in 0..given.len() { names.push((given.at(i) ?? std.json.Value.Null).as_str() ?? "") } }
+    }
+    let tools: buf<std.json.Value> = std.buf.new()
+    for name in names {
+        let o = std.json.object()
+        o.push("name", text(name))
+        match if ctx.disabled.contains(name) { Option<ToolSpec>.None } else if erp_tool(ctx, name) != "" { find_erp(ctx, name) } else if ctx.added.find({ s => s.name == name }) is .Some(mine) { Option<ToolSpec>.Some(mine.clone()) } else { find_spec(name, ctx.connected, is_owner_turn(ctx), ctx.replaced) } {
+            .Some(spec) => {
+                o.push("description", text(spec.description))
+                o.push("inputSchema", std.json.Value.parse(spec.schema) ?? std.json.Value.Null)
+            }
+            .None => o.push("error", text("Unknown tool")),
+        }
+        tools.push(o.finish())
+    }
+    let o = std.json.object()
+    o.push("tools", .List { items: move tools })
+    o.finish()
+}
+
+/// The turn hears this call and writes the note next.
+priv fn thread_handoff(args: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("ok", yes_no(true))
+    o.push("next", text("write the handoff note"))
+    if arg_text(args, "goal") != "" { o.push("goal", text(arg_text(args, "goal"))) }
+    o.finish()
+}
+
+priv const TODO_STATES: [str; 4] = ["pending", "in_progress", "completed", "cancelled"]
+
+priv fn todo_list(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { ToolState } {
+    let held = std.json.Value.parse(ToolState.todos(ctx.session)) ?? std.json.Value.Null
+    let ids: Vec<str> = []
+    let items: Vec<std.json.Value> = []
+    let given = args.get("todos") ?? std.json.Value.Null
+    if !given.is_array() || arg_bool(args, "merge") {
+        for i in 0..held.len() { let one = held.at(i) ?? std.json.Value.Null; ids.push(arg_text(one, "id")); items.push(one) }
+    }
+    for i in 0..given.len() {
+        let next = given.at(i) ?? std.json.Value.Null
+        let id = arg_text(next, "id")
+        let at = ids.len()
+        for j in 0..ids.len() { if ids[j] == id { at = j } }
+        let old = if at < ids.len() { items[at].clone() } else { std.json.Value.Null }
+        let content = arg_opt(next, "content") ?? arg_text(old, "content")
+        if content == "" { return error("Todo $id needs content") }
+        let o = std.json.object()
+        o.push("id", text(id))
+        o.push("content", text(content))
+        o.push("status", text(arg_opt(next, "status") ?? arg_opt(old, "status") ?? "pending"))
+        if at < ids.len() { items[at] = o.finish() } else { ids.push(id); items.push(o.finish()) }
+    }
+    let summary = std.json.object()
+    for state in TODO_STATES {
+        let n: i64 = 0
+        for one in items { if arg_text(one, "status") == state { n += 1 } }
+        summary.push(state, int(n))
+    }
+    let list: buf<std.json.Value> = std.buf.new()
+    for one in items { list.push(one.clone()) }
+    let all = std.json.Value.List { items: move list }
+    if given.is_array() { ToolState.set_todos(ctx.session, all.encode()) }
+    let o = std.json.object()
+    o.push("todos", all)
+    o.push("summary", summary.finish())
+    o.finish()
+}
+
+/// Whether a result is a list of text and image parts.
+pub fn is_parts(v: std.json.Value) -> bool {
+    let parts = v.get("content") ?? return false
+    if !parts.is_array() { return false }
+    for i in 0..parts.len() { let kind = arg_text(parts.at(i) ?? std.json.Value.Null, "type"); if kind != "text" && kind != "image" { return false } }
+    true
+}
+
+/// The results of several calls. Images stay images: inside JSON the model would read their data as text.
+priv fn join_results(results: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    let o = std.json.object()
+    if !results.any({ v => is_parts(v) }) {
+        for v in results { out.push(v.clone()) }
+        o.push("results", .List { items: move out })
+        return o.finish()
+    }
+    for v in results {
+        if is_parts(v) {
+            let parts = v.get("content") ?? std.json.Value.Null
+            for i in 0..parts.len() { out.push(parts.at(i) ?? std.json.Value.Null) }
+            continue
+        }
+        let part = std.json.object()
+        part.push("type", text("text"))
+        part.push("text", text(v.encode()))
+        out.push(part.finish())
+    }
+    o.push("content", .List { items: move out })
+    o.finish()
+}
+
+pub fn call_tool(name: str, args: std.json.Value, ctx: ToolContext) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, std.sys.Clock, std.sys.Random, ToolState, CodeWorkers, Servers, HostTools }
+{
+    if ctx.disabled.contains(name) { return error("Unknown tool \"$name\"") }
+    if erp_tool(ctx, name) != "" {
+        let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
+        if !given.is_object() { return error("Invalid arguments for $name: ✖ Invalid input: expected record, received ${kind_name(.Some(given))}") }
+        for s in HostTools.work_specs(ctx) { if s.name == name { given = coerce_args(given, std.json.Value.parse(s.schema) ?? std.json.Value.Null) } }
+        return HostTools.call(name, given, ctx)
+    }
+    // A turn that may run only a few tools can have built-in ones among them.
+    if ctx.own.find({ s => s.name == name }) is .Some(mine) && !builtin_specs().any({ s => s.name == name }) {
+        let read = check_args(name, args, std.json.Value.parse(mine.schema) ?? std.json.Value.Null)
+        return if read.problem is .Some(problem) { error(problem) } else { HostTools.call(name, read.value, ctx) }
+    }
+    // The host checks these arguments itself, next to the message they came with.
+    if ctx.added.any({ s => s.name == name }) { return HostTools.call(name, args, ctx) }
+    let .Some(spec) = find_spec(name, ctx.connected, is_owner_turn(ctx), ctx.replaced) else { return error("Unknown tool \"$name\"") }
+    // A server checks its own arguments. Ones sent as text are still read by its schema.
+    if spec.source != "" {
+        let given = if args.is_null() { std.json.object().finish() } else { args.clone() }
+        if !given.is_object() { return error("Invalid arguments for $name: ✖ Invalid input: expected record, received ${kind_name(.Some(given))}") }
+        return Servers.call(name, coerce_args(given, std.json.Value.parse(spec.schema) ?? std.json.Value.Null), ctx.turn)
+    }
+    let checked = check_args(name, args, std.json.Value.parse(spec.schema) ?? std.json.Value.Null)
+    if checked.problem is .Some(problem) { return error(problem) }
+    let ready = checked.value.clone()
+    if name == "tool_call" {
+        let results: Vec<std.json.Value> = []
+        let calls = ready.get("calls") ?? std.json.Value.Null
+        for i in 0..calls.len() {
+            let one = calls.at(i) ?? std.json.Value.Null
+            let inner = arg_text(one, "name")
+            results.push(if is_meta(inner) { error("\"$inner\" cannot be called through tool_call") }
+                else { call_tool(inner, one.get("arguments") ?? std.json.object().finish(), ctx) })
+        }
+        return join_results(results)
+    }
+    try {
+        match name {
+            "read_file" => read_file(ready, ctx),
+            "write_file" => write_file(ready, ctx)?,
+            "patch" => patch(ready, ctx)?,
+            "search_files" => search_files(ready, ctx)?,
+            "terminal" => terminal(ready, ctx)?,
+            "execute_code" => execute_code(ready, ctx)?,
+            "browser_exec" => browser_exec(ready, ctx)?,
+            "browser_vault" => browser_vault(ready, ctx)?,
+            "computer_use" => computer_use(ready, ctx)?,
+            "process_manage" => process_manage(ready, ctx)?,
+            "thread_handoff" => thread_handoff(ready),
+            "skills_list" => skills_list(ready, ctx)?,
+            "skill_view" => skill_view(ready, ctx)?,
+            "skill_manage" => skill_manage(ready, ctx)?,
+            "todo_list" => todo_list(ready, ctx),
+            "mcp_signin" => mcp_signin(ready),
+            "secret_list" => secret_list(ctx)?,
+            "vision_analyze" => vision_analyze(ready, ctx)?,
+            "web_search" => web_search(ready, ctx),
+            "web_extract" => web_extract(ready, ctx)?,
+            "secret_request" => secret_request(ready, ctx)?,
+            "secret_share" => secret_share(ready, ctx)?,
+            "tool_search" => tool_search(ready, ctx),
+            "tool_describe" => tool_describe(ready, ctx),
+            _ => HostTools.call(name, ready, ctx),
+        }
+    } catch {
+        std.sys.IoError { kind, path } => error("$kind: $path")
+        nako_agent.vault.BadToken { why } => error(why)
+        nako_agent.skills.Refused { why } => error(why)
+    }
+}

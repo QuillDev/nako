@@ -1,0 +1,154 @@
+/// `find_my_slack_thread`: links to the sender's own earlier messages in one other private channel, for people named in `slack.thread_links`.
+/// The database thread decides who and which messages. Slack is asked about the channels and every message again before a link is given out.
+namespace nako_gateway
+
+pub const LINKS_TOOL: str = "find_my_slack_thread"
+priv const LINKS_ABOUT: str = "Find Slack links to the sender's own earlier messages. Use a distinctive literal phrase from their current request. Returns links only, not a complete search."
+priv const LINKS_SCHEMA: str = r#"{"type":"object","properties":{"query":{"type":"string","minLength":3,"maxLength":100,"pattern":"^[\\p{L}\\p{N} .-]+$"}},"required":["query"],"additionalProperties":false}"#
+pub const LINKS_PHRASE: str = "Use a literal phrase from the current request."
+
+/// The channel whose messages this person may get links to here, or none without a rule for exactly this team, channel and person.
+pub fn link_source(c: Config, team: str, channel: str, user: str) -> Option<str> {
+    let rules = json_get(c.slack(), "thread_links")
+    for i in 0..rules.len() {
+        let r = rules.at(i) ?? continue
+        if team != "" && json_text(r, "team") == .Some(team.clone()) && json_text(r, "channel") == .Some(channel.clone()) && json_text(r, "user") == .Some(user.clone()) { return json_text(r, "source") }
+    }
+    .None
+}
+
+/// What the connector vouches for when this message may ask for links. `body` is what its turn is asked.
+priv fn admit_links(c: Config, me: SlackSelf, team: str, m: SlackMessage, f: SlackFacts, body: str) -> Option<EventLinks> {
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    if !internal || team != me.team || (m.channel_type != "channel" && m.channel_type != "group") || !m.mentions(me) { return .None }
+    let source = link_source(c, team, m.channel, m.user) ?? return .None
+    .Some(EventLinks { channel: m.channel.clone(), user: m.user.clone(), source, ts: m.ts.clone(), text: m.text.clone(), body: body.clone(), slack: c.slack().encode() })
+}
+
+priv fn links_spec() -> nako_agent.tools.ToolSpec { nako_agent.tools.ToolSpec { name: LINKS_TOOL.clone(), description: LINKS_ABOUT.clone(), schema: LINKS_SCHEMA.clone() } }
+
+/// Whether this turn is offered the tool. One that goes on after a restart, a move or a worker sees it but can't use it, as in the TypeScript.
+priv fn may_ask_links(c: Config, ask: TurnAsk, who: Teammate) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let user = ask.session.user_id ?? ""
+    if ask.session.source != "slack" || who.scope != "team" || !who.team_workspace || user == "" || user != ask.requester || !access_list("slack-users")?.contains(user) { return false }
+    let e = ask.event ?? return false
+    if e.draft is .Some(_) { return false }
+    let chat = ask.session.chat_id ?? ""
+    let channel = chat_channel(chat).clone()
+    let source = link_source(c, e.team, channel, user) ?? return false
+    if ask.continues { return true }
+    let l = e.links ?? return false
+    ask.row > 0 && e.internal && l.user == user && l.channel == channel && l.source == source
+}
+
+/// The links a turn's own message allows, while the turn runs and its sender still has access.
+priv fn linking_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<EventLinks> needs { sql.Db } {
+    let plan: Option<TurnPlan> = turns.with_mutex { mut t =>
+        let found: Option<TurnPlan> = .None
+        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.links && !l.plan.owner && !l.plan.ask.continues { found = .Some(l.plan.clone()) } }
+        found
+    }
+    let p = plan ?? return .None
+    if !may_go_on(p) { return .None }
+    match p.ask.event { .Some(e) => e.links.clone(), .None => .None }
+}
+
+/// Hands the search to a Slack worker, or refuses it at once.
+priv fn start_links(args: std.json.Value, ctx: nako_agent.tools.ToolContext, up: HostUp, news: std.sync.Shared<std.sync.Mutex<HostNews>>, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer needs { sql.Db } fails { Refused } {
+    let refused = HostAnswer.Done { value: tool_error(LINKS_PHRASE) }
+    if ctx.platform != "slack" { return refused }
+    let l = linking_turn(slack, ctx.turn) ?? return refused
+    let query = json_text(args, "query") ?? ""
+    if !only_keys(args, ["query"]) || link_phrase(l, query) is .None { return refused }
+    if !up.slack { fail Refused { why: "slack isn't connected" } }
+    let send = HostSend { id: "", turn: ctx.turn.clone(), from_chat: ctx.chat_id.clone(), chat: "", thread: .None, text: query, blocks: [], action: "links", links: .Some(l) }
+    .Wait { platform: "slack", id: queue_send(send, "slack", news, slack, discord) }
+}
+
+priv fn links_for_host(me: SlackSelf, send: HostSend) -> std.json.Value needs { SlackWeb, SlackDesk } fails { Refused } {
+    let l = send.links ?? fail Refused { why: LINKS_PHRASE.clone() }
+    if !(SlackDesk.ask(.HostMay { id: send.id.clone() })? is .Yes) { fail Refused { why: "Slack chat unavailable" } }
+    json_object(["links"], [json_strings(find_links(me, l, send.text)?)])
+}
+
+/// Remembers, before the turn can read them, that it was given links.
+priv fn note_links(mut all: SlackTurns, id: str, value: std.json.Value) {
+    let i = all.sends.find_index({ s => s.id == id }) ?? return
+    let l = all.sends[i].links ?? return
+    let turn = all.sends[i].turn.clone()
+    if json_get(value, "links").len() == 0 { return }
+    for key in all.live.keys() { let _ = all.live.modify(key) { mut on => if on.turn.options.key == turn { on.links.push(l.clone()) } } }
+}
+
+/// The phrase to look for, or none unless the sender's current message says it.
+pub fn link_phrase(l: EventLinks, query: str) -> Option<str> {
+    let phrase = nako_agent.text.trim(query)
+    let units = nako_agent.text.units(phrase)
+    if units < 3 || units > 100 || !text_matches(r"[\p{L}\p{N} .-]+", phrase) { return .None }
+    let wanted = std.text.lower(phrase)
+    if std.text.lower(l.body).contains(wanted) && std.text.lower(l.text).contains(wanted) { .Some(wanted) } else { .None }
+}
+
+/// Whether Slack's answers and the settings still let this person have links. Links already given out also need unchanged settings.
+priv fn links_allowed(me: SlackSelf, l: EventLinks, facts: SlackFacts, given: bool) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let internal = match facts.person { .Some(p) => p.internal, .None => false }
+    if !internal || facts.user != l.user || !access_list("slack-users")?.contains(l.user) { return false }
+    let c = get_config()?
+    link_source(c, me.team, l.channel, l.user) == .Some(l.source.clone()) && (!given || c.slack().encode() == l.slack)
+}
+
+/// Whether Slack's own copy of a message is really this person's, typed by them, and still says the phrase.
+priv fn is_own_message(me: SlackSelf, l: EventLinks, phrase: str, m: SlackPast) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    m.user == l.user && is_from_person(me, m.raw) && !mentions_link(m.raw)? && std.text.lower(m.text).contains(phrase)
+}
+
+priv fn slack_link(channel: str, ts: str, root: Option<str>) -> str {
+    let parts = ts.split(".")
+    let tail = parts[1].clone()
+    while tail.len() < 6 { tail.push("0") }
+    "https://slack.com/archives/$channel/p${parts[0]}$tail${match root { .Some(r) => "?thread_ts=$r&cid=$channel", .None => "" }}"
+}
+
+/// Everyone in `channel` must also be in `source`, or a link would tell them of a place they can't see. Both must be private.
+priv fn link_audience(l: EventLinks) -> bool needs { SlackWeb } fails { Refused } {
+    if !slack_private_channel(l.channel)? || !slack_private_channel(l.source)? { return false }
+    let readers = slack_members(l.source)?
+    let here = slack_members(l.channel)?
+    here.contains(l.user) && here.all({ id => readers.contains(id) })
+}
+
+/// Asks Slack and the settings again. Anything unclear means no.
+priv fn links_current(me: SlackSelf, l: EventLinks, given: bool) -> bool needs { SlackWeb, SlackDesk } {
+    try {
+        let facts = SlackFacts { user: l.user.clone(), channel: l.channel.clone(), person: slack_person(me, l.user)?, member: false, channel_type: "" }
+        SlackDesk.ask(.MayLink { links: l.clone(), facts, given })? is .Yes && link_audience(l)?
+    } catch { Refused { .. } => false }
+}
+
+/// Whether an answer may still go out, for everyone whose links its turn was given.
+priv fn all_links_current(me: SlackSelf, links: Vec<EventLinks>) -> bool needs { SlackWeb, SlackDesk } {
+    for l in links { if !links_current(me, l, true) { return false } }
+    true
+}
+
+/// One message as Slack has it now. Slack can also return the thread's first message, which is never taken for it.
+priv fn slack_message_at(channel: str, ts: str, root: Option<str>) -> Option<SlackPast> needs { SlackWeb } fails { Refused } {
+    let body = json_object(["channel", "ts", "oldest", "latest", "inclusive", "limit"], [json_str(channel), json_str(root ?? ts), json_str(ts), json_str(ts), json_str("true"), json_str("2")])
+    let page = history_page("conversations.replies", body) ?? fail Refused { why: "Slack conversations.replies failed" }
+    for m in page.messages { if m.ts == ts && (m.thread ?? ts) == (root ?? ts) { return .Some(m.clone()) } }
+    .None
+}
+
+/// Links to at most three of the sender's own messages. Runs on a Slack worker.
+pub fn find_links(me: SlackSelf, l: EventLinks, query: str) -> Vec<str> needs { SlackWeb, SlackDesk } fails { Refused } {
+    let phrase = link_phrase(l, query) ?? fail Refused { why: LINKS_PHRASE.clone() }
+    if !links_current(me, l, false) { fail Refused { why: "Slack chat unavailable" } }
+    let .Past { messages, .. } = SlackDesk.ask(.LinkRows { links: l.clone(), phrase: phrase.clone() })? else { return [] }
+    let out: Vec<str> = []
+    for row in messages {
+        if !is_message_id(row.ts) || ts_value(row.ts) >= ts_value(l.ts) || (row.thread is .Some(r) && !is_message_id(r)) { continue }
+        let now = slack_message_at(l.source, row.ts, row.thread)? ?? continue
+        if SlackDesk.ask(.IsOwnMessage { links: l.clone(), phrase: phrase.clone(), m: now })? is .Yes { out.push(slack_link(l.source, row.ts, row.thread)) }
+    }
+    out
+}

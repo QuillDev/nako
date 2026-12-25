@@ -1,0 +1,12 @@
+[Unit]
+Description=Nako's front, which keeps listening while Nako restarts
+After=network-online.target
+Conflicts=nako-bun.service nako-bun-supervisor.service nako-portal.service
+
+[Service]
+Type=exec
+UMask=0077
+EnvironmentFile=%h/.config/nako/server.env
+ExecStart=%h/.local/share/nako/blood/current/nako front
+Restart=on-failure
+RestartSec=1

@@ -1,0 +1,92 @@
+namespace nako_server
+
+priv fn offer(nonce: str, terminal: bool) -> Option<Grant> { .Some(Grant { nonce: nonce.clone(), terminal }) }
+
+test "a computer is shared only by answering the last poll's challenge after a poll that offered nothing" {
+    let d = MachineDesk.new()
+    assert !d.hear("ann", "m", "l", "", offer("g1", false), false, false, "c1", 1)
+    assert !d.hear("ann", "m", "l", "c1", offer("g1", false), false, false, "c2", 2)
+    assert !d.hear("ann", "m", "l", "c2", .None, false, false, "c3", 3)
+    assert d.hear("ann", "m", "l", "c3", offer("g1", false), false, false, "c4", 4)
+    assert d.hear("ann", "m", "l", "c4", offer("g1", false), false, false, "c5", 5)
+    // A replayed poll ends sharing, and the same offer never starts again.
+    assert !d.hear("ann", "m", "l", "c4", offer("g1", false), false, false, "c6", 6)
+    assert !d.hear("ann", "m", "l", "c6", .None, false, false, "c7", 7)
+    assert !d.hear("ann", "m", "l", "c7", offer("g1", false), false, false, "c8", 8)
+    assert !d.hear("ann", "m", "l", "c8", .None, false, false, "c9", 9)
+    assert d.hear("ann", "m", "l", "c9", offer("g2", false), false, false, "d1", 10)
+    // Neither the terminal nor another sign-in can be slipped into an offer that stands.
+    assert !d.hear("ann", "m", "l", "d1", offer("g2", true), true, false, "d2", 11)
+    assert !d.hear("ann", "m", "l", "d2", .None, false, false, "d3", 12)
+    assert !d.hear("ann", "m", "other", "d3", offer("g3", false), false, false, "d4", 13)
+    // Silence for 25 seconds starts it over.
+    assert !d.hear("ann", "m", "l", "d4", .None, false, false, "d5", 14)
+    assert !d.hear("ann", "m", "l", "d5", offer("g4", false), false, false, "d6", 14 + PRESENT_NS)
+}
+
+test "a forgotten computer's key never pairs again, and accounts don't see each other's" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        create_portal_tables()?
+        provide { PortalStore.Sqlite(false) } {
+            assert PortalStore.pair_machine("i1", "ann", "k", "Mac", "macos")? is .Paired { .. }
+            let again = match PortalStore.pair_machine("i2", "ann", "k", "Mac", "macos")? { .Paired { id } => id.clone(), _ => "" }
+            assert again == "i1" && PortalStore.has_machine("ann", "i1", .Some("k"))?
+            assert !PortalStore.has_machine("ann", "i1", .Some("x"))? && !PortalStore.has_machine("bob", "i1", .None)?
+            assert !PortalStore.forget_machine("bob", "i1")? && PortalStore.forget_machine("ann", "i1")?
+            assert PortalStore.pair_machine("i3", "ann", "k", "Mac", "macos")? is .Removed
+            assert !PortalStore.has_machine("ann", "i1", .Some("k"))?
+        }
+    }
+}
+
+test "a computer's name can't hide characters, and only a whole JPEG has a size" {
+    assert is_machine_name("Quill's Mac é") && !is_machine_name(" ") && !is_machine_name("a\u{202e}b") && !is_machine_name("a\nb") && !is_machine_name("x".repeat(129))
+    let jpeg: Vec<u8> = [255, 216, 255, 192, 0, 11, 8, 0, 100, 0, 200, 1, 0, 0, 0, 255, 217]
+    assert jpeg_size(jpeg) == .Some((200u64, 100u64))
+    assert jpeg_size(jpeg.slice(0, 15)) is .None
+}
+
+test "a message reaches a shared computer's chat only from its signed-in person, as text, while it is shared" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    provide { std.sys.Clock.Live } {
+        let now = std.sys.Clock.now()
+        realm.with_mutex { mut r =>
+            let g = Grant { nonce: "g", terminal: true, lease: "h", chat: "machine-1", session: "s1" }
+            r.machines.live.insert("m", Presence { account: "ann", login: "l", challenge: "c", until: now + PRESENT_NS, ready: false, grant: .Some(g), used: Set.new() })
+        }
+        assert seat_for(realm, "s1", "machine-1", "open the browser", false, true) == "terminal"
+        assert seat_for(realm, "s1", "machine-1", "hi", false, false) == "Use direct text only"
+        assert seat_for(realm, "s1", "machine-1", "hi", true, true) == "Use direct text only"
+        assert seat_for(realm, "s1", "machine-1", "/model x", false, true) == "Use direct text only"
+        assert seat_for(realm, "s2", "machine-1", "hi", false, true) == NOT_SHARED
+        assert seat_for(realm, "s1", "ordinary", "hi", true, false) == "ordinary"
+        // Another hold can't take it back. Its own does, and then the chat is over but the computer is still shared.
+        realm.with_mutex { mut r => r.machines.let_go("m", "other") }
+        assert seat_for(realm, "s1", "machine-1", "hi", false, true) == "terminal"
+        realm.with_mutex { mut r => r.machines.let_go("m", "h") }
+        assert seat_for(realm, "s1", "machine-1", "hi", false, true) == NOT_SHARED
+        assert realm.with_mutex { mut r => r.machines.cancels.len() == 1 && (match r.machines.live.lookup("m") { .Some(p) => p.grant.is_some(), .None => false }) }
+    }
+}
+
+priv fn seat_for(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, chat: str, text: str, files: bool, direct: bool) -> str needs { std.sys.Clock } {
+    try { match desktop_seat(realm, session, chat, text, files, direct)? { .Some(s) => if s.terminal { "terminal" } else { "screen" }, .None => "ordinary" } } catch { Refused { message, .. } => message }
+}
+
+test "a restart waits for a shared computer, and none starts sharing until it is given up on" {
+    let d = MachineDesk.new()
+    assert !d.hear("ann", "m", "l", "", .None, false, false, "c1", 1)
+    assert d.shared(1) == 0 && d.hear("ann", "m", "l", "c1", offer("g1", false), false, false, "c2", 2)
+    assert d.shared(2) == 1 && !d.retire(2)
+    // The refusal changed nothing.
+    assert d.hear("ann", "m", "l", "c2", offer("g1", false), false, false, "c3", 3)
+    assert !d.hear("ann", "m", "l", "c3", .None, false, false, "c4", 4)
+    assert d.shared(4) == 0 && d.retire(4)
+    assert !d.hear("ann", "m", "l", "c4", offer("g2", false), false, false, "c5", 5)
+    d.unretire()
+    assert !d.hear("ann", "m", "l", "c5", .None, false, false, "c6", 6)
+    assert d.hear("ann", "m", "l", "c6", offer("g2", false), false, false, "c7", 7)
+    // One that went silent no longer holds a restart up.
+    assert d.shared(7 + PRESENT_NS) == 0
+}

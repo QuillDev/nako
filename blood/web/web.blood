@@ -1,0 +1,413 @@
+/// Runs the desktop app one turn per browser frame. Nothing may wait here, so an ask that needs a reply is run again once the page has it.
+namespace nako_web
+
+@derive(abi.C)
+pub shareable extern service Js {
+    fn now() -> f64 = "nako_web_now";
+    fn wall() -> f64 = "nako_web_wall";
+    /// Seconds east of UTC at `ms`.
+    fn zone(ms: f64) -> f64 = "nako_web_zone";
+    /// The status of the running job's next request, 0 while its reply is on the way, or -1 when the server can't be reached.
+    fn send(method: [u8], url: [u8], kind: [u8], body: [u8]) -> i32 = "nako_web_send";
+    /// Each of these returns the size, and fills `out` when it is big enough. -1 is missing.
+    fn reply(mut out: [u8]) -> i32 = "nako_web_reply";
+    fn kept(name: [u8], mut out: [u8]) -> i32 = "nako_web_kept";
+    fn asset(name: [u8], mut out: [u8]) -> i32 = "nako_web_asset";
+    fn file(path: [u8], mut out: [u8]) -> i32 = "nako_web_file";
+    /// The files chosen, a path a line.
+    fn pick(picture: i32, mut out: [u8]) -> i32 = "nako_web_pick";
+    fn pasted(mut out: [u8]) -> i32 = "nako_web_pasted";
+    fn keep(name: [u8], body: [u8]) -> i32 = "nako_web_keep";
+    fn save(name: [u8], bytes: [u8]) -> i32 = "nako_web_save";
+    fn link(url: [u8]) -> i32 = "nako_web_link";
+    /// Tells the server which chat is open.
+    fn watch(text: [u8]) = "nako_web_watch";
+    fn begin(job: u32) = "nako_web_begin";
+    /// Ends the running job. 1 when it has to run again.
+    fn end() -> i32 = "nako_web_end";
+    fn sign_in() = "nako_web_sign_in";
+    /// Shows the HTML file or PDF at `url` from `top` points down, or takes it away when `url` is empty.
+    fn page(url: [u8], top: f64) = "nako_web_page";
+    /// Ends the live connection. The page starts over once someone is signed in again.
+    fn signed_out() = "nako_web_signed_out";
+    /// Shows a notification. `nako_web_alerted` says what became of it.
+    fn alert(session: [u8], title: [u8], body: [u8]) = "nako_web_alert";
+    /// Plays one file at a time. `nako_web_playing` and `nako_web_film` report on it.
+    fn play_open(id: f64, url: [u8], video: i32) = "nako_web_play_open";
+    fn play_close() = "nako_web_play_close";
+    fn play(on: i32) = "nako_web_play";
+    fn play_seek(seconds: f64) = "nako_web_play_seek";
+    fn play_rate(rate: f64) = "nako_web_play_rate";
+    fn play_loud(at: f64, muted: i32) = "nako_web_play_loud";
+    /// Starts or stops the microphone. What it hears comes through `nako_web_sound`.
+    fn record(on: i32) = "nako_web_record";
+    /// Starts or ends a call's microphone and speaker. What it hears comes through `nako_web_call_sound`.
+    fn call(id: f64, on: i32) = "nako_web_call";
+    fn call_play(pcm: [u8]) = "nako_web_call_play";
+    /// Whether this browser can play a desktop's video.
+    fn can_watch() -> i32 = "nako_web_can_watch";
+    /// Plays the video at `url` for `ticket`, or stops it when `ticket` is empty. Pictures come through `nako_web_screen`.
+    fn screen(url: [u8], ticket: [u8], jpeg: i32) = "nako_web_screen_open";
+}
+
+priv layer Page: std.sys.Clock needs { Js } {
+    fn now() -> u64 { (Js.now() * 1_000_000.0).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (Js.wall() * 1_000_000.0).to_i64() } }
+    fn zone_offset(at: std.time.Timestamp) -> i64 { Js.zone(at.ns.to_f64() / 1_000_000.0).to_i64() }
+    fn sleep(d: std.time.Duration) {}
+}
+
+priv fn whole(size: i32, fill: |mut [u8]| -> i32) -> Option<Vec<u8>> {
+    if size < 0 { return .None }
+    let out: Vec<u8> = Vec.zeroed_u8(size.to_u64())
+    if size > 0 { let _ = fill(mut out) }
+    .Some(out)
+}
+
+priv fn words(bytes: Option<Vec<u8>>) -> Option<str> { if bytes is .Some(b) { .Some(std.text.from_utf8_lossy(b)) } else { .None } }
+
+priv fn listed(bytes: Option<Vec<u8>>) -> Option<Vec<str>> { if words(bytes) is .Some(text) { .Some([line.clone() for line in text.split("\n") if line.len() > 0]) } else { .None } }
+
+priv layer Fetch: nako_desktop.Wire needs { Js } {
+    fn send(server: nako_desktop.Server, move request: http.ClientRequest) -> nako_desktop.WireReply fails { nako_desktop.Refused } {
+        let kind = request.headers.get("Content-Type") ?? ""
+        let method: str = if request.method is .Get { "GET" } else { "POST" }
+        let status = match request.body {
+            .Empty => Js.send(method, request.url, kind, [])
+            .Bytes { data } => Js.send(method, request.url, kind, data)
+            .Text { data } => Js.send(method, request.url, kind, data)
+            .Json { data } => Js.send(method, request.url, "application/json", data)
+        }
+        if status <= 0 { fail nako_desktop.Refused { message: nako_desktop.AWAY } }
+        let none: [u8; 0] = []
+        nako_desktop.WireReply { status: status.to_u32(), body: whole(Js.reply(mut none)) { mut out => Js.reply(mut out) } ?? [] }
+    }
+}
+
+priv layer Tab: nako_desktop.Place needs { Js } {
+    fn fonts() -> str { "fonts" }
+    fn asset(name: str) -> Option<Vec<u8>> { let none: [u8; 0] = []; whole(Js.asset(name, mut none)) { mut out => Js.asset(name, mut out) } }
+    fn kept(name: str) -> Option<str> { let none: [u8; 0] = []; words(whole(Js.kept(name, mut none)) { mut out => Js.kept(name, mut out) }) }
+    fn keep(name: str, body: str) -> bool { Js.keep(name, body) == 1 }
+    fn read(path: str, most: u64) -> Option<Vec<u8>> {
+        let none: [u8; 0] = []
+        let size = Js.file(path, mut none)
+        if size > 0 && size.to_u64() > most { return .None }
+        whole(size) { mut out => Js.file(path, mut out) }
+    }
+    fn save(name: str, bytes: Vec<u8>) -> Option<str> { if Js.save(name, bytes) == 1 { .Some(name.clone()) } else { .None } }
+    fn pick(what: nako_desktop.Picking) -> Option<Vec<str>> {
+        let picture: i32 = if what is .Picture { 1 } else { 0 }
+        let none: [u8; 0] = []
+        listed(whole(Js.pick(picture, mut none)) { mut out => Js.pick(picture, mut out) })
+    }
+    /// The browser shows a PDF itself.
+    fn paper(pdf: Vec<u8>, at: u64, side: u64) -> nako_desktop.PaperDrawn { .NoTool }
+    fn pasted() -> Vec<str> { let none: [u8; 0] = []; listed(whole(Js.pasted(mut none)) { mut out => Js.pasted(mut out) }) ?? [] }
+}
+
+priv enum Work { Ask(nako_desktop.Ask), File(nako_desktop.FileAsk), Tab(nako_desktop.TabAsk), Desk(nako_desktop.DeskAsk), Words { id: u64, pcm: Vec<u8> }, Check, Leave { server: nako_desktop.Server } }
+
+priv struct Job { id: u32, turn: u64, work: Work }
+
+priv linear struct Channels {
+    line: std.sync.Shared<std.sync.Mutex<nako_desktop.Server>>,
+    signs: std.sync.Channel<nako_desktop.SignAsk>, alerts: std.sync.Channel<nako_desktop.Alert>, asks: std.sync.Channel<nako_desktop.Ask>, pages: std.sync.Channel<nako_desktop.Ask>,
+    news: std.sync.Channel<nako_desktop.News>, watch: std.sync.Channel<str>, links: std.sync.Channel<str>, files: std.sync.Channel<nako_desktop.FileAsk>, tabs: std.sync.Channel<nako_desktop.TabAsk>,
+    desks: std.sync.Channel<nako_desktop.DeskAsk>, views: std.sync.Channel<nako_desktop.ViewAsk>, voice: std.sync.Channel<nako_desktop.VoiceAsk>, looks: std.sync.Channel<bool>,
+    media: std.sync.Channel<nako_desktop.MediaAsk>, updates: std.sync.Channel<nako_desktop.UpdateAsk>,
+}
+
+/// What the microphone has heard. `id` is 0 while it's off.
+priv struct Recording { id: u64 = 0, pcm: Vec<u8> = [], told: u64 = 0, from: u64 = 0 }
+
+/// The desktop on show. One round runs at a time, as `job`, on the asks and sounds taken when it began.
+priv struct View {
+    /// The ticket whose video is playing, whether it stopped, and whether this browser failed to play it.
+    shown: str = "", lost: bool = false, bad: bool = false
+    w: nako_desktop.Watching = nako_desktop.Watching {}, server: nako_desktop.Server, job: u32 = 0, due: u64 = 0
+    asks: Vec<nako_desktop.ViewAsk> = [], sounds: Vec<nako_desktop.Heard> = [], taken: Vec<nako_desktop.ViewAsk> = [], heard: Vec<nako_desktop.Heard> = []
+}
+
+priv struct Main { r: ui.app.Runner<ui.app.Main, nako_desktop.Msg>, s: nako_desktop.State, k: nako_desktop.Kept, jobs: Vec<Job> = [], next: u32 = 1, rec: Recording = Recording {}, view: View, out: bool = false, page: str = "" }
+
+priv linear struct App { ch: Channels, main: Main }
+
+/// Runs one ask on lines of its own. What it says counts only when every reply it wanted was there.
+priv fn run_job(ch: Channels, job: Job) -> bool needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+    let said: std.sync.Channel<nako_desktop.News> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move said)
+    Js.begin(job.id)
+    match job.work {
+        .Ask(ask) => { let one: std.sync.Channel<nako_desktop.Ask> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_asks(ch.line, one, said); std.sync.Channel.release(move one) },
+        .File(ask) => { let one: std.sync.Channel<nako_desktop.FileAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_files(ch.line, one, said); std.sync.Channel.release(move one) },
+        .Tab(ask) => { let one: std.sync.Channel<nako_desktop.TabAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_tabs(ch.line, one, said); std.sync.Channel.release(move one) },
+        .Desk(ask) => { let one: std.sync.Channel<nako_desktop.DeskAsk> = std.sync.Channel.new(0); let _ = one.send(ask.clone()); one.close(); nako_desktop.answer_desks(ch.line, one, said); std.sync.Channel.release(move one) },
+        .Words { id, pcm } => {
+            let sound = std.bytes.Bytes.new()
+            sound.push_bytes(pcm)
+            let item = try { nako_desktop.News.Heard { id, text: nako_desktop.transcribe(nako_desktop.server_on(ch.line), sound)? } } catch { nako_desktop.Refused { message } => nako_desktop.News.NotHeard { id, error: message } }
+            let _ = said.send(move item)
+        },
+        .Check => { let me = (try nako_desktop.read<nako_desktop.Me>(nako_desktop.server_on(ch.line), "/api/me")).ok(); if me is .Some(m) && !m.signed_in { let _ = said.send(nako_desktop.News.SignedOut) } },
+        .Leave { server } => { let _ = try nako_desktop.call(server, http.ClientRequest.post("${server.url}/api/logout").with_json_body("{}")) },
+    }
+    if Js.end() == 1 { return false }
+    while said.try_recv() is .Ok(item) { let _ = ch.news.send(move item) }
+    true
+}
+
+priv fn take_job(ch: Channels, mut m: Main, move work: Work) needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+    let job = Job { id: m.next, turn: nako_desktop.server_on(ch.line).turn, work }
+    m.next += 1
+    if !run_job(ch, job) { m.jobs.push(move job) }
+}
+
+/// Runs the round from its start on copies, which count only once every reply it wanted was there.
+priv fn run_view(ch: Channels, mut m: Main) needs { Js, nako_desktop.Wire, std.sys.Clock } {
+    let said: std.sync.Channel<nako_desktop.News> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move said)
+    let asks: std.sync.Channel<nako_desktop.ViewAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move asks)
+    let calls: std.sync.Channel<nako_desktop.CallAsk> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move calls)
+    let heard: std.sync.Channel<nako_desktop.Heard> = std.sync.Channel.new(0)
+    defer std.sync.Channel.release(move heard)
+    for ask in m.view.taken { let _ = asks.send(ask.clone()) }
+    for item in m.view.heard { let _ = heard.send(item.clone()) }
+    let w = m.view.w.clone()
+    let server = m.view.server.clone()
+    Js.begin(m.view.job)
+    nako_desktop.view_round(ch.line, mut server, mut w, asks, calls, heard, said)
+    if Js.end() == 1 { return }
+    m.view.due = std.sys.Clock.now() + w.wait_ns
+    m.view.w = w
+    m.view.server = server
+    m.view.job = 0
+    let ticket: str = if m.view.w.video { m.view.w.ticket.clone() } else { "" }
+    if ticket != m.view.shown {
+        m.view.shown = ticket.clone()
+        m.view.lost = false
+        let at = if m.view.w.machine.len() > 0 { "machines/${nako_desktop.segment(m.view.w.machine)}" } else { "desktops/${nako_desktop.segment(m.view.w.name)}" }
+        Js.screen("${m.view.server.url}/api/$at/video", ticket, if m.view.w.machine.len() > 0 { 1 } else { 0 })
+    }
+    m.view.taken = []
+    m.view.heard = []
+    while calls.try_recv() is .Ok(ask) { match ask { .Start { id } => Js.call(id.to_f64(), 1), .End => Js.call(0.0, 0), .Play(pcm) => Js.call_play(pcm) } }
+    while said.try_recv() is .Ok(item) { let _ = ch.news.send(move item) }
+}
+
+priv fn poll_view(ch: Channels, mut m: Main) needs { Js, nako_desktop.Wire, std.sys.Clock } {
+    while ch.views.try_recv() is .Ok(ask) { m.view.asks.push(ask.clone()) }
+    if m.view.job != 0 || (m.view.asks.len() == 0 && (m.view.w.name.len() == 0 || std.sys.Clock.now() < m.view.due)) { return }
+    m.view.taken = std.mem.replace(mut m.view.asks, [])
+    m.view.heard = std.mem.replace(mut m.view.sounds, [])
+    m.view.w.plays = !m.view.bad && Js.can_watch() == 1
+    m.view.w.plays_own = true
+    m.view.w.lost = std.mem.replace(mut m.view.lost, false)
+    m.view.job = m.next
+    m.next += 1
+    run_view(ch, mut m)
+}
+
+priv fn take_media(ch: Channels, ask: nako_desktop.MediaAsk) needs { Js } {
+    match ask {
+        .Open { id, file } => Js.play_open(id.to_f64(), "${nako_desktop.server_on(ch.line).url}${nako_desktop.file_url(file, false)}", if nako_desktop.is_video(file.path) { 1 } else { 0 }),
+        .Close => Js.play_close(),
+        .Play(on) => Js.play(if on { 1 } else { 0 }),
+        .Seek { at, .. } => Js.play_seek(at.to_f64() / 1_000_000_000.0),
+        .Rate(rate) => Js.play_rate(rate.to_f64() / 1000.0),
+        .Loud { at, muted } => Js.play_loud(at.to_f64() / 1000.0, if muted { 1 } else { 0 }),
+    }
+}
+
+priv fn take_voice(ch: Channels, mut m: Main, ask: nako_desktop.VoiceAsk) needs { Js, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+    if ask is .Start { id } { m.rec = Recording { id }; Js.record(1); return }
+    if m.rec.id == 0 { return }
+    Js.record(0)
+    let had = std.mem.replace(mut m.rec, Recording {})
+    if ask is .Finish { take_job(ch, mut m, .Words { id: had.id, pcm: had.pcm.clone() }) }
+}
+
+priv fn turn(ch: Channels, mut m: Main) -> u32 needs { Js, ui.WindowHost, nako_desktop.Wire, nako_desktop.Place, std.sys.Clock } {
+    let l = nako_desktop.Lines { line: ch.line, signs: ch.signs, alerts: ch.alerts, asks: ch.asks, pages: ch.pages, news: ch.news, watch: ch.watch, links: ch.links, files: ch.files, tabs: ch.tabs, desks: ch.desks, views: ch.views, voice: ch.voice, looks: ch.looks, media: ch.media, updates: ch.updates }
+    let done = nako_desktop.turn_window(l, mut m.r, mut m.s, mut m.k)
+    while ch.asks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
+    while ch.pages.try_recv() is .Ok(ask) { take_job(ch, mut m, .Ask(ask.clone())) }
+    while ch.files.try_recv() is .Ok(ask) { take_job(ch, mut m, .File(ask.clone())) }
+    while ch.tabs.try_recv() is .Ok(ask) { take_job(ch, mut m, .Tab(ask.clone())) }
+    while ch.desks.try_recv() is .Ok(ask) { take_job(ch, mut m, .Desk(ask.clone())) }
+    while ch.signs.try_recv() is .Ok(ask) { match ask { .End { server } => take_job(ch, mut m, .Leave { server: server.clone() }), .Start { .. } => Js.sign_in(), .Cancel => () } }
+    while ch.watch.try_recv() is .Ok(session) { Js.watch(nako_desktop.watch_text(session)); let _ = ch.news.send(nako_desktop.News.Watched { session: session.clone() }) }
+    while ch.links.try_recv() is .Ok(url) { if Js.link(url) != 1 { let _ = ch.news.send(nako_desktop.News.NotOpened { url: url.clone() }) } }
+    while ch.alerts.try_recv() is .Ok(alert) { Js.alert(alert.session, alert.title, alert.body) }
+    poll_view(ch, mut m)
+    while ch.voice.try_recv() is .Ok(ask) { take_voice(ch, mut m, ask) }
+    while ch.media.try_recv() is .Ok(ask) { take_media(ch, ask) }
+    while ch.updates.try_recv() is .Ok(_) {}
+    let page: str = if m.s.modal is .Page { file } { "${m.s.origin}${nako_desktop.file_url(file, false)}" } else { "" }
+    if page != m.page { m.page = page; Js.page(m.page, nako_desktop.PAGE_BAR.to_f64()) }
+    if !m.out && m.s.screen != .Main { m.out = true; Js.signed_out() }
+    if done is .None { 1 } else { 0 }
+}
+
+priv fn drop_app(move app: App) {
+    let App { ch, .. } = move app
+    let Channels { line, signs, alerts, asks, pages, news, watch, links, files, tabs, desks, views, voice, looks, media, updates } = move ch
+    std.sync.Shared.release_mutex(move line)
+    std.sync.Channel.release(move signs)
+    std.sync.Channel.release(move alerts)
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move pages)
+    std.sync.Channel.release(move news)
+    std.sync.Channel.release(move watch)
+    std.sync.Channel.release(move links)
+    std.sync.Channel.release(move files)
+    std.sync.Channel.release(move tabs)
+    std.sync.Channel.release(move desks)
+    std.sync.Channel.release(move views)
+    std.sync.Channel.release(move voice)
+    std.sync.Channel.release(move looks)
+    std.sync.Channel.release(move media)
+    std.sync.Channel.release(move updates)
+}
+
+@export("nako_web_open")
+pub fn open(origin: [u8]) -> u64 {
+    provide { Js, ui.WindowHost, Page, Tab } {
+        let (r, s, k) = nako_desktop.open_window(false)
+        let url = std.text.from_utf8_lossy(origin)
+        s.origin = url.clone()
+        s.in_tab = true
+        // The browser keeps the real login to itself. This only says there is one.
+        s.server = nako_desktop.Server { url, cookie: "browser", turn: 1 }
+        s.screen = .Main
+        let seen = s.server.clone()
+        let ch = Channels { line: std.sync.Shared.new_mutex(s.server.clone()), signs: std.sync.Channel.new(0), alerts: std.sync.Channel.new(0), asks: std.sync.Channel.new(0), pages: std.sync.Channel.new(0), news: std.sync.Channel.new(0), watch: std.sync.Channel.new(0), links: std.sync.Channel.new(0), files: std.sync.Channel.new(0), tabs: std.sync.Channel.new(0), desks: std.sync.Channel.new(0), views: std.sync.Channel.new(0), voice: std.sync.Channel.new(0), looks: std.sync.Channel.new(0), media: std.sync.Channel.new(0), updates: std.sync.Channel.new(0) }
+        match move std.hot.try_box_new<App>(App { ch: move ch, main: Main { r, s, k, view: View { server: seen } } }) { .Ok(id) => id, .Err(app) => { drop_app(move app); 0 } }
+    }
+}
+
+/// One turn. Returns 0 once the app is over.
+@export("nako_web_turn")
+pub fn step(app: u64) -> u32 {
+    provide { Js, ui.WindowHost, Page, Fetch, Tab } {
+        std.hot.with_box_mut<App, u32>(app) { mut a => turn(a.ch, mut a.main) }
+    }
+}
+
+/// Runs a waiting job again, now that the page has another of its replies.
+@export("nako_web_ready")
+pub fn ready(app: u64, id: u32) {
+    provide { Js, Page, Fetch, Tab } {
+        std.hot.with_box_mut<App, ()>(app) { mut a =>
+            let now = nako_desktop.server_on(a.ch.line).turn
+            let left: Vec<Job> = []
+            let waiting = std.mem.replace(mut a.main.jobs, [])
+            for job in move waiting {
+                // What an earlier login asked for is dropped.
+                if job.turn != now && !(job.work is .Leave { .. }) { continue }
+                if job.id != id || !run_job(a.ch, job) { left.push(move job) }
+            }
+            a.main.jobs = move left
+            if a.main.view.job == id { run_view(a.ch, mut a.main) }
+        }
+    }
+}
+
+/// A message from the live connection.
+@export("nako_web_heard")
+pub fn heard(app: u64, text: [u8]) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        if (try std.json.decode_bytes<nako_desktop.Frame>(text)).ok() is .Some(frame) { let _ = a.ch.news.send(nako_desktop.News.Frame { frame }) }
+    }
+}
+
+@export("nako_web_linked")
+pub fn linked(app: u64, on: u32) {
+    provide { Js, Page, Fetch, Tab } {
+        std.hot.with_box_mut<App, ()>(app) { mut a =>
+            let _ = a.ch.news.send(nako_desktop.News.Linked { linked: on == 1 })
+            // A socket refused for its login looks like any other drop, so ask.
+            if on == 0 { take_job(a.ch, mut a.main, .Check) }
+        }
+    }
+}
+
+@export("nako_web_light")
+pub fn light(app: u64, on: u32) { std.hot.with_box_mut<App, ()>(app) { mut a => let _ = a.ch.looks.send(on == 1) } }
+
+/// What became of a notification: 1 when it was clicked, 2 when the test one is up, 0 when it couldn't be shown.
+@export("nako_web_alerted")
+pub fn alerted(app: u64, clicked: u32, session: [u8]) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        let _ = a.ch.news.send(if clicked == 1 { nako_desktop.News.AlertClicked { session: std.text.from_utf8_lossy(session), token: "" } } else if clicked == 2 { nako_desktop.News.AlertShown } else { nako_desktop.News.AlertFailed })
+    }
+}
+
+/// How the player stands. Times are in seconds, and `len` is below zero until known.
+@export("nako_web_playing")
+pub fn playing(app: u64, id: f64, state: i32, pos: f64, len: f64) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        let now = nako_desktop.Heading { state: state.to_i64(), pos: (pos * 1_000_000_000.0).to_i64(), len: if len < 0.0 { -1 } else { (len * 1_000_000_000.0).to_i64() } }
+        let _ = a.ch.news.send(nako_desktop.News.Playing { id: id.to_u64(), now })
+    }
+}
+
+@export("nako_web_film")
+pub fn film(app: u64, id: f64, w: u32, h: u32, rgba: [u8]) {
+    std.hot.with_box_mut<App, ()>(app) { mut a => let _ = a.ch.news.send(nako_desktop.News.Film { id: id.to_u64(), art: nako_desktop.Pixels { path: "", w, h, rgba: rgba.to_vec() } }) }
+}
+
+/// Sound from the microphone, or nothing when it couldn't be opened.
+@export("nako_web_sound")
+pub fn sound(app: u64, pcm: [u8]) {
+    provide { Js, Page } {
+        std.hot.with_box_mut<App, ()>(app) { mut a =>
+            let id = a.main.rec.id
+            if id == 0 { return }
+            if pcm.len == 0 {
+                a.main.rec = Recording {}
+                let _ = a.ch.news.send(nako_desktop.News.NotHeard { id, error: "Could not open microphone" })
+                return
+            }
+            // Recording past the limit keeps what came before it.
+            if a.main.rec.pcm.len() + pcm.len <= nako_desktop.MOST_BYTES { a.main.rec.pcm.append_move(pcm.to_vec()) }
+            let now = std.sys.Clock.now()
+            if now - a.main.rec.told < 80_000_000 { return }
+            a.main.rec.told = now
+            let level = nako_desktop.loudness(a.main.rec.pcm, a.main.rec.from)
+            a.main.rec.from = a.main.rec.pcm.len()
+            let _ = a.ch.news.send(nako_desktop.News.Speaking { id, secs: a.main.rec.pcm.len() / (nako_desktop.RATE * 2), level })
+        }
+    }
+}
+
+/// Sound from a call's microphone, or nothing once the call lost its microphone or speaker.
+@export("nako_web_call_sound")
+pub fn call_sound(app: u64, id: f64, pcm: [u8]) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        a.main.view.sounds.push(if pcm.len > 0 { nako_desktop.Heard.Sound { id: id.to_u64(), pcm: pcm.to_vec() } } else { nako_desktop.Heard.Lost { id: id.to_u64(), error: "Check your microphone and speakers." } })
+    }
+}
+
+/// A picture of the desktop on show.
+@export("nako_web_screen")
+pub fn screen(app: u64, w: u32, h: u32, rgba: [u8]) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        if a.main.view.shown.len() == 0 { return }
+        a.main.view.w.tries = 0
+        let _ = a.ch.news.send(nako_desktop.News.Screen { name: a.main.view.w.name.clone(), shot: nako_desktop.Pixels { path: nako_desktop.SCREEN, w, h, rgba: rgba.to_vec() } })
+    }
+}
+
+/// The desktop's video stopped. `bad` when this browser can't play it, so still pictures take over.
+@export("nako_web_screen_lost")
+pub fn screen_lost(app: u64, bad: u32) {
+    std.hot.with_box_mut<App, ()>(app) { mut a =>
+        if a.main.view.shown.len() == 0 { return }
+        a.main.view.lost = true
+        a.main.view.due = 0
+        if bad == 1 { a.main.view.bad = true }
+    }
+}

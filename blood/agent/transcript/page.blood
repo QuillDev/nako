@@ -1,0 +1,276 @@
+/// Pages of a chat, read a bounded window at a time and continued across handoffs.
+namespace nako_agent.transcript
+
+priv const RESULT_CHARS: u64 = 2000
+priv const CONTEXT_CHARS: u64 = 80
+priv const RAW_PAGE: i64 = 96
+
+pub struct Page {
+    pub title: str,
+    pub source: str,
+    /// Where to read older messages from; 0 at the start.
+    pub cursor: i64,
+    pub next: Option<i64>,
+    pub refresh_from: Option<i64>,
+    pub messages: Vec<Entry>,
+    pub last_active: Option<f64>,
+}
+
+pub struct Status { pub title: str, pub source: str, pub last_active: Option<f64>, pub messages: Vec<Entry> }
+
+priv fn first_line(text: str) -> str { nako_agent.text.head(nako_agent.text.trim(text).split("\n")[0], CONTEXT_CHARS) }
+
+/// The argument that best says what a call did, on one line.
+pub fn tool_context(args: std.json.Value) -> str {
+    for key in ["command", "path", "url", "query", "pattern", "name", "code"] {
+        if args.get_view(key) is .Some(value) && value.as_str() is .Some(text) && !nako_agent.text.is_blank(text) { return first_line(text) }
+    }
+    if args is .Object { values, .. } {
+        for i in 0..values.len() {
+            if values.get(i).as_str() is .Some(text) && !nako_agent.text.is_blank(text) { return first_line(text) }
+        }
+    }
+    ""
+}
+
+priv fn truthy(text: Option<str>) -> Option<str> { match text { .Some(t) if t != "" => .Some(t.clone()), _ => .None } }
+
+/// Rows as entries, naming each tool from the call before it.
+pub fn project(rows: Vec<nako_agent.db.ShownRow>, results: bool) -> Vec<Entry> {
+    let calls: Map<str, nako_agent.db.ToolCall> = Map.new()
+    let out: Vec<Entry> = []
+    for row in rows {
+        if row.role == "assistant" { for call in nako_agent.db.stored_tool_calls(row.tool_calls) { calls.insert(call.id.clone(), call.clone()) } }
+        if row.role == "tool" {
+            let name = row.tool_name.clone() ?? "tool"
+            let context = ""
+            if calls.get_view(row.tool_call_id ?? "") is .Some(call) {
+                if call.name != "" { name = call.name.clone() }
+                context = tool_context(call.arguments)
+            }
+            out.push(Entry {
+                role: "tool", row_id: row.id, timestamp: row.timestamp, name: .Some(name), context: .Some(context), tool_call_id: truthy(row.tool_call_id),
+                result: if results { .Some(nako_agent.text.head(row.content ?? "", RESULT_CHARS)) } else { .None },
+            })
+            continue
+        }
+        if row.role != "user" && row.role != "assistant" { continue }
+        let kind = row.display_kind ?? ""
+        let text = row.content.clone() ?? ""
+        if kind == "handoff" {
+            // Drawn as a divider with Nako's note, without the bracketed line above it.
+            if text.starts_with("[") && (try text.find("]\n")).ok() is .Some(end) && !text[..end].contains("\n") { text = nako_agent.text.trim_start(text[end + 1..]) }
+            out.push(Entry { role: "user", row_id: row.id, timestamp: row.timestamp, text: .Some(text), origin: .Some(Origin { kind: "handoff", id: row.sender_id.clone() }) })
+            continue
+        }
+        if kind == "owner_response" && row.role == "assistant" {
+            out.push(Entry { role: "assistant", row_id: row.id, timestamp: row.timestamp, text: row.content.clone() })
+            continue
+        }
+        if nako_agent.text.is_blank(text) { continue }
+        let finish = row.finish_reason ?? ""
+        let origin: Option<Origin> = .None
+        if row.role == "user" && truthy(row.sender_type) is .Some(from) { origin = .Some(Origin { kind: from.clone(), id: row.sender_id.clone() }) }
+        out.push(Entry {
+            role: row.role.clone(), row_id: row.id, timestamp: row.timestamp, text: .Some(text.clone()), display_kind: truthy(row.display_kind),
+            ended: row.role == "assistant" && truthy(row.tool_calls) is .None && (finish == "stop" || finish == "end_turn"),
+            origin, reasoning: truthy(row.reasoning),
+        })
+    }
+    out
+}
+
+/// Names tools whose call sits before the window that was read.
+priv fn fill_tools(session: str, mut rows: Vec<Entry>) needs { sql.Db } fails { sql.Error } {
+    for e in mut rows {
+        if e.role != "tool" || (e.context ?? "") != "" { continue }
+        let id = e.tool_call_id.clone() ?? ""
+        if id == "" { continue }
+        if nako_agent.db.tool_call_before(session, e.row_id, id)? is .Some(call) {
+            if call.name != "" { e.name = .Some(call.name.clone()) }
+            e.context = .Some(tool_context(call.arguments))
+        }
+    }
+}
+
+/// The prompts before a window that decide whether its silence markers and restatements show.
+priv fn prompt_context(session: str, first: i64, projected: Vec<Entry>) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let latest: Option<Entry> = .None
+    let before = first
+    while true {
+        let batch = if latest.is_none() { nako_agent.db.message_window(session, .Before { id: before }, 1, .Prompt)? }
+            else { nako_agent.db.message_window(session, .Before { id: before }, 8, .PublishedPrompt)? }
+        let i = batch.rows.len()
+        while i > 0 {
+            i -= 1
+            let one = project([batch.rows[i].clone()], false)
+            if one.len() == 0 { continue }
+            let shown = opened_messages(one)
+            if shown.len() > 0 && shown[0].role == "user" {
+                let out: Vec<Entry> = [one[0].clone()]
+                if latest is .Some(private) { out.push(private.clone()) }
+                return out
+            }
+            if latest.is_none() {
+                latest = .Some(one[0].clone())
+                let again = false
+                for e in projected {
+                    let cleaned = e.clone()
+                    if e.role == "user" { clean_user(mut cleaned); if restated(cleaned.text ?? "").is_some() { again = true } }
+                }
+                if !again { return one }
+            }
+        }
+        if !batch.more { break }
+        before = batch.rows[0].id
+    }
+    match latest { .Some(only) => [only.clone()], .None => [] }
+}
+
+/// The rows after a window that decide whether its last reply ended the turn.
+priv fn following_context(session: str, after: i64, before: Vec<Entry>) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let private = false
+    for e in before { if e.role == "user" { private = !published(e.display_kind) } }
+    let out: Vec<Entry> = []
+    let next = after
+    while true {
+        let batch = nako_agent.db.message_window(session, .From { id: next }, 1, .Projected)?
+        let one = project(batch.rows, false)
+        if one.len() == 0 { break }
+        let loud = !private || one[0].role != "assistant" || !is_silence_marker(one[0].text ?? "")
+        // The immediate neighbor counts even when it is a quiet reply.
+        if out.len() == 0 || loud { out.push(one[0].clone()) }
+        if loud || !batch.more { break }
+        next = batch.rows[0].id + 1
+    }
+    out
+}
+
+priv fn visible_window(session: nako_agent.db.Session, rows: Vec<nako_agent.db.ShownRow>, has_before: bool, has_after: bool) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    if rows.len() == 0 { return [] }
+    let first = rows[0].id
+    let last = rows[rows.len() - 1].id
+    // Members see tool names, not arguments, the text before a call, or private reasoning.
+    let member = session.account_id != "default"
+    let source: Vec<nako_agent.db.ShownRow> = []
+    for row in rows { if !member || truthy(row.tool_calls) is .None { source.push(row.clone()) } }
+    let projected = project(source, false)
+    if member { for e in mut projected { e.reasoning = .None } }
+    let context: Vec<Entry> = if has_before { prompt_context(session.id, first, projected)? } else { [] }
+    let known = context.clone()
+    known.append_cloned(projected)
+    let following: Vec<Entry> = if has_after { following_context(session.id, last + 1, known)? } else { [] }
+    let current = move projected
+    current.append_move(move following)
+    if session.source == "portal" && (session.chat_id ?? "") == "inbox" {
+        let open = if context.len() > 0 { nako_agent.db.post_turn_open(session.id, context[context.len() - 1].row_id, first)? } else { false }
+        mark_posts(mut current, open)
+    }
+    let all = move context
+    all.append_move(move current)
+    let out: Vec<Entry> = []
+    for e in opened_messages(all) { if e.row_id >= first && e.row_id <= last { out.push(e.clone()) } }
+    out
+}
+
+/// The thread this one was handed off from, whose rows read as the same chat above it.
+priv fn handed_from(session: nako_agent.db.Session) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let parent_id = session.parent_session_id ?? ""
+    if parent_id == "" || (session.chat_id ?? "") == "" || session.account_id == "" { return .None }
+    let .Some(parent) = nako_agent.db.get_session(parent_id)? else { return .None }
+    if (parent.end_reason ?? "") != "handoff" || parent.chat_id != session.chat_id || parent.source != session.source || parent.account_id != session.account_id { return .None }
+    let member = session.account_id != "default"
+    if member && session.source != "portal" { return .None }
+    if session.source == "portal" && (((parent.user_id ?? "") == "member") != member || ((session.user_id ?? "") == "member") != member) { return .None }
+    .Some(parent.clone())
+}
+
+/// One page: the newest, the one before a row, or everything from a row on. Row ids grow across
+/// sessions, so the same cursor reads on in the thread this one came from.
+pub fn read_page(session: nako_agent.db.Session, before: Option<i64>, since: Option<i64>) -> Page needs { sql.Db } fails { sql.Error } {
+    let from = since ?? 0
+    let forward = from > 0
+    let parent = handed_from(session)?
+    if forward && parent is .Some(older_thread) {
+        let start = nako_agent.db.message_window(session.id, .From { id: 1 }, 1, .All)?
+        if start.rows.len() > 0 && from < start.rows[0].id {
+            let older = read_page(older_thread, .None, since)?
+            if older.next.is_none() { older.next = .Some(start.rows[0].id) }
+            return older
+        }
+    }
+    let edge: nako_agent.db.WindowEdge = if forward { .From { id: from } } else { match before { .Some(id) => .Before { id }, .None => .Newest } }
+    let batch = nako_agent.db.message_window(session.id, edge, RAW_PAGE, .All)?
+    if parent is .Some(older_thread) && before.is_some() && batch.rows.len() == 0 { return read_page(older_thread, before, .None)? }
+    let first: i64 = if batch.rows.len() > 0 { batch.rows[0].id } else { from }
+    let own = own_page(session, batch, before, since, parent.is_some())?
+    // A thread that just started shows the end of the one before it too, so it opens as one chat.
+    let whole = own.cursor == (if batch.rows.len() > 0 { first } else { 0 })
+    if parent is .Some(older_thread) && before.is_none() && !forward && own.messages.len() < PAGE_MESSAGES && whole {
+        let older = read_page(older_thread, if own.cursor > 0 { .Some(own.cursor) } else { .None }, .None)?
+        own.cursor = older.cursor
+        let messages = older.messages.clone()
+        messages.append_cloned(own.messages)
+        own.messages = move messages
+    }
+    own
+}
+
+priv fn own_page(session: nako_agent.db.Session, batch: nako_agent.db.Window, before: Option<i64>, since: Option<i64>, continues: bool) -> Page needs { sql.Db } fails { sql.Error } {
+    let from = since ?? 0
+    let forward = from > 0
+    let count = batch.rows.len()
+    let eligible = visible_window(session, batch.rows, forward || batch.more, if forward { batch.more } else { before.is_some() })?
+    let first = if count > 0 { batch.rows[0].id } else { from }
+    let last: Option<i64> = if count > 0 { .Some(batch.rows[count - 1].id) } else { .None }
+    let more_before = if forward { nako_agent.db.has_rows_before(session.id, first)? } else { batch.more }
+    let start = if forward { 0 } else { page_start(eligible) }
+    let messages = eligible.slice(start, eligible.len())
+    if session.source == "slack" { readable_slack(mut messages)? }
+    if session.account_id == "default" { fill_tools(session.id, mut messages)? }
+    Page {
+        title: nako_agent.db.display_title(session)?, source: session.source.clone(),
+        cursor: if start > 0 { messages[0].row_id } else if more_before || continues { first } else { 0 },
+        next: if forward && batch.more { .Some((last ?? 0) + 1) } else { .None },
+        refresh_from: if messages.len() > 0 { .Some(messages[messages.len() - 1].row_id) } else { last },
+        last_active: nako_agent.db.last_shown_timestamp(session.id)?,
+        messages: move messages,
+    }
+}
+
+priv fn answers_private_notice(session: str, e: Entry) -> bool needs { sql.Db } fails { sql.Error } {
+    if e.role != "assistant" || !is_silence_marker(e.text ?? "") { return false }
+    let prompt = nako_agent.db.message_window(session, .Before { id: e.row_id }, 1, .Prompt)?
+    prompt.rows.len() > 0 && !published(prompt.rows[0].display_kind)
+}
+
+/// The last spoken messages, and the last tool calls among them.
+pub fn read_status(session: nako_agent.db.Session, last: i64, tools: i64) -> Status needs { sql.Db } fails { sql.Error } {
+    let before: nako_agent.db.WindowEdge = .Newest
+    let spoken: Vec<Entry> = []
+    while spoken.len() < last.to_u64() {
+        let batch = nako_agent.db.message_window(session.id, before, last, .Spoken)?
+        if batch.rows.len() == 0 { break }
+        let first = batch.rows[0].id
+        let projected = project(batch.rows, true)
+        for e in mut projected { if answers_private_notice(session.id, e)? { e.display_kind = .Some("hidden") } }
+        let all: Vec<Entry> = if batch.more { prompt_context(session.id, first, projected)? } else { [] }
+        all.append_move(move projected)
+        let older: Vec<Entry> = []
+        for e in opened_messages(all) { if e.row_id >= first && has_text(e) { older.push(e.clone()) } }
+        older.append_move(move spoken)
+        spoken = move older
+        if !batch.more { break }
+        before = .Before { id: first }
+    }
+    let skip = if spoken.len() > last.to_u64() { spoken.len() - last.to_u64() } else { 0 }
+    let messages = spoken.slice(skip, spoken.len())
+    if tools > 0 {
+        let from = if messages.len() > 0 { messages[0].row_id } else { 0 }
+        let calls = project(nako_agent.db.recent_tools(session.id, from, tools)?, true)
+        fill_tools(session.id, mut calls)?
+        messages.append_move(move calls)
+        messages.sort_by { a, b => a.row_id.cmp(b.row_id) }
+    }
+    Status { title: nako_agent.db.display_title(session)?, source: session.source.clone(), last_active: nako_agent.db.last_shown_timestamp(session.id)?, messages: move messages }
+}

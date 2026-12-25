@@ -1,0 +1,12 @@
+/// A program check.py runs against loopback servers to test nako_tls.
+Package {
+    name: "nako_tls_check"
+    version: "0.1.0"
+    entry: "nako_tls_check.main"
+    deps: [
+        Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    // Only to provide nako_tls. No C symbols of its own.
+    ffi: Ffi {}
+}

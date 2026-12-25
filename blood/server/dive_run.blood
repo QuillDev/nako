@@ -1,0 +1,150 @@
+/// Runs a Dive call: one task moves bytes to and from the program that carries it, the other trades its offer for an answer.
+namespace nako_server
+
+/// Runs the next call in `due` until it is over, on the two threads `may_run_dive` took. The second one looks after sound.
+pub fn run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { nako_tls.C, std.os.Libc, nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); nako_agent.tools.ToolState.give_thread() }
+    let lease = realm.with_mutex { mut r => (try r.dives.due.remove(0)).ok() ?? "" }
+    let env = nako_agent.tools.ToolState.env()
+    let user_home = site.user_home.clone()
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    let seat: Option<DiveDeskSeat> = realm.with_mutex { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].lease.desk.clone(), .None => .None } }
+    if seat is .Some(at) {
+        if !realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].has_sound(), .None => false } }) {
+            if next_run(realm, lease) is .Some(run) { run_hosted(realm, lease, run, at, user_home, env) }
+            return
+        }
+        scope {
+            let sound = fork { keep_sound(realm, lease, site, over.token()) }
+            while await_run(realm, lease) is .Some(run) { run_hosted(realm, lease, run, at, user_home, env) }
+            over.cancel()
+            sound.join_ok()
+        }
+        return
+    }
+    scope {
+        let asking = fork { ask_signal(realm, lease, user_home, env, over.token()); keep_sound(realm, lease, site, over.token()) }
+        let why = try { carry_dive(realm, lease, user_home, env)?; "" } catch { DiveTrouble { why } => why, std.sys.IoError { .. } => MEDIA_FAILED.clone() }
+        if why != "" { realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.end(why) } } }
+        over.cancel()
+        // Before the join, which may wait for a transcription.
+        release_dive(realm, lease)
+        asking.join_ok()
+    }
+}
+
+priv fn run_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: Vec<str>) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    let why = try { carry_hosted(realm, lease, run, at, user_home, env)?; "" } catch { DiveTrouble { why } => why, Refused { message, .. } => message, _ => "Check Freefall and the desktop display." }
+    end_hosted(realm, lease, run, why)
+}
+
+/// Whether a call waits to be run and two spare threads were taken for it. Calls that find no free threads end at once.
+pub fn may_run_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    while true {
+        let lease = realm.with_mutex { mut r => (try r.dives.fresh.remove(0)).ok() ?? "" }
+        if lease == "" { return false }
+        if take_two_threads() { realm.with_mutex { mut r => r.dives.due.push(lease.clone()) }; return true }
+        realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.end("The server is too busy for Dive. Try again in a moment.") } }
+        release_dive(realm, lease)
+    }
+    false
+}
+
+/// Ends every call because the server stops.
+pub fn stop_dives(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with_mutex { mut r => for lease in [s.lease.id.clone() for s in r.dives.sessions] { r.dives.stop(lease, "Nako stopped") } } }
+
+/// A call without both would wait forever, so it takes both or none.
+priv fn take_two_threads() -> bool needs { nako_agent.tools.ToolState } {
+    if !nako_agent.tools.ToolState.take_thread() { return false }
+    if nako_agent.tools.ToolState.take_thread() { return true }
+    nako_agent.tools.ToolState.give_thread()
+    false
+}
+
+/// Only calls the owner saves leave notes.
+pub fn write_dive_notes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str, mut logs: Vec<(str, DiveLog)>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for n in realm.with_mutex({ mut r => r.dives.take_notes(); std.mem.replace(mut r.dives.notes, []) }) {
+        let i = logs.find_index({ l => l.0 == n.0 }) ?? logs.len()
+        if i == logs.len() {
+            logs.push((n.0.clone(), DiveLog.new(home, std.sys.Clock.wall().ns / 1_000_000)))
+            if logs.len() > 32 { let _ = (try logs.remove(0)).ok(); i -= 1 }
+        }
+        logs[i].1.add(n.1, n.2)
+    }
+}
+
+priv fn ask_signal(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, user_home: str, env: Vec<str>, over: std.tasks.CancelToken)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+{
+    while !over.wait_timeout(10_000_000) {
+        let offer = realm.with_mutex { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].call.take_offer(), .None => "" } }
+        if offer == "" { continue }
+        let answer: Option<str> = (try signal_dive(offer, user_home, env, over)).ok()
+        realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.answered(answer) } }
+        return
+    }
+}
+
+priv fn carry_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, user_home: str, env: Vec<str>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DiveTrouble, std.sys.IoError }
+{
+    let voiced = realm.with_mutex { mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].voice.is_some(), .None => false } }
+    let base = env_in(env, "TMPDIR")
+    // Holds the only program the worker may start.
+    let voice_folder = if voiced { "${if base == "" { "/tmp" } else { base }}/skydive-${nako_agent.tools.random_name()}" } else { "" }
+    if voiced {
+        if !voice_folder.starts_with("/") || voice_folder.contains(":") { fail DiveTrouble { why: "Invalid Dive audio directory" } }
+        std.sys.Fs.create_dir_mode(voice_folder, 0o700)?
+    }
+    defer { if voiced { let _ = (try std.sys.Fs.remove_tree(voice_folder)).ok() } }
+    if voiced { make_mic(voice_folder, realm)? }
+    let mic = if voiced { "$voice_folder/mic" } else { "" }
+    let pipe: Vec<std.os.Fd> = Vec.new_linear()
+    defer close_mic(move pipe)
+    let mic_at = std.sys.Clock.now()
+    let cmd = std.sys.command(dive_program("freefall-rtc", user_home, env) ?? fail DiveTrouble { why: "Install Freefall RTC on the gateway first." })
+    cmd.cwd = "/"
+    // It never learns where the Codex login or anything else of the owner's is.
+    cmd.env = .Some(if voice_folder == "" { ["PATH=/dev/null"] } else { ["HOME=$voice_folder", "PATH=$voice_folder"] })
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let unsent = std.bytes.Bytes.new()
+    let heard = std.bytes.Bytes.new()
+    let hand: Option<(u32, u64)> = .None
+    while true {
+        let count: u64 = 0
+        if unsent.len() > 0 {
+            count = try { child.write_some(unsent.view_of())? } catch { std.sys.IoError { kind, path } => { if !(kind is .WouldBlock) { fail std.sys.IoError { kind, path } }; 0 } }
+            unsent.consume(count)
+        }
+        if !feed_mic(realm, lease, mic, mut pipe, mut mic_at) { fail DiveTrouble { why: MIC_LOST.clone() } }
+        let now = std.sys.Clock.now()
+        let lines: Vec<str> = []
+        while true {
+            let end = std.bytes.find_byte(heard.view_of(), 0, heard.len(), '\n')
+            if end == heard.len() { break }
+            lines.push(std.text.from_utf8_lossy(heard.view_of()[..end]))
+            heard.consume(end + 1)
+        }
+        if heard.len() > MAX_LINE { fail DiveTrouble { why: MEDIA_FAILED.clone() } }
+        let open = realm.with_mutex { mut r =>
+            let i = r.dives.at(lease) ?? return false
+            if count > 0 { r.dives.sessions[i].call.wrote(count, now) }
+            for line in lines { r.dives.sessions[i].call.hear(line, now) }
+            pass_screen(mut r, lease, mut hand, now)
+            r.dives.sessions[i].call.go_on(now)
+            unsent.push_bytes(r.dives.sessions[i].call.out.view_of())
+            r.dives.sessions[i].call.out.clear()
+            !r.dives.sessions[i].call.is_closed()
+        }
+        if !open || is_closing(realm) { return }
+        let got = try { child.read_stdout_within(mut heard, if unsent.len() > 0 { 1_000_000 } else { 5_000_000 })? } catch { std.sys.IoError { kind, path } => { if !(kind is .TimedOut) { fail std.sys.IoError { kind, path } }; 1 } }
+        if got == 0 { fail DiveTrouble { why: MEDIA_FAILED.clone() } }
+    }
+}

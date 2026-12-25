@@ -1,0 +1,31 @@
+/// Checks a minisign signature with the system OpenSSL.
+namespace nako_tls
+
+/// A key or signature file, or the same in base64, as its lines.
+priv fn sign_lines(text: str) -> Vec<str> {
+    let plain = text.trim().clone()
+    if !plain.starts_with("untrusted comment:") {
+        let .Some(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(plain), .Standard)).ok() else { return [] }
+        plain = (try std.text.from_utf8(raw)).ok() ?? return []
+    }
+    [line.trim().clone() for line in plain.trim().split("\n")]
+}
+
+priv fn raw_line(lines: Vec<str>, i: u64, len: u64) -> Option<Vec<u8>> {
+    if i >= lines.len() { return .None }
+    let .Some(raw) = (try std.enc.base64_decode_vec(std.bytes.of_str(lines[i]), .Standard)).ok() else { return .None }
+    if raw.len() == len { .Some(raw.clone()) } else { .None }
+}
+
+/// The note signed along with `data` when `key` signed them, or nothing. Older signatures that skip the hash are refused.
+pub fn signed_note(data: [u8], signature: str, key: str) -> Option<str> needs { C } {
+    let .Some(k) = raw_line(sign_lines(key), 1, 42) else { return .None }
+    let lines = sign_lines(signature)
+    let .Some(s) = raw_line(lines, 1, 74) else { return .None }
+    let .Some(whole) = raw_line(lines, 3, 64) else { return .None }
+    let head = "trusted comment: "
+    if !lines[2].starts_with(head) || k[0] != 'E' || k[1] != 'd' || s[0] != 'E' || s[1] != 'D' { return .None }
+    for i in 2..10u64 { if k[i] != s[i] { return .None } }
+    let note = lines[2].replace(head, "")
+    if C.signed(data, k.view_of()[10..42], s.view_of()[10..74], whole.view_of(), std.bytes.of_str(note)) == 1 { .Some(note) } else { .None }
+}

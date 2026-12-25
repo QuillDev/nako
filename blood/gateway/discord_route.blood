@@ -1,0 +1,212 @@
+/// Who a Discord message is from, whether it is for Nako, and which chat it continues. Only Discord's own fields count, never names or text.
+namespace nako_gateway
+
+pub struct DiscordMessage {
+    pub id: str,
+    pub channel: str,
+    /// The server, or None in any direct message.
+    pub guild: Option<str>,
+    pub kind: Option<f64>,
+    pub reply_to: Option<str>,
+    pub user: str,
+    pub name: str,
+    pub text: str,
+    pub human: bool,
+    pub mentions: Vec<str>,
+    pub files: u64,
+    /// The sender's own fields. Discord embeds other people's messages in replies, and those are dropped.
+    pub raw: std.json.Value,
+}
+
+/// Discord's answer about a channel without a server. `Unclear` means it couldn't say.
+@derive(Copy)
+pub enum DiscordPlace { Private, Group, NotTheirs, Unclear }
+
+/// A message that gets a turn.
+pub struct DiscordPlan { pub m: DiscordMessage, pub chat: str, pub kind: str, pub said: str, pub text: str, pub owner: bool,
+    /// Its files, once a worker has downloaded them.
+    pub got: Option<Incoming> = .None }
+
+pub enum DiscordNext {
+    Done,
+    /// Ask Discord about the channel, then call `place_discord` with this token.
+    AskPlace { m: DiscordMessage, token: str, team: bool },
+    Turn { plan: DiscordPlan },
+    /// Someone without access asked for it, and the request is saved.
+    Asked,
+}
+
+priv struct DiscordAccess { token: Option<str>, team: bool }
+
+/// The listed keys that are present, in order. None when a required one is missing.
+priv fn keep_keys(v: std.json.Value, keys: Vec<str>) -> std.json.Value {
+    let names: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for k in keys { if json_has(v, k) { names.push(k.clone()); values.push(json_get(v, k)) } }
+    json_object(names, values)
+}
+
+priv fn keep_each(list: std.json.Value, needed: Vec<str>, extra: Vec<str>) -> Option<std.json.Value> {
+    if !list.is_array() { return .None }
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() {
+        let one: std.json.Value = (list.at_view(i) ?? return .None).to_owned()
+        for k in needed { if json_text(one, k) is .None { return .None } }
+        for k in extra { if !text_or_missing(one, k) { return .None } }
+        let keys = needed.clone()
+        keys.append_cloned(extra)
+        out.push(keep_keys(one, keys))
+    }
+    .Some(json_list(out))
+}
+
+/// None for anything that doesn't have the shape Discord documents.
+pub fn discord_message(v: std.json.Value) -> Option<DiscordMessage> {
+    let id = json_text(v, "id") ?? return .None
+    let channel = json_text(v, "channel_id") ?? return .None
+    let author = json_get(v, "author")
+    let user = json_text(author, "id") ?? return .None
+    let name = json_text(author, "username") ?? return .None
+    if !is_digits(channel, 1, 20) || !is_digits(user, 1, 20) || name.len() == 0 { return .None }
+    if !flag_or_missing(author, "bot") || !flag_or_missing(author, "system") || !text_or_missing(v, "content") { return .None }
+    let guild = json_get(v, "guild_id")
+    if !guild.is_null() && !guild.is_str() { return .None }
+    if json_has(v, "type") && !json_get(v, "type").is_number() { return .None }
+    let about = json_get(v, "message_reference")
+    if json_has(v, "message_reference") && (!about.is_object() || !text_or_missing(about, "message_id")) { return .None }
+    let answered = json_text(about, "message_id")
+    if answered is .Some(a) && !is_digits(a, 1, 20) { return .None }
+    let nothing = json_list([])
+    let mentions = keep_each(if json_has(v, "mentions") { json_get(v, "mentions") } else { nothing.clone() }, ["id"], []) ?? return .None
+    let files = keep_each(if json_has(v, "attachments") { json_get(v, "attachments") } else { nothing.clone() }, ["url", "filename"], ["content_type"]) ?? return .None
+    let text = json_text(v, "content") ?? ""
+    let keys: Vec<str> = ["id", "channel_id"]
+    let values: Vec<std.json.Value> = [json_str(id), json_str(channel)]
+    for k in ["guild_id", "type"] { if json_has(v, k) { keys.push(k.clone()); values.push(json_get(v, k)) } }
+    if json_has(v, "message_reference") { keys.push("message_reference"); values.push(keep_keys(about, ["message_id"])) }
+    keys.push("content"); values.push(json_str(text))
+    keys.push("author"); values.push(keep_keys(author, ["id", "username", "bot", "system"]))
+    for k in ["webhook_id", "application_id"] { if json_has(v, k) { keys.push(k.clone()); values.push(json_get(v, k)) } }
+    keys.push("mentions"); values.push(mentions.clone())
+    keys.push("attachments"); values.push(files.clone())
+    let named: Vec<str> = []
+    for i in 0..mentions.len() { if mentions.at_view(i) is .Some(one) { named.push(json_text(one.to_owned(), "id") ?? "") } }
+    let kind = json_get(v, "type").as_f64()
+    .Some(DiscordMessage {
+        id, channel, guild: json_text(v, "guild_id"), kind, reply_to: if kind == Option<f64>.Some(19.0) { answered } else { .None }, user, name, text,
+        human: !json_flag(author, "bot") && !json_flag(author, "system") && !json_has(v, "webhook_id") && !json_has(v, "application_id"),
+        mentions: named, files: files.len(), raw: json_object(keys, values),
+    })
+}
+
+/// The chat token this person has now. `self` is only ever the configured owner's.
+priv fn discord_access(c: Config, my_account: str, user: str) -> DiscordAccess needs { sql.Db } fails { sql.Error, Refused } {
+    if !c.module_enabled("discord") { return DiscordAccess { token: .None, team: false } }
+    let owner = c.my_account("discord") == Option<str>.Some(user.clone())
+    let allowed = access_list("discord-users")?
+    if (!owner || allowed.len() > 0) && !allowed.contains(user) { return DiscordAccess { token: .None, team: !owner } }
+    if owner { return DiscordAccess { token: if user == my_account && access_list("discord-owners")?.contains(user) { .Some("self") } else { .None }, team: false } }
+    let who = work_identity(c, "discord", user)?
+    DiscordAccess { token: if workspace_enabled(c) { .Some(team_discord_token(c, user, who.token)) } else { .None }, team: true }
+}
+
+pub struct DiscordChat { pub channel: str, pub user: str, pub token: str, pub owner_dm: bool }
+
+pub fn parse_discord_chat(chat: str) -> Option<DiscordChat> {
+    if !text_matches(r"\d{1,20}:(?:owner|owner-channel|[a-f0-9]{32}:(?:dm|team)):\d{1,20}", chat) { return .None }
+    let parts = chat.split(":")
+    let owner = parts[1] == "owner" || parts[1] == "owner-channel"
+    .Some(DiscordChat { channel: parts[0].clone(), user: parts[parts.len() - 1].clone(), token: if owner { "self" } else { parts[1].clone() }, owner_dm: parts[1] == "owner" })
+}
+
+/// Whether the chat's sender may still get replies there. Asked before every post.
+pub fn discord_chat_current(my_account: str, chat: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let at = parse_discord_chat(chat) ?? return false
+    discord_access(get_config()?, my_account, at.user)?.token == Option<str>.Some(at.token.clone())
+}
+
+priv fn discord_decided(m: DiscordMessage, detail: str, reason: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    log_event(LogEvent { platform: "discord", kind: "decision", channel: m.channel.clone(), target_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), detail: .Some(detail.clone()), reason: if reason.len() > 0 { .Some(reason.clone()) } else { .None } })?
+}
+
+priv fn discord_said(m: DiscordMessage, kind: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    log_event(LogEvent { platform: "discord", kind: kind.clone(), channel: m.channel.clone(), message_id: .Some(m.id.clone()), user_id: .Some(m.user.clone()), user_name: .Some(m.name.clone()), text: .Some(m.text.clone()), raw: .Some(m.raw.encode()) })?
+}
+
+/// In a server a teammate must tag the bot in the text itself. A reply's automatic mention isn't enough.
+priv fn discord_addressed(bot: str, m: DiscordMessage) -> bool {
+    if m.kind is .Some(k) && k != 0.0 && k != 19.0 { return false }
+    if m.guild is .None { return true }
+    m.mentions.contains(bot) && (m.text.contains("<@$bot>") || m.text.contains("<@!$bot>"))
+}
+
+/// The first look at a new or edited message.
+pub fn begin_discord(bot: str, my_account: str, v: std.json.Value, edit: bool) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let m = discord_message(v) ?? return .Done
+    if m.user == bot || contains_link_code(m.raw)? || (edit && m.text.len() == 0) { return .Done }
+    if !m.human { discord_decided(m, "ignored", "from a bot")?; return .Done }
+    let who = discord_access(get_config()?, my_account, m.user)?
+    if who.team {
+        if edit || !discord_addressed(bot, m) { discord_decided(m, "ignored", "not addressed")?; return .Done }
+        if who.token is .None {
+            if m.guild is .None { return .AskPlace { m, token: "", team: true } }
+            return ask_discord_access(m, true)?
+        }
+    }
+    // Discord gives out no link codes, and an attempt must never reach a model or the log.
+    if says(r"!link(?![A-Za-z0-9_])", m.text) { return .Done }
+    let token = who.token ?? { discord_decided(m, "ignored", "no access")?; return .Done }
+    if edit { discord_said(m, "edited")?; return .Done }
+    if m.guild is .None { return .AskPlace { m, token, team: who.team } }
+    answer_discord(bot, m, token, who.team, false)?
+}
+
+/// Only a server mention or a verified direct message counts as asking.
+priv fn ask_discord_access(m: DiscordMessage, counts: bool) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let asked = counts && request_admission("discord", m.user, m.name)?
+    discord_decided(m, "ignored", "no access")?
+    if asked { .Asked } else { .Done }
+}
+
+/// Goes on once Discord has said what kind of channel this is.
+pub fn place_discord(bot: str, my_account: str, m: DiscordMessage, token: str, team: bool, place: DiscordPlace) -> DiscordNext needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    if place is .Unclear { return .Done }
+    if token.len() == 0 { return ask_discord_access(m, place is .Private)? }
+    if place is .NotTheirs || (team && !(place is .Private)) { discord_decided(m, "ignored", "unverified DM")?; return .Done }
+    // Access may have changed while Discord answered.
+    if discord_access(get_config()?, my_account, m.user)?.token != Option<str>.Some(token.clone()) { return .Done }
+    answer_discord(bot, m, token, team, place is .Private)?
+}
+
+priv fn answer_discord(bot: str, m: DiscordMessage, token: str, team: bool, direct: bool) -> DiscordNext needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let scope = if token == "self" { if direct { "owner" } else { "owner-channel" } } else if direct { "$token:dm" } else { "$token:team" }
+    discord_said(m, "message")?
+    if !direct && !m.mentions.contains(bot) { discord_decided(m, "ignored", "not addressed")?; return .Done }
+    let said = nako_agent.text.trim(m.text.replace("<@$bot>", "").replace("<@!$bot>", ""))
+    // A teammate's turn needs words that Discord delivered, so their files alone don't start one.
+    if said.len() == 0 && (team || m.files == 0) { discord_decided(m, "ignored", "empty")?; return .Done }
+    discord_decided(m, "turn", "")?
+    let text = said.clone()
+    if !team && !(direct && said.starts_with("/")) {
+        text = "[Discord: from <@${m.user}>, the owner (${m.name}), full access; ${if direct { "DM" } else { "channel" }} ${m.channel}; you are <@$bot>]\n$said"
+    }
+    .Turn { plan: DiscordPlan { chat: "${m.channel}:$scope:${m.user}", kind: if direct { "dm" } else { "channel" }, said, text, owner: !team, m: m.clone() } }
+}
+
+/// What Discord says about a channel without a server. Group DMs have no server either, so only a verified one-to-one counts as private.
+pub fn discord_place(m: DiscordMessage, info: std.json.Value) -> DiscordPlace {
+    let people = json_get(info, "recipients")
+    let kind = json_get(info, "type").as_f64() ?? return .Unclear
+    if (json_text(info, "id") ?? "") != m.channel || !people.is_array() { return .Unclear }
+    let ids: Vec<str> = []
+    let real = true
+    for i in 0..people.len() {
+        let one: std.json.Value = (people.at_view(i) ?? return .Unclear).to_owned()
+        let id = json_text(one, "id") ?? return .Unclear
+        if !is_digits(id, 1, 20) || !flag_or_missing(one, "bot") || !flag_or_missing(one, "system") { return .Unclear }
+        if json_flag(one, "bot") || json_flag(one, "system") { real = false }
+        ids.push(id)
+    }
+    if kind == 3.0 { return .Group }
+    if kind == 1.0 && ids.len() == 1 && ids[0] == m.user && real { .Private } else { .NotTheirs }
+}

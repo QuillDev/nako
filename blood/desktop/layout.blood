@@ -1,0 +1,373 @@
+/// Breaks parsed Markdown into lines that fit the transcript, using real text widths from the window.
+namespace nako_desktop
+
+pub const BODY_PT: f32 = 14.0
+pub const CODE_PT: f32 = 13.0
+/// The least a table column keeps when the table has to shrink, padding included.
+priv const LEAST_COLUMN: f32 = 48.0
+
+/// `tail` is what stood between this line and the next: a line break, the space it wrapped at, or nothing.
+pub struct Line { pub runs: Vec<Run>, pub tail: str = "\n" }
+
+pub enum Laid {
+    Text { lines: Vec<Line>, size: f32, indent: f32, marker: str, quote: bool, heading: bool, fresh: bool },
+    Code { lang: str, lines: Vec<Line>, text: str },
+    Rule,
+    Table { rows: Vec<Vec<Vec<Line>>>, columns: Vec<f32> },
+}
+
+/// Word widths already measured, by face and size. They outlive any one chat because words repeat.
+pub struct Widths { pub seen: Map<str, f32> = Map.new() }
+
+pub fn run_face(run: Run, heading: bool) -> u8 {
+    if run.code { ui.FACE_MONO } else if run.tag.len() > 0 { SANS_MEDIUM } else if run.bold || heading { if run.slant { SANS_BOLD_SLANT } else { SANS_BOLD } } else if run.slant { SANS_SLANT } else { SANS }
+}
+
+pub fn run_size(run: Run, size: f32) -> f32 { if run.code { size * 0.9 } else { size } }
+
+/// The room inside each end of a chip.
+pub const CHIP_PAD: f32 = 3.5
+
+pub fn run_wide(sh: ui.Window, run: Run, size: f32, heading: bool) -> f32 needs { ui.WindowHost } {
+    sh.measure_text(run.text, run_size(run, size), run_face(run, heading), "") + if run.tag.len() > 0 { TAG_LEFT + TAG_RIGHT } else if run.chip { 2.0 * CHIP_PAD } else { 0.0 }
+}
+
+pub fn width_of(mut w: Widths, sh: ui.Window, text: str, size: f32, face: u8) -> f32 needs { ui.WindowHost } {
+    let key = "${face.to_u64()} ${(size * 10.0).to_u64()} $text"
+    if w.seen.lookup(key) is .Some(known) { return known }
+    let wide = sh.measure_text(text, size, face, "")
+    w.seen.insert(move key, wide)
+    wide
+}
+
+priv fn same_run(a: Run, b: Run) -> bool {
+    a.tag.len() == 0 && b.tag.len() == 0 && a.bold == b.bold && a.slant == b.slant && a.code == b.code && a.chip == b.chip && a.faded == b.faded && a.ink == b.ink && a.link == b.link
+}
+
+priv fn append(mut line: Line, run: Run, text: str) {
+    let last = line.runs.len()
+    if last > 0 && same_run(line.runs[last - 1], run) { line.runs[last - 1].text.push(text); return }
+    line.runs.push(Run { text: text.clone(), ..run.clone() })
+}
+
+/// Splits text after each run of spaces, and at line breaks, which come back as "\n".
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let n = text.len()
+    for i in 0..n {
+        let c = text.byte(i)
+        if c == '\n' {
+            if i > from { out.push(cut(text, from, i)) }
+            out.push("\n")
+            from = i + 1
+        } else if c == ' ' && (i + 1 == n || text.byte(i + 1) != ' ') {
+            out.push(cut(text, from, i + 1))
+            from = i + 1
+        }
+    }
+    if from < n { out.push(cut(text, from, n)) }
+    out
+}
+
+/// The longest prefix of `word` that fits `room`, never empty.
+pub fn fit(mut w: Widths, sh: ui.Window, word: str, room: f32, size: f32, face: u8) -> u64 needs { ui.WindowHost } {
+    let wide = sh.measure_text(word, size, face, "")
+    let at = word.floor_char_boundary((word.len().to_f32() * room / wide).to_u64())
+    while at > 0 && sh.measure_text(word[0..at], size, face, "") > room { at = word.floor_char_boundary(at - 1) }
+    if at > 0 { return at }
+    at = 1
+    while at < word.len() && !word.is_char_boundary(at) { at += 1 }
+    at
+}
+
+/// Drops the space a wrapped line hangs past the edge, which would shorten the line with an ellipsis.
+priv fn trim_end(mut line: Line) {
+    let n = line.runs.len()
+    line.tail = ""
+    if n == 0 { return }
+    let whole = line.runs[n - 1].text.len()
+    line.runs[n - 1].text = line.runs[n - 1].text.trim_end()
+    if line.runs[n - 1].text.len() < whole { line.tail = " " }
+}
+
+pub fn wrap(mut w: Widths, sh: ui.Window, runs: Vec<Run>, room: f32, size: f32, heading: bool) -> Vec<Line> needs { ui.WindowHost } {
+    let lines: Vec<Line> = []
+    let line = Line { runs: [] }
+    let used: f32 = 0.0
+    for run in runs {
+        let face = run_face(run, heading)
+        let pt = run_size(run, size)
+        if run.tag.len() > 0 {
+            let pill = run.clone()
+            let most = std.num.max(room - TAG_LEFT - TAG_RIGHT, 20.0)
+            if sh.measure_text(pill.text, pt, face, "") > most { pill.text = "${cut(pill.text, 0, fit(mut w, sh, pill.text, most - 12.0, pt, face))}…" }
+            let wide = run_wide(sh, pill, size, heading)
+            if used > 0.0 && used + wide > room {
+                trim_end(mut line)
+                lines.push(std.mem.replace(mut line, Line { runs: [] }))
+                used = 0.0
+            }
+            line.runs.push(move pill)
+            used += wide
+            continue
+        }
+        if run.chip { used += 2.0 * CHIP_PAD }
+        for word in words(run.text) {
+            if word == "\n" {
+                lines.push(std.mem.replace(mut line, Line { runs: [] }))
+                used = 0.0
+                continue
+            }
+            let wide = width_of(mut w, sh, word, pt, face)
+            // A trailing space may hang past the edge.
+            let solid = if word.ends_with(" ") { width_of(mut w, sh, word.trim_end(), pt, face) } else { wide }
+            if used > 0.0 && used + solid > room {
+                trim_end(mut line)
+                lines.push(std.mem.replace(mut line, Line { runs: [] }))
+                used = 0.0
+            }
+            if solid <= room {
+                append(mut line, run, word)
+                used += wide
+                continue
+            }
+            let rest = word.clone()
+            while rest.len() > 0 && sh.measure_text(rest, pt, face, "") > room {
+                let at = fit(mut w, sh, rest, room, pt, face)
+                append(mut line, run, cut(rest, 0, at))
+                line.tail = ""
+                lines.push(std.mem.replace(mut line, Line { runs: [] }))
+                rest = cut(rest, at, rest.len())
+            }
+            used = if rest.len() > 0 { sh.measure_text(rest, pt, face, "") } else { 0.0 }
+            append(mut line, run, rest)
+        }
+    }
+    trim_end(mut line)
+    line.tail = "\n"
+    if line.runs.len() > 0 || lines.len() == 0 { lines.push(move line) }
+    lines
+}
+
+pub const KEYWORD: u32 = 0xc7a8ec
+pub const STRING: u32 = 0x90ca91
+pub const COMMENT: u32 = 0x7d7d88
+pub const NUMBER: u32 = 0xe8a976
+pub const TYPE: u32 = 0x5fcdcc
+pub const FUNCTION: u32 = 0x8dbcf8
+pub const PROPERTY: u32 = 0xf29ea4
+pub const OPERATOR: u32 = 0xbdbdc4
+pub const VARIABLE: u32 = 0xd0d0d3
+
+priv fn tone_ink(tone: syntax.Tone) -> u32 {
+    match tone {
+        .Keyword => KEYWORD,
+        .StringLit => STRING,
+        .Comment => COMMENT,
+        .Number => NUMBER,
+        .Constant => NUMBER,
+        .Type => TYPE,
+        .Function => FUNCTION,
+        .Property => PROPERTY,
+        .Operator => OPERATOR,
+        .Variable | .Parameter => VARIABLE,
+        .Punctuation => MUTED,
+        .Addition => SUCCESS,
+        .Deletion => DANGER,
+        _ => 0,
+    }
+}
+
+/// Whether `span` names a module, as in `theme::dark`.
+priv fn is_path(lang: str, row: str, span: syntax.Span) -> bool {
+    if lang != "rust" && lang != "rs" { return false }
+    let word = cut(row, span.start, span.end)
+    word.trim().len() > 0 && word != "::" && lower(word) == word && cut(row, span.end, row.len()).starts_with("::")
+}
+
+priv fn code_lines(mut w: Widths, sh: ui.Window, lang: str, text: str, room: f32) -> Vec<Line> needs { ui.WindowHost } {
+    let out: Vec<Line> = []
+    let lexer = syntax.start(lang)
+    for raw in text.split("\n") {
+        let row = raw.replace("\t", "    ")
+        let spans: Vec<syntax.Span> = []
+        syntax.lex_line(mut lexer, row, mut spans)
+        let runs: Vec<Run> = []
+        for span in spans {
+            if span.end > span.start { runs.push(Run { text: cut(row, span.start, span.end), code: true, ink: if is_path(lang, row, span) { NUMBER } else { tone_ink(span.tone) } }) }
+        }
+        out.append_move(wrap(mut w, sh, runs, room, CODE_PT / 0.9, false))
+    }
+    out
+}
+
+/// Gives each column the width its text wants. A table wider than `room` shrinks the text in each by the same share, but none below its longest word. The 20 points of padding stay.
+priv fn column_widths(mut w: Widths, sh: ui.Window, refs: Refs, rows: Vec<Vec<Vec<Run>>>, room: f32) -> Vec<f32> needs { ui.WindowHost } {
+    let wide: Vec<f32> = Vec.filled(rows[0].len(), LEAST_COLUMN)
+    let least: Vec<f32> = Vec.filled(rows[0].len(), 20.0)
+    for r in 0..rows.len() {
+        for c in 0..std.num.min(rows[r].len(), wide.len()) {
+            for line in wrap(mut w, sh, tag_runs(refs, rows[r][c]), 100000.0, BODY_PT, r == 0) {
+                let sum: f32 = 20.0
+                for run in line.runs {
+                    sum += run_wide(sh, run, BODY_PT, r == 0)
+                    if run.tag.len() > 0 { continue }
+                    let pad: f32 = if run.chip { 2.0 * CHIP_PAD } else { 0.0 }
+                    for word in words(run.text) { least[c] = std.num.max(least[c], width_of(mut w, sh, word.trim(), run_size(run, BODY_PT), run_face(run, r == 0)) + pad + 20.5) }
+                }
+                wide[c] = std.num.max(wide[c], sum)
+            }
+        }
+    }
+    let total: f32 = 0.0
+    let narrow: f32 = 0.0
+    for c in 0..wide.len() { least[c] = std.num.min(least[c], wide[c]); total += wide[c]; narrow += least[c] }
+    if total <= room { return wide }
+    // Words have to break when even the longest ones don't fit side by side.
+    if narrow >= room { return [x * room / narrow for x in least] }
+    let held: Vec<bool> = Vec.filled(wide.len(), false)
+    loop {
+        let left = room
+        let sum: f32 = 0.0
+        for c in 0..wide.len() { if held[c] { left -= least[c] } else { left -= 20.0; sum += wide[c] - 20.0 } }
+        let share = left / std.num.max(sum, 1.0)
+        let again = false
+        for c in 0..wide.len() { if !held[c] && 20.0 + (wide[c] - 20.0) * share < least[c] { held[c] = true; again = true } }
+        if !again { return [if held[c] { least[c] } else { 20.0 + (wide[c] - 20.0) * share } for c in 0..wide.len()] }
+    }
+}
+
+/// How far each level of a list is set in.
+pub fn list_step(size: f32) -> f32 { if size < BODY_PT { 20.0 } else { 32.0 } }
+
+/// `body` is the text size: BODY_PT, or smaller for thinking and notes.
+pub fn lay_out(mut w: Widths, sh: ui.Window, refs: Refs, source: str, room: f32, body: f32 = BODY_PT) -> Vec<Laid> needs { ui.WindowHost } {
+    let out: Vec<Laid> = []
+    for part in parse_markdown(source) {
+        match part {
+            .Para { runs, indent, marker, quote, fresh } => {
+                let inset = indent.to_f32() * list_step(body)
+                out.push(.Text {
+                    lines: wrap(mut w, sh, tag_runs(refs, runs), std.num.max(room - inset - if quote { 14.0 } else { 0.0 }, 80.0), body, false),
+                    size: body, indent: inset, marker: marker.clone(), quote, heading: false, fresh,
+                })
+            },
+            .Heading { level, runs } => {
+                let size: f32 = if level == 1 { 17.0 } else if level == 2 { 15.0 } else { 13.0 }
+                out.push(.Text { lines: wrap(mut w, sh, tag_runs(refs, runs), room, size, true), size, indent: 0.0, marker: "", quote: false, heading: true, fresh: false })
+            },
+            .Code { lang, text } => out.push(.Code { lang: lang.clone(), lines: code_lines(mut w, sh, lang, text, room - 36.0), text: text.clone() }),
+            .Rule => out.push(.Rule),
+            .Table { rows } => {
+                if rows.len() == 0 || rows[0].len() == 0 { continue }
+                let columns = column_widths(mut w, sh, refs, rows, room - 2.0)
+                let laid: Vec<Vec<Vec<Line>>> = []
+                for i in 0..rows.len() {
+                    let cells: Vec<Vec<Line>> = []
+                    for c in 0..std.num.min(rows[i].len(), columns.len()) { cells.push(wrap(mut w, sh, tag_runs(refs, rows[i][c]), std.num.max(columns[c] - 20.0, 20.0), BODY_PT, i == 0)) }
+                    laid.push(move cells)
+                }
+                out.push(.Table { rows: laid, columns })
+            },
+        }
+    }
+    out
+}
+
+priv fn count_of(text: str, from: u64, to: u64, c: u8) -> u64 {
+    let n: u64 = 0
+    for i in from..to { if text.byte(i) == c { n += 1 } }
+    n
+}
+
+priv fn is_alnum(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') }
+
+/// Where the web address starting at `at` ends, or `at` when none starts there.
+priv fn address_end(text: str, at: u64) -> u64 {
+    if text.byte(at) != 'h' || (at > 0 && is_alnum(text.byte(at - 1))) { return at }
+    let rest = text[at..text.len()]
+    let least = at + if rest.starts_with("https://") { 8 } else if rest.starts_with("http://") { 7 } else { return at }
+    let end = least
+    while end < text.len() {
+        let c = text.byte(end)
+        if c <= ' ' || c == '<' || c == '>' || c == '"' { break }
+        end += 1
+    }
+    // Punctuation after an address belongs to the sentence, and so does a bracket it never opened.
+    while end > least {
+        let c = text.byte(end - 1)
+        let open: u8 = match c { ')' => '(', ']' => '[', '}' => '{', '.' | ',' | ';' | ':' | '!' | '?' | '\'' => 0, _ => break }
+        if open != 0 && count_of(text, at, end, c) <= count_of(text, at, end, open) { break }
+        end -= 1
+    }
+    if end > least { end } else { at }
+}
+
+/// The `[label](http…)` link starting at `at`, and where it ends. Brackets in the label are escaped with a backslash.
+priv fn slack_link(text: str, at: u64) -> Option<(Run, u64)> {
+    if text.byte(at) != '[' || (at > 0 && text.byte(at - 1) == '\\') { return .None }
+    let close = at + 1
+    while close < text.len() && !text[close..text.len()].starts_with("](http") {
+        let c = text.byte(close)
+        if c == '\n' || (c == '[' && text.byte(close - 1) != '\\') { return .None }
+        close = std.text.next_grapheme(text, close)
+    }
+    if close >= text.len() || close == at + 1 { return .None }
+    let end = close + 2
+    while end < text.len() && text.byte(end) != ')' && text.byte(end) > ' ' { end += 1 }
+    if end >= text.len() || text.byte(end) != ')' { return .None }
+    let label = cut(text, at + 1, close).replace("\\[", "[").replace("\\]", "]")
+    .Some((Run { text: label, link: cut(text, close + 2, end) }, end + 1))
+}
+
+/// Lays out what a person typed: as it is, line breaks included, with web addresses as links.
+pub fn lay_plain(mut w: Widths, sh: ui.Window, refs: Refs, source: str, room: f32, slack: bool = false) -> Vec<Laid> needs { ui.WindowHost } {
+    if source.len() == 0 { return [] }
+    let runs: Vec<Run> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < source.len() {
+        if slack && slack_link(source, at) is .Some(found) {
+            if at > from { runs.push(Run { text: cut(source, from, at) }) }
+            runs.push(found.0.clone())
+            from = found.1
+            at = found.1
+            continue
+        }
+        let end = address_end(source, at)
+        if end == at { at = std.text.next_grapheme(source, at); continue }
+        if at > from { runs.push(Run { text: cut(source, from, at) }) }
+        let link = cut(source, at, end)
+        runs.push(Run { text: link.clone(), link })
+        from = end
+        at = end
+    }
+    if from < source.len() { runs.push(Run { text: cut(source, from, source.len()) }) }
+    [Laid.Text { lines: wrap(mut w, sh, tag_runs(refs, runs), room, BODY_PT, false), size: BODY_PT, indent: 0.0, marker: "", quote: false, heading: false, fresh: false }]
+}
+
+/// Lays out the rest of a system notice: as it is, in small text.
+pub fn lay_notice(mut w: Widths, sh: ui.Window, source: str, room: f32) -> Vec<Laid> needs { ui.WindowHost } {
+    [Laid.Text { lines: wrap(mut w, sh, [Run { text: source.clone() }], room, 11.0, false), size: 11.0, indent: 0.0, marker: "", quote: false, heading: false, fresh: false }]
+}
+
+/// Lays out plain text as it is, in the code font: a file, a log or what a command printed.
+pub fn lay_file(mut w: Widths, sh: ui.Window, source: str, room: f32) -> Vec<Laid> needs { ui.WindowHost } {
+    let size: f32 = 12.0 / 0.9
+    [Laid.Text { lines: wrap(mut w, sh, [Run { text: source.clone(), code: true }], room, size, false), size, indent: 0.0, marker: "", quote: false, heading: false, fresh: false }]
+}
+
+/// How wide the laid-out text really is. Code and tables take the whole `room`.
+pub fn widest(mut w: Widths, sh: ui.Window, parts: Vec<Laid>, room: f32) -> f32 needs { ui.WindowHost } {
+    let most: f32 = 0.0
+    for part in parts {
+        let .Text { lines, size, indent, heading, .. } = part else { return room }
+        for line in lines {
+            let sum = indent
+            for run in line.runs { sum += run_wide(sh, run, size, heading) }
+            most = std.num.max(most, sum)
+        }
+    }
+    std.num.min(most, room)
+}

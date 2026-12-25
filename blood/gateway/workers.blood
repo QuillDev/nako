@@ -1,0 +1,308 @@
+/// Private workers for teammates. A worker is a hidden chat that runs under the permissions of the person who asked. Its access is always
+/// checked against their own chat, and its findings go back there as untrusted context.
+namespace nako_gateway
+
+/// Work that starts once its chat is free and its sender is confirmed again.
+priv struct SlackNext {
+    id: str,
+    /// The chat it runs in.
+    session: str,
+    /// Where the person asked, as JSON. Empty for a message of their own that waited behind returned findings.
+    route: str = "",
+    /// Runs in a hidden worker, not in the person's chat.
+    worker: bool = false,
+    text: str = "", from: str = "",
+    /// The chat whose background command ended. Then `from` names the command.
+    job: str = "",
+    user: str, chat: str, event: Option<ChatEvent> = .None,
+    task: Option<SlackTask> = .None,
+    asked: bool = false,
+    /// Goes on with a turn a restart cut off, so it brings no text of its own. `thread` is where the owner's answer goes.
+    resumed: bool = false, thread: Option<str> = .None,
+}
+
+/// Where a teammate's turn answers, kept for the background commands it started.
+priv struct JobPlace { route: str, event: Option<ChatEvent> }
+
+/// Where a turn started by returned findings or an ended command answers.
+pub struct SlackBack { pub chat: str, pub thread: Option<str> }
+
+/// The person's place, kept as the TypeScript keeps it.
+priv fn worker_route(p: TurnPlan, sent: SentMessage) -> str { message_route(p.ask.session, p.ask.row, p.ask.event, sent) }
+
+priv fn message_route(s: nako_agent.db.Session, row: i64, event: Option<ChatEvent>, sent: SentMessage) -> str {
+    let names: Vec<str> = ["id", "bot", "workspace"]
+    let values: Vec<std.json.Value> = [json_str(sent.id), json_opt(sent.bot), json_opt(sent.workspace)]
+    if event is .Some(e) && e.workspace is .Some(w) && w.linked_turn is .Some(turn) { names.push("linkedTurn"); values.push(json_str(turn)) }
+    let route = json_object(["source", "chat", "user", "account", "generation", "message", "external", "thread", "session"],
+        [json_str(s.source), json_opt(s.chat_id), json_opt(s.user_id), json_str(s.account_id), .Null, std.json.Value.from_i64(row), json_object(names, values), json_opt(sent.thread), json_str(s.id)])
+    if sent.channel_type is .Some(kind) { route = json_with(route, "channelType", json_str(kind)) }
+    route.encode()
+}
+
+/// The person's live chat, while it is still theirs.
+priv fn route_chat(route: str) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, Refused } {
+    let gone = Refused { why: "Chat unavailable" }
+    let o = read_request_origin(route)?
+    if !workspace_enabled(get_config()?) { fail gone }
+    let s = request_destination(json_text(o.json, "session") ?? "", o)? ?? fail gone
+    if o.source == "portal" && !same_profile(s.id, o)? { fail gone }
+    s
+}
+
+/// Whether this worker belongs to the same person, chat and Slack thread.
+priv fn same_worker(row: nako_agent.db.Session, route: RequestOrigin, parent: str) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let chat: str = (row.chat_id ?? "").clone()
+    if row.hidden == 0 || row.ended_at is .Some(_) || !chat.starts_with("worker:") || row.source != route.source || row.account_id != route.account || row.user_id != Option<str>.Some(route.user.clone()) { return false }
+    let raw = nako_agent.db.get_kv("worker-origin:$chat")? ?? return false
+    let saved = read_request_origin(raw)?
+    (saved.source != "slack" || saved.thread == route.thread) && route_chat(raw)?.id == parent
+}
+
+/// Where a member's Portal turn answers, kept as the TypeScript keeps it. Their sign-in and work scope are the ones this turn started under.
+pub fn member_route(p: TurnPlan) -> str needs { sql.Db } fails { sql.Error } {
+    let s = p.ask.session.clone()
+    json_object(["source", "chat", "user", "account", "generation", "message", "external", "thread", "profile", "session"],
+        [json_str(s.source), json_opt(s.chat_id), json_opt(s.user_id), json_str(s.account_id), json_opt(nako_agent.db.get_kv("portal:credential-generation:${s.account_id}")?), std.json.Value.from_i64(p.ask.row), .Null, .Null, json_opt(nako_agent.db.get_kv(scope_key(s.id))?), json_str(s.id)]).encode()
+}
+
+/// The member's own chat behind this one: itself, or for a private worker the chat it works for.
+priv fn asking_chat(s: nako_agent.db.Session) -> nako_agent.db.Session needs { sql.Db } fails { sql.Error, Refused } {
+    if s.hidden == 0 { return s.clone() }
+    let gone = Refused { why: "Chat unavailable" }
+    let raw = nako_agent.db.get_kv("worker-origin:${s.chat_id ?? ""}")? ?? fail gone
+    let parent = route_chat(raw)?
+    if !same_worker(s, read_request_origin(raw)?, parent.id)? { fail gone }
+    parent
+}
+
+/// A worker ready for its brief, and the chat it works for.
+pub struct OpenWorker { pub id: str, pub parent: str, pub text: str }
+
+/// Opens a worker, or finds the one named by `to`.
+pub fn open_worker(route: str, args: std.json.Value) -> OpenWorker needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let brief = json_text(args, "brief") ?? ""
+    if nako_agent.text.trim_start(brief).starts_with("/") || (json_text(args, "reply_to") ?? "").len() > 0 { fail Refused { why: "Use a text brief. Results return to this chat automatically." } }
+    let parent = route_chat(route)?
+    let o = read_request_origin(route)?
+    let to = json_text(args, "to") ?? ""
+    let id: str = ""
+    if to.len() > 0 {
+        let row = nako_agent.db.live_session(to)? ?? fail Refused { why: "Worker unavailable" }
+        if !same_worker(row, o, parent.id)? { fail Refused { why: "Worker unavailable" } }
+        id = row.id.clone()
+    } else {
+        let chat = "worker:${new_uuid()?}"
+        let cwd: Option<str> = match json_text(args, "cwd") { .Some(given) => .Some(given.clone()), .None => parent.cwd.clone() }
+        let made = nako_agent.db.NewSession { source: o.source.clone(), account_id: o.account.clone(), user_id: .Some(o.user.clone()), chat_id: .Some(chat.clone()), chat_type: (parent.chat_type ?? "dm").clone(), hidden: true, archived: true, title: json_text(args, "title"), cwd }
+        id = try { nako_agent.db.create_session(made)?.id.clone() } catch { sql.Error.Busy => fail sql.Error.Busy, _ => fail Refused { why: "Worker unavailable" } }
+        nako_agent.db.set_kv("worker-origin:$chat", route)?
+    }
+    OpenWorker { id, parent: parent.id.clone(), text: get_config()?.prompt("worker.brief", [("brief", brief.clone())]) }
+}
+
+/// Opens a worker and queues its brief. Answers its session id.
+priv fn spawn_worker(mut all: SlackTurns, turn: str, args: std.json.Value) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let found: Option<(TurnPlan, str)> = .None
+    for l in all.live.values_view() { if l.turn.options.key == turn { found = .Some((l.plan.clone(), if l.route.len() > 0 { l.route.clone() } else { worker_route(l.plan, l.sent) })) } }
+    let (plan, route) = found ?? fail Refused { why: "Chat unavailable" }
+    let made = open_worker(route, args)?
+    let o = read_request_origin(route)?
+    all.count += 1
+    all.queue.push(SlackNext { id: "work-${all.count}", session: made.id.clone(), route, worker: true, from: made.parent.clone(), user: o.user.clone(), chat: o.chat.clone(), event: plan.ask.event.clone(), text: made.text.clone() })
+    made.id
+}
+
+/// What a worker found, as the chat that asked reads it.
+pub fn findings_text(worker: str, outcome: str, text: str) -> str needs { sql.Db } { prompt_settings().prompt("worker.result", [("worker", worker.clone()), ("outcome", outcome.clone()), ("findings", text.clone())]) }
+
+/// The chat queued work is for, and the one it runs in.
+pub struct WorkPlace { pub parent: nako_agent.db.Session, pub row: nako_agent.db.Session }
+
+/// Checks again, right before queued work starts, that its chat is still open to the same person. `worker` is the worker it runs in, and
+/// `job` the chat whose background command ended. Both must belong to that chat, and either may be "".
+pub fn work_place(route: str, worker: str, job: str) -> WorkPlace needs { sql.Db } fails { sql.Error, Refused } {
+    let parent = route_chat(route)?
+    let o = read_request_origin(route)?
+    let row = parent.clone()
+    if worker != "" {
+        row = nako_agent.db.live_session(worker)? ?? fail Refused { why: "Worker unavailable" }
+        if !same_worker(row, o, parent.id)? { fail Refused { why: "Worker unavailable" } }
+    }
+    if job != "" {
+        let started = nako_agent.db.live_session(job)? ?? fail Refused { why: "Chat unavailable" }
+        if started.id != parent.id && !same_worker(started, o, parent.id)? { fail Refused { why: "Chat unavailable" } }
+    }
+    WorkPlace { parent, row }
+}
+
+/// A teammate's `spawn_thread`, answered for the model.
+pub fn call_spawn(mut all: SlackTurns, turn: str, args: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    try { json_object(["session_id"], [json_str(spawn_worker(mut all, turn, args)?)]) } catch { Refused { why } => tool_error(why), _ => tool_error("The database failed.") }
+}
+
+/// Where a turn that returned findings started answers.
+priv fn back_to(route: str) -> Option<SlackBack> {
+    if route.len() == 0 { return .None }
+    let o = read_request_origin(route) ?? return .None
+    .Some(SlackBack { chat: o.chat.clone(), thread: o.thread.clone() })
+}
+
+/// Queues what a worker found for the chat that asked.
+priv fn return_findings(mut all: SlackTurns, live: SlackLive, outcome: str, text: str) needs { sql.Db } {
+    if text.len() == 0 { return }
+    all.count += 1
+    all.queue.push(SlackNext {
+        id: "work-${all.count}", session: live.plan.ask.session.id.clone(), route: live.route.clone(), from: live.session.clone(),
+        user: live.plan.ask.requester.clone(), chat: (live.plan.ask.session.chat_id ?? "").clone(), event: live.plan.ask.event.clone(),
+        text: findings_text(live.session, outcome, text),
+    })
+}
+
+/// Holds a teammate's message while returned findings have their chat, or while an earlier message waits for the same reason. The connector
+/// doesn't know about that turn, so it can't tell when the chat is free. False when the message can go on now.
+priv fn wait_behind(mut all: SlackTurns, task: SlackTask) -> bool {
+    // In a shared thread the running turn itself passes on to whoever spoke next.
+    if task.owner || task.text == "/stop" || is_shared_key("slack", task.chat) { return false }
+    let on = match all.live.get_view(task.session) { .Some(l) => l.route.len() > 0, .None => false }
+    if !on && !all.queue.any({ n => n.session == task.session && (n.asked || n.task is .Some(_)) }) { return false }
+    all.count += 1
+    let event: Option<ChatEvent> = if task.discord is .Some(_) { .None } else { .Some(task.event.clone()) }
+    all.queue.push(SlackNext { id: "work-${all.count}", session: task.session.clone(), user: task.user.clone(), chat: task.chat.clone(), event, task: .Some(task.clone()) })
+    true
+}
+
+/// Starts queued work whose chat is free. Slack is asked about the person first; Discord's access is all in the database.
+priv fn start_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    let taken: Set<str> = Set.new()
+    let queued = std.mem.take(mut all.queue)
+    for n in mut queued {
+        // The chat may have moved to a fresh thread while this waited.
+        n.session = live_id(n.session)
+        // One at a time in each chat, in the order they came.
+        if n.asked || all.live.contains(n.session) || taken.contains(n.session) { let _ = taken.insert(n.session.clone()); all.queue.push(n.clone()); continue }
+        let _ = taken.insert(n.session.clone())
+        if n.event is .None { start_next(mut all, jobs, setup, n); continue }
+        all.checks.push(SlackCheck { id: n.id.clone(), user: n.user.clone(), chat: n.chat.clone() })
+        all.queue.push(SlackNext { asked: true, ..n.clone() })
+    }
+}
+
+/// Goes on with queued work after Slack's answer. False when `id` isn't queued work.
+priv fn end_queued(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, id: str, allowed: bool) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    let at = all.queue.find_index({ n => n.id == id }) ?? return false
+    let n = all.queue[at].clone()
+    let _ = (try all.queue.remove(at)).ok()
+    // Someone may have spoken in a shared thread while Slack was asked.
+    if allowed && n.task is .None && all.live.contains(live_id(n.session)) { all.queue.push(SlackNext { asked: false, ..n.clone() }) }
+    else if allowed { start_next(mut all, jobs, setup, n) }
+    else if n.task is .Some(task) { all.done.push(SlackDone { id: task.id.clone(), session: n.session.clone(), outcome: "failure", text: COULD_NOT.clone() }) }
+    else if n.resumed { std.sys.Stdio.eprintln("slack: a turn from before the restart couldn't go on") }
+    true
+}
+
+priv fn start_next(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, n: SlackNext)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    if n.task is .Some(task) { let _ = accept_safely(mut all, jobs, setup, task); return }
+    try { if n.resumed && n.route.len() == 0 { resume_owner(mut all, jobs, setup, n)? } else { start_findings(mut all, jobs, setup, n)? } } catch {
+        Refused { why } => std.sys.Stdio.eprintln("workers: work was dropped: $why")
+        _ => std.sys.Stdio.eprintln("workers: the database failed")
+    }
+}
+
+/// Runs a brief in its worker, or returned findings in the chat that asked.
+priv fn start_findings(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, n: SlackNext)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let at = work_place(n.route, if n.worker { n.session.clone() } else { "" }, n.job)?
+    let (parent, row) = (at.parent.clone(), at.row.clone())
+    let o = read_request_origin(n.route)?
+    if n.resumed && !n.worker && live_id(n.session) != parent.id { fail Refused { why: "Chat unavailable" } }
+    let c = get_config()?
+    let ask = TurnAsk { session: parent.clone(), requester: n.user.clone(), text: "", row: 0, event: n.event.clone(), continues: true }
+    let plan = if n.worker { turn_plan(setup.reach.home, work_settings(c), ask)? } else { chat_plan(setup.reach.home, work_settings(c), ask)? }
+    if plan.owner { fail Refused { why: "Chat unavailable" } }
+    if n.resumed { note_restart(row.id, true)? } else { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(n.text.clone()), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN), sender: .Some(nako_agent.db.Sender { kind: if n.job.len() > 0 { "process" } else { "thread" }, id: .Some(n.from.clone()) }) })? }
+    let sent = match o.external { .Some(e) => SentMessage { id: e.id.clone(), workspace: e.workspace.clone(), bot: e.bot.clone(), thread: o.thread.clone(), channel_type: o.channel_type.clone(), text: "" }, .None => fail Refused { why: "Missing chat origin" } }
+    let begun = try { launch(mut all, jobs, setup, c, Launch { task: n.id.clone(), row, plan: plan.clone(), sent, offer: .None, route: n.route.clone(), worker: n.worker, started_by: if n.resumed { "resume" } else { "process" } })?; "" } catch { Refused { why } => why, e => fail e }
+    if begun.len() == 0 { return }
+    if !n.worker { all.done.push(SlackDone { id: n.id.clone(), session: parent.id.clone(), outcome: "failure", text: COULD_NOT.clone(), back: .Some(SlackBack { chat: o.chat.clone(), thread: o.thread.clone() }) }) }
+    fail Refused { why: begun }
+}
+
+/// Tells each chat about its background commands that ended.
+priv fn hear_job_ends(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    for note in std.mem.take(mut all.ended) {
+        try {
+            if all.places.lookup(note.turn) is .Some(at) && at.route.len() > 0 { queue_job_end(mut all, note, at)? } else { tell_owner_chat(mut all, jobs, setup, note)? }
+        } catch {
+            Refused { why } => std.sys.Stdio.eprintln("${note.platform}: a chat wasn't told that ${note.job} ended: $why")
+            _ => std.sys.Stdio.eprintln("${note.platform}: a chat wasn't told that ${note.job} ended: the database failed")
+        }
+    }
+}
+
+/// A teammate's ended command waits for their chat, and for Slack to confirm them, like returned findings.
+priv fn queue_job_end(mut all: SlackTurns, note: nako_agent.tools.JobNotice, at: JobPlace) fails { Refused } {
+    let o = read_request_origin(at.route)?
+    all.count += 1
+    all.queue.push(SlackNext {
+        id: "work-${all.count}", session: json_text(o.json, "session") ?? "", route: at.route.clone(), from: note.job.clone(), job: note.session.clone(),
+        user: o.user.clone(), chat: o.chat.clone(), event: at.event.clone(), text: note.text.clone(),
+    })
+}
+
+/// The owner's own chat behind an ended command, and the thread its answer goes to.
+priv struct OwnerPlace { row: nako_agent.db.Session, thread: Option<str> }
+
+/// None when the command isn't known to be the owner's.
+priv fn owner_place(all: SlackTurns, note: nako_agent.tools.JobNotice) -> Option<OwnerPlace> needs { sql.Db } fails { sql.Error, Refused } {
+    let found = nako_agent.db.live_session(note.session)? ?? return .None
+    let shared = is_shared_key(note.platform, note.chat_id)
+    if shared && !all.places.contains(note.turn) { return .None }
+    let row = if shared { for_person(found, get_config()?.my_account("slack") ?? "") } else { found }
+    if row.source != note.platform || (row.chat_id ?? "") != note.chat_id || row.ended_at is .Some(_) || !is_owner_chat(row)? { return .None }
+    // The thread is part of a Slack chat's key.
+    let thread: Option<str> = if row.source == "slack" { match parse_slack_chat(note.chat_id) { .Some(at) => { let parts = at.base.split(":"); if parts.len() > 1 { .Some(parts[1].clone()) } else { .None } }, .None => .None } } else { .None }
+    .Some(OwnerPlace { row, thread })
+}
+
+/// The notice joins the owner's running turn, or starts one that answers in the same place.
+priv fn tell_owner_chat(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, note: nako_agent.tools.JobNotice)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let at = owner_place(all, note)? ?? return
+    let (row, thread) = (at.row.clone(), at.thread.clone())
+    let shared = is_shared_key(note.platform, note.chat_id)
+    let sender = nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }
+    // A teammate's turn in a shared thread must not read it as theirs, so it waits.
+    if shared && all.live.get_view(row.id) is .Some(on) && (!on.plan.owner || on.waiting.len() > 0) { all.ended.push(note.clone()); return }
+    if all.live.remove(row.id) is .Some(live) {
+        live.joined = true
+        live.turn.steer(nako_agent.turn.Steer { text: note.text.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
+        keep_turn(mut all, jobs, live)?
+        return
+    }
+    let c = get_config()?
+    let said = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(note.text.clone()), sender: .Some(sender) })?.id
+    let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: (row.user_id ?? "").clone(), text: note.text.clone(), row: said, event: .None })?
+    if !plan.owner { fail Refused { why: "Chat unavailable" } }
+    let sent = SentMessage { id: "", workspace: .None, bot: .None, thread: thread.clone(), channel_type: .None, text: "" }
+    launch(mut all, jobs, setup, c, Launch { task: note.job.clone(), row, plan, sent, offer: .None, route: "", worker: false, started_by: "process", back: .Some(SlackBack { chat: note.chat_id.clone(), thread }) })?
+}
+
+/// Drops the places of turns that are over and have no command left to hear about.
+priv fn forget_places(mut all: SlackTurns) needs { nako_agent.tools.ToolState } {
+    let kept: Set<str> = Set.new()
+    for l in all.live.values_view() { let _ = kept.insert(l.turn.options.key.clone()) }
+    for j in nako_agent.tools.ToolState.jobs() { if j.notify && !j.told { let _ = kept.insert(j.turn.clone()) } }
+    for n in all.ended { let _ = kept.insert(n.turn.clone()) }
+    all.places.retain { key, _ => kept.contains(key) }
+}

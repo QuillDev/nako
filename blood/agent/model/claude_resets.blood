@@ -1,0 +1,120 @@
+/// Resets a Claude plan was given: which are left, and using one. Only for the owner's own logins.
+namespace nako_agent.model
+
+/// `key` names the account without saying whose it is.
+pub struct ResetLogin { pub key: str, pub source: str, token: str, organization: str }
+
+pub struct ResetGrant { id: str, left: i64, usable: bool, ends_at: str, kind: str }
+
+priv const OLD_CLI: str = "2.1.332"
+
+/// None for a login that can't have resets, or when the owner turned off Claude Code's extra traffic.
+pub fn reset_login(home: str, config: std.json.Value, login: ClaudeLogin) -> Option<ResetLogin> needs { std.sys.Fs, nako_agent.tools.ToolState } fails { BadSignIns } {
+    if login.member || login.token != "" || setting(home, ["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]) != "" { return .None }
+    let telemetry = config.clone()
+    for key in ["plugins", "entries", "claude-subscription-directsdk-experimental", "settings", "claude_code_telemetry"] { telemetry = section(telemetry, key) }
+    if ["false", "off", "0", "no"].any({ off => off == std.text.lower(telemetry.as_str() ?? telemetry.encode()) }) { return .None }
+    let who = claude_who(login.source)?
+    if who.identity == "" || !like(r"^[a-zA-Z0-9_-]{1,128}\z", who.organization) { return .None }
+    .Some(ResetLogin { key: std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(who.identity))), source: login.source.clone(), token: who.token, organization: who.organization })
+}
+
+priv fn grant_kind(row: std.json.Value, clears: Vec<str>) -> str {
+    if at(row, "gives_back_weekly").as_bool() == .Some(true) { return "Fable" }
+    let kind = field(row, "type")
+    if kind == "session" { return "5-hour" }
+    if kind == "weekly" || kind == "full" { return kind }
+    if clears.len() > 0 && !clears.any({ c => c != "five_hour" }) { return "5-hour" }
+    if clears.len() > 0 && !clears.contains("five_hour") { "weekly" } else { "full" }
+}
+
+/// None when a field has the wrong type, so a grant this server doesn't understand is never offered.
+priv fn read_grant(row: std.json.Value, now: i64) -> Option<ResetGrant> {
+    let id = field(row, "id")
+    let left = at(row, "resets_left").as_f64() ?? return .None
+    let usable = at(row, "usable_now").as_bool() ?? return .None
+    if !like(r"^[a-z0-9_-]{1,40}\z", id) || left < 1.0 || left > 9_007_199_254_740_991.0 || std.f64.floor(left) != left { return .None }
+    for key in ["paused", "gives_back_weekly"] { if row.get_view(key) is .Some(v) && !v.is_bool() { return .None } }
+    if at(row, "paused").as_bool() == .Some(true) || (row.get_view("type") is .Some(v) && !v.is_str()) { return .None }
+    if row.get_view("ends_at") is .Some(v) && !v.is_str() && !v.is_null() { return .None }
+    let ends_at = field(row, "ends_at")
+    if ends_at != "" && moment(ends_at) <= now { return .None }
+    let clears: Vec<str> = []
+    if row.get_view("clears") is .Some(v) {
+        if !v.is_array() { return .None }
+        for i in 0..v.len() { clears.push((v.at(i) ?? std.json.Value.Null).as_str() ?? return .None) }
+    }
+    .Some(ResetGrant { id, left: left.to_i64(), usable, ends_at, kind: grant_kind(row, clears) })
+}
+
+/// The grants still open, the one Claude would use next first.
+priv fn read_grants(block: std.json.Value, now: i64) -> Vec<ResetGrant> {
+    let next = at(block, "next_grant_id")
+    let rows = at(block, "grants")
+    if at(block, "eligible").as_bool() != .Some(true) || !rows.is_array() || (!next.is_null() && !next.is_str()) { return [] }
+    let first: Vec<ResetGrant> = []
+    let rest: Vec<ResetGrant> = []
+    for i in 0..rows.len() {
+        let g = read_grant(rows.at(i) ?? std.json.Value.Null, now) ?? continue
+        if next.as_str() == .Some(g.id.clone()) { first.push(g) } else { rest.push(g) }
+    }
+    first.append_move(move rest)
+    first
+}
+
+/// One choice per kind of reset, or none without any.
+pub fn reset_choices(key: str, grants: Vec<ResetGrant>) -> Option<UsageResets> {
+    let options: Vec<ResetOption> = []
+    for kind in ["5-hour", "weekly", "Fable", "full"] {
+        let group = grants.filter({ g => g.kind == kind })
+        if group.len() == 0 { continue }
+        let chosen = match group.find({ g => g.usable }) { .Some(g) => g.clone(), .None => group[0].clone() }
+        let left: i64 = 0
+        let ends = ""
+        for g in group { left += g.left; if g.ends_at != "" && (ends == "" || moment(g.ends_at) < moment(ends)) { ends = g.ends_at.clone() } }
+        options.push(ResetOption { id: chosen.id.clone(), label: "$kind reset", usable: chosen.usable, available: left, expires_at: unless_blank(ends) })
+    }
+    if options.len() == 0 { return .None }
+    let total: i64 = 0
+    for o in options { total += o.available }
+    .Some(UsageResets { account: key.clone(), available: total, usable: options.any({ o => o.usable }), options: .Some(options) })
+}
+
+/// The version of the installed `claude`, which Claude's servers expect to see.
+pub fn claude_version(cancel: std.tasks.CancelToken) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    let command = nako_agent.tools.which("claude")
+    if command == "" { return OLD_CLI }
+    let ran = run_quick(command, ["--version"], nako_agent.tools.ToolState.env(), temp_root(), 3_000, false, cancel) ?? return OLD_CLI
+    let found = if ran.code == 0 { first_version("${ran.out} ${ran.err}") } else { "" }
+    if found == "" { OLD_CLI } else { found }
+}
+
+/// `anthropic` on the proxy is https://api.anthropic.com.
+priv fn ask_resets(reach: Reach, login: ResetLogin, version: str, path: str, body: Option<str>, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let headers: Vec<(str, str)> = [("authorization", "Bearer ${login.token}"), ("anthropic-beta", "oauth-2025-04-20"), ("content-type", "application/json"), ("user-agent", "claude-cli/$version (external, cli)")]
+    let r = ask_service(reach, "anthropic", path, headers, body, 8_000, cancel)?
+    if !is_good(r) { fail UsageFailed { why: "Claude reset request failed (HTTP ${r.status})" } }
+    let said = r.body ?? std.json.Value.Null
+    if !said.is_object() { fail UsageFailed { why: "Claude sent an answer that can't be read" } }
+    said
+}
+
+pub fn claude_grants(reach: Reach, login: ResetLogin, version: str, cancel: std.tasks.CancelToken) -> Vec<ResetGrant>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let said = ask_resets(reach, login, version, "api/oauth/usage?cedar_ember=1&skip_spend=1", .None, cancel)?
+    read_grants(at(said, "cedar_ember"), now_ms())
+}
+
+/// Spends one reset, after asking again that it is still open.
+pub fn redeem_claude(reach: Reach, login: ResetLogin, version: str, grant: str, cancel: std.tasks.CancelToken) -> str
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    if !claude_grants(reach, login, version, cancel)?.any({ g => g.id == grant && g.usable }) { fail UsageFailed { why: "This Claude reset is no longer available. Refresh usage and select an available grant." } }
+    let ask = obj([("program", t("cedar_ember")), ("grant_id", t(grant)), ("request_id", t(request_uuid()?))]).encode()
+    let result = field(ask_resets(reach, login, version, "api/organizations/${login.organization}/reset_rate_limits", .Some(ask), cancel)?, "result")
+    if result != "reset" { fail UsageFailed { why: "Claude reset was ${if like(r"^[a-z_]{1,40}\z", result) { result.replace("_", " ") } else { "unconfirmed" }}" } }
+    "Claude limits reset."
+}

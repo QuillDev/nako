@@ -1,0 +1,138 @@
+/// The panel beside a chat with its files and desktops, and the small live picture of the desktop it's using.
+namespace nako_desktop
+
+/// Whether the window has room for the chat list and the files panel at once.
+pub fn both_fit(s: State) -> bool { s.me.role == "owner" && s.window_w >= BOTH_W }
+
+/// Only a wide window keeps the panel open across chats. In a narrow one it is open for now.
+pub fn files_shown(s: State) -> bool { s.tab.len() == 0 && (s.files_docked || (both_fit(s) && s.prefs.files_open)) }
+
+/// Whether the open chat has anything for the files panel to show.
+pub fn has_files(s: State) -> bool {
+    if s.open.len() == 0 { return false }
+    if (s.page.cursor ?? s.page.start) > 0 { return true }
+    if s.desks.of == s.open && (s.desks.rows ?? []).len() > 0 { return true }
+    chat_files(s, true, "").len() + chat_files(s, false, "").len() > 0
+}
+
+pub fn show_files(mut s: State, open: bool) {
+    let wide = both_fit(s)
+    s.files_docked = open && !wide
+    if wide { s.prefs.files_open = open }
+    find_file(mut s, "")
+}
+
+/// Every part of the panel opens again for a new search.
+pub fn find_file(mut s: State, move text: str) {
+    s.file_query = move text
+    for name in ["desktops", "outputs", "sources"] { let _ = s.expanded.remove("files closed $name") }
+}
+
+/// How wide a line of the open chat may be in a window `w` points wide.
+pub fn chat_room(s: State, w: f32) -> f32 {
+    // The line beside the chat list takes a point too.
+    column_room(w - files_width(s, w) - side_width(s, w) - if side_shown(s, w) { 1.0 } else { 0.0 })
+}
+
+/// The chat's files, newest first: what Nako made, or what was sent to it.
+priv fn chat_files(s: State, made: bool, query: str) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    let seen: Set<str> = Set.new()
+    let i = s.blocks.len()
+    while i > 0 {
+        i -= 1
+        let b = s.blocks[i].clone()
+        if b.row is .None { continue }
+        for path in b.files {
+            if !path.starts_with("/") && !path.starts_with("~/") { continue }
+            if seen.contains(path) { continue }
+            let _ = seen.insert(path.clone())
+            if b.key.starts_with("a-") == made && lower(file_name(path)).contains(query) { out.push(FileRef { session: s.page.session.clone(), path: path.clone(), row: b.row }) }
+        }
+    }
+    out
+}
+
+priv fn draw_section(s: State, mut v: ui.View<Msg>, name: str) -> bool needs { Theme } {
+    let key = "files closed $name"
+    let open = !s.expanded.contains(key)
+    v.row("head-$name", ui.Box { h: .Fixed(25.0), gap: 5.0, align: .Center, pad: ui.Insets { left: 8.0, top: 10.0, right: 8.0, bottom: 3.0 } }) { mut v =>
+        v.on_click(.Toggle(key.clone()))
+        words_in(mut v, "text", name, 11.0, SANS, FAINT)
+        if !open { icon_in(s, mut v, "arrow", "chevron_right", 12.0, 0.5) }
+    }
+    open
+}
+
+priv fn draw_tile(s: State, mut v: ui.View<Msg>, i: u64, f: FileRef, with: Vec<FileRef>) needs { Theme } {
+    let w = ((files_width(s, v.width()) - 1.0 - 32.0 - 12.0) / 3.0).floor()
+    let h = (w * 0.9).round()
+    v.col_ix(i, ui.Box { w: .Fixed(w), gap: 4.0 }) { mut v =>
+        v.on_click(open_file(s, f, with))
+        draw_file_art(s, mut v, f.path, ui.Size { w, h }, true)
+        v.row("name", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v =>
+            v.text_box("text", file_name(f.path), .Fill, .Fixed(16.5), v.style(ui.Style { color: ink(MUTED), font: ui.Font.aligned(11.0, SANS, .Center) }))
+        }
+    }
+}
+
+priv fn draw_grid(s: State, mut v: ui.View<Msg>, name: str, files: Vec<FileRef>) needs { Theme } {
+    if files.len() == 0 { return }
+    if !draw_section(s, mut v, name) { return }
+    let at: u64 = 0
+    while at < files.len() {
+        let end = std.num.min(at + 3, files.len())
+        v.row_at(name, at, ui.Box { gap: 6.0, pad: ui.Insets { left: 7.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => for i in at..end { draw_tile(s, mut v, i, files[i], files) } }
+        at = end
+    }
+}
+
+pub fn draw_chat_files(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.rect("files-edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
+    v.col("files", ui.Box { w: .Fixed(files_width(s, v.width()) - 1.0), h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 6.0, align: .Center, pad: ui.Insets { left: 15.0, top: 1.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "folder", 17.0, 0.8)
+            words_in(mut v, "title", "Chat files", 14.0, SANS_MEDIUM, TEXT)
+            icon_button(s, mut v, "close", "close", "Close chat files", .ShowFiles(false))
+            v.spacer("space", .Fill, .Fixed(1.0))
+            draw_captions(s, mut v, 1.0)
+        }
+        drags_window(s, mut v)
+        v.row("find", ui.Box { h: .Fixed(32.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 20.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 15.0, 0.6)
+            v.field("query", "Find", s.file_query, ui.FieldSpec { h: .Fixed(32.0), style: v.style(ui.Style { bg: ink(BG), color: ink(if s.file_query.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) }) }) { move text => Msg.FindFile(move text) }
+        }
+        v.scroll("results", ui.Box { h: .Fill, pad: ui.Insets.xy(8.0, 4.0) }) { mut v =>
+            let query = lower(s.file_query.trim())
+            let desks = [d.clone() for d in s.desks.rows ?? [] if s.desks.of == s.open && lower(d.name).contains(query)]
+            if desks.len() > 0 && draw_section(s, mut v, "desktops") {
+                for d in desks {
+                    let on = d.name == s.desks.active
+                    v.row("desk-${d.name}", ui.Box { h: .Fixed(32.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 10.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(if on { 0.10 } else { 0.06 }), bg: if on { veil(0.10) } else { .None } }) }) { mut v =>
+                        if primary_of(d) is .Some(does) { if !s.desks.busy.contains(d.name) { v.on_click(does.1.clone()) } }
+                        icon_in(s, mut v, "icon", "monitor", 16.0, if on { 1.0 } else { 0.6 })
+                        line_in(mut v, "name", d.name, 13.0, SANS, if on { TEXT } else { MUTED })
+                        if d.state == "stopped" { icon_in(s, mut v, "start", "play", 13.0, 0.4) } else { dot_in(mut v, "dot", state_ink(d), 7.0) }
+                    }
+                }
+            }
+            if s.desks.of == s.open && (s.desks.rows ?? []).len() > 0 && s.desks.failed.len() > 0 { words_in(mut v, "error", s.desks.failed, 11.0, SANS, MUTED) }
+            let made = chat_files(s, true, query)
+            let sent = chat_files(s, false, query)
+            draw_grid(s, mut v, "outputs", made)
+            draw_grid(s, mut v, "sources", sent)
+            if query.len() > 0 && desks.len() + made.len() + sent.len() == 0 {
+                v.row("none", ui.Box { pad: ui.Insets.xy(8.0, 0.0) }) { mut v => words_in(mut v, "text", "No matches", 13.0, SANS, MUTED) }
+            }
+            if (s.page.cursor ?? s.page.start) > 0 {
+                v.row("older", ui.Box { justify: .Center }) { mut v =>
+                    v.row("more", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), hover_bg: if s.loading_older { .None } else { veil(0.06) } }) }) { mut v =>
+                        if !s.loading_older { v.on_click(.Older) }
+                        v.text("text", if s.loading_older { "Loading…" } else { "Load older messages" }, v.style(ui.Style { color: button_ink(TEXT, BG, !s.loading_older), font: ui.Font.sized(13.0, SANS_MEDIUM) }))
+                    }
+                }
+            }
+        }
+        v.spacer("below", .Fill, .Fixed(16.0 + live_slot(s)))
+    }
+}

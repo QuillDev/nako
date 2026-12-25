@@ -1,0 +1,464 @@
+/// The bottom of the chat list: version details, updates, and warnings about the machine.
+namespace nako_desktop
+
+pub const APP_VERSION: str = "0.1.0"
+priv const GB: f64 = 1_073_741_824.0
+/// Past this, a memory or CPU warning turns from amber to red.
+priv const CRITICAL: f64 = 90.0
+/// Below this share of input served from cache over six hours, a provider gets a warning.
+priv const CACHE_LEAST: f64 = 0.95
+priv const LOAD_NS: u64 = 15_000_000_000
+/// Cache rates are read once every this many load reads.
+priv const CACHE_EVERY: u64 = 4
+priv const RELEASE_NS: u64 = 60_000_000_000
+priv const UPDATING_NS: u64 = 3_000_000_000
+/// How long the answer to a check stays up.
+priv const CHECKED_NS: u64 = 3_000_000_000
+/// The gap between a panel and its button, which still counts as the panel for the pointer.
+priv const POP_GAP: f32 = 6.0
+
+@derive(std.Json, Copy)
+pub struct MemoryLoad { pub used: f64, pub total: f64, pub percent: f64 }
+
+@derive(std.Json, Copy)
+pub struct CpuLoad { pub percent: Option<f64> }
+
+@derive(std.Json, Copy)
+pub struct MachineLoad { pub memory: MemoryLoad, pub cpu: CpuLoad, pub warn_at: f64 }
+
+@derive(std.Json)
+pub struct CacheRate { pub provider: str, pub rate: f64 }
+
+@derive(std.Json)
+priv struct NamedProvider { provider: str, label: str = "" }
+
+@derive(std.Json)
+pub struct CacheRates { @std.Json(rename: "cacheRates6h") rates: Vec<CacheRate>, providers: Vec<NamedProvider> }
+
+@derive(std.Json)
+pub struct Release {
+    pub installed: Option<str>, pub latest: Option<str>, pub available: bool, pub updating: bool, pub error: Option<str>, pub changes: Option<Vec<str>>
+}
+
+pub enum Checked { Idle, Checking, Latest, Failed }
+
+pub struct Foot {
+    pub load: Option<MachineLoad> = .None,
+    pub no_load: bool = false,
+    /// Providers under the line by name, lowest first.
+    pub cache: Vec<CacheRate> = [],
+    pub load_due: u64 = 0,
+    pub reads: u64 = 0,
+    pub load_open: bool = false,
+    pub release: Option<Release> = .None,
+    pub no_release: bool = false,
+    pub release_due: u64 = 0,
+    pub asking: bool = false,
+    /// Goes up when an update starts, so older answers can't undo it.
+    pub turn: u64 = 0,
+    pub checked: Checked = .Idle,
+    pub checked_at: u64 = 0,
+    /// Why the last update didn't start.
+    pub error: str = "",
+    /// Whether an update was asked for and not answered yet.
+    pub started: bool = false,
+    pub pinned: bool = false,
+}
+
+pub enum FootOp { Version(bool), Update, Install, Load(bool), Environments }
+
+pub fn low_rates(from: CacheRates) -> Vec<CacheRate> {
+    let low: Vec<CacheRate> = []
+    for r in from.rates {
+        if r.rate >= CACHE_LEAST { continue }
+        let name = r.provider.clone()
+        for p in from.providers { if p.provider == r.provider && p.label.len() > 0 { name = p.label.clone() } }
+        low.push(CacheRate { provider: name, rate: r.rate })
+    }
+    low.sort_by { a, b => if a.rate < b.rate { .Less } else if a.rate > b.rate { .Greater } else { .Equal } }
+    low
+}
+
+/// Asks for what is due. True when the foot itself changed.
+pub fn poll_foot(mut s: State, mut asks: Vec<Ask>) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let changed = false
+    if !(s.foot.checked is .Idle) && !(s.foot.checked is .Checking) && now - s.foot.checked_at > CHECKED_NS { s.foot.checked = .Idle; changed = true }
+    if !s.linked || !is_owner(s) { return changed }
+    if now >= s.foot.load_due {
+        s.foot.load_due = now + LOAD_NS
+        if s.me.machine_load && !s.foot.no_load { asks.push(Ask.Load) }
+        if s.foot.reads % CACHE_EVERY == 0 { asks.push(Ask.CacheRates) }
+        s.foot.reads += 1
+    }
+    if now >= s.foot.release_due && !s.foot.asking && !s.foot.no_release { s.foot.asking = true; asks.push(Ask.Release { turn: s.foot.turn, check: false }) }
+    changed
+}
+
+pub fn release_read(mut s: State, release: Option<Release>, turn: u64, check: bool, missing: bool) -> Vec<Ask> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if check {
+        s.foot.checked_at = now
+        s.foot.checked = if missing { .Idle } else if release is .Some(r) { if r.available { .Idle } else { .Latest } } else { .Failed }
+    } else {
+        s.foot.asking = false
+        s.foot.release_due = now + if server_updating(s) { UPDATING_NS } else { RELEASE_NS }
+    }
+    if turn != s.foot.turn { return [] }
+    if !check { s.foot.started = false }
+    if missing { s.foot.release = .None; s.foot.no_release = true; s.foot.error = ""; return [] }
+    // The server doesn't answer while it restarts into an update.
+    let .Some(r) = release else { return [] }
+    if r.updating || !r.available { s.foot.error = "" }
+    let done = server_updating(s) && !r.updating
+    if r.updating { s.modal = .None; s.foot.pinned = false; s.foot.load_open = false; s.foot.release_due = now + UPDATING_NS }
+    s.foot.release = .Some(r.clone())
+    if done { [Ask.Me, Ask.List, Ask.Snoozed] } else { [] }
+}
+
+pub fn act_foot(mut s: State, move op: FootOp) -> Vec<Ask> {
+    match op {
+        .Version(open) => {
+            s.foot.pinned = open
+            if open { check_app(mut s) }
+            if open && s.foot.release is .Some(_) && !(s.foot.checked is .Checking) { s.foot.checked = .Checking; return [Ask.Release { turn: s.foot.turn, check: true }] }
+        },
+        .Update => { s.foot.pinned = false; s.foot.load_open = false; s.modal = .Update },
+        .Install => {
+            s.modal = .None
+            install_app(mut s)
+            if !update_ready(s) { return [] }
+            s.foot.started = true
+            s.foot.error = ""
+            s.foot.turn += 1
+            return [Ask.Update { turn: s.foot.turn }]
+        },
+        .Load(open) => {
+            s.foot.pinned = false
+            s.foot.load_open = open
+            if open && s.me.environments { s.tab_asks.push(.Read { part: "environments", path: "/api/environments" }) }
+        },
+        .Environments => { s.foot.load_open = false; s.menu = Menu {}; open_tab(mut s, "environments") },
+    }
+    []
+}
+
+priv fn server_updating(s: State) -> bool { s.foot.release is .Some(r) && r.updating }
+pub fn updating(s: State) -> bool { server_updating(s) || s.app is .Installing { .. } }
+pub fn server_busy(s: State) -> bool { server_updating(s) || s.foot.started }
+priv fn any_ready(s: State) -> bool { update_ready(s) || app_ready(s) }
+priv fn update_ready(s: State) -> bool { s.foot.release is .Some(r) && r.available && r.latest is .Some(_) && !r.updating }
+
+priv fn release_error(s: State) -> str {
+    if s.foot.error.len() > 0 { return s.foot.error.clone() }
+    if s.foot.release is .Some(r) { r.error.clone() ?? "" } else { "" }
+}
+
+/// "0.4.12" for any build of it.
+priv fn version_label(version: str) -> str {
+    let from = if version.starts_with("v") || version.starts_with("V") { cut(version, 1, version.len()) } else { version.clone() }
+    let at: u64 = 0
+    while at < from.len() && from.byte(at) != '-' && from.byte(at) != '+' { at += 1 }
+    let core = cut(from, 0, at)
+    if is_release(core) { core } else { version.clone() }
+}
+
+priv fn is_nightly(version: str) -> bool { lower(version).replace("-", ".").replace("+", ".").split(".").any({ p => p == "nightly" }) }
+
+/// What kind of build this is, or empty for a release.
+priv fn build_kind(version: str) -> str {
+    if is_nightly(version) { return "Nightly build" }
+    if (try version.find("+")).ok() is .Some(at) {
+        let low = lower(cut(version, at + 1, version.len()))
+        let hex = if low.ends_with("-dirty") { cut(low, 0, low.len() - 6) } else { low.clone() }
+        if low.starts_with("handoff.") || (hex.len() >= 7 && hex.len() <= 40 && all_of(hex, "0123456789abcdef")) { return "Local build" }
+    }
+    let label = version_label(version)
+    if label != version && version.contains("$label-") { "Prerelease build" } else { "" }
+}
+
+priv fn update_label(version: str) -> str {
+    let commit = build_commit(version)
+    "${version_label(version)}${if is_nightly(version) { " nightly" } else { "" }}${if commit.len() > 0 { " · ${cut(commit, 0, 7)}" } else { "" }}"
+}
+
+/// "92.3%", or "92%" when it is even.
+priv fn percent_label(percent: f64) -> str {
+    let tenths = (percent * 10.0 + 0.5).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}%" } else { "${tenths / 10}.${tenths % 10}%" }
+}
+
+priv fn gb_label(bytes: f64) -> str { let tenths = (bytes / GB * 10.0 + 0.5).to_u64(); "${tenths / 10}.${tenths % 10} GB" }
+
+priv fn tone_icon(name: str, percent: f64, warn_at: f64) -> str { if percent >= CRITICAL { "${name}_red" } else if percent >= warn_at { "${name}_amber" } else { name.clone() } }
+
+/// The first thing that needs a look, or empty.
+priv fn alert_icon(s: State) -> str {
+    if s.foot.load is .Some(l) {
+        let cpu = l.cpu.percent ?? 0.0
+        if cpu > l.memory.percent { if cpu >= l.warn_at { return tone_icon("cpu", cpu, l.warn_at) } } else if l.memory.percent >= l.warn_at { return tone_icon("memory", l.memory.percent, l.warn_at) }
+    }
+    if s.foot.cache.len() > 0 { "cache_amber" } else { "" }
+}
+
+priv fn alert_words(s: State) -> str {
+    let out: Vec<str> = []
+    if s.foot.load is .Some(l) {
+        if l.memory.percent >= l.warn_at { out.push("RAM ${(l.memory.percent + 0.5).to_u64()}%") }
+        if l.cpu.percent is .Some(cpu) && cpu >= l.warn_at { out.push("CPU ${(cpu + 0.5).to_u64()}%") }
+    }
+    for c in s.foot.cache { out.push("Cache ${percent_label(c.rate * 100.0)}") }
+    if out.len() == 0 { "Warnings" } else { listed(out) }
+}
+
+priv fn listed(all: Vec<str>) -> str {
+    let out: str = ""
+    for one in all { if out.len() > 0 { out.push(", ") }; out.push(one) }
+    out
+}
+
+/// `text` in lines no wider than `room`, broken at spaces.
+priv fn lines_of(mut v: ui.View<Msg>, text: str, room: f32, face: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let line: str = ""
+    for word in text.split(" ") {
+        let longer = if line.len() > 0 { "$line $word" } else { word.clone() }
+        if line.len() > 0 && v.measure_text(longer, ui.Font.sized(11.0, face)) > room { out.push(line); line = word.clone() } else { line = longer }
+    }
+    out.push(line)
+    out
+}
+
+/// Small text with its lines closer together than the window sets them.
+priv fn small_in(mut v: ui.View<Msg>, key: str, text: str, face: u8, rgb: u32, room: f32) needs { Theme } {
+    let lines = lines_of(mut v, text, room, face)
+    v.col(key, ui.Box { w: .Fixed(room) }) { mut v => for i in 0..lines.len() { v.col_ix(i, ui.Box {}) { mut v => slim_in(mut v, "line", lines[i], face, rgb) } } }
+}
+
+/// One small line that shortens with an ellipsis.
+priv fn slim_in(mut v: ui.View<Msg>, key: str, text: str, face: u8, rgb: u32) needs { Theme } {
+    v.text_box(key, text, .Fill, .Fixed(12.0), v.style(ui.Style { color: ink(rgb), font: ui.Font.sized(11.0, face) }))
+}
+
+/// Words that shorten once they are `most` wide.
+priv fn short_in(mut v: ui.View<Msg>, key: str, text: str, most: f32) needs { Theme } {
+    let wide = std.num.min(v.measure_text(text, ui.Font.sized(11.0, SANS)) + 1.0, most)
+    v.row(key, ui.Box { w: .Fixed(wide) }) { mut v => line_in(mut v, "text", text, 11.0, SANS, MUTED) }
+}
+
+@inline
+priv fn foot_button(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 4.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { veil(0.06) } else { .None }, hover_bg: veil(0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        body(mut v)
+    }
+}
+
+priv fn draw_update_button(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !any_ready(s) { return }
+    let label = if app_ready(s) { version_label(APP_VERSION) } else if s.foot.release is .Some(r) && r.installed is .Some(version) { version_label(version) } else { "Update" }
+    foot_button(mut v, "update", "Update ready", false, .Foot(.Update)) { mut v =>
+        words_in(mut v, "text", label, 11.0, SANS, MUTED)
+        icon_in(s, mut v, "icon", "arrow_down_to_line_pink", 14.0, 1.0)
+    }
+}
+
+priv fn draw_version(s: State, mut v: ui.View<Msg>, agent: AgentBuild) needs { Theme } {
+    let ready = any_ready(s)
+    let status: str = if s.foot.checked is .Checking || s.app is .Checking { "checking…" } else if s.app is .Downloading { "downloading…" } else if s.foot.checked is .Failed || s.app is .Failed(_) { "couldn't check" } else if !ready && (s.foot.checked is .Latest || s.app is .Latest) { "up to date" } else { "" }
+    let label = if server_updating(s) { "Updating" } else if ready { "Updates ready" } else if agent.queued is .Some(q) { "Restart queued: $q" } else { "Nako Agent ${agent.version} build details" }
+    let on = version_open(s, mut v)
+    let press: Msg = if ready { .Foot(.Update) } else { .Foot(.Version(true)) }
+    foot_button(mut v, "version", label, on, move press) { mut v =>
+        if status.len() > 0 { short_in(mut v, "status", status, 112.0); return }
+        short_in(mut v, "text", version_label(agent.version), 96.0)
+        if build_kind(agent.version).len() > 0 { icon_in(s, mut v, "kind", "moon", 12.0, 0.6) }
+        if ready { v.row("ready", ui.Box { w: .Hug, pad: ui.Insets { left: 2.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => icon_in(s, mut v, "icon", "arrow_down_to_line_pink", 14.0, 1.0) } }
+    }
+}
+
+pub fn draw_side_foot(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let up = s.linked && s.me.connected
+    dot_in(mut v, "dot", if up { SUCCESS } else if s.linked { DANGER } else { WARNING }, 7.0)
+    if !up {
+        if s.linked { v.row("offline", ui.Box { w: .Hug, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => words_in(mut v, "text", "nako is offline", 11.0, SANS, MUTED) } }
+        draw_update_button(s, mut v)
+    } else if is_owner(s) && s.agent is .Some(agent) { draw_version(s, mut v, agent) } else { draw_update_button(s, mut v) }
+    v.spacer("between", .Fill, .Fixed(1.0))
+    let alert = alert_icon(s)
+    if alert.len() == 0 && !s.foot.load_open { return }
+    icon_button(s, mut v, "load", if alert.len() > 0 { alert } else { "memory" }, alert_words(s), .Foot(.Load(!s.foot.load_open)), 1.0, s.foot.load_open)
+}
+
+/// A panel that grows up from the foot. With `close`, a press beside it closes it.
+@inline
+priv fn pop_up(mut v: ui.View<Msg>, key: str, x: f32, bottom: f32, w: f32, pad: f32, close: Option<Msg>, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.stack(key, ui.Box { h: .Fill }) { mut v =>
+        if close is .Some(msg) {
+            v.key(.Escape, ui.Mods {}, msg.clone())
+            v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+            v.on_click(msg.clone())
+            v.decorative()
+        }
+        v.col("place", ui.Box { w: .Hug, h: .Fill, justify: .End, pad: ui.Insets { left: x, top: 8.0, right: 0.0, bottom: bottom - POP_GAP } }) { mut v =>
+            v.col("hold", ui.Box { w: .Fixed(w), pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: POP_GAP } }) { mut v =>
+                v.col("panel", ui.Box { gap: if pad > 10.0 { 12.0 } else { 0.0 }, style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 12.0, border_w: 1.0, border: veil(0.14), pad: ui.Insets.all(pad), shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v => body(mut v) }
+            }
+        }
+    }
+}
+
+priv fn alert_row(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, detail: str, value: str) needs { Theme } {
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        icon_in(s, mut v, "icon", icon, 14.0, if icon.contains("_") { 1.0 } else { 0.6 })
+        v.col("words", ui.Box {}) { mut v =>
+            slim_in(mut v, "label", label, SANS, TEXT)
+            if detail.len() > 0 { slim_in(mut v, "detail", detail, SANS, MUTED) }
+        }
+        words_in(mut v, "value", value, 11.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn draw_usage_now(s: State, mut v: ui.View<Msg>, l: MachineLoad) needs { Theme } {
+    let cpu = l.cpu.percent ?? 0.0
+    // When both have settled while the panel is open, it keeps both.
+    let calm = l.memory.percent < l.warn_at && cpu < l.warn_at
+    if calm || l.memory.percent >= l.warn_at { alert_row(s, mut v, "memory", tone_icon("memory", l.memory.percent, l.warn_at), "Memory", "${(l.memory.used / GB + 0.5).to_u64()} / ${(l.memory.total / GB + 0.5).to_u64()} GB", percent_label(l.memory.percent)) }
+    if l.cpu.percent is .Some(_) && (calm || cpu >= l.warn_at) { alert_row(s, mut v, "cpu", tone_icon("cpu", cpu, l.warn_at), "CPU", "", percent_label(cpu)) }
+    if !s.me.environments { return }
+    let .Some(all) = s.set.environments else { return }
+    let big = [e.clone() for e in all.environments if e.status != "stopped" && e.memory > 0.0]
+    big.sort_by { a, b => if a.memory > b.memory { .Less } else if a.memory < b.memory { .Greater } else { .Equal } }
+    if big.len() > 0 {
+        v.col("most", ui.Box {}) { mut v =>
+            v.col("head", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 2.0 } }) { mut v => slim_in(mut v, "text", "Using the most", SANS, MUTED) }
+            for i in 0..std.num.min(big.len(), 4) {
+                v.row_ix(i, ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                    dot_in(mut v, "dot", if big[i].status == "running" { SUCCESS } else if big[i].status == "starting" { WARNING } else { FAINT }, 7.0)
+                    line_in(mut v, "name", big[i].name, 11.0, SANS, TEXT)
+                    words_in(mut v, "memory", gb_label(big[i].memory), 11.0, SANS, MUTED)
+                }
+            }
+        }
+    }
+    let look = ui.Style { radius: 12.0, border_w: 1.0, border: edge_on(CARD, 0.04), bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON) }
+    v.row("open", ui.Box { h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(look) }) { mut v =>
+        v.on_click(.Foot(.Environments))
+        words_in(mut v, "text", "Open ${if all.title.len() > 0 { lower(all.title) } else { "environments" }}", 11.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+pub fn draw_load(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !s.foot.load_open || !side_shown(s, v.width()) { return }
+    let side = side_width(s, v.width())
+    // It lines up with its button's right side when there is room.
+    let x = if side - 41.0 - 256.0 >= 8.0 { side - 297.0 } else { side - 65.0 }
+    pop_up(mut v, "load", x, 40.0, 256.0, 14.0, .Some(.Foot(.Load(false)))) { mut v =>
+        for i in 0..s.foot.cache.len() { alert_row(s, mut v, "cache-$i", "cache_amber", "Cache hit rate", "${s.foot.cache[i].provider} · past 6h", percent_label(s.foot.cache[i].rate * 100.0)) }
+        if s.foot.load is .Some(l) && (alert_icon(s) != "cache_amber" || s.foot.cache.len() == 0) { draw_usage_now(s, mut v, l) }
+    }
+}
+
+priv fn version_open(s: State, mut v: ui.View<Msg>) -> bool {
+    let all = ui.Id.root().child("all")
+    s.foot.pinned || v.hover_within(all.child("root").child("side").child("foot").child("bar").child("version")) || v.hover_within(all.child("version").child("place").child("hold"))
+}
+
+priv struct Note { text: str, face: u8 = SANS, rgb: u32 = MUTED, top: f32 = 2.0, ruled: bool = false, cut: bool = false }
+
+/// The lines of the version panel.
+priv fn version_notes(s: State, agent: AgentBuild) -> Vec<Note> {
+    let kind = build_kind(agent.version)
+    let out = [Note { text: if kind.len() > 0 { kind } else { "Nako Agent" }, face: SANS_MEDIUM, rgb: TEXT, top: 0.0 }, Note { text: agent.version.clone() }]
+    if agent.build.len() > 0 && agent.build != agent.version { out.push(Note { text: agent.build.clone() }) }
+    out.push(Note { text: "Nako Desktop", face: SANS_MEDIUM, rgb: TEXT, top: 0.0, ruled: true })
+    out.push(Note { text: APP_VERSION })
+    if s.app is .Failed(why) { out.push(Note { text: why.clone(), rgb: DANGER, top: 4.0 }) }
+    if agent.queued is .Some(q) { out.push(Note { text: "Restart queued for $q", rgb: TEXT, top: 8.0 }) }
+    if release_error(s).len() > 0 { out.push(Note { text: release_error(s), rgb: DANGER, top: 8.0 }) }
+    for slot in agent.retiring ?? [] {
+        out.push(Note { text: "Finishing on ${version_label(slot.version)} · PID ${slot.instance}", face: SANS_MEDIUM, rgb: TEXT, top: 0.0, ruled: true })
+        if slot.threads.len() == 0 { out.push(Note { text: "Finishing a gateway request", top: 4.0 }) }
+        for t in slot.threads {
+            let title = t.title.clone()
+            for c in s.chats { if c.id == t.id { title = c.title.clone() } }
+            out.push(Note { text: title, rgb: TEXT, top: 4.0, cut: true })
+            out.push(Note { text: if t.tools.len() > 0 { "${t.platform} · Running ${listed(t.tools)}" } else { t.platform.clone() }, top: 1.0 })
+        }
+    }
+    out
+}
+
+pub fn draw_version_pop(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !side_shown(s, v.width()) || !s.linked || !s.me.connected || !is_owner(s) || !(s.modal is .None) || !version_open(s, mut v) { return }
+    let .Some(agent) = s.agent else { return }
+    let notes = version_notes(s, agent)
+    let w: f32 = 220.0
+    for n in notes { w = std.num.max(w, (v.measure_text(n.text, ui.Font.sized(11.0, n.face)) + 22.5).round()) }
+    w = std.num.min(w, 300.0)
+    let room = w - 22.0
+    let close: Option<Msg> = if s.foot.pinned { .Some(.Foot(.Version(false))) } else { .None }
+    pop_up(mut v, "version", 29.0, 42.0, w, 10.0, close) { mut v =>
+        for i in 0..notes.len() {
+            let n = notes[i].clone()
+            if n.ruled { v.col_ix(100 + i, ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 5.0 } }) { mut v => rule(mut v, "line") } }
+            v.col_ix(i, ui.Box { pad: ui.Insets { left: 0.0, top: n.top, right: 0.0, bottom: 0.0 } }) { mut v => if n.cut { slim_in(mut v, "text", n.text, n.face, n.rgb) } else { small_in(mut v, "text", n.text, n.face, n.rgb, room) } }
+        }
+    }
+}
+
+/// An update's note without the commit at its end.
+priv fn note_title(note: str) -> str {
+    let n = note.trim().clone()
+    let at = n.rfind(" (") ?? return n
+    if !n.ends_with(")") { return n }
+    let hex = lower(cut(n, at + 2, n.len() - 1))
+    if hex.len() >= 7 && hex.len() <= 40 && all_of(hex, "0123456789abcdef") { cut(n, 0, at) } else { n }
+}
+
+pub fn draw_update(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if !any_ready(s) { return }
+    let changes: Vec<str> = []
+    let labels: Vec<(str, str)> = []
+    if update_ready(s) && s.foot.release is .Some(r) { changes = r.changes ?? []; labels.push(("Nako", update_label(r.latest ?? ""))) }
+    if s.app is .Ready { version, notes, .. } {
+        labels.push(("App", update_label(version)))
+        if notes.trim().len() > 0 && !changes.contains(note_title(notes)) { changes.push(notes.trim().clone()) }
+    }
+    let both = labels.len() > 1
+    let about = if both { std.text.join(["${l.0} ${l.1}" for l in labels], " · ") } else { labels[0].1.clone() }
+    module_frame(s, mut v, if both { "Updates ready" } else { "Update ready" }, about, 420.0, false, true, { mut v =>
+        v.col("notes", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            if changes.len() > 0 {
+                v.scroll("changes", ui.Box { h: .Hug, max_h: 224.0, gap: 4.0 }) { mut v => for i in 0..changes.len() { v.col_ix(i, ui.Box {}) { mut v => small_in(mut v, "text", "• ${changes[i]}", SANS, MUTED, 380.0) } } }
+            }
+            let error = release_error(s)
+            if error.len() > 0 { small_in(mut v, "error", "Last try: $error", SANS, DANGER, 380.0) }
+        }
+    }) { mut v =>
+        bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
+        big_button(mut v, "update", "Update", PRIMARY, true, .Foot(.Install))
+    }
+}
+
+pub fn draw_updating(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let own = s.app is .Installing { .. }
+    let latest: str = ""
+    if s.app is .Installing { version, .. } { latest = version.clone() } else if s.foot.release is .Some(r) { latest = r.latest.clone() ?? "" }
+    let commit = build_commit(latest)
+    let name = if latest.len() == 0 { "the update" } else if commit.len() > 0 { "${version_label(latest)} (${cut(commit, 0, 7)})" } else { version_label(latest) }
+    v.col("updating", ui.Box { h: .Fill, gap: 11.0, align: .Center, justify: .Center, pad: ui.Insets { left: 24.0, top: 40.0, right: 24.0, bottom: 0.0 }, style: v.style(ui.Style { bg: ink(BG) }) }) { mut v =>
+        words_in(mut v, "title", "Updating", 14.0, SANS_MEDIUM, TEXT)
+        words_in(mut v, "note", "Installing $name. Nako ${if own { "restarts" } else { "comes back" }} when it's done.", 13.0, SANS, MUTED)
+        v.row("wait", ui.Box { w: .Hug, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => words_in(mut v, "text", "installing…", 13.0, SANS, MUTED) }
+    }
+}
+
+/// Grey bars until the first chat list arrives.
+pub fn draw_rows_waiting(mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    let sizes: [f32; 6] = [0.74, 0.58, 0.82, 0.64, 0.50, 0.70]
+    v.col("waiting", ui.Box { gap: 2.0 }) { mut v =>
+        for i in 0..6u64 { v.row_ix(i, ui.Box { h: .Fixed(32.0), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => grey_bar(mut v, "bar", (room - 16.0) * sizes[i], 12.0, 6.0) } }
+    }
+}

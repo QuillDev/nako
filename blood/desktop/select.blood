@@ -1,0 +1,297 @@
+/// Selecting message text with the mouse and copying it. Blood draws text but can't select it.
+namespace nako_desktop
+
+/// A place between two characters. `line` is the drawn line's id.
+pub struct Spot { pub block: str, pub line: u64, pub at: u64 }
+
+/// The selected part of a drawn line, in points from its left edge.
+@derive(Copy, std.Eq)
+pub struct Mark { pub left: f32, pub right: f32 }
+
+/// One input to the transcript. They wait in order until the window can measure text.
+pub enum PickOp {
+    Press { x: f32, y: f32, clicks: u32, extend: bool },
+    Drag { x: f32, y: f32 },
+    Release,
+    All,
+    Copy,
+    Clear,
+}
+
+pub struct Selection {
+    pub ops: Vec<PickOp> = [],
+    /// Where the selection started and where it ends now.
+    pub ends: Option<(Spot, Spot)> = .None,
+    pub dragging: bool = false,
+    pub x: f32 = 0.0,
+    pub y: f32 = 0.0,
+    /// What to draw, by line id, and the blocks those lines are in.
+    pub marks: Map<u64, Mark> = Map.new(),
+    pub blocks: Set<str> = Set.new(),
+}
+
+/// A drawn line of one block. `after` goes between it and the next line when copied, and `lead` is its list marker.
+priv struct Drawn { id: ui.Id, line: Line, size: f32, heading: bool, lead: str = "", after: str }
+
+priv fn add_drawn(mut out: Vec<Drawn>, root: ui.Id, parts: Vec<Laid>) {
+    for i in 0..parts.len() {
+        let part = root.index(i)
+        match parts[i] {
+            .Text { lines, size, marker, heading, .. } => {
+                for l in 0..lines.len() {
+                    out.push(Drawn { id: part.child("lines").index(l), line: lines[l].clone(), size, heading, lead: if l == 0 && marker.len() > 0 { "$marker " } else { "" }, after: lines[l].tail.clone() })
+                }
+                let next_item = i + 1 < parts.len() && parts[i + 1] is .Text { marker: next, .. } && next.len() > 0
+                if out.len() > 0 { out[out.len() - 1].after = if marker.len() > 0 && next_item { "\n" } else { "\n\n" } }
+            },
+            .Code { lines, .. } => {
+                for l in 0..lines.len() { out.push(Drawn { id: part.child("code").index(l), line: lines[l].clone(), size: CODE_PT / 0.9, heading: false, after: lines[l].tail.clone() }) }
+                if out.len() > 0 { out[out.len() - 1].after = "\n\n" }
+            },
+            .Rule => (),
+            .Table { rows, .. } => for r in 0..rows.len() {
+                for c in 0..rows[r].len() {
+                    let cell = rows[r][c].clone()
+                    for l in 0..cell.len() {
+                        let after: str = if l + 1 < cell.len() { cell[l].tail.clone() } else if c + 1 < rows[r].len() { "\t" } else if r + 1 < rows.len() { "\n" } else { "\n\n" }
+                        out.push(Drawn { id: part.index(r).index(c).index(l), line: cell[l].clone(), size: BODY_PT, heading: r == 0, after })
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// A match of find in chat is drawn inside a row with a bar at its left.
+pub fn block_id(s: State, b: Block) -> ui.Id {
+    let column = column_id()
+    if has_bar(s, b) { column.child("found-${b.key}").child(b.key) } else { column.child(b.key) }
+}
+
+pub fn has_bar(s: State, b: Block) -> bool { !(b.body is .User { .. }) && is_found(s, b) }
+
+/// The lines of a block in reading order, as `draw_block` draws them.
+priv fn drawn_lines(s: State, b: Block) -> Vec<Drawn> {
+    let out: Vec<Drawn> = []
+    let id = block_id(s, b)
+    let open = s.expanded.contains(b.key)
+    match b.body {
+        .User { .. } => {
+            if open { for i in 0..b.earlier_laid.len() { add_drawn(mut out, id.child("user").child("earlier").child("list").index(i).child("body"), b.earlier_laid[i]) } }
+            add_drawn(mut out, id.child("user").child("bubble"), b.laid)
+        },
+        .Reply { .. } => {
+            if open { add_drawn(mut out, id.child("thought"), b.thought) }
+            if b.text.len() > 0 { add_drawn(mut out, id.child("body"), b.laid) }
+        },
+        .System => if open && b.text.len() > 0 { add_drawn(mut out, id.child("body"), b.laid) },
+        .Handoff => if open { add_drawn(mut out, id.child("note").child("body"), b.laid) },
+        .Printed => add_drawn(mut out, id, b.laid),
+        _ => (),
+    }
+    out
+}
+
+priv fn line_text(line: Line) -> str {
+    let out: str = ""
+    for run in line.runs { out.push(run.text) }
+    out
+}
+
+priv fn mark_x(sh: ui.Window, d: Drawn, at: u64) -> f32 needs { ui.WindowHost } {
+    let x: f32 = 0.0
+    let from: u64 = 0
+    for run in d.line.runs {
+        let n = std.num.min(at - from, run.text.len())
+        x += sh.measure_text(run.text[0..n], run_size(run, d.size), run_face(run, d.heading), "")
+        if run.tag.len() > 0 && n > 0 { x += if n == run.text.len() { TAG_LEFT + TAG_RIGHT } else { TAG_LEFT } }
+        if run.chip && n > 0 { x += if n == run.text.len() { 2.0 * CHIP_PAD } else { CHIP_PAD } }
+        from += run.text.len()
+        if from >= at { break }
+    }
+    x
+}
+
+/// The place between characters nearest to `x` points into a line.
+priv fn spot_at(sh: ui.Window, d: Drawn, x: f32) -> u64 needs { ui.WindowHost } {
+    let text = line_text(d.line)
+    let at: u64 = 0
+    let left: f32 = 0.0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let right = mark_x(sh, d, next)
+        if x < (left + right) / 2.0 { return at }
+        left = right
+        at = next
+    }
+    at
+}
+
+/// How far `at` is outside `from` to `to`.
+priv fn away(at: f32, from: f32, to: f32) -> f32 { std.num.max(std.num.max(from - at, at - to), 0.0) }
+
+/// The line nearest to a point in the window, looking up and down before sideways.
+priv fn line_near(s: State, scene: ui.Scene<Msg>, x: f32, y: f32) -> Option<(str, Vec<Drawn>, u64)> {
+    let best: Option<(str, Vec<Drawn>, u64)> = .None
+    let near: f32 = 1.0e9
+    let side: f32 = 1.0e9
+    for b in s.blocks {
+        let .Some(r) = scene.rect_of(block_id(s, b)) else { continue }
+        if away(y, r.y, r.y + r.h) > near { continue }
+        let lines = drawn_lines(s, b)
+        let found: Option<u64> = .None
+        for i in 0..lines.len() {
+            let .Some(at) = scene.rect_of(lines[i].id) else { continue }
+            let dy = away(y, at.y, at.y + at.h)
+            let dx = away(x, at.x, at.x + at.w)
+            if dy < near || (dy == near && dx < side) { near = dy; side = dx; found = .Some(i) }
+        }
+        if found is .Some(i) { best = .Some((b.key.clone(), move lines, i)) }
+    }
+    best
+}
+
+priv fn block_at(s: State, key: str) -> Option<u64> {
+    for i in 0..s.blocks.len() { if s.blocks[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// The whole paragraph around line `i`: the lines it wrapped onto, before and after.
+priv fn paragraph(lines: Vec<Drawn>, i: u64) -> (u64, u64) {
+    let from = i
+    let to = i
+    while from > 0 && !lines[from - 1].after.contains("\n") && lines[from - 1].after != "\t" { from -= 1 }
+    while to + 1 < lines.len() && !lines[to].after.contains("\n") && lines[to].after != "\t" { to += 1 }
+    (from, to)
+}
+
+priv fn press_text(mut s: State, scene: ui.Scene<Msg>, sh: ui.Window, x: f32, y: f32, clicks: u32, extend: bool) needs { ui.WindowHost } {
+    let .Some((block, lines, i)) = line_near(s, scene, x, y) else { return }
+    let .Some(r) = scene.rect_of(lines[i].id) else { return }
+    let at = spot_at(sh, lines[i], x - r.x)
+    let here = Spot { block: block.clone(), line: lines[i].id.bits, at }
+    s.sel.dragging = clicks == 1
+    if clicks == 2 {
+        let text = line_text(lines[i].line)
+        let inside = if at < text.len() && kind_at(text, at) == 1 { at + 1 } else { at }
+        let from = word_left(text, std.num.min(inside, text.len()))
+        s.sel.ends = .Some((Spot { at: from, ..here.clone() }, Spot { at: word_right(text, from), ..here.clone() }))
+    } else if clicks > 2 {
+        let (from, to) = paragraph(lines, i)
+        s.sel.ends = .Some((Spot { block: block.clone(), line: lines[from].id.bits, at: 0 }, Spot { block, line: lines[to].id.bits, at: line_text(lines[to].line).len() }))
+    } else {
+        let start = if extend && s.sel.ends is .Some(was) { was.0.clone() } else { here.clone() }
+        s.sel.ends = .Some((start, here))
+    }
+}
+
+priv fn drag(mut s: State, scene: ui.Scene<Msg>, sh: ui.Window) needs { ui.WindowHost } {
+    let .Some(was) = s.sel.ends.clone() else { return }
+    let .Some((block, lines, i)) = line_near(s, scene, s.sel.x, s.sel.y) else { return }
+    let .Some(r) = scene.rect_of(lines[i].id) else { return }
+    let at = spot_at(sh, lines[i], s.sel.x - r.x)
+    s.sel.ends = .Some((was.0.clone(), Spot { block, line: lines[i].id.bits, at }))
+}
+
+priv fn select_all(mut s: State) {
+    let first: Option<Spot> = .None
+    let last: Option<Spot> = .None
+    for b in s.blocks {
+        let lines = drawn_lines(s, b)
+        if lines.len() == 0 { continue }
+        let end = lines[lines.len() - 1].clone()
+        if first is .None { first = .Some(Spot { block: b.key.clone(), line: lines[0].id.bits, at: 0 }) }
+        last = .Some(Spot { block: b.key.clone(), line: end.id.bits, at: line_text(end.line).len() })
+    }
+    if first is .Some(a) && last is .Some(z) { s.sel.ends = .Some((a.clone(), z.clone())) }
+}
+
+/// Works out the selected part of every line, and the text it all adds up to.
+priv fn mark_lines(mut s: State, sh: ui.Window) -> str needs { ui.WindowHost } {
+    let marks: Map<u64, Mark> = Map.new()
+    let blocks: Set<str> = Set.new()
+    let out: str = ""
+    let gap: str = ""
+    if s.sel.ends.clone() is .Some(ends) && block_at(s, ends.0.block) is .Some(a) && block_at(s, ends.1.block) is .Some(z) {
+        // Both ends still to be met. One end met means the lines from there on are selected.
+        let met: u64 = 0
+        let start: u64 = 0
+        for i in std.num.min(a, z)..std.num.max(a, z) + 1 {
+            let key = s.blocks[i].key.clone()
+            for d in drawn_lines(s, s.blocks[i]) {
+                if met == 2 { break }
+                let text = line_text(d.line)
+                let first = ends.0.block == key && ends.0.line == d.id.bits
+                let second = ends.1.block == key && ends.1.line == d.id.bits
+                let one = text.floor_char_boundary(std.num.min(ends.0.at, text.len()))
+                let two = text.floor_char_boundary(std.num.min(ends.1.at, text.len()))
+                let (from, to): (u64, u64) = if first && second { met = 2; (std.num.min(one, two), std.num.max(one, two)) } else if first || second {
+                    let at = if first { one } else { two }
+                    met += 1
+                    if met == 1 { (at, text.len()) } else { (0, at) }
+                } else if met == 1 { (0, text.len()) } else { continue }
+                if out.len() > 0 || start > 0 { out.push(gap) }
+                start += 1
+                if from == 0 && to > 0 { out.push(d.lead) }
+                out.push(text[from..to])
+                gap = d.after.clone()
+                let left = mark_x(sh, d, from)
+                let right = mark_x(sh, d, to)
+                if to == text.len() && met == 1 { right += 4.0 }
+                if right > left { marks.insert(d.id.bits, Mark { left, right }); let _ = blocks.insert(key.clone()) }
+            }
+        }
+        if met < 2 { s.sel.ends = .None; marks = Map.new(); blocks = Set.new(); out = "" }
+    }
+    for b in mut s.blocks { if blocks.contains(b.key) || s.sel.blocks.contains(b.key) { s.revs += 1; b.rev = s.revs } }
+    s.sel.marks = move marks
+    s.sel.blocks = move blocks
+    out
+}
+
+/// Applies the waiting inputs. `moved` says the transcript's lines may have changed. Returns whether to redraw.
+pub fn run_selection(mut s: State, mut scene: ui.Scene<Msg>, mut sh: ui.Window, moved: bool) -> bool needs { ui.WindowHost } {
+    let ops = std.mem.replace(mut s.sel.ops, [])
+    let again = moved && s.sel.ends is .Some(_)
+    let copy = false
+    for op in ops {
+        again = true
+        match op {
+            .Press { x, y, clicks, extend } => { s.sel.x = x; s.sel.y = y; press_text(mut s, scene, sh, x, y, clicks, extend) },
+            .Drag { x, y } => if s.sel.dragging { s.sel.x = x; s.sel.y = y; drag(mut s, scene, sh) },
+            .Release => s.sel.dragging = false,
+            .All => select_all(mut s),
+            .Copy => copy = true,
+            .Clear => { s.sel.ends = .None; s.sel.dragging = false },
+        }
+    }
+    // Holding the pointer past the top or bottom keeps scrolling.
+    let id = transcript_id()
+    if s.sel.dragging && scene.rect_of(id) is .Some(r) && scene.scroll_range_for(id.bits) is .Some(range) {
+        let past = if s.sel.y < r.y { s.sel.y - r.y } else if s.sel.y > r.y + r.h { s.sel.y - r.y - r.h } else { 0.0 }
+        if past != 0.0 {
+            let _ = scene.eph.scroll_by(id, std.num.min(std.num.max(past / 2.0, -40.0), 40.0), range.most, scene.now_ns)
+            drag(mut s, scene, sh)
+            again = true
+        }
+    }
+    if !again { return false }
+    let text = mark_lines(mut s, sh)
+    if copy && text.len() > 0 { let _ = sh.clipboard_write(text) }
+    true
+}
+
+pub fn pick_reply(e: ui.InputEvent, dragging: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(.Select(.Press { x: e.rect.x + e.x, y: e.rect.y + e.y, clicks, extend: e.mods.shift })) } else { .Pass },
+        .Move => if dragging { .Send(.Select(.Drag { x: e.rect.x + e.x, y: e.rect.y + e.y })) } else { .Pass },
+        .Up { .. } | .Cancel => .Send(.Select(.Release)),
+        .Key { key, .. } => match key {
+            .Escape => .Send(.Select(.Clear)),
+            .Char { ch } => if e.mods.cmd && ch == 'c' { .Send(.Select(.Copy)) } else if e.mods.cmd && ch == 'a' { .Send(.Select(.All)) } else { .Pass },
+            _ => .Pass,
+        },
+        .Blur => .Send(.Select(.Clear)),
+        _ => .Pass,
+    }
+}

@@ -1,0 +1,95 @@
+/// `nako slack`: posts, edits, deletes and downloads for scripts, with the bot's token and outside any turn.
+namespace nako_gateway
+
+/// `target` is a channel or channel:thread, except for a download, where it is a file's id or address.
+pub struct SlackErrand { pub action: str, pub target: str, pub ts: str = "", pub text: str = "", pub blocks: Vec<std.json.Value> = [], pub previews: bool = true, pub dir: str = "" }
+
+priv fn command_result(key: str, value: std.json.Value) -> std.json.Value { json_object(["ok", key.clone()], [.Bool { value: true }, value.clone()]) }
+
+priv fn command_log(kind: str, channel: str, ts: str, thread: Option<str>, text: Option<str>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    log_event(LogEvent { platform: "slack", kind: kind.clone(), channel: channel.clone(), message_id: .Some(ts.clone()), thread_id: thread.clone(), text: text.clone() })?
+}
+
+priv fn command_posts(a: SlackErrand, text: str) -> Vec<SlackPost> {
+    let said = slack_mentions(text, Map.new())
+    if a.blocks.len() > 0 { [SlackPost { text: nako_agent.text.head(slack_mrkdwn(said), SLACK_LIMIT), blocks: a.blocks.clone() }] } else if text == "" { [] } else { slack_posts(said) }
+}
+
+priv fn command_post(a: SlackErrand) -> std.json.Value needs { sql.Db, SlackWeb, std.sys.Clock } fails { sql.Error, Refused } {
+    if slack_silence(a.text) is .Some(_) && a.blocks.len() == 0 { return command_result("ts", json_list([])) }
+    let parts = a.target.split(":")
+    if parts.len() > 2 || parts[0] == "" { fail Refused { why: "Post to a channel or channel:thread_ts" } }
+    let channel = parts[0].clone()
+    let thread: Option<str> = if parts.len() == 2 { .Some(parts[1].clone()) } else { .None }
+    let with = SlackWeb.attached(a.text)
+    if with.missing { fail Refused { why: "A file in this message can't be read. Nothing sent." } }
+    let posts = command_posts(a, with.text)
+    let comment: str = if with.files.len() > 0 && posts.len() == 1 && posts[0].blocks.len() == 0 { posts[0].text.clone() } else { "" }
+    if comment != "" { posts = [] }
+    let ids: Vec<str> = []
+    for post in posts {
+        let keys: Vec<str> = ["channel", "text"]
+        let values: Vec<std.json.Value> = [json_str(channel), json_str(post.text)]
+        if post.blocks.len() > 0 { keys.push("blocks"); values.push(json_list(post.blocks)) }
+        if thread is .Some(t) { keys.push("thread_ts"); values.push(json_str(t)) }
+        if !a.previews { for k in ["unfurl_links", "unfurl_media"] { keys.push(k.clone()); values.push(.Bool { value: false }) } }
+        let sent = slack_write("chat.postMessage", json_object(keys, values), { => true })?
+        let ts = json_text(sent, "ts") ?? fail Refused { why: "Slack returned no message id" }
+        ids.push(ts.clone())
+        command_log("sent", channel, ts, thread, .Some(post.text.clone()))?
+    }
+    if with.files.len() > 0 {
+        let ts = share_files(channel, thread, comment, with.files, { => true })?
+        if ts != "" { ids.push(ts.clone()); command_log("sent", channel, ts, thread, .Some(join_filled([comment, file_lines(with.files)], "\n")))? }
+    }
+    command_result("ts", json_strings(ids))
+}
+
+priv fn command_download(a: SlackErrand) -> std.json.Value needs { SlackWeb, std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let url = a.target.clone()
+    let path: str = before(url, "?").clone()
+    let parts = path.split("/")
+    let name = parts[parts.len() - 1].clone()
+    if !url.starts_with("http") {
+        let info = json_get(slack_read("files.info", one("file", url))? ?? fail Refused { why: "Slack is rate limiting" }, "file")
+        url = json_text(info, "url_private_download") ?? fail Refused { why: "Slack files.info failed: no download url" }
+        name = json_text(info, "name") ?? name
+    }
+    if !url.starts_with(SLACK_FILES) { fail Refused { why: "Slack files only download from https://files.slack.com" } }
+    let got = SlackWeb.get_file(url, OWNER_BYTES, OWNER_MS)?
+    // Slack answers a bad token or a missing scope with its sign-in page, not an error status.
+    if got.kind.starts_with("text/html") { fail Refused { why: "Slack file download failed: it answered with a web page" } }
+    // The uploader chose the name, so only its last part counts.
+    let pieces = name.split("/")
+    let file = pieces[pieces.len() - 1].clone()
+    if file == "" || file == "." || file == ".." { file = "file" }
+    std.sys.Fs.make_dir_all(a.dir)?
+    let saved = std.path.join(a.dir, file)
+    std.sys.Fs.write(saved, got.data)?
+    command_result("path", json_str(saved))
+}
+
+priv fn command_run(a: SlackErrand) -> std.json.Value needs { sql.Db, SlackWeb, std.sys.Clock, std.sys.Fs } fails { sql.Error, Refused, std.sys.IoError } {
+    if a.action == "post" { return command_post(a)? }
+    if a.action == "download" { return command_download(a)? }
+    if a.action == "delete" {
+        let _ = slack_write("chat.delete", json_object(["channel", "ts"], [json_str(a.target), json_str(a.ts)]), { => true })?
+        command_log("deleted", a.target, a.ts, .None, .None)?
+        return command_result("ts", json_str(a.ts))
+    }
+    let posts = command_posts(a, a.text)
+    if posts.len() != 1 { fail Refused { why: "That text needs to fit exactly one Slack message" } }
+    // Without empty blocks, an edited table message would keep the old table under the new text.
+    let _ = slack_write("chat.update", json_object(["channel", "ts", "text", "blocks"], [json_str(a.target), json_str(a.ts), json_str(posts[0].text), json_list(posts[0].blocks)]), { => true })?
+    command_log("edited", a.target, a.ts, .None, .Some(a.text.clone()))?
+    command_result("ts", json_str(a.ts))
+}
+
+/// Runs one command and returns the JSON to print.
+pub fn run_slack_errand(home: str, at: ConnectorProxies, a: SlackErrand) -> std.json.Value
+    needs { sql.Db, nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.sys.IoError }
+{
+    let keys = slack_keys(home, at)
+    if keys.bot == "" { fail Refused { why: "SLACK_BOT_TOKEN isn't set" } }
+    provide { ChatWire.Live(at.secure.test_ca) } { provide { SlackWeb.Http(keys) } { command_run(a)? } }
+}

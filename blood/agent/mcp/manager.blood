@@ -1,0 +1,690 @@
+/// Keeps the owner's MCP servers connected and runs their tools.
+namespace nako_agent.mcp
+
+pub struct ToolInfo { pub name: str, pub description: str, pub schema: str }
+
+@derive(std.Eq)
+pub enum State { Disabled, Connecting, Connected, NeedsAuth, Failed, Stopped }
+
+/// What the settings page shows for one server.
+pub struct Status { pub config: ServerConfig, pub state: State, pub error: str, pub tools: Vec<ToolInfo> }
+
+priv linear struct Entry {
+    config: ServerConfig,
+    state: State,
+    error: str,
+    tools: Vec<ToolInfo>,
+    /// Counts connections, so news from an old one changes nothing.
+    round: u64,
+    /// Someone is connecting it or renewing its login. Others wait.
+    busy: bool,
+    /// Asks the keeper to connect it.
+    wanted: bool,
+    /// The last renewal failed, so it isn't tried again until the server reconnects.
+    renew_failed: bool,
+    line: Option<std.sync.Sink<Ask>>,
+    remote: Option<Remote>,
+    /// The headers as filled in when it connected.
+    sent: Vec<(str, str)>,
+    next_id: i64,
+}
+
+/// `renews` says whether this process renews logins. A refresh token often works only once, so one process per home may.
+/// `held` names the logins someone outside the list below is changing, whether or not such a server is set up.
+/// `managed` names the servers a module looks after.
+pub linear struct Hub { managed: Vec<str>, held: Vec<str>, entries: Vec<Entry>, rounds: u64, closing: bool, changed: bool, flows: Vec<Flow>, renews: bool, secure: nako_agent.model.Secure }
+
+/// A server process waiting for a task to run it.
+pub linear struct Launch { name: str, round: u64, config: ServerConfig, env: Vec<(str, str)>, asks: std.sync.Channel<Ask>, ended: std.sync.Sink<str> }
+
+pub fn Hub.new(renews: bool, secure: nako_agent.model.Secure) -> Hub { Hub { managed: [], held: [], entries: Vec.new_linear(), rounds: 0, closing: false, changed: false, flows: [], renews, secure: secure.clone() } }
+
+/// What the owner reads when a login is refused and another process has to renew it.
+pub const RENEWED_ELSEWHERE: str = "The saved login was refused, and this server doesn't renew logins. Try again once your main Nako has renewed it, or sign in again"
+
+/// Lets go of a server's line. `close` also ends the server.
+priv fn drop_line(move line: Option<std.sync.Sink<Ask>>, close: bool) {
+    match move line {
+        .Some(s) => { if close { std.sync.Sink.close(s) }; std.sync.Sink.release(move s) }
+        .None => {}
+    }
+}
+
+priv fn drop_entry(move e: Entry) {
+    let Entry { config: _, state: _, error: _, tools: _, round: _, busy: _, wanted: _, renew_failed: _, line, remote: _, sent: _, next_id: _ } = move e
+    drop_line(move line, true)
+}
+
+pub fn drop_hub(move h: Hub) {
+    let Hub { managed: _, held: _, entries, rounds: _, closing: _, changed: _, flows: _, renews: _, secure: _ } = move h
+    Vec.drain_with(move entries, { move e => drop_entry(move e) })
+}
+
+priv fn secure_of(hub: std.sync.Shared<std.sync.Mutex<Hub>>) -> nako_agent.model.Secure { hub.with_mutex { mut h => h.secure.clone() } }
+
+priv fn drop_launch(move l: Launch) {
+    let Launch { name: _, round: _, config: _, env: _, asks, ended } = move l
+    close_asks(move asks)
+    std.sync.Sink.release(move ended)
+}
+
+pub fn drop_launches(move all: std.sync.Channel<Launch>) { all.close_drain({ move l => drop_launch(move l) }) }
+
+priv fn index_of(h: Hub, name: str) -> Option<u64> {
+    for i in 0..h.entries.len() { if h.entries[i].config.name == name { return .Some(i) } }
+    .None
+}
+
+priv fn source_of(name: str) -> str { "mcp:$name" }
+
+/// What the owner reads when they change a server a module looks after.
+pub const IN_MODULES: str = "Manage this server in Modules"
+
+/// Takes the settings as they are now. Only servers whose settings changed reconnect. Answers the tool sources that went away.
+pub fn Hub.use_servers(mut h: Hub, servers: Vec<ServerConfig>) -> Vec<str> {
+    let gone: Vec<str> = []
+    let i: u64 = 0
+    while i < h.entries.len() {
+        let c = h.entries[i].config.clone()
+        if servers.any({ s => s == c }) { i += 1; continue }
+        gone.push(source_of(c.name))
+        h.changed = true
+        if (try h.entries.swap_remove(i)) is .Ok(e) { drop_entry(move e) }
+    }
+    for c in servers {
+        if index_of(h, c.name).is_some() { continue }
+        h.changed = true
+        h.rounds += 1
+        h.entries.push_linear(Entry { config: c.clone(), state: if c.enabled { .Stopped } else { .Disabled }, error: "", tools: [], round: h.rounds, busy: false, wanted: c.enabled, renew_failed: false, line: .None, remote: .None, sent: [], next_id: 1 })
+    }
+    gone
+}
+
+pub fn Hub.status(h: Hub) -> Vec<Status> {
+    let out: Vec<Status> = []
+    for i in 0..h.entries.len() { out.push(Status { config: h.entries[i].config.clone(), state: h.entries[i].state.clone(), error: h.entries[i].error.clone(), tools: h.entries[i].tools.clone() }) }
+    out
+}
+
+/// Ends every server. Nothing connects after this.
+pub fn Hub.close(mut h: Hub) {
+    h.closing = true
+    for i in 0..h.entries.len() { drop_line(std.mem.replace(mut h.entries[i].line, .None), true) }
+}
+
+/// Which server and tool a name stands for.
+priv fn find_tool(h: Hub, name: str) -> Option<(str, str)> {
+    for i in 0..h.entries.len() {
+        for t in h.entries[i].tools {
+            if tool_allowed(h.entries[i].config, t.name) && tool_name(h.entries[i].config.name, t.name) == name { return .Some((h.entries[i].config.name.clone(), t.name.clone())) }
+        }
+    }
+    .None
+}
+
+/// A server as one caller needs it, copied out of the lock.
+priv linear struct Way { config: ServerConfig, round: u64, line: Option<std.sync.Sink<Ask>>, remote: Option<Remote>, sent: Vec<(str, str)>, id: i64, state: State, error: str }
+
+priv fn share_line(line: Option<std.sync.Sink<Ask>>) -> Option<std.sync.Sink<Ask>> {
+    if line is .Some(s) { .Some(std.sync.Sink.share(s)) } else { .None }
+}
+
+priv fn way_to(mut h: Hub, name: str) -> Option<Way> {
+    let i = index_of(h, name) ?? return .None
+    let id = h.entries[i].next_id
+    h.entries[i].next_id = id + 1
+    .Some(Way {
+        config: h.entries[i].config.clone(), round: h.entries[i].round, line: share_line(h.entries[i].line), remote: h.entries[i].remote.clone(),
+        sent: h.entries[i].sent.clone(), id, state: h.entries[i].state.clone(), error: h.entries[i].error.clone(),
+    })
+}
+
+/// Claims a server for connecting. `seen` is the connection the caller found broken: when a newer one is up already, there is nothing to do.
+priv enum Claim { Yours { config: ServerConfig, round: u64 }, Wait, Done }
+
+priv fn claim(mut h: Hub, name: str, seen: Option<u64>) -> Claim {
+    let i = index_of(h, name) ?? return .Done
+    if h.closing { return .Done }
+    if h.entries[i].busy || h.held.contains(name) { return .Wait }
+    if seen is .Some(r) && h.entries[i].round != r { return .Done }
+    drop_line(std.mem.replace(mut h.entries[i].line, .None), true)
+    h.rounds += 1
+    h.entries[i].round = h.rounds
+    h.entries[i].busy = true
+    h.entries[i].wanted = false
+    h.entries[i].renew_failed = false
+    h.entries[i].remote = .None
+    h.entries[i].error = ""
+    h.entries[i].state = .Connecting
+    .Yours { config: h.entries[i].config.clone(), round: h.rounds }
+}
+
+priv fn now_env(home: str) -> Vec<(str, str)> needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    let out: Vec<(str, str)> = []
+    for entry in nako_agent.tools.ToolState.env() { let at = (try entry.find("=")).ok() ?? continue; out.push((entry[..at].clone(), entry[at + 1..].clone())) }
+    // Read each time, so a token rewritten in .env works without a restart.
+    out.append_cloned(nako_agent.model.read_env_file(std.sys.Fs.read_text("$home/.env") ?? ""))
+    out
+}
+
+priv fn filled(c: ServerConfig, env: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for h in c.headers { out.push((h.0.clone(), fill_in(h.1, env))) }
+    out
+}
+
+priv fn signs_in(c: ServerConfig, home: str) -> bool needs { std.sys.Fs } { c.oauth ?? (saved_token(home, c.name) != "") }
+
+pub fn read_tools(result: std.json.Value, mut out: Vec<ToolInfo>) {
+    let all = part(result, "tools")
+    for i in 0..all.len() {
+        let t = all.at(i) ?? std.json.Value.Null
+        out.push(ToolInfo { name: nako_agent.tools.arg_text(t, "name"), description: nako_agent.tools.arg_text(t, "description"), schema: part(t, "inputSchema").encode() })
+    }
+}
+
+priv fn page_after(result: std.json.Value) -> std.json.Value {
+    let cursor = nako_agent.tools.arg_text(result, "nextCursor")
+    if cursor == "" { return .Null }
+    let o = std.json.object()
+    o.push("cursor", nako_agent.tools.text(cursor))
+    o.finish()
+}
+
+/// Stopping this "turn" ends every connection attempt when the server shuts down.
+pub const CLOSING: str = "mcp-closing"
+/// More pages than this means a server that never ends its list.
+priv const MAX_PAGES: u64 = 200
+
+/// Greets a server over its line and lists its tools. The error is empty when it worked.
+priv fn greet_line(line: std.sync.Sink<Ask>, c: ServerConfig, mut tools: Vec<ToolInfo>) -> str {
+    let hi = request_on(line, "initialize", hello(), CLOSING, c.connect_ms)
+    if hi.error != "" { return hi.error.clone() }
+    let bad = greeting_problem(hi.result)
+    if bad != "" { return bad }
+    let _ = request_on(line, "notifications/initialized", .Null, CLOSING, c.connect_ms)
+    let at: std.json.Value = .Null
+    for _ in 0..MAX_PAGES {
+        let page = request_on(line, "tools/list", at, CLOSING, 60_000)
+        if page.error != "" { return page.error.clone() }
+        read_tools(page.result, mut tools)
+        at = page_after(page.result)
+        if at.is_null() { break }
+    }
+    ""
+}
+
+/// The same over HTTP. Answers the refusal's status too.
+priv fn greet_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, mut r: Remote, c: ServerConfig, mut tools: Vec<ToolInfo>) -> (str, u16)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let hi = send_as(hub, home, c, r, .Some(0), "initialize", hello(), CLOSING, c.connect_ms)
+    if hi.answer.error != "" { return (hi.answer.error.clone(), hi.status) }
+    let bad = greeting_problem(hi.answer.result)
+    if bad != "" { return (bad, 0) }
+    r.session = hi.session.clone()
+    r.protocol = nako_agent.tools.arg_text(hi.answer.result, "protocolVersion")
+    let ready = send_as(hub, home, c, r, .None, "notifications/initialized", .Null, CLOSING, c.connect_ms)
+    if ready.answer.error != "" { return (ready.answer.error.clone(), ready.status) }
+    let at: std.json.Value = .Null
+    // Ids below zero stay clear of the ones tool calls use.
+    let id: i64 = -1
+    for _ in 0..MAX_PAGES {
+        let page = send_as(hub, home, c, r, .Some(id), "tools/list", at, CLOSING, 60_000)
+        if page.answer.error != "" { return (page.answer.error.clone(), page.status) }
+        read_tools(page.answer.result, mut tools)
+        at = page_after(page.answer.result)
+        if at.is_null() { break }
+        id -= 1
+    }
+    ("", 0)
+}
+
+priv struct Opened { state: State = .Failed, error: str = "", tools: Vec<ToolInfo> = [], remote: Option<Remote> = .None, sent: Vec<(str, str)> = [] }
+
+priv fn open_remote(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, c: ServerConfig, renews: bool) -> Opened
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let env = now_env(home)
+    let out = Opened { sent: filled(c, env) }
+    let r = Remote { url: fill_in(c.url, env), headers: out.sent.clone() }
+    let login = signs_in(c, home)
+    let why = ""
+    let tried = ""
+    // A server that turns the login down gets a renewed one, once. Without renewing, only one that was saved meanwhile.
+    for again in [false, true] {
+        if login && renews { why = try { renew_login(secure_of(hub), home, c.name, again)?; "" } catch { SignInFailed { why: w } => w.clone() } }
+        if why != "" && !again { out.error = why; return out }
+        r.token = if login { saved_token(home, c.name) } else { "" }
+        if again && !renews && r.token == tried { if tried != "" { out.error = RENEWED_ELSEWHERE.clone() }; break }
+        tried = r.token.clone()
+        r.session = ""
+        r.protocol = ""
+        out.tools = []
+        let (problem, status) = greet_remote(hub, home, mut r, c, mut out.tools)
+        if problem == "" { out.state = .Connected; out.remote = .Some(r.clone()); return out }
+        out.error = problem.clone()
+        if status == 401 && login { out.state = .NeedsAuth; out.error = "Sign-in needed" }
+        if again && !renews && status == 401 && r.token != "" { out.error = RENEWED_ELSEWHERE.clone() }
+        if status != 401 || !login || again || (renews && !can_renew(home, c.name)) { break }
+    }
+    out.tools = []
+    out
+}
+
+priv fn finish_connect(mut h: Hub, name: str, round: u64, o: Opened, move line: Option<std.sync.Sink<Ask>>) -> bool {
+    let i = index_of(h, name) ?? { drop_line(move line, true); return false }
+    if h.entries[i].round != round || h.closing { drop_line(move line, true); return false }
+    h.changed = true
+    h.entries[i].busy = false
+    h.entries[i].state = o.state.clone()
+    h.entries[i].error = o.error.clone()
+    h.entries[i].tools = o.tools.clone()
+    h.entries[i].remote = o.remote.clone()
+    h.entries[i].sent = o.sent.clone()
+    drop_line(std.mem.replace(mut h.entries[i].line, move line), true)
+    true
+}
+
+priv fn offer(name: str, c: ServerConfig, tools: Vec<ToolInfo>) needs { nako_agent.tools.ToolState } {
+    let specs: Vec<nako_agent.tools.ToolSpec> = []
+    for t in tools {
+        if !tool_allowed(c, t.name) { continue }
+        specs.push(nako_agent.tools.ToolSpec {
+            name: tool_name(name, t.name), description: if t.description == "" { "${t.name} from MCP server $name" } else { t.description.clone() },
+            schema: t.schema.clone(), deferred: c.deferred, source: source_of(name),
+        })
+    }
+    nako_agent.tools.ToolState.set_connected(source_of(name), specs)
+}
+
+/// Connects a server, or waits for whoever is doing so.
+priv fn connect(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str, seen: Option<u64>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while true {
+        match hub.with_mutex({ mut h => claim(mut h, name, seen) }) {
+            .Done => return,
+            .Wait => std.sys.Clock.sleep(std.time.millis(20)),
+            .Yours { config, round } => {
+                if config.url != "" {
+                    let o = open_remote(hub, home, config, hub.with_mutex({ mut h => h.renews }))
+                    if hub.with_mutex({ mut h => finish_connect(mut h, name, round, o, .None) }) { offer(name, config, o.tools) }
+                } else { connect_process(hub, launches, home, config, round) }
+                return
+            }
+        }
+    }
+}
+
+/// Starts a server process and greets it. The line is there only when that worked.
+priv linear struct Started { opened: Opened, line: Option<std.sync.Sink<Ask>> }
+
+/// What a server's row says when it couldn't get a thread. Turning it off and on tries again.
+priv const NO_THREADS: str = "No threads left to run this server. Turn off another MCP server or raise the machine's thread limit, then turn this one off and on"
+
+/// Claims a thread for a server process. One that is being replaced may take four seconds to leave, so this waits a little longer than that.
+priv fn wait_for_thread() -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let until = std.sys.Clock.now() + 5_000 * MS
+    while !nako_agent.tools.ToolState.take_thread() {
+        if std.sys.Clock.now() >= until || nako_agent.tools.ToolState.stopped(CLOSING) { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+/// Starts a server on a thread of its own, which `run_next` gives back.
+priv fn open_process(launches: std.sync.Channel<Launch>, home: str, c: ServerConfig, round: u64) -> Started needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let o = Opened {}
+    if c.command == "" {
+        o.error = "An MCP server needs either `command` (stdio) or `url` (HTTP)"
+        return Started { opened: o, line: .None }
+    }
+    if !wait_for_thread() { o.error = NO_THREADS.clone(); return Started { opened: o, line: .None } }
+    let asks: std.sync.Channel<Ask> = std.sync.Channel.unbounded()
+    let line = asks.sink()
+    let ended: std.sync.Channel<str> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ended)
+    match move launches.send(Launch { name: c.name.clone(), round, config: c.clone(), env: now_env(home), asks: move asks, ended: ended.sink() }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => drop_launch(move item),
+        .Err(.Closed { item }) => drop_launch(move item),
+    }
+    o.error = greet_line(line, c, mut o.tools)
+    if o.error == "" {
+        o.state = .Connected
+        return Started { opened: o, line: .Some(move line) }
+    }
+    drop_line(.Some(move line), true)
+    let tail = match ended.recv_timeout(5_000 * MS) {
+        .Ok(words) => words.clone(),
+        .Err(_) => "",
+    }
+    if tail != "" { o.error = "${o.error} (stderr: $tail)" }
+    o.tools = []
+    Started { opened: o, line: .None }
+}
+
+priv fn connect_process(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, c: ServerConfig, round: u64)
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState }
+{
+    let Started { opened, line } = open_process(launches, home, c, round)
+    if hub.with_mutex({ mut h => finish_connect(mut h, c.name, round, opened, move line) }) { offer(c.name, c, opened.tools) }
+}
+
+/// Connects to a server on the side, lists its tools and leaves. The live connection isn't touched.
+priv fn test_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str) -> Tested
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { BadServer }
+{
+    let c = hub.with_mutex({ mut h => config_of(h, name) }) ?? fail BadServer { why: "No MCP server named \"$name\"" }
+    let got = Opened {}
+    if c.url != "" {
+        // Renewed under the lock, since a refresh token often works only once.
+        if signs_in(c, home) && (renew_at(home, name) ?? 1.0e18) <= wall_seconds() { let _ = renew_alone(hub, home, name, "") }
+        let r = Remote { url: "" }
+        let env = now_env(home)
+        r.url = fill_in(c.url, env)
+        r.headers = filled(c, env)
+        let login = signs_in(c, home)
+        if login { r.token = saved_token(home, name) }
+        let (problem, status) = greet_remote(hub, home, mut r, c, mut got.tools)
+        got.error = problem
+        if status == 401 && login && !hub.with_mutex({ mut h => h.renews }) {
+            let now = saved_token(home, name)
+            got.error = if now == "" { "Sign-in needed" } else { RENEWED_ELSEWHERE.clone() }
+            if now != r.token && now != "" {
+                r.token = now
+                got.tools = []
+                let (again, still) = greet_remote(hub, home, mut r, c, mut got.tools)
+                if still != 401 { got.error = again }
+            }
+        }
+    } else {
+        let Started { opened, line } = open_process(launches, home, c, 0)
+        drop_line(move line, true)
+        got = opened
+    }
+    let tools: Vec<TestedTool> = []
+    if got.error == "" { for t in got.tools { tools.push(TestedTool { name: t.name.clone(), description: "", on: !c.disabled_tools.contains(t.name) }) } }
+    Tested { ok: got.error == "", error: got.error.clone(), tools }
+}
+
+priv fn config_of(h: Hub, name: str) -> Option<ServerConfig> { .Some(h.entries[index_of(h, name) ?? return .None].config.clone()) }
+
+/// Every server, as the settings page lists them.
+pub fn server_rows(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str) -> Vec<ServerRow> needs { std.sys.Fs } {
+    let out: Vec<ServerRow> = []
+    for s in hub.with_mutex({ mut h => h.status() }) { out.push(server_row(s, home)) }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+priv fn run_launch(move l: Launch) needs { std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let Launch { name: _, round: _, config, env, asks, ended } = move l
+    let tail = try { run_stdio(config, env, asks)? } catch { std.sys.IoError { kind, .. } => "the command couldn't be started: $kind" }
+    let _ = ended.try_send(tail)
+    std.sync.Sink.release(move ended)
+    close_asks(move asks)
+}
+
+priv fn run_next(ready: std.sync.Channel<Launch>) needs { std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    match move ready.try_recv() {
+        .Ok(l) => run_launch(move l),
+        .Err(_) => {}
+    }
+    nako_agent.tools.ToolState.give_thread()
+}
+
+/// Runs each server process in a task of its own, until the channel closes and they have all left.
+pub fn run_launches(launches: std.sync.Channel<Launch>) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    // A task can't be handed a launch directly, so it picks it up here.
+    let ready: std.sync.Channel<Launch> = std.sync.Channel.unbounded()
+    defer drop_launches(move ready)
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        while true {
+            match move launches.recv_timeout(1_000 * MS) {
+                .Ok(l) => {
+                    match move ready.send(move l) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) => drop_launch(move item),
+                        .Err(.Closed { item }) => drop_launch(move item),
+                    }
+                    crew.push_linear(fork { run_next(ready) })
+                }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => break,
+            }
+        }
+    }
+}
+
+priv fn claim_renewal(mut h: Hub, name: str) -> Claim {
+    let i = index_of(h, name) ?? return .Done
+    if h.closing { return .Done }
+    if h.entries[i].busy || h.held.contains(name) { return .Wait }
+    h.entries[i].busy = true
+    .Yours { config: h.entries[i].config.clone(), round: h.entries[i].round }
+}
+
+priv fn end_renewal(mut h: Hub, name: str, round: u64, failed: bool) {
+    let i = index_of(h, name) ?? return
+    if h.entries[i].round == round { h.entries[i].busy = false; h.entries[i].renew_failed = failed }
+}
+
+/// Renews a login while nothing else touches it. `refused` is the token a server just turned down, or "" for a planned renewal.
+/// Where another process renews logins, this only looks whether it has. Every renewal but a new connection's goes through here.
+priv fn renew_alone(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, refused: str) -> str
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+{
+    if !hub.with_mutex({ mut h => h.renews }) { return if refused == "" || saved_token(home, name) != refused { "" } else { RENEWED_ELSEWHERE.clone() } }
+    while true {
+        match hub.with_mutex({ mut h => claim_renewal(mut h, name) }) {
+            .Done => return "MCP connection changed",
+            .Wait => std.sys.Clock.sleep(std.time.millis(20)),
+            .Yours { round, .. } => {
+                // Another call may have renewed it meanwhile.
+                let current = refused == "" || saved_token(home, name) == refused
+                let why = if !current { "" } else { try { renew_login(secure_of(hub), home, name, refused != "")?; "" } catch { SignInFailed { why } => why.clone() } }
+                hub.with_mutex { mut h => end_renewal(mut h, name, round, why != "") }
+                return why
+            }
+        }
+    }
+    ""
+}
+
+/// Takes a login's turn by its name alone. False when Nako is stopping.
+priv fn hold_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) -> bool needs { std.sys.Clock } {
+    while true {
+        let got: Option<bool> = hub.with_mutex { mut h =>
+            if h.closing { return .Some(false) }
+            let busy = match index_of(h, name) { .Some(i) => h.entries[i].busy, .None => false }
+            if busy || h.held.contains(name) { return .None }
+            h.held.push(name.clone())
+            .Some(true)
+        }
+        if got is .Some(mine) { return mine }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+priv fn drop_login(hub: std.sync.Shared<std.sync.Mutex<Hub>>, name: str) { hub.with_mutex { mut h => h.held.retain { n => n != name } } }
+
+/// Renews the saved login `name`, whose server may be off or not set up. `refused` is the token a server just turned down, or "" for a planned renewal.
+/// Answers "" or why it failed. It takes turns with everything else that changes the login. It blocks, so never call it from the database thread.
+pub fn renew_named(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, refused: str) -> str
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+{
+    if !hub.with_mutex({ mut h => h.renews }) { return if refused == "" || saved_token(home, name) != refused { "" } else { RENEWED_ELSEWHERE.clone() } }
+    if !hold_login(hub, name) { return "Nako is stopping" }
+    defer drop_login(hub, name)
+    // Another call may have renewed it meanwhile.
+    if refused != "" && saved_token(home, name) != refused { return "" }
+    try { renew_login(secure_of(hub), home, name, refused != "")?; "" } catch { SignInFailed { why } => why.clone() }
+}
+
+/// Saves a login its server replaced in an ordinary answer, as both the access and the refresh token. `was` is the token that was sent, and `lasts` the
+/// seconds the server gave it, if any. False when nothing was saved: a newer login is there already, or this process doesn't renew logins.
+pub fn save_rotated(hub: std.sync.Shared<std.sync.Mutex<Hub>>, home: str, name: str, was: str, now: str, lasts: Option<f64>) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    if was == "" || now == "" || now == was || !hub.with_mutex({ mut h => h.renews }) || !hold_login(hub, name) { return false }
+    defer drop_login(hub, name)
+    if saved_token(home, name) != was { return false }
+    let next = put(read_saved(token_file(home, name, "")), "access_token", .Some(nako_agent.tools.text(now)))
+    if lasts is .Some(s) { next = put(next, "expires_in", .Some(std.json.Value.from_f64(s))) }
+    (try save_tokens(home, name, next, now, true)).is_ok()
+}
+
+/// Servers to connect now, and those whose login may need renewing.
+priv fn chores(mut h: Hub) -> (Vec<str>, Vec<str>, bool) {
+    let start: Vec<str> = []
+    let renew: Vec<str> = []
+    for i in 0..h.entries.len() {
+        if h.entries[i].wanted { h.entries[i].wanted = false; start.push(h.entries[i].config.name.clone()) }
+        else if h.renews && h.entries[i].config.enabled && h.entries[i].config.url != "" && h.entries[i].config.app is .None && !h.entries[i].busy && !h.held.contains(h.entries[i].config.name) && !h.entries[i].renew_failed { renew.push(h.entries[i].config.name.clone()) }
+    }
+    (start, renew, h.closing)
+}
+
+priv fn connect_next(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, names: std.sync.Channel<str>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while (try names.recv()).ok() is .Some(name) { connect(hub, launches, home, name, .None) }
+}
+
+/// Connects what is waiting, then gives its thread back.
+priv fn connect_extra(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, names: std.sync.Channel<str>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while names.try_recv() is .Ok(name) { connect(hub, launches, home, name, .None) }
+    nako_agent.tools.ToolState.give_thread()
+}
+
+/// Claims a thread for one more connector, but only while another is left for the server it would start.
+priv fn take_connector() -> bool needs { nako_agent.tools.ToolState } {
+    if !nako_agent.tools.ToolState.take_thread() { return false }
+    let two = nako_agent.tools.ToolState.take_thread()
+    nako_agent.tools.ToolState.give_thread()
+    two
+}
+
+/// Connectors that always have a thread. A server that never answers holds one for its whole time limit, so more start while threads are free.
+pub const CONNECTORS: u64 = 4
+
+/// Connects servers as the settings ask, and renews logins before they end even while nothing calls them:
+/// some servers only renew a session that is still alive.
+pub fn keep_servers(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let names: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move names)
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        for _ in 0..CONNECTORS { crew.push_linear(fork { connect_next(hub, launches, home, names) }) }
+        defer names.close()
+        while true {
+            let (start, renew, closing) = hub.with_mutex { mut h => chores(mut h) }
+            if closing { break }
+            // Still waiting since the last look, so every connector is busy.
+            for _ in 0..names.len() { if !take_connector() { break }; crew.push_linear(fork { connect_extra(hub, launches, home, names) }) }
+            for name in start { let _ = names.send(name.clone()) }
+            for name in renew { if (renew_at(home, name) ?? continue) <= wall_seconds() { let _ = renew_alone(hub, home, name, "") } }
+            std.sys.Clock.sleep(std.time.millis(200))
+        }
+    }
+}
+
+priv fn state_word(s: State) -> str {
+    match s { .Disabled => "disabled", .Connecting => "connecting", .Connected => "connected", .NeedsAuth => "needs_auth", .Failed => "error", .Stopped => "stopped" }
+}
+
+priv enum Tried { Said { result: std.json.Value }, Gone { round: u64 }, Refused { token: str } }
+
+/// One try. `Gone` and `Refused` mean the tool didn't run, so it may be asked again.
+priv fn try_tool(hub: std.sync.Shared<std.sync.Mutex<Hub>>, move w: Way, home: str, tool: str, args: std.json.Value, turn: str) -> Tried
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let Way { config, round, line, remote, sent, id, state, error: _ } = move w
+    defer drop_line(move line, false)
+    if state != .Connected { return .Gone { round } }
+    let o = std.json.object()
+    o.push("name", nako_agent.tools.text(tool))
+    o.push("arguments", args.clone())
+    let params = o.finish()
+    let said = Answer { result: .Null, error: NOT_SENT }
+    if remote is .Some(held) {
+        // Its .env token changed since it connected.
+        if filled(config, now_env(home)) != sent { return .Gone { round } }
+        let r = held.clone()
+        if signs_in(config, home) { r.token = saved_token(home, config.name) }
+        let got = send_as(hub, home, config, r, .Some(id), "tools/call", params, turn, config.timeout_ms)
+        if got.status == 401 && r.token != "" { return .Refused { token: r.token.clone() } }
+        said = got.answer.clone()
+    } else if line is .Some(s) { said = request_on(s, "tools/call", params, turn, config.timeout_ms) }
+    if said.error == NOT_SENT { return .Gone { round } }
+    .Said { result: if said.error != "" { nako_agent.tools.error(said.error) } else { read_result(said.result) } }
+}
+
+priv fn call_server(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, home: str, name: str, args: std.json.Value, turn: str) -> std.json.Value
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let (server, tool) = hub.with_mutex({ mut h => find_tool(h, name) }) ?? return nako_agent.tools.error("MCP connection changed")
+    let reconnected = false
+    let renewed = false
+    while true {
+        let way = hub.with_mutex { mut h => way_to(mut h, server) }
+        let .Some(w) = move way else { return nako_agent.tools.error("MCP connection changed") }
+        let state = w.state.clone()
+        let error = w.error.clone()
+        match try_tool(hub, move w, home, tool, args, turn) {
+            .Said { result } => return result.clone(),
+            .Gone { round } => {
+                if reconnected { return nako_agent.tools.error("MCP server \"$server\" is ${state_word(state)}: $error") }
+                reconnected = true
+                connect(hub, launches, home, server, .Some(round))
+            }
+            .Refused { token } => {
+                let here = hub.with_mutex({ mut h => h.renews })
+                let why = if renewed || (here && !can_renew(home, server)) { "the login was refused" } else { renew_alone(hub, home, server, token) }
+                if why != "" && !here { return nako_agent.tools.error("MCP server \"$server\": $RENEWED_ELSEWHERE") }
+                if why != "" { return nako_agent.tools.error("MCP server \"$server\" needs a new sign-in: $why") }
+                renewed = true
+            }
+        }
+        if nako_agent.tools.ToolState.stopped(turn) { return nako_agent.tools.error("Interrupted") }
+    }
+    .Null
+}
+
+pub layer nako_agent.tools.Servers.Mcp(hub: std.sync.Shared<std.sync.Mutex<Hub>>, launches: std.sync.Channel<Launch>, move home: str): nako_agent.tools.Servers
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    fn call(name: str, args: std.json.Value, turn: str) -> std.json.Value { call_server(hub, launches, home, name, args, turn) }
+    fn take_changed() -> bool { hub.with_mutex { mut h => std.mem.replace(mut h.changed, false) } }
+    fn list() -> std.json.Value { std.json.Value.parse(std.json.encode(server_rows(hub, home))) ?? .Null }
+    fn try_out(name: str) -> std.json.Value {
+        let said = try { test_server(hub, launches, home, name)? } catch { BadServer { why } => return nako_agent.tools.error(why) }
+        std.json.Value.parse(std.json.encode(said)) ?? .Null
+    }
+    fn sign_in(name: str, redirect: str) -> std.json.Value {
+        let said = try { start_sign_in(hub, home, name, redirect)? } catch { SignInFailed { why } => return nako_agent.tools.error(why) }
+        std.json.Value.parse(std.json.encode(said)) ?? .Null
+    }
+    fn sign_in_state(flow: str) -> std.json.Value {
+        match hub.with_mutex({ mut h => find_flow(h, flow) }) { .Some(v) => std.json.Value.parse(std.json.encode(v)) ?? .Null, .None => .Null }
+    }
+    fn cancel_sign_in(flow: str) { hub.with_mutex { mut h => cancel_flow(mut h, flow) } }
+    fn finish(name: str, code: str, state: str, error: str, iss: str) -> str { finish_sign_in(hub, launches, home, name, code, state, error, iss) }
+    fn use_settings(config: std.json.Value, managed: Vec<Managed>) {
+        let servers = read_servers(config)
+        servers.retain { s => !managed.any({ m => m.name == s.name }) }
+        for m in managed { if m.server is .Some(c) { servers.push(c.clone()) } }
+        hub.with_mutex { mut h => h.managed = [m.name.clone() for m in managed] }
+        for source in hub.with_mutex({ mut h => h.use_servers(servers) }) { nako_agent.tools.ToolState.set_connected(source, []) }
+    }
+}

@@ -1,0 +1,86 @@
+/// Connecting. `http.HttpStream.open` can't be stopped while it connects and refuses IPv6, so callers use `open` here.
+namespace nako_tls
+
+pub struct Refused { pub why: str }
+
+priv const DIAL_NS: u64 = 10_000_000_000
+priv const SLICE_NS: u64 = 50_000_000
+
+/// Connects to `host` before `until`, trying each of its addresses. Stops when the task is cancelled.
+pub fn dial(host: str, port: u16, until: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Refused } {
+    let found = (try http.HostLookup.resolve(host)).ok() ?? fail Refused { why: "can't find $host" }
+    for address in found {
+        let .Some(at) = (try std.sys.SocketAddr.parse_ip(address, port)).ok() else { continue }
+        let started = try std.sys.Net.connect_start(at)
+        match move started {
+            .Ok(.Connected { fd }) => return fd,
+            .Ok(.InProgress { fd }) => {
+                if (try connected(fd, until)).ok() == .Some(true) { return fd }
+                std.sys.Net.close(move fd) ?? ()
+            },
+            .Err(_) => (),
+        }
+        if std.tasks.scope_cancelled() { fail Refused { why: "cancelled" } }
+    }
+    fail Refused { why: "can't connect to $host" }
+}
+
+/// Waits for a connection that has started. False when `until` or a cancel came first.
+priv fn connected(fd: std.os.Fd, until: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let queue = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut queue) ?? () }
+    std.sys.Poll.register_fd(mut queue, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    while !std.tasks.scope_cancelled() {
+        let left = std.u64.saturating_sub(until, std.sys.Clock.now())
+        if left == 0 { return false }
+        if std.sys.Poll.wait(mut queue, mut ready, .Some(std.num.min(left, SLICE_NS)))? > 0 {
+            std.sys.Net.connect_finish(fd)?
+            return true
+        }
+    }
+    false
+}
+
+/// Sends `request` and returns once the reply starts. It never follows a redirect, and `http://` needs `allow_http`.
+/// `allow_private_ips` is ignored: any address may be reached.
+pub fn open(request: http.ClientRequest, config: http.StreamConfig) -> http.HttpStream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { http.ClientError }
+{
+    let bad = http.ClientError.Request { method: request.method, url: request.url.clone(), kind: http.RequestError.InvalidUrl { detail: "bad address" } }
+    let url = (try std.url.parse(request.url)).ok() ?? fail bad
+    let secure = url.scheme == "https"
+    if !secure && url.scheme != "http" { fail bad }
+    if !secure && !config.allow_http { fail http.ClientError.Request { method: request.method, url: request.url.clone(), kind: http.RequestError.Insecure } }
+    let wait = if request.timeout.connect_ms > 0 { std.u64.saturating_mul(request.timeout.connect_ms, 1_000_000) } else { DIAL_NS }
+    let until = std.u64.saturating_add(std.sys.Clock.now(), wait)
+    let dialed = try dial(url.host, url.port ?? if secure { 443 } else { 80 }, until)
+    let fd = match move dialed {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            let kind = if std.tasks.scope_cancelled() { http.RequestError.Cancelled } else { http.RequestError.Connect { detail: e.why.clone() } }
+            fail http.ClientError.Request { method: request.method, url: request.url.clone(), kind }
+        },
+    }
+    if !secure { return http.HttpStream.open_fd(move fd, request, config)? }
+    let left = std.u64.saturating_sub(until, std.sys.Clock.now()) / 1_000_000
+    http.HttpStream.open_tls(secured(move fd, url.host, std.num.max(left, 1))?, request, config)?
+}
+
+/// Starts TLS on `fd`, and closes it if that fails.
+pub fn secured(move fd: std.os.Fd, host: str, timeout_ms: u64) -> http.TlsStream needs { std.sys.Net, http.Tls } fails { http.ClientError } {
+    let raw = std.os.into_raw(move fd)
+    let opened = try http.Tls.connect(raw.to_u64(), http.TlsConnectConfig { server_name: host.clone(), alpn_h2: false, timeout_ms })
+    match move opened {
+        .Ok(o) => { let http.TlsOpened { stream, .. } = move o; stream },
+        .Err(e) => { std.sys.Net.close(std.os.from_raw(raw)) ?? (); fail e.clone() },
+    }
+}
+
+/// Sends `request` and reads the whole reply, up to the most the request allows. A redirect is returned, not followed.
+pub fn ask(request: http.ClientRequest) -> http.ClientResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { http.ClientError } {
+    let s = open(request, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(request.max_response_bytes) })?
+    defer http.HttpStream.close(move s)
+    let body = s.read_all_bytes()?
+    http.ClientResponse { status: s.status(), headers: s.headers(), body, method: request.method, url: request.url.clone() }
+}

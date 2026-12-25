@@ -1,0 +1,206 @@
+namespace nako_gateway
+
+/// Answers model calls from a script, in order, and keeps what it was asked.
+priv struct Script { answers: Vec<ReplyAttempt>, asked: Vec<nako_agent.model.Request> = [] }
+
+layer ReplyModel.Says(move answers: Vec<ReplyAttempt>): ReplyModel {
+    fn call(_route: nako_agent.model.Route, _request: nako_agent.model.Request, _cancel: std.tasks.CancelToken) -> ReplyAttempt {
+        if answers.len() > 0 { answers[0].clone() } else { failed_attempt(.Other, false) }
+    }
+}
+
+layer ReplyModel.Script(script: std.sync.Shared<std.sync.Mutex<Script>>): ReplyModel {
+    fn call(_route: nako_agent.model.Route, request: nako_agent.model.Request, _cancel: std.tasks.CancelToken) -> ReplyAttempt {
+        script.with_mutex { mut s =>
+            s.asked.push(request.clone())
+            (try s.answers.remove(0)).ok() ?? failed_attempt(.Other, false)
+        }
+    }
+}
+
+/// Refuses every call.
+layer ReplyModel.Silent: ReplyModel {
+    fn call(_route: nako_agent.model.Route, _request: nako_agent.model.Request, _cancel: std.tasks.CancelToken) -> ReplyAttempt { failed_attempt(.Other, false) }
+}
+
+/// Never answers. It returns only when it is cancelled.
+priv layer ReplyModel.Stuck: ReplyModel needs { std.tasks.Tasks } {
+    fn call(_route: nako_agent.model.Route, _request: nako_agent.model.Request, cancel: std.tasks.CancelToken) -> ReplyAttempt {
+        while !cancel.wait_timeout(50_000_000) {}
+        ReplyAttempt { text: "half", started: true, used_tool: false, error: .None }
+    }
+}
+
+priv fn said_attempt(text: str) -> ReplyAttempt { ReplyAttempt { text: text.clone(), started: true, used_tool: false, error: .None } }
+
+priv fn failed_attempt(kind: nako_agent.model.FailureKind, started: bool) -> ReplyAttempt {
+    ReplyAttempt { text: "", started, used_tool: false, error: .Some(nako_agent.model.ModelError { kind: kind.clone(), message: "no", status: 503 }) }
+}
+
+priv fn sample_work() -> ReplyWork {
+    let route = nako_agent.model.Route { provider: "openai", model: "one", wire: .Chat, base_url: "http://127.0.0.1:1", key: "" }
+    let draft = ReplyDraft { id: "r1", source: "slack", session: "s", attempt: 1.0, instructions: "rules", prompt: "data", preset: .None, settings: "", scope: "" }
+    ReplyWork { draft, model: nako_agent.model.TurnModel { routes: [route.clone(), nako_agent.model.Route { model: "two", ..route }] } }
+}
+
+test "a reply falls back before output starts, and a tool call or a cut-off answer gives none" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, nako_agent.tools.ToolState.Memory([]) } {
+        let script = std.sync.Shared.new_mutex(Script { answers: [failed_attempt(.Http, false), said_attempt("done"), failed_attempt(.Http, true), ReplyAttempt { used_tool: true, ..said_attempt("x") }] })
+        defer std.sync.Shared.release_mutex(move script)
+        provide { ReplyModel.Script(script) } {
+            assert write_reply(sample_work(), "t", 5_000_000_000, { => true }) == Option<str>.Some("done")
+            assert write_reply(sample_work(), "t", 5_000_000_000, { => true }) is .None
+            assert write_reply(sample_work(), "t", 5_000_000_000, { => true }) is .None
+            assert write_reply(sample_work(), "t", 5_000_000_000, { => false }) is .None
+        }
+        let asked = script.with_mutex { mut s => s.asked.clone() }
+        // The refused one never reached a model.
+        assert asked.len() == 4 && asked.all({ r => r.tools.len() == 0 && r.system == "rules" && r.max_tokens == Option<i64>.Some(2048) })
+    }
+}
+
+test "a model that takes too long gives no reply" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, nako_agent.tools.ToolState.Memory([]), ReplyModel.Stuck } {
+        scope {
+            let timer = fork { nako_agent.tools.keep_time("over") }
+            let said = write_reply(sample_work(), "t", 100_000_000, { => true })
+            nako_agent.tools.ToolState.stop("over")
+            timer.join_ok()
+            assert said is .None
+        }
+    }
+}
+
+test "closing one platform ends the reply it is writing, and starts no other" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, nako_agent.tools.ToolState.Memory([]), ReplyModel.Stuck } {
+        scope {
+            let writer = fork { write_reply(sample_work(), SLACK_REPLIES, 3_600_000_000_000, { => true }) }
+            std.sys.Clock.sleep(std.time.millis(50))
+            nako_agent.tools.ToolState.stop(SLACK_REPLIES)
+            assert writer.join_ok() is .None
+        }
+        assert write_reply(sample_work(), SLACK_REPLIES, 3_600_000_000_000, { => true }) is .None
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Live, nako_agent.tools.ToolState.Memory([]), ReplyModel.Says([said_attempt("done")]) } {
+        nako_agent.tools.ToolState.stop(SLACK_REPLIES)
+        assert write_reply(sample_work(), DISCORD_REPLIES, 5_000_000_000, { => true }) == Option<str>.Some("done")
+    }
+}
+
+priv fn run_writer(work: std.sync.Channel<SlackWork>) needs { SlackWeb, SlackDesk, SlackJudge, ChatImages, ReplyModel, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } { work_slack(test_self(), "BSELF", work) }
+
+/// Runs the real desk, pump and one worker until the request settles in one of `ends`, then a little longer.
+priv fn settle(box: std.sync.Shared<std.sync.Mutex<Outbox>>, ends: Vec<str>) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState, ReplyModel } fails { sql.Error, Refused }
+{
+    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let turn_news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move turn_news)
+    let turns = std.sync.Shared.new_mutex(SlackTurns {})
+    defer std.sync.Shared.release_mutex(move turns)
+    let news: std.sync.Channel<SlackNews> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let calls: std.sync.Channel<SlackCall> = std.sync.Channel.unbounded()
+    defer close_calls(move calls)
+    let work: std.sync.Channel<SlackWork> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move work)
+    let state = SlackState.new(test_self(), "BSELF")
+    let setup = shared_setup()
+    provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, turn_news, move setup), SlackWeb.Outbox(box), SlackJudge.Never, ChatImages.Never, SlackDesk.Remote(calls) } {
+        scope {
+            let crew = fork { run_writer(work) }
+            for _ in 0..2500 {
+                pump_slack(mut state, news, calls, work)
+                if ends.contains(delivery_of("r1") ?? "") { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            for _ in 0..50 { pump_slack(mut state, news, calls, work); std.sys.Clock.sleep(std.time.millis(2)) }
+            work.close()
+            calls.close()
+            crew.join_ok()
+        }
+    }
+    delivery_of("r1")?
+}
+
+test "returned findings are written up and posted once in the thread that asked" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_agent()?
+        let _ = saved_request(Quoted { decision: "accept", delivery: "compose", handback: .Some("{\"message\":\"print approved\"}") })?
+        let box = std.sync.Shared.new_mutex(Outbox {})
+        defer std.sync.Shared.release_mutex(move box)
+        provide { ReplyModel.Says([said_attempt("Your poster is ready.")]) } { assert settle(box, ["sent", "blocked"])? == "sent" }
+        assert posted(box) == ["C1/7.0: Your poster is ready."]
+    }
+}
+
+test "findings for someone who was blocked, or that no team model can write up, are never posted" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        seed_agent()?
+        let _ = saved_request(Quoted { decision: "accept", delivery: "compose", handback: .Some("{\"message\":\"print approved\"}") })?
+        let box = std.sync.Shared.new_mutex(Outbox {})
+        defer std.sync.Shared.release_mutex(move box)
+        provide { ReplyModel.Says([said_attempt("Your poster is ready.")]) } {
+            save_models("tp", "openrouter")?
+            assert settle(box, ["sent", "blocked"])? == "blocked"
+            save_models("tp", "openai")?
+            let _ = sql"UPDATE owner_requests SET delivery = 'compose'".exec()?
+            let _ = access_add("slack-blocked", ["UMATE"])?
+            assert settle(box, ["sent", "blocked"])? == "blocked"
+        }
+        assert posted(box).len() == 0
+    }
+}
+
+/// A new message from UMATE in `chat`, ready to start.
+priv fn next_plan(id: str, chat: str) -> SlackPlan fails { Refused } {
+    let m = slack_message(test_self(), parse_json(r#"{"type":"message","channel_type":"channel","ts":"9.1","thread_ts":"7.0","user":"UMATE","channel":"C1","text":"<@UBOT> and staging?"}"#)?) ?? fail Refused { why: "no message" }
+    SlackPlan { id: id.clone(), m, chat: chat.clone(), kind: "thread", said: "and staging?", text: "and staging?", owner: false, command: false, direct: true, sheets: false, joins: "", facts: mate_facts(), event: work_event("UMATE", "C1") }
+}
+
+priv fn mate_facts() -> SlackFacts { SlackFacts { user: "UMATE", channel: "C1", person: .Some(SlackPerson { internal: true, name: "", email: "" }), member: true, channel_type: "channel" } }
+
+test "a reply waits for a running turn, and a new message waits for the reply" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        let _ = saved_request(Quoted { decision: "accept", delivery: "compose", handback: .Some("{\"message\":\"print approved\"}") })?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let state = SlackState.new(test_self(), "BSELF")
+            let job = due_replies("slack", .None)?[0].clone()
+            let running = run_for(next_plan("t0", job.origin.chat)?)
+            running.started = true
+            state.runs.insert("t0", running.clone())
+            assert answer_slack(mut state, .ClaimReply { job: job.clone(), facts: mate_facts() })? is .No && delivery_of("r1")? == "compose"
+            let _ = state.runs.remove("t0")
+
+            let .Draft { work } = answer_slack(mut state, .ClaimReply { job: job.clone(), facts: mate_facts() })? else { fail Refused { why: "nothing to write" } }
+            assert answer_slack(mut state, .Start { plan: next_plan("t1", job.origin.chat)?, recent: "", seen: false })? is .Yes
+            assert next_job(jobs) is .None && next_waiting(mut state).len() == 0
+            assert answer_slack(mut state, .FinishReply { job: job.clone(), draft: work.draft.clone(), text: .Some("Your poster is ready."), facts: .Some(mate_facts()) })? is .Yes
+            assert next_waiting(mut state).len() == 1
+
+            // The written reply isn't posted in the middle of a turn either.
+            state.resuming.clear()
+            state.runs.insert("t0", running)
+            let post = due_requests("slack", .None, [])?[0].clone()
+            assert answer_slack(mut state, .ClaimRequest { job: post.clone(), facts: mate_facts() })? is .No && delivery_of("r1")? == "result"
+            let _ = state.runs.remove("t0")
+            assert answer_slack(mut state, .ClaimRequest { job: post, facts: mate_facts() })? is .Yes
+        }
+    }
+}
+
+test "a provider that fails on its side is asked again when no other model is left" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, nako_agent.tools.ToolState.Memory([]) } {
+        let script = std.sync.Shared.new_mutex(Script { answers: [failed_attempt(.Http, false), failed_attempt(.Http, false), said_attempt("done")] })
+        defer std.sync.Shared.release_mutex(move script)
+        provide { ReplyModel.Script(script) } { assert write_reply(sample_work(), "t", 5_000_000_000, { => true }) == Option<str>.Some("done") }
+    }
+}

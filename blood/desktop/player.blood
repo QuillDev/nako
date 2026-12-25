@@ -1,0 +1,300 @@
+/// Playing a sound in a dialog, or a video over the whole window.
+namespace nako_desktop
+
+/// A player's state as the window last heard it. Times are in nanoseconds, and `len` is below zero until known.
+@derive(Copy, std.Eq)
+pub struct Heading { pub state: i64 = 0, pub pos: i64 = 0, pub len: i64 = -1 }
+
+pub struct Player {
+    pub id: u64 = 0,
+    pub file: FileRef,
+    /// The videos sent with it, and which one this is.
+    pub reel: Vec<FileRef> = [],
+    pub at: u64 = 0,
+    pub now: Heading = Heading {},
+    /// Whether its file is still on the way, and whether it can't be played.
+    pub fetching: bool = true,
+    pub failed: bool = false,
+    pub on: bool = true,
+    pub rate: u32 = 1000,
+    pub loud: f32 = 1.0,
+    pub muted: bool = false,
+    pub menu: bool = false,
+    pub picture: Option<Picture> = .None,
+}
+
+pub enum MediaAsk {
+    Open { id: u64, file: FileRef },
+    Close,
+    Play(bool),
+    Seek { at: i64, exact: bool },
+    Rate(u32),
+    Loud { at: u32, muted: bool },
+}
+
+pub enum PlayOp { Toggle, Seek { part: f32, done: bool }, Loud(f32), Mute, Menu(bool), Rate(u32), Step(bool) }
+
+priv const LOADING: i64 = 0
+priv const PLAYING: i64 = 2
+priv const ENDED: i64 = 3
+priv const BROKEN: i64 = 4
+priv const RATES: [(u32, str); 7] = [(500, "0.5×"), (750, "0.75×"), (1000, "1×"), (1250, "1.25×"), (1500, "1.5×"), (1750, "1.75×"), (2000, "2×")]
+
+pub fn open_player(mut s: State, move file: FileRef, move reel: Vec<FileRef>) needs { std.sys.Clock } {
+    drop_player_picture(mut s)
+    s.revs += 1
+    let at = reel.find_index({ f => f.path == file.path }) ?? 0
+    s.modal = .Player
+    s.look.sides = true
+    s.look.until = std.sys.Clock.now() + 1_000_000_000
+    s.player = .Some(Player { id: s.revs, file: file.clone(), reel, at })
+    s.media_asks.push(.Open { id: s.revs, file })
+}
+
+priv fn drop_player_picture(mut s: State) { if s.player is .Some(p) && p.picture is .Some(had) { s.dropped.push(had.id) } }
+
+/// Stops the player once its dialog is gone.
+pub fn poll_player(mut s: State) {
+    if s.player is .None || s.modal is .Player { return }
+    drop_player_picture(mut s)
+    s.player = .None
+    s.media_asks.push(.Close)
+}
+
+/// Applies what the player said.
+pub fn heard_player(mut s: State, id: u64, now: Heading) {
+    let .Some(had) = s.player else { return }
+    if had.id != id { return }
+    let p = had.clone()
+    p.fetching = false
+    p.failed = now.state == BROKEN
+    p.now = now
+    if now.state == ENDED { p.on = false }
+    s.player = .Some(p)
+}
+
+pub fn act_player(mut s: State, op: PlayOp) needs { std.sys.Clock } {
+    let .Some(had) = s.player else { return }
+    let p = had.clone()
+    match op {
+        .Toggle => { p.on = !p.on; s.media_asks.push(.Play(p.on)) },
+        .Seek { part, done } => {
+            if p.now.len <= 0 { return }
+            p.now.pos = (part.to_f64() * p.now.len.to_f64()).to_i64()
+            s.media_asks.push(.Seek { at: p.now.pos, exact: done })
+        },
+        .Loud(at) => { p.loud = at; p.muted = false; s.media_asks.push(.Loud { at: (at * 1000.0).to_u32(), muted: false }) },
+        .Mute => {
+            let silent = p.muted || p.loud == 0.0
+            if p.loud == 0.0 { p.loud = 1.0 }
+            p.muted = !silent
+            s.media_asks.push(.Loud { at: (p.loud * 1000.0).to_u32(), muted: p.muted })
+        },
+        .Menu(open) => p.menu = open,
+        .Rate(rate) => { p.rate = rate; p.menu = false; s.media_asks.push(.Rate(rate)) },
+        .Step(on) => {
+            if (on && p.at + 1 >= p.reel.len()) || (!on && p.at == 0) { return }
+            open_player(mut s, p.reel[if on { p.at + 1 } else { p.at - 1 }].clone(), p.reel.clone())
+            return
+        },
+    }
+    s.player = .Some(p)
+}
+
+priv struct Held { id: u64 = 0, last: Heading = Heading {} }
+
+/// Fetches one file at a time and plays it. The player is given the bytes and never an address, a path or the login.
+pub fn answer_media(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<MediaAsk>, news: std.sync.Channel<News>)
+    needs { nako_media.C, Wire, std.sys.Clock }
+{
+    let held = Held {}
+    let server = server_on(line)
+    loop {
+        let ask: Option<MediaAsk> = if held.id == 0 {
+            let .Some(next) = (try asks.recv()).ok() else { return }
+            .Some(next.clone())
+        } else {
+            match asks.recv_timeout(12_000_000) {
+                .Ok(next) => .Some(next.clone()),
+                .Err(why) => if why is .Closed { let _ = nako_media.C.close(held.id); return } else { .None },
+            }
+        }
+        if ask is .Some(what) {
+            match what {
+                .Open { id, file } => {
+                    if held.id > 0 { let _ = nako_media.C.close(held.id) }
+                    held = Held {}
+                    server = server_on(line)
+                    let got = (try call_bytes(server, http.ClientRequest.get("${server.url}${file_url(file, false)}").with_max_response_bytes(MAX_PREVIEWED))).ok()
+                    let opened = got is .Some(bytes) && nako_media.C.open(id, bytes.view_of(), if is_video(file.path) { 1 } else { 0 }) == 0
+                    if opened { held.id = id; let _ = nako_media.C.play(id, 1) } else { tell(line, server, news, News.Playing { id, now: Heading { state: BROKEN } }) }
+                },
+                .Close => { if held.id > 0 { let _ = nako_media.C.close(held.id) }; held = Held {} },
+                .Play(on) => { let _ = nako_media.C.play(held.id, if on { 1 } else { 0 }) },
+                .Seek { at, exact } => { let _ = nako_media.C.seek(held.id, at, if exact { 1 } else { 0 }) },
+                .Rate(rate) => { let _ = nako_media.C.rate(held.id, rate.to_i32()) },
+                .Loud { at, muted } => { let _ = nako_media.C.volume(held.id, at.to_i32(), if muted { 1 } else { 0 }) },
+            }
+        }
+        if held.id == 0 { continue }
+        // Signing out or changing server stops what the last login was playing.
+        if server_on(line).turn != server.turn { let _ = nako_media.C.close(held.id); held = Held {}; continue }
+        let seen: [i64; 5] = [0; 5]
+        let _ = nako_media.C.look(held.id, mut seen)
+        if seen[3] > 0 && seen[4] > 0 {
+            let rgba: Vec<u8> = Vec.filled((seen[3] * seen[4] * 4).to_u64(), 0u8)
+            if nako_media.C.frame(held.id, mut rgba) == 0 { tell(line, server, news, News.Film { id: held.id, art: Pixels { path: "", w: seen[3].to_u32(), h: seen[4].to_u32(), rgba } }) }
+        }
+        let now = Heading { state: seen[0], pos: seen[1], len: seen[2] }
+        // The time on show changes ten times a second at most.
+        if now.state != held.last.state || now.len != held.last.len || now.pos / 100_000_000 != held.last.pos / 100_000_000 {
+            held.last = now
+            tell(line, server, news, News.Playing { id: held.id, now })
+        }
+        if now.state == BROKEN { let _ = nako_media.C.close(held.id); held = Held {} }
+    }
+}
+
+priv fn clock_of(ns: i64) -> str {
+    let all = (std.num.max(ns, 0) / 1_000_000_000).to_u64()
+    let secs = all % 60
+    "${all / 60}:${if secs < 10 { "0" } else { "" }}$secs"
+}
+
+priv fn part_of(p: Player) -> f32 { if p.now.len > 0 { std.num.clamp((p.now.pos.to_f64() / p.now.len.to_f64()).to_f32(), 0.0, 1.0) } else { 0.0 } }
+
+priv fn play_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        icon_in(s, mut v, "icon", icon, 16.0, 1.0)
+    }
+}
+
+/// Where along a slider a drag is, leaving `inset` at both ends for its knob.
+priv fn part_at(e: ui.DragEvent, inset: f32) -> f32 { std.num.clamp((e.x - e.rect.x - inset) / std.num.max(e.rect.w - 2.0 * inset, 1.0), 0.0, 1.0) }
+
+priv fn draw_slider(mut v: ui.View<Msg>, key: str, w: f32, part: f32, send: |f32, bool| -> Msg) needs { Theme } {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(24.0) }) { mut v =>
+        let x = part * (w - 18.0)
+        v.col("line", ui.Box { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("track", ui.Box { w: .Fixed(w), h: .Fixed(4.0), style: v.style(ui.Style { bg: ink(RAISED), radius: 2.0 }) }) }
+        v.col("done", ui.Box { pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("fill", ui.Box { w: .Fixed(x + 9.0), h: .Fixed(4.0), style: v.style(ui.Style { bg: ink(PRIMARY), radius: 2.0 }) }) }
+        v.col("place", ui.Box { pad: ui.Insets { left: x, top: 3.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("knob", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0xffffff, 1.0)), radius: 9.0, border_w: 1.0, border: veil(0.08) }) }) }
+        v.row("grip", ui.Box { w: .Fixed(w), h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut _v => () }
+        v.on_drag { e => if e.kind is .Cancel { .None } else { .Some(send(part_at(e, 9.0), e.kind is .End)) } }
+    }
+}
+
+priv fn draw_play_bar(s: State, mut v: ui.View<Msg>, p: Player, sound: bool) needs { Theme } {
+    v.row("controls", ui.Box { h: .Fixed(42.0), gap: 4.0, align: .Center, pad: ui.Insets.xy(6.0, 4.0) }) { mut v =>
+        play_button(s, mut v, "play", if p.on { "pause" } else { "play" }, if p.on { "Pause" } else { "Play" }, .Play(.Toggle))
+        let told = if p.now.len > 0 { "${clock_of(p.now.pos)} / ${clock_of(p.now.len)}" } else { "Loading…" }
+        v.row("time", ui.Box { w: .Fixed(74.0), align: .Center }) { mut v => words_in(mut v, "text", told, 11.0, SANS, MUTED) }
+        if sound { v.spacer("room", .Fill, .Fixed(1.0)); play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone())) } else {
+            draw_slider(mut v, "seek", std.num.max(v.width() - 304.0, 40.0), part_of(p)) { part, done => Msg.Play(.Seek { part, done }) }
+            let label: str = "1×"
+            for r in RATES { if r.0 == p.rate { label = r.1.clone() } }
+            v.row("speed", ui.Box { w: .Fixed(48.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, hover_bg: veil(0.06), bg: if p.menu { veil(0.10) } else { .None } }) }) { mut v =>
+                v.on_click(.Play(.Menu(!p.menu)))
+                v.describe(0, "Playback speed")
+                words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
+            }
+        }
+        let silent = p.muted || p.loud == 0.0
+        play_button(s, mut v, "mute", if silent { "muted" } else { "sound" }, if silent { "Unmute" } else { "Mute" }, .Play(.Mute))
+        draw_slider(mut v, "volume", 60.0, if silent { 0.0 } else { p.loud }) { part, _ => Msg.Play(.Loud(part)) }
+    }
+}
+
+priv fn draw_sound(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
+    module_frame(s, mut v, file_name(p.file.path), "", std.num.min(540.0, v.width() - 32.0), false, false, { mut v =>
+        if p.fetching || p.failed {
+            v.row("status", ui.Box { min_h: 108.0, align: .Center }) { mut v =>
+                v.row("words", ui.Box { align: .Center }) { mut v => words_in(mut v, "text", if p.failed { "Can’t play this audio. Try downloading it." } else { "Loading…" }, 13.0, SANS, MUTED) }
+                play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone()))
+            }
+            return
+        }
+        let w = std.num.min(540.0, v.width() - 32.0) - 40.0
+        v.col("player", ui.Box { gap: 4.0 }) { mut v =>
+            let levels = s.waves.lookup(p.file.path) ?? []
+            if levels.len() > 0 {
+                v.stack("wave", ui.Box { w: .Fixed(w), h: .Fixed(62.0) }) { mut v =>
+                    draw_wave(mut v, levels, w, w, 62.0, part_of(p))
+                    v.row("grip", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }) { mut _v => () }
+                    v.on_drag { e => if e.kind is .Cancel { .None } else { .Some(Msg.Play(.Seek { part: part_at(e, 0.0), done: e.kind is .End })) } }
+                }
+            } else { v.row("plain", ui.Box { h: .Fixed(62.0), align: .Center }) { mut v => draw_slider(mut v, "seek", w, part_of(p)) { part, done => Msg.Play(.Seek { part, done }) } } }
+            draw_play_bar(s, mut v, p, true)
+        }
+    }) { mut v => () }
+}
+
+priv fn film_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => .Send(.Look(.Move { x: e.x, y: e.y })),
+        .Key { key, .. } => match key {
+            .Left => .Send(.Play(.Step(false))),
+            .Right => .Send(.Play(.Step(true))),
+            .Space => .Send(.Play(.Toggle)),
+            _ => .Pass,
+        },
+        _ => .Pass,
+    }
+}
+
+priv fn draw_film(s: State, mut v: ui.View<Msg>, p: Player) needs { Theme } {
+    let w = v.width()
+    let h = v.height()
+    let ready = !p.fetching && !p.failed
+    let room = ui.Size { w, h: std.num.max(h - 40.0 - if ready { 42.0 } else { 0.0 }, 1.0) }
+    v.stack("film", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: ink(BG) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.col("page", ui.Box { h: .Fill }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets { left: 12.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+                icon_in(s, mut v, "icon", "film", 17.0, 1.0)
+                v.row("words", ui.Box { align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => line_in(mut v, "name", file_name(p.file.path), 13.0, SANS, TEXT) }
+                play_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(p.file.clone()))
+                play_button(s, mut v, "close", "close", "Close video", .CloseModal)
+            }
+            drags_window(s, mut v)
+            if !ready {
+                v.row("status", ui.Box { justify: .Center, pad: ui.Insets.xy(12.0, 24.0) }) { mut v => words_in(mut v, "text", if p.failed { "Can’t preview this video. Try downloading it." } else { "Loading…" }, 13.0, SANS, MUTED) }
+                return
+            }
+            v.row("frame", ui.Box { h: .Fixed(room.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0, 1.0)) }) }) { mut v =>
+                v.on_click(.Play(.Toggle))
+                if p.picture is .Some(art) {
+                    let by = std.num.min(room.w / art.w, room.h / art.h)
+                    v.image("picture", ui.Size { w: art.w * by, h: art.h * by }, art.id)
+                }
+            }
+            draw_play_bar(s, mut v, p, false)
+        }
+        if p.reel.len() > 1 && s.look.sides {
+            let y = std.num.max((h - 40.0) / 2.0, 56.0)
+            if p.at > 0 { draw_round(s, mut v, "previous", 40.0, "chevron_left", 20.0, "Previous video", 12.0, y, .Play(.Step(false))) }
+            if p.at + 1 < p.reel.len() { draw_round(s, mut v, "next", 40.0, "chevron_right", 20.0, "Next video", w - 52.0, y, .Play(.Step(true))) }
+        }
+    }
+    v.on_input { move e => film_input(e) }
+    if !p.menu { return }
+    overlay(mut v, "speeds", FLOAT, 0.0, w - 226.0, h - 42.0 - 7.0 * 28.0 - 12.0, 112.0, .Play(.Menu(false))) { mut v =>
+        v.col("rows", ui.Box { pad: ui.Insets { left: 4.0, top: 3.0, right: 4.0, bottom: 4.0 } }) { mut v =>
+            for r in RATES {
+                v.row("rate-${r.0}", ui.Box { h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Fill, radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+                    v.on_click(.Play(.Rate(r.0)))
+                    line_in(mut v, "label", r.1, 13.0, SANS_MEDIUM, TEXT)
+                    if r.0 == p.rate { icon_in(s, mut v, "check", "check_pink", 14.0, 1.0) }
+                }
+            }
+        }
+    }
+}
+
+pub fn film_id() -> ui.Id { ui.Id.root().child("all").child("film") }
+
+pub fn draw_player(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(p) = s.player else { return }
+    if is_audio(p.file.path) { draw_sound(s, mut v, p) } else { draw_film(s, mut v, p) }
+}

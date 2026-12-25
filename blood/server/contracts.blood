@@ -1,0 +1,225 @@
+/// Public JSON, field for field what portal/server/contracts declares.
+namespace nako_server
+
+@derive(std.Json)
+pub struct Acknowledged { pub ok: bool }
+
+@derive(std.Json, std.Eq)
+pub struct ChatGroup {
+    pub id: str,
+    pub name: str,
+    pub color: str,
+    pub goal: str,
+    pub lead_session: Option<str>,
+}
+
+@derive(std.Json)
+pub struct SessionRow {
+    pub id: str,
+    pub title: str,
+    pub started_at: f64,
+    pub preview: str,
+    pub message_count: i64,
+    pub source: str,
+    pub notifications: bool,
+    pub pinned: bool,
+    pub unread: bool,
+    pub status: Option<str>,
+    pub finished: bool,
+    pub group: Option<ChatGroup>,
+    @std.Json(omit_empty: true) pub group_status: Option<str>,
+    @std.Json(omit_empty: true) pub temporary: Option<bool>,
+    @std.Json(omit_empty: true) pub spawned_from: Option<str>,
+}
+
+@derive(std.Json)
+pub struct Me {
+    pub signed_in: bool,
+    pub has_passkeys: bool,
+    pub connected: bool,
+    pub origin: str,
+    @std.Json(omit_empty: true) pub name: Option<str> = .None,
+    @std.Json(omit_empty: true) pub environments: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub machine_load: Option<bool> = .None,
+    @std.Json(omit_empty: true) pub account_id: Option<str> = .None,
+    @std.Json(omit_empty: true) pub role: Option<str> = .None,
+    @std.Json(omit_empty: true) pub attachments: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct ArchivedSession { pub id: str, pub title: str, pub started_at: f64 }
+
+@derive(std.Json)
+pub struct SnoozedSession { pub id: str, pub title: str, pub started_at: f64, pub snoozed_until: f64 }
+
+@derive(std.Json, std.Eq)
+pub struct Sender { pub session: str, pub title: str }
+
+@derive(std.Json, std.Eq)
+pub struct Origin { pub r#type: str, pub id: Option<str> }
+
+@derive(std.Json, std.Eq)
+pub struct EarlierMessage { pub name: str, pub text: str }
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "role")
+pub enum HistoryMessage {
+    @std.Json(rename: "user") User {
+        row_id: i64,
+        text: str,
+        timestamp: f64,
+        @std.Json(omit_empty: true) steered: Option<bool>,
+        @std.Json(omit_empty: true) sender: Option<Sender>,
+        @std.Json(omit_empty: true) origin: Option<Origin>,
+        @std.Json(omit_empty: true) speaker: Option<str>,
+        @std.Json(omit_empty: true) earlier: Option<Vec<EarlierMessage>>,
+    },
+    @std.Json(rename: "assistant") Assistant {
+        row_id: i64,
+        text: str,
+        timestamp: f64,
+        @std.Json(omit_empty: true) reasoning: Option<str>,
+        @std.Json(omit_empty: true) label: Option<str>,
+        @std.Json(omit_empty: true) post: Option<bool>,
+        @std.Json(omit_empty: true) ended: Option<bool>,
+    },
+    @std.Json(rename: "tool") Tool {
+        row_id: i64,
+        name: str,
+        context: str,
+        @std.Json(omit_empty: true) tool_call_id: Option<str>,
+    },
+}
+
+/// A question to the owner. `params` is the method's own JSON object.
+@derive(std.Json, std.Eq)
+pub struct PortalRequest {
+    pub id: str,
+    pub method: str,
+    @std.Json(raw: true) pub params: str,
+    pub answerable: bool,
+}
+
+@derive(sql.Row, std.Json, std.Eq)
+pub struct PullLink { pub key: str, pub url: str }
+
+@derive(std.Json, std.Eq)
+pub struct QueuedMessage { pub id: str, pub text: str, pub timestamp: f64 }
+
+@derive(std.Json, std.Eq)
+pub struct LiveMessage { pub id: str, pub text: str, @std.Json(omit_empty: true) pub after: Option<u32> }
+
+@derive(std.Json, std.Eq)
+pub struct LiveTool { pub id: str, pub name: str, pub context: str, pub state: str }
+
+@derive(std.Json, std.Eq)
+pub struct LiveTurn { pub messages: Vec<LiveMessage>, pub tools: Vec<LiveTool> }
+
+/// The reply so far, for a window that just started watching.
+@derive(std.Json)
+pub struct SyncedTurn { running: bool, live: LiveTurn, queued: Vec<QueuedMessage> }
+
+@derive(std.Json)
+pub struct OpenSession {
+    pub session: str,
+    pub source: str,
+    pub title: str,
+    pub messages: Vec<HistoryMessage>,
+    pub running: bool,
+    pub status: Option<str>,
+    pub start: i64,
+    pub cursor: i64,
+    @std.Json(omit_empty: true) pub next: Option<i64>,
+    @std.Json(omit_empty: true, rename: "refreshFrom") pub refresh_from: Option<i64>,
+    @std.Json(omit_empty: true) pub moved_to: Option<str>,
+    pub requests: Vec<PortalRequest>,
+    @std.Json(omit_empty: true) pub live: Option<LiveTurn>,
+    pub queued: Vec<QueuedMessage>,
+    pub gateway: bool,
+    pub last_active: Option<f64>,
+    @std.Json(omit_empty: true) pub prs: Option<Vec<PullLink>>,
+    @std.Json(omit_empty: true) pub chat_titles: Option<Map<str, str>>,
+}
+
+@derive(std.Json)
+pub struct PinSession { pub pinned: bool }
+
+@derive(std.Json)
+pub struct ArchiveSession { pub archived: bool }
+
+@derive(std.Json)
+pub struct SnoozeSession { pub until: Option<f64> }
+
+@derive(std.Json)
+pub struct RenameSession { pub title: str }
+
+@derive(std.Json)
+pub struct SendNow { pub id: str, pub timestamp: f64 }
+
+@derive(std.Json, std.Eq)
+@std.Json(tag: "status")
+pub enum Delivery {
+    @std.Json(rename: "queued") Queued { id: str, timestamp: f64 },
+    @std.Json(rename: "started") Started {
+        id: str,
+        @std.Json(omit_empty: true) row_id: Option<i64>,
+        @std.Json(omit_empty: true) timestamp: Option<f64>,
+    },
+    @std.Json(rename: "stopped") Stopped,
+    @std.Json(rename: "sent") Sent,
+}
+
+@derive(std.Json)
+pub struct AgentBuild { pub version: str, pub build: str, @std.Json(omit_empty: true) pub queued: Option<str> }
+
+@derive(std.Json)
+pub struct Completed { pub status: str }
+
+@derive(std.Json)
+pub struct Steered { pub id: str, @std.Json(omit_empty: true) pub row_id: Option<i64> }
+
+@derive(std.Json)
+pub struct Synced { pub running: bool, pub live: LiveTurn, pub queued: Vec<QueuedMessage> }
+
+/// A /ws frame. An event's payload is the JSON its type declares.
+@derive(std.Json)
+@std.Json(tag: "kind")
+pub enum Frame {
+    @std.Json(rename: "event") Event { session: str, r#type: str, @std.Json(raw: true) payload: str },
+    @std.Json(rename: "status") Status { session: str, status: Option<str>, unread: bool },
+    @std.Json(rename: "sticker") Sticker { mood: str, working: u64, finished: u64 },
+    @std.Json(rename: "alert") Alert { title: str, body: str, session: str },
+    @std.Json(rename: "request") Request { session: str, request: PortalRequest },
+    @std.Json(rename: "request.closed") RequestClosed { session: str, id: str },
+    @std.Json(rename: "sessions.changed") SessionsChanged,
+    @std.Json(rename: "secrets.changed") SecretsChanged,
+    @std.Json(rename: "providers.changed") ProvidersChanged,
+    @std.Json(rename: "mcp.changed") McpChanged,
+    @std.Json(rename: "prs.changed") PrsChanged,
+    @std.Json(rename: "location.request") LocationRequest,
+    @std.Json(rename: "model.changed") ModelChanged { session: str },
+    @std.Json(rename: "session.moved") SessionMoved { from: str, to: str },
+    @std.Json(rename: "hub.connected") HubConnected { hermes: Option<AgentBuild> },
+    @std.Json(rename: "hub.disconnected") HubDisconnected,
+    @std.Json(rename: "status.synced") StatusSynced,
+}
+
+/// A transcript entry as the contract declares it.
+pub fn HistoryMessage.of(e: nako_agent.transcript.Entry) -> HistoryMessage {
+    let text = e.text.clone() ?? ""
+    if (e.display_kind ?? "") == "dive_handoff" {
+        return .User { row_id: e.row_id, text, timestamp: e.timestamp, steered: .None, sender: .None, origin: .Some(Origin { r#type: "dive_handoff", id: .None }), speaker: .None, earlier: .None }
+    }
+    if e.role == "tool" {
+        return .Tool { row_id: e.row_id, name: e.name.clone() ?? "tool", context: e.context.clone() ?? "", tool_call_id: e.tool_call_id.clone() }
+    }
+    if e.role == "user" {
+        let sender: Option<Sender> = match e.sender { .Some(s) => .Some(Sender { session: s.session.clone(), title: s.title.clone() }), .None => .None }
+        let origin: Option<Origin> = match e.origin { .Some(o) => .Some(Origin { r#type: o.kind.clone(), id: o.id.clone() }), .None => .None }
+        return .User { row_id: e.row_id, text, timestamp: e.timestamp, steered: if e.steered { .Some(true) } else { .None }, sender, origin, speaker: e.speaker.clone(), earlier: if e.earlier.len() > 0 { .Some([EarlierMessage { name: m.name.clone(), text: m.text.clone() } for m in e.earlier]) } else { .None } }
+    }
+    .Assistant {
+        row_id: e.row_id, text, timestamp: e.timestamp, reasoning: e.reasoning.clone(), label: e.label.clone(),
+        post: if e.post { .Some(true) } else { .None }, ended: if e.ended { .Some(true) } else { .None },
+    }
+}

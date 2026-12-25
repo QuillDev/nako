@@ -1,0 +1,96 @@
+/// Runs provider-cases.json through the Blood client against the server in providers.py, printing the events it reads.
+namespace nako_compare
+
+fn s(v: std.json.Value, key: str) -> str { nako_agent.tools.arg_text(v, key) }
+fn opt(v: Option<i64>) -> std.json.Value { n(v) }
+
+fn message(v: std.json.Value) -> nako_agent.model.ChatMessage {
+    let raw = v.get("content") ?? std.json.Value.Null
+    let content: nako_agent.model.Content = .Text { text: raw.as_str() ?? "" }
+    if raw.is_array() {
+        let parts: Vec<nako_agent.model.Part> = []
+        for i in 0..raw.len() {
+            let p = raw.at(i) ?? std.json.Value.Null
+            parts.push(if s(p, "type") == "image" { .Image { mime: s(p, "mimeType"), data: s(p, "base64") } } else { .Text { text: s(p, "text") } })
+        }
+        content = .Parts { parts: move parts }
+    }
+    let calls: Vec<nako_agent.db.ToolCall> = match v.get_view("toolCalls") { .Some(c) => nako_agent.db.stored_tool_calls(.Some(c.encode())), .None => [] }
+    nako_agent.model.ChatMessage { role: s(v, "role"), content, tool_calls: calls, tool_call_id: s(v, "toolCallId"), tool_name: s(v, "toolName"), reasoning: s(v, "reasoning"), signature: s(v, "reasoningSignature") }
+}
+
+fn event(e: nako_agent.model.StreamEvent) -> std.json.Value {
+    let o = std.json.object()
+    match e {
+        .Accepted => o.push("type", t("request-accepted")),
+        .BlockStart { kind, name } => { o.push("type", t("block-start")); o.push("kind", t(kind)); if name != "" { o.push("name", t(name)) } }
+        .BlockEnd => o.push("type", t("block-end")),
+        .Text { text } => { o.push("type", t("text-delta")); o.push("text", t(text)) }
+        .Reasoning { text } => { o.push("type", t("reasoning-delta")); o.push("text", t(text)) }
+        .Signature { signature } => { o.push("type", t("reasoning-signature")); o.push("signature", t(signature)) }
+        .Call { call } => {
+            let calls = std.json.Value.parse(nako_agent.db.encode_tool_calls([call.clone()])) ?? std.json.Value.Null
+            o.push("type", t("tool-call")); o.push("call", calls.at(0) ?? std.json.Value.Null)
+        }
+        .Usage { usage } => {
+            let u = std.json.object()
+            u.push("inputTokens", n(.Some(usage.input))); u.push("outputTokens", n(.Some(usage.output)))
+            if usage.cache_read.is_some() { u.push("cacheReadTokens", opt(usage.cache_read)) }
+            if usage.cache_write.is_some() { u.push("cacheWriteTokens", opt(usage.cache_write)) }
+            if usage.reasoning.is_some() { u.push("reasoningTokens", opt(usage.reasoning)) }
+            o.push("type", t("usage")); o.push("usage", u.finish())
+        }
+        .ToolStart { call } | .ToolEnd { call, .. } => {
+            let calls = std.json.Value.parse(nako_agent.db.encode_tool_calls([call.clone()])) ?? std.json.Value.Null
+            o.push("type", t(if e is .ToolStart { .. } { "provider-tool-start" } else { "provider-tool-end" })); o.push("call", calls.at(0) ?? std.json.Value.Null)
+            if e is .ToolEnd { content, failed, .. } { o.push("content", t(content)); o.push("isError", .Bool { value: failed }) }
+        }
+        .Note { .. } | .Ask { .. } | .AskClosed { .. } | .Steerable { .. } | .SteerSent { .. } => {}
+        .Done { reason } => { o.push("type", t("done")); o.push("finishReason", t(reason)) }
+    }
+    o.finish()
+}
+
+fn request_of(r: std.json.Value) -> nako_agent.model.Request {
+    let messages: Vec<nako_agent.model.ChatMessage> = []
+    let given = r.get("messages") ?? std.json.Value.Null
+    for j in 0..given.len() { messages.push(message(given.at(j) ?? std.json.Value.Null)) }
+    let tools: Vec<nako_agent.tools.ToolSpec> = []
+    let specs = r.get("tools") ?? std.json.Value.Null
+    for j in 0..specs.len() {
+        let one = specs.at(j) ?? std.json.Value.Null
+        tools.push(nako_agent.tools.ToolSpec { name: s(one, "name"), description: s(one, "description"), schema: (one.get("inputSchema") ?? std.json.Value.Null).encode() })
+    }
+    let max: Option<i64> = match r.get_view("maxTokens") { .Some(v) => v.as_i64(), .None => .None }
+    nako_agent.model.Request { session: s(r, "sessionId"), source: s(r, "source"), system: s(r, "systemPrompt"), messages, tools, max_tokens: max, effort: s(r, "reasoningEffort") }
+}
+
+fn run_providers(cases: str, base: str)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.model.ClaudePool }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad }
+{
+    let all = std.json.Value.parse(std.sys.Fs.read_text(cases)?)?
+    for i in 0..all.len() {
+        let c = all.at(i) ?? std.json.Value.Null
+        let kind = s(c, "kind")
+        let wire: nako_agent.model.Wire = if kind == "chat" { .Chat } else if kind == "anthropic" { .Anthropic } else if kind == "gemini" { .Gemini } else if kind == "codex" { .Codex } else { .Responses }
+        let provider = if s(c, "id") != "" { s(c, "id") } else if kind == "codex" { "openai-codex" } else if kind == "anthropic" || kind == "gemini" { kind.clone() } else { "openai" }
+        let r = c.get("request") ?? std.json.Value.Null
+        let request = request_of(r)
+        let route = nako_agent.model.Route { provider, model: s(r, "model"), wire, base_url: "$base/$i", key: "k" }
+        let events: Vec<std.json.Value> = []
+        let error: std.json.Value = .Null
+        let source = std.tasks.CancelSource.new()
+        try { nako_agent.model.stream_reply(route, request, source.token()) { e => events.push(event(e)) }? } catch {
+            nako_agent.model.ModelError { message: why, status, retry_after, .. } => {
+                let b: buf<std.json.Value> = std.buf.new()
+                b.push(n(.Some(status))); b.push(t(why)); b.push(opt(retry_after))
+                error = .List { items: move b }
+            }
+        }
+        std.tasks.CancelSource.close(move source)
+        let b: buf<std.json.Value> = std.buf.new()
+        for e in events { b.push(e.clone()) }
+        line([t(s(c, "name")), .List { items: move b }, error])?
+    }
+}

@@ -1,0 +1,89 @@
+/// Usage: nako_tls_check TEST_CA COMMAND URL [COUNT]. TEST_CA may be empty. Prints one line per result.
+namespace nako_tls_check
+
+priv fn show_error(e: http.ClientError) -> str { let out: str = ""; e.show(mut out); out }
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+priv fn get(url: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } {
+    try {
+        // The login shows up in the server's log if a redirect is ever followed.
+        let q = (try http.ClientRequest.get(url).with_header("Authorization", "Bearer made-up")).ok() ?? return "FAILED header"
+        let s = nako_tls.open(q, http.StreamConfig { allow_http: false, allow_private_ips: true })?
+        defer http.HttpStream.close(move s)
+        let body = s.read_all_bytes()?
+        "OK ${s.status()} ${body.len()}"
+    } catch { e => "REFUSED ${show_error(e)}" }
+}
+
+/// Sends a short and a long text and expects both back. The server pings in between.
+priv fn echo(url: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } {
+    try {
+        let c = nako_tls.Wss.open(url, [])?
+        defer nako_tls.Wss.close(move c)
+        let long: str = ""
+        for _ in 0..20000 { long.push("0123456789") }
+        for text in ["hello", long] {
+            c.say(text)?
+            let .Some(back) = c.next(std.sys.Clock.now() + 5_000_000_000)? else { return "FAILED no answer" }
+            if back != text { return "FAILED wrong answer" }
+        }
+        c.ping()?
+        if c.next(std.sys.Clock.now() + 5_000_000_000)? != .Some("") { return "FAILED ping" }
+        "OK echoed"
+    } catch { nako_tls.Refused { why } => "REFUSED $why" }
+}
+
+priv fn once(url: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } {
+    if url.starts_with("wss://") { echo(url) } else { get(url) }
+}
+
+/// Eight tasks share one provider and each make `count` connections.
+priv fn together(url: str, count: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let bad: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move bad)
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        for _ in 0..8u64 { crew.push_linear(fork { for _ in 0..count { let r = once(url); if !r.starts_with("OK") { let _ = bad.send(move r) } } }) }
+    }
+    if bad.try_recv() is .Ok(first) { "FAILED $first" } else { "OK ${count * 8} connections" }
+}
+
+/// Starts a request, stops it after 300 ms and reports how long stopping took.
+priv fn stopped(url: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } {
+    let from = std.sys.Clock.now()
+    let said: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move said)
+    scope {
+        let stop = std.tasks.scope_token()
+        let asking = fork { let _ = said.send(once(url)) }
+        let _ = stop.wait_timeout(300_000_000)
+        stop.cancel()
+        asking.join_ok()
+    }
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    let got: str = if said.try_recv() is .Ok(r) { r } else { "nothing" }
+    if ms < 800 && !got.starts_with("OK") { "OK stopped" } else { "FAILED ${ms}ms $got" }
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks, http.HostLookup, nako_tls.C } {
+    if args.len() < 3 { return 2 }
+    let (ca, command, url) = (args[0].clone(), args[1].clone(), args[2].clone())
+    let count = if args.len() > 3 { std.num.parse_u64(args[3]) ?? 1 } else { 1 }
+    provide { nako_tls.OpenSsl(ca) } {
+        match command {
+            "get" => say(once(url)),
+            "together" => say(together(url, count)),
+            "stop" => say(stopped(url)),
+            // One line, then `count` more connections, then another, so the caller can compare memory and handles.
+            "many" => { for _ in 0..200u64 { let _ = once(url) }; say("warm"); let _ = std.sys.Clock.sleep(std.time.millis(1000)); for _ in 0..count { let _ = once(url) }; say("done"); let _ = std.sys.Clock.sleep(std.time.millis(1000)) },
+            _ => return 2,
+        }
+        0
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, http.DnsLookup, std.tasks.PoolTasks, nako_tls.C } { run(std.os.args()) }
+}

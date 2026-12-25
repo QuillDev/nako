@@ -1,0 +1,28 @@
+namespace nako_gateway
+
+test "a vote finds the reply it was cast on and only its own removal takes it back" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let chat = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1:1.1:owner-channel:UO") })?
+        let reply = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: chat.id, role: "assistant", content: .Some("**Yes**, it shipped. See the page for more.") })?
+        let up = Ballot { platform: "slack", channel: "C1", message: "9.1", voter: "UA", voter_name: .None, vote: vote_of("+1::skin-tone-3"), text: .Some("*Yes*, it shipped.") }
+        cast_vote(up)?
+        assert sql"SELECT row_id FROM reply_votes WHERE vote = 1".scalar_opt<i64>()? == .Some(reply.id)
+        retract_vote(Ballot { vote: -1, ..up.clone() })?
+        assert sql"SELECT count(*) FROM reply_votes".scalar_opt<i64>()? == .Some(1)
+        retract_vote(up)?
+        assert sql"SELECT count(*) FROM reply_votes".scalar_opt<i64>()? == .Some(0)
+        assert vote_of("eyes") == 0
+    }
+}
+
+test "an issued link code is spotted wherever it hides, and ordinary words are not" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let hash = sha256_hex("ABCDEFGHJK")
+        nako_agent.db.set_kv("portal:chat-bindings", "{\"revision\":1,\"links\":[],\"codes\":[],\"redacted\":[\"$hash\"],\"failures\":[]}")?
+        assert contains_link_code(parse_json(r#"{"files":[{"title":"note\nabcde-fghjk."}]}"#)?)?
+        assert contains_link_code(json_str("Nako link code: whatever"))?
+        assert !contains_link_code(json_str("hello-world, MNPQR-STUVW"))?
+    }
+}

@@ -1,0 +1,264 @@
+/// Who may have a pull request reviewed, and which news about one a review thread hears. Ported from review/start.ts, webhook.ts and watches.ts.
+namespace nako_server
+
+priv const REVIEW_MODULE: str = "review"
+
+@derive(std.Eq)
+priv struct ReviewSettings {
+    secret: str, preset: str, repos: Vec<str>, skip_repos: Vec<str>, mention: str, skip_authors: Vec<str>, skip_bases: Vec<str>, skip_heads: Vec<str>, me: Vec<str>, owner_id: str,
+    allowed_bots: Vec<str>, ignored_checks: Vec<str>, slack_replies: bool, max_age_days: f64, give_up_ms: i64, brief: str,
+    /// The owner's own prompt wording, from `own_prompts`.
+    prompts: str = "",
+}
+
+priv fn name_list(v: std.json.Value, key: str) -> Vec<str> { nako_gateway.string_list(nako_gateway.json_get(v, key)) ?? [] }
+
+priv fn read_review_settings(s: std.json.Value) -> ReviewSettings {
+    ReviewSettings {
+        secret: text_field(s, "webhook_secret"), preset: text_field(s, "preset"), repos: name_list(s, "repos"), skip_repos: name_list(s, "skip_repos"), mention: text_field(s, "mention"), skip_authors: name_list(s, "skip_authors"),
+        skip_bases: name_list(s, "skip_bases"), skip_heads: name_list(s, "skip_heads"), me: name_list(s, "me"), owner_id: text_field(s, "owner_id"), allowed_bots: name_list(s, "allowed_bots"), ignored_checks: name_list(s, "ignored_checks"),
+        slack_replies: nako_gateway.json_flag(s, "slack_replies"), max_age_days: nako_gateway.json_get(s, "max_age_days").as_f64() ?? 60.0,
+        give_up_ms: ((nako_gateway.json_get(s, "give_up_after_minutes").as_f64() ?? 60.0) * 60_000.0).to_i64(), brief: text_field(s, "brief"),
+    }
+}
+
+priv fn pr_key(repo: str, pr: i64) -> str { "$repo#$pr" }
+
+priv fn is_repo(repo: str) -> bool { nako_gateway.text_matches("[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo) }
+
+/// The name of an author the repository doesn't list as its owner, member or collaborator, or "". A bot is judged elsewhere.
+priv fn stranger(user: Option<GitHubUser>, association: str) -> str {
+    if match user { .Some(u) => u.kind == "Bot", .None => false } || association == "OWNER" || association == "MEMBER" || association == "COLLABORATOR" { return "" }
+    match user { .Some(u) => u.login.clone(), .None => "someone" }
+}
+
+/// Goes by GitHub's own number for the person. A name can be given up and taken by someone else.
+priv fn is_review_owner(s: ReviewSettings, user: Option<GitHubUser>) -> bool {
+    match user { .Some(u) => u.kind == "User" && u.id > 0 && "${u.id}" == s.owner_id, .None => false }
+}
+
+priv fn is_skipped_repo(s: ReviewSettings, repo: str) -> bool { s.skip_repos.any({ name => std.text.lower(name) == std.text.lower(repo) }) }
+
+/// Whether this pull request may start a review thread.
+priv fn is_eligible(s: ReviewSettings, repo: str, p: ReviewPull) -> bool {
+    if !is_repo(repo) || p.number <= 0 || !nako_gateway.text_matches("[0-9a-f]+", p.sha) { return false }
+    if (s.repos.len() > 0 && !s.repos.contains(repo)) || is_skipped_repo(s, repo) { return false }
+    let author = p.user ?? return false
+    if author.kind != "User" || author.id <= 0 || !nako_gateway.text_matches("[A-Za-z0-9_-]+", author.login) || s.skip_authors.contains(author.login) { return false }
+    if !is_review_owner(s, p.user) && stranger(p.user, p.association) != "" { return false }
+    if p.draft || p.state != "open" || p.merged || std.text.lower(p.title).starts_with("cutover") { return false }
+    !s.skip_bases.contains(p.base) || !s.skip_heads.contains(p.branch)
+}
+
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' || b == '-' }
+
+/// Whether a new comment by a person holds the tag that asks for a review.
+priv fn is_mentioned(s: ReviewSettings, action: str, comment: Option<ReviewItem>) -> bool {
+    let name = nako_agent.text.trim(s.mention)
+    if name.starts_with("@") { name = name[1..].clone() }
+    let c = comment ?? return false
+    if name == "" || action != "created" { return false }
+    if c.user is .Some(u) && (u.kind == "Bot" || u.login.ends_with("[bot]")) { return false }
+    let body = std.text.lower(c.body)
+    let tag = "@${std.text.lower(name)}"
+    for i in 0..body.len() {
+        if body.byte(i) != '@' || !body[i..].starts_with(tag) { continue }
+        let end = i + tag.len()
+        if (i == 0 || !is_name_byte(body.byte(i - 1))) && (end == body.len() || !is_name_byte(body.byte(end))) { return true }
+    }
+    false
+}
+
+/// A pull request something happened to, by number, or by its newest commit when GitHub didn't say which.
+priv struct Touched { repo: str, pr: i64 = 0, head: str = "" }
+
+/// What GitHub sent.
+priv struct GitHubEvent { action: str, repo: str, sender: Option<GitHubUser>, pull: std.json.Value, issue: Option<(i64, bool)>, comment: Option<ReviewItem>, check: Option<(str, Vec<i64>)> }
+
+priv fn read_delivery(v: std.json.Value) -> GitHubEvent fails { ReviewFault } {
+    if !v.is_object() { fail unreadable("event") }
+    let sender = read_user(nako_gateway.json_get(v, "sender"))?
+    if sender is .Some(s) && s.kind == "" { fail unreadable("event") }
+    let issue: Option<(i64, bool)> = .None
+    if nako_gateway.json_has(v, "issue") {
+        let raw = nako_gateway.json_get(v, "issue")
+        issue = .Some((nako_gateway.json_get(raw, "number").as_i64() ?? fail unreadable("event"), !is_empty_json(nako_gateway.json_get(raw, "pull_request"))))
+    }
+    let check: Option<(str, Vec<i64>)> = .None
+    if nako_gateway.json_has(v, "check_run") {
+        let raw = nako_gateway.json_get(v, "check_run")
+        let pulls: Vec<i64> = []
+        for p in json_items(nako_gateway.json_get(raw, "pull_requests")) { pulls.push(nako_gateway.json_get(p, "number").as_i64() ?? fail unreadable("event")) }
+        check = .Some((must_text(raw, "head_sha")?, pulls))
+    }
+    GitHubEvent {
+        action: may_text(v, "action", false)?, repo: if nako_gateway.json_has(v, "repository") { must_text(nako_gateway.json_get(v, "repository"), "full_name")? } else { "" }, sender,
+        pull: nako_gateway.json_get(v, "pull_request"), issue, comment: if nako_gateway.json_has(v, "comment") { .Some(read_item(nako_gateway.json_get(v, "comment"))?) } else { .None }, check,
+    }
+}
+
+/// Whether JavaScript would take it as false.
+priv fn is_empty_json(v: std.json.Value) -> bool { v.is_null() || v.as_bool() == .Some(false) || v.as_str() == .Some("") || v.as_f64() == .Some(0.0) }
+
+priv fn touched_by(event: str, d: GitHubEvent) -> Vec<Touched> {
+    if event == "issue_comment" { return match d.issue { .Some(i) if i.1 => [Touched { repo: d.repo.clone(), pr: i.0 }], _ => [] } }
+    if event == "check_run" && d.check is .Some(c) { return if c.1.len() > 0 { [Touched { repo: d.repo.clone(), pr: n } for n in c.1] } else { [Touched { repo: d.repo.clone(), head: c.0.clone() }] } }
+    match nako_gateway.json_get(d.pull, "number").as_i64() { .Some(n) => [Touched { repo: d.repo.clone(), pr: n }], .None => [] }
+}
+
+/// The sha256 signature GitHub puts on a delivery.
+priv fn is_signed_by(secret: str, body: [u8], header: str) -> bool {
+    let want = "sha256="
+    for b in std.crypto.hmac_sha256(std.bytes.of_str(secret), body) { std.text.push_hex_u64(mut want, b.to_u64(), 2) }
+    std.crypto.ct_eq(std.bytes.of_str(header), std.bytes.of_str(want))
+}
+
+// Watches
+
+/// A pull request a review thread waits on. `added` tells one watch from a later one on the same pull request.
+priv struct ReviewWatch {
+    repo: str, pr: i64, session: str, ask: str, head: str, draft: bool, added: f64, since: str,
+    slack_channel: str = "", slack_user: str = "", slack_ts: str = "", wait_ci: bool = false, notify_close: bool = false,
+    /// News already told, and the names of the checks that finished on an earlier commit.
+    seen: Vec<str> = [], checks: Vec<str> = [],
+    /// Checks in a row that hit an error.
+    fails: i64 = 0,
+}
+
+priv fn read_review_watch(v: std.json.Value) -> ReviewWatch fails { ReviewFault } {
+    ReviewWatch {
+        repo: must_text(v, "repo")?, pr: nako_gateway.json_get(v, "pr").as_i64() ?? fail unreadable("watch"), session: must_text(v, "session")?, ask: must_text(v, "ask")?, head: must_text(v, "head")?,
+        draft: nako_gateway.json_flag(v, "draft"), added: nako_gateway.json_get(v, "added").as_f64() ?? fail unreadable("watch"), since: must_text(v, "since")?,
+        slack_channel: may_text(v, "slack_channel", true)?, slack_user: may_text(v, "slack_user", true)?, slack_ts: may_text(v, "slack_ts", true)?,
+        wait_ci: nako_gateway.json_flag(v, "wait_ci"), notify_close: nako_gateway.json_flag(v, "notify_close"), seen: name_list(v, "seen"), checks: name_list(v, "checks"), fails: nako_gateway.json_get(v, "read_fails").as_i64() ?? 0,
+    }
+}
+
+/// As the TypeScript reads it: it takes no null for the switches.
+priv fn watch_json(w: ReviewWatch) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [
+        ("repo", js_text(w.repo)), ("pr", std.json.Value.from_i64(w.pr)), ("session", js_text(w.session)), ("ask", js_text(w.ask)), ("head", js_text(w.head)), ("draft", .Bool { value: w.draft }),
+        ("added", json_float(w.added)), ("since", js_text(w.since)),
+    ]
+    for (key, value) in [("slack_channel", w.slack_channel.clone()), ("slack_user", w.slack_user.clone()), ("slack_ts", w.slack_ts.clone())] { if value != "" { out.push((key.clone(), js_text(value))) } }
+    if w.wait_ci { out.push(("wait_ci", .Bool { value: true })) }
+    if w.notify_close { out.push(("notify_close", .Bool { value: true })) }
+    out.push(("seen", nako_gateway.json_strings(w.seen)))
+    out.push(("checks", nako_gateway.json_strings(w.checks)))
+    out.push(("read_fails", std.json.Value.from_i64(w.fails)))
+    js_object(out)
+}
+
+/// `stranger` caused it, so the thread must not hear it. `line` never holds a word anyone wrote on GitHub.
+priv struct ReviewNews { key: str, line: str, green: bool = false, checks: Vec<str> = [], stranger: str = "" }
+
+priv fn short_sha(sha: str) -> str { nako_agent.text.head(sha, 7) }
+
+priv fn is_ours(s: ReviewSettings, user: Option<GitHubUser>) -> bool { s.me.contains(match user { .Some(u) => u.login.clone(), .None => "" }) }
+
+priv fn is_heard(s: ReviewSettings, kind: str, item: ReviewItem) -> bool {
+    if is_ours(s, item.user) || (kind == "review" && item.state == "APPROVED") { return false }
+    if kind == "review" && item.state == "CHANGES_REQUESTED" { return true }
+    match item.user { .Some(u) => u.kind != "Bot" || s.allowed_bots.contains(u.login), .None => true }
+}
+
+priv fn dismissed_keys(reviews: Vec<ReviewItem>, s: ReviewSettings) -> Vec<str> { ["dismissed:${r.id}" for r in reviews if is_ours(s, r.user) && r.state == "DISMISSED"] }
+
+/// Its key holds the commit and the outcome, so a later failure on the same commit is news again.
+priv fn ci_news(p: ReviewPull, all: Vec<PullCheck>, earlier: Vec<str>, s: ReviewSettings) -> Option<ReviewNews> {
+    let short = short_sha(p.sha)
+    if p.mergeable == "dirty" { return .Some(ReviewNews { key: "ci:${p.sha}:dirty", line: "$short has merge conflicts with its base, so CI did not run on it. not green." }) }
+    let checks = [c.clone() for c in all if !s.ignored_checks.contains(c.name)]
+    if checks.len() == 0 || checks.any({ c => c.result == "pending" }) { return .None }
+    let names: Vec<str> = []
+    for c in checks { if !names.contains(c.name) { names.push(c.name.clone()) } }
+    names.sort()
+    // Right after a push the fast checks can finish before the slow ones show up.
+    if earlier.any({ name => !names.contains(name) }) { return .None }
+    let failed = [c.at.clone() for c in checks if c.result == "fail"]
+    if failed.len() > 0 {
+        failed.sort()
+        return .Some(ReviewNews { key: "ci:${p.sha}:fail:${failed[failed.len() - 1]}", line: "ci finished on $short: ${failed.len()} failed.", checks: names })
+    }
+    let skipped: u64 = 0
+    for c in checks { if c.result == "skipped" { skipped += 1 } }
+    .Some(ReviewNews {
+        key: "ci:${p.sha}:${if skipped == 0 { "pass" } else { "skipped" }}", green: skipped == 0, checks: names,
+        line: "ci finished on $short: all ${checks.len() - skipped} checks that ran passed.${if skipped == 0 { "" } else { " $skipped skipped, so not green." }}",
+    })
+}
+
+priv fn item_news(kind: str, item: ReviewItem, since: str, s: ReviewSettings) -> Option<ReviewNews> {
+    if kind == "review" && is_ours(s, item.user) && item.state == "DISMISSED" {
+        return .Some(ReviewNews { key: "dismissed:${item.id}", line: "your review ${item.id} (on ${short_sha(item.commit)}) was dismissed." })
+    }
+    if item.at <= since || !is_heard(s, kind, item) { return .None }
+    if kind == "review" && item.state == "COMMENTED" && nako_agent.text.is_blank(item.body) { return .None }
+    .Some(ReviewNews { key: "$kind:${item.id}", stranger: stranger(item.user, item.association), line: "github $kind${if kind == "review" { " [${item.state}]" } else { "" }}" })
+}
+
+// The gateway log
+
+/// One row of the log: a repository is a channel, and each pull request a thread in it.
+priv struct ReviewEntry { kind: str, id: str, who: Option<GitHubUser>, did: str, body: str, url: str }
+
+/// Markdown as a person reads it: no hidden comments, and a picture as its alt text.
+priv fn readable_markdown(body: str) -> str {
+    let shown = nako_gateway.replace_matches(body, r"<!--[\s\S]*?-->", regex.PcreOptions {}, { _ => "" })
+    nako_agent.text.trim(nako_gateway.replace_matches(shown, r#"<img\b(?:(?!\balt=")[^>])*(?:\balt="([^"]*)")?[^>]*?>"#, regex.PcreOptions {}, { g => if g.len() > 1 { g[1].clone() } else { "" } }))
+}
+
+priv fn written_kind(action: str) -> str { match action { "submitted" | "created" => "message", "edited" => "edited", "deleted" => "deleted", _ => "" } }
+
+priv fn comment_entry(action: str, raw: std.json.Value, type_: str) -> Option<ReviewEntry> fails { ReviewFault } {
+    let kind = written_kind(action)
+    if kind == "" || raw.is_null() { return .None }
+    let c = read_item(raw)?
+    let path = may_text(raw, "path", true)?
+    let line = nako_gateway.json_get(raw, "line").as_i64() ?? 0
+    let place = if path == "" { "" } else { "$path${if line == 0 { "" } else { ":$line" }}\n" }
+    .Some(ReviewEntry { kind, id: "$type_:${c.id}", who: c.user.clone(), did: "commented on", body: "$place${c.body}", url: c.url.clone() })
+}
+
+/// None for what nobody would read back, like checks.
+priv fn log_entry(event: str, v: std.json.Value, pull: std.json.Value, delivery: str) -> Option<ReviewEntry> fails { ReviewFault } {
+    let action = must_text(v, "action")?
+    let sender = read_user(nako_gateway.json_get(v, "sender"))?
+    match event {
+        "pull_request" => {
+            let did = match action { "opened" => "opened", "reopened" => "reopened", "ready_for_review" => "marked ready", "closed" => if nako_gateway.json_flag(pull, "merged") { "merged" } else { "closed" }, _ => return .None }
+            .Some(ReviewEntry { kind: "message", id: delivery.clone(), who: sender, did, body: if action == "opened" { may_text(pull, "body", true)? } else { "" }, url: must_text(pull, "html_url")? })
+        }
+        "pull_request_review" => {
+            let raw = nako_gateway.json_get(v, "review")
+            if raw.is_null() { return .None }
+            let r = read_item(raw)?
+            if action == "dismissed" { return .Some(ReviewEntry { kind: "message", id: delivery.clone(), who: sender, did: "dismissed ${match r.user { .Some(u) => u.login.clone(), .None => "someone" }}'s review of", body: "", url: r.url.clone() }) }
+            let kind = written_kind(action)
+            let did = match std.text.lower(r.state) { "approved" => "approved", "changes_requested" => "requested changes on", "commented" => "reviewed", _ => return .None }
+            // GitHub wraps comments in the code in an empty review. The comments say it all.
+            if kind == "" || (did == "reviewed" && nako_agent.text.is_blank(r.body)) { return .None }
+            .Some(ReviewEntry { kind, id: "review:${r.id}", who: r.user.clone(), did, body: r.body.clone(), url: r.url.clone() })
+        }
+        "issue_comment" => comment_entry(action, nako_gateway.json_get(v, "comment"), "comment")?,
+        "pull_request_review_comment" => comment_entry(action, nako_gateway.json_get(v, "comment"), "reply")?,
+        _ => .None,
+    }
+}
+
+/// The row for one delivery, without the thread that owns the review.
+priv fn log_row(s: ReviewSettings, event: str, delivery: str, v: std.json.Value) -> Option<(i64, nako_gateway.LogEvent)> fails { ReviewFault } {
+    let pull = nako_gateway.json_get(v, "pull_request")
+    let issue = nako_gateway.json_get(v, "issue")
+    if pull.is_null() && !is_empty_json(nako_gateway.json_get(issue, "pull_request")) { pull = issue }
+    if pull.is_null() { return .None }
+    let e = log_entry(event, v, pull, delivery)? ?? return .None
+    let number = nako_gateway.json_get(pull, "number").as_i64() ?? return .None
+    let login: Option<str> = match e.who { .Some(u) => .Some(u.login.clone()), .None => .None }
+    let ours = e.kind == "message" && match e.who { .Some(u) => u.kind == "Bot" && s.me.contains(u.login), .None => false }
+    let text = readable_markdown(e.body)
+    .Some((number, nako_gateway.LogEvent {
+        platform: "github", kind: if ours { "sent" } else { e.kind.clone() }, channel: must_text(nako_gateway.json_get(v, "repository"), "full_name")?, thread_id: .Some("$number"), message_id: .Some(e.id.clone()),
+        user_id: login.clone(), user_name: login, text: .Some("${e.did} #$number: ${must_text(pull, "title")?}${if text == "" { "" } else { "\n\n$text" }}"), raw: link_json(e.url),
+    }))
+}

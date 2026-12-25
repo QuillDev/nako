@@ -1,0 +1,76 @@
+/// Tool calls as they are stored on an assistant row, in either of the two shapes on disk.
+namespace nako_agent.db
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: std.json.Value,
+    /// Opaque provider signature that must be replayed with the call.
+    pub signature: str = "",
+}
+
+pub fn empty_object() -> std.json.Value { std.json.object().finish() }
+
+/// The object a JSON text holds, or an empty one.
+pub fn parse_object(text: str) -> std.json.Value {
+    let value = std.json.Value.parse(text) ?? return empty_object()
+    if value.is_object() { value } else { empty_object() }
+}
+
+/// None when the field is missing, and Err when it holds something other than text.
+priv fn text_field(entry: std.json.Value, key: str) -> Result<Option<str>, ()> {
+    match entry.get_view(key) {
+        .None => .Ok(.None),
+        .Some(value) => match value.as_str() { .Some(text) => .Ok(.Some(text)), .None => .Err(()) },
+    }
+}
+
+priv fn read_call(entry: std.json.Value) -> Option<ToolCall> {
+    if !entry.is_object() { return .None }
+    let .Ok(own_id) = text_field(entry, "id") else { return .None }
+    let .Ok(call_id) = text_field(entry, "call_id") else { return .None }
+    let .Ok(own_name) = text_field(entry, "name") else { return .None }
+    let .Ok(signature) = text_field(entry, "signature") else { return .None }
+    let name = own_name ?? ""
+    let raw = entry.get("arguments") ?? std.json.Value.Null
+    if entry.get_view("function") is .Some(function) {
+        if !function.is_object() { return .None }
+        let .Ok(inner) = text_field(function, "name") else { return .None }
+        if inner is .Some(given) { name = given.clone() }
+        if function.get_view("arguments") is .Some(given) && !given.is_null() { raw = given.to_owned() }
+    }
+    let id = own_id ?? ""
+    if id == "" { id = call_id ?? "" }
+    if id == "" { return .None }
+    let arguments = match raw {
+        .Str { value } => parse_object(value),
+        .Object { .. } => raw.clone(),
+        _ => empty_object(),
+    }
+    .Some(ToolCall { id, name, arguments: move arguments, signature: signature ?? "" })
+}
+
+pub fn stored_tool_calls(raw: Option<str>) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    let text = raw.clone() ?? ""
+    if text == "" { return out }
+    let parsed = std.json.Value.parse(text) ?? return out
+    if parsed is .List { items } {
+        for i in 0..items.len() { if read_call(items.get(i)) is .Some(call) { out.push(call.clone()) } }
+    }
+    out
+}
+
+/// The JSON stored in the tool_calls column.
+pub fn encode_tool_calls(calls: [ToolCall]) -> str {
+    let items: buf<std.json.Value> = std.buf.new()
+    for call in calls {
+        let o = std.json.object()
+        o.push("id", .Str { value: call.id.clone() })
+        o.push("name", .Str { value: call.name.clone() })
+        o.push("arguments", call.arguments)
+        if call.signature != "" { o.push("signature", .Str { value: call.signature.clone() }) }
+        items.push(o.finish())
+    }
+    std.json.Value.List { items: move items }.encode()
+}

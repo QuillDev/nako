@@ -1,0 +1,14 @@
+/// Prints how the Blood tools read each page, to compare with web.ts.
+namespace nako_compare
+
+fn run_web(file: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    for raw in std.sys.Fs.read_text(file)?.split("\n") {
+        if raw == "" { continue }
+        let one = std.json.Value.parse(raw)?
+        let html = (one.at(0) ?? std.json.Value.Null).as_str() ?? ""
+        let page = nako_agent.tools.page_text(html, (one.at(1) ?? std.json.Value.Null).as_str() ?? "")
+        let found: buf<std.json.Value> = std.buf.new()
+        for r in nako_agent.tools.duckduckgo_results(html) { found.push(r.clone()) }
+        line([t(page.title), t(page.markdown), t(nako_agent.tools.decode_entities(html)), .List { items: move found }])?
+    }
+}

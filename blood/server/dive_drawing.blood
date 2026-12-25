@@ -1,0 +1,235 @@
+/// What Dive draws over the screen: strokes and labels, never sent to the computer.
+namespace nako_server
+
+pub enum DiveMark { Stroke { color: str, width: f64, points: Vec<(f64, f64)> }, Label { color: str, size: f64, x: f64, y: f64, text: str } }
+
+/// `ends` is where each tool last stopped, for points given relative to that.
+pub struct DiveDrawing { pub width: u64, pub height: u64, pub marks: Vec<DiveMark>, priv ends: Map<str, (f64, f64)> }
+
+pub fn DiveDrawing.new(width: u64, height: u64) -> DiveDrawing { DiveDrawing { width, height, marks: [], ends: Map.new() } }
+
+pub fn DiveDrawing.clear(mut d: DiveDrawing) { d.marks = []; d.ends = Map.new() }
+
+priv const MAX_MARKS: u64 = 64
+priv const MAX_DRAWN: u64 = 256
+priv const USUAL_COLOR: str = "#26e0f2eb"
+
+/// Dive's private lines to Nako, which are never shown.
+pub fn is_control_label(text: str) -> bool {
+    let low = std.text.lower(text)
+    ["nako_agent", "nako_handoff", "nako_task", "nako_help", "nako_login"].any({ mark => low.contains(mark) })
+}
+
+/// A command's words: the first of its text, label and title.
+pub fn drawn_words(v: std.json.Value) -> Option<str> {
+    for key in ["text", "label", "title"] { if nako_gateway.json_text(v, key) is .Some(found) { return .Some(found.clone()) } }
+    .None
+}
+
+pub fn dive_color(raw: str) -> str {
+    let key = std.text.lower(nako_agent.text.trim(raw))
+    match key {
+        "red" => "#ff4040eb", "green" => "#33d973eb", "blue" => "#4094ffeb", "yellow" => "#ffd926eb", "orange" => "#ff8c26eb", "purple" => "#b859ffeb", "pink" => "#ff6bb8eb", "magenta" => "#f24dd9eb",
+        "white" => "#fffffff2", "black" => "#14141ae6", "gray" | "grey" => "#a6adb8e0", "primary" => "#40bffff2", "secondary" => "#f2a633e6",
+        _ => {
+            if (key.len() != 7 && key.len() != 9) || key.byte(0) != '#' { return USUAL_COLOR.clone() }
+            for i in 1..key.len() { let c = key.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return USUAL_COLOR.clone() } }
+            if key.len() == 7 { "${key}eb" } else { key.clone() }
+        }
+    }
+}
+
+// Points
+
+priv fn coordinate(v: std.json.Value, last: Option<f64>) -> Option<f64> {
+    let raw = v.clone()
+    let moves = false
+    if v.is_object() {
+        if given_field(v, "relative") is .Some(by) { raw = by.clone(); moves = true } else { raw = given_field(v, "absolute") ?? return .None }
+    } else if v.as_str() is .Some(s) { let said = nako_agent.text.trim(s); moves = said.starts_with("+") || said.starts_with("-") }
+    let n = 0.0
+    if raw.is_number() { n = raw.as_f64() ?? return .None } else {
+        let said = nako_agent.text.trim(raw.as_str() ?? return .None)
+        if said.starts_with("+") { said = said[1..].clone() }
+        n = std.num.parse_f64(said) ?? return .None
+    }
+    if moves { n += last ?? return .None }
+    if std.f64.is_finite(n) && std.f64.abs(n) <= 1_000_000.0 { .Some(n) } else { .None }
+}
+
+priv fn drawn_point(v: std.json.Value, last: Option<(f64, f64)>) -> Option<(f64, f64)> {
+    let (x, y) = if v.as_str() is .Some(s) {
+        let cut = s.find(",") ?? return .None
+        (nako_gateway.json_str(s[..cut].clone()), nako_gateway.json_str(s[cut + 1..].clone()))
+    } else if v.is_array() {
+        if v.len() != 2 { return .None }
+        (v.at(0) ?? std.json.Value.Null, v.at(1) ?? std.json.Value.Null)
+    } else { (nako_gateway.json_get(v, "x"), nako_gateway.json_get(v, "y")) }
+    let (lx, ly): (Option<f64>, Option<f64>) = match last { .Some(p) => (.Some(p.0), .Some(p.1)), .None => (.None, .None) }
+    .Some((coordinate(x, lx) ?? return .None, coordinate(y, ly) ?? return .None))
+}
+
+/// Every point, or none at all when one can't be read.
+priv fn drawn_points(v: std.json.Value, first: Option<(f64, f64)>) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    if !v.is_array() { return out }
+    let last = first
+    for one in list_items(v) { let p = drawn_point(one, last) ?? return []; out.push(p); last = .Some(p) }
+    out
+}
+
+priv fn thinned(points: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    if points.len() <= MAX_DRAWN { return points.clone() }
+    let last = (points.len() - 1).to_f64()
+    [points[js_round(i.to_f64() * last / (MAX_DRAWN - 1).to_f64()).to_u64()] for i in 0..MAX_DRAWN]
+}
+
+// Erasing
+
+priv fn gap_sq(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let long = dx * dx + dy * dy
+    let t = if long == 0.0 { 0.0 } else { std.f64.max(0.0, std.f64.min(1.0, ((p.0 - a.0) * dx + (p.1 - a.1) * dy) / long)) }
+    let (x, y) = (p.0 - (a.0 + t * dx), p.1 - (a.1 + t * dy))
+    x * x + y * y
+}
+
+priv fn turn_of(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 { (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0) }
+
+priv fn opposite(a: f64, b: f64) -> bool { (a > 0.0 && b < 0.0) || (a < 0.0 && b > 0.0) }
+
+priv fn segments_close(a: (f64, f64), b: (f64, f64), c: (f64, f64), d: (f64, f64), hit: f64) -> bool {
+    (opposite(turn_of(a, b, c), turn_of(a, b, d)) && opposite(turn_of(c, d, a), turn_of(c, d, b)))
+        || gap_sq(a, c, d) <= hit || gap_sq(b, c, d) <= hit || gap_sq(c, a, b) <= hit || gap_sq(d, a, b) <= hit
+}
+
+priv fn path_near(a: (f64, f64), b: (f64, f64), path: Vec<(f64, f64)>, hit: f64) -> bool {
+    if path.len() == 1 { return gap_sq(path[0], a, b) <= hit }
+    for i in 1..path.len() { if segments_close(a, b, path[i - 1], path[i], hit) { return true } }
+    false
+}
+
+priv fn segment_in_box(a: (f64, f64), b: (f64, f64), left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    let from: f64 = 0.0
+    let to: f64 = 1.0
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    for (p, q) in [(-dx, a.0 - left), (dx, right - a.0), (-dy, a.1 - top), (dy, bottom - a.1)] {
+        if p == 0.0 { if q < 0.0 { return false }; continue }
+        let r = q / p
+        if p < 0.0 { if r > to { return false }; if r > from { from = r } } else { if r < from { return false }; if r < to { to = r } }
+    }
+    true
+}
+
+priv fn path_in_box(path: Vec<(f64, f64)>, left: f64, top: f64, right: f64, bottom: f64) -> bool {
+    if path.len() == 1 { let p = path[0]; return p.0 >= left && p.0 <= right && p.1 >= top && p.1 <= bottom }
+    for i in 1..path.len() { if segment_in_box(path[i - 1], path[i], left, top, right, bottom) { return true } }
+    false
+}
+
+/// Whether the eraser touches a label, by about how much room its words take.
+priv fn touches_label(d: DiveDrawing, path: Vec<(f64, f64)>, radius: f64, size: f64, x: f64, y: f64, text: str) -> bool {
+    let (w, h) = (d.width.to_f64(), d.height.to_f64())
+    let across = std.f64.max(12.0, js_round(size * 0.76))
+    let along = std.f64.max(8.0, js_round(size * 0.43))
+    let words = nako_agent.text.units(text).to_f64() * size * 0.58
+    let wide = std.f64.min(std.f64.min(w, std.f64.max(120.0, w * 0.42)), std.f64.max(40.0, words + across * 2.0))
+    let lines = std.f64.max(1.0, -std.f64.floor(-(words / std.f64.max(40.0, wide - across * 2.0))))
+    let tall = lines * size * 1.36 + along * 2.0
+    let left = std.f64.max(0.0, std.f64.min(w - wide, x - across))
+    let top = std.f64.max(0.0, std.f64.min(h - tall, y))
+    path_in_box(path, left - radius, top - radius, left + wide + radius, top + tall + radius)
+}
+
+priv fn DiveDrawing.erase(mut d: DiveDrawing, path: Vec<(f64, f64)>, radius: f64) {
+    let kept: Vec<DiveMark> = []
+    for mark in d.marks {
+        match mark {
+            .Label { size, x, y, text, .. } => if !touches_label(d, path, radius, size, x, y, text) { kept.push(mark.clone()) },
+            .Stroke { color, width, points } => {
+                let near = radius + width / 2.0
+                let hit = near * near
+                if points.len() == 1 { if !path_near(points[0], points[0], path, hit) { kept.push(mark.clone()) }; continue }
+                // What is left of a stroke becomes strokes of its own.
+                let run: Vec<(f64, f64)> = []
+                let parts: Vec<Vec<(f64, f64)>> = []
+                for i in 1..points.len() {
+                    if path_near(points[i - 1], points[i], path, hit) { if run.len() >= 2 { parts.push(run.clone()) }; run = []; continue }
+                    if run.len() == 0 { run.push(points[i - 1]) }
+                    run.push(points[i])
+                }
+                if run.len() >= 2 { parts.push(run) }
+                for part in parts { kept.push(DiveMark.Stroke { color: color.clone(), width, points: part.clone() }) }
+            }
+        }
+    }
+    while kept.len() > MAX_MARKS { let _ = (try kept.remove(0)).ok() }
+    d.marks = kept
+}
+
+// Drawing
+
+priv fn DiveDrawing.add(mut d: DiveDrawing, mark: DiveMark) {
+    if d.marks.len() >= MAX_MARKS { let _ = (try d.marks.remove(0)).ok() }
+    d.marks.push(mark.clone())
+}
+
+priv fn DiveDrawing.write(mut d: DiveDrawing, v: std.json.Value, kind: str) {
+    let raw = drawn_words(v) ?? return
+    if is_control_label(raw) { return }
+    let text = nako_agent.text.trim(if raw.starts_with("@label ") { raw[7..].clone() } else { raw })
+    if text == "" || text.contains("\0") { return }
+    let path = drawn_points(nako_gateway.json_get(v, "points"), d.ends.lookup("text1"))
+    let place: Option<(f64, f64)> = .None
+    if path.len() > 0 { place = .Some(path[0]); d.ends.insert("text1", path[path.len() - 1]) }
+    else if given_field(v, "at") is .Some(at) { place = drawn_point(at, .None) }
+    else if given_field(v, "origin") is .Some(at) { place = drawn_point(at, .None) }
+    else { place = drawn_point(nako_gateway.json_object(["x", "y"], [nako_gateway.json_get(v, "x"), nako_gateway.json_get(v, "y")]), .None) }
+    let (x, y) = place ?? return
+    let (w, h) = (d.width.to_f64(), d.height.to_f64())
+    let size = std.f64.max(8.0, std.f64.min(std.f64.min(w, h) / 2.0, drawn_size(v, if kind == "annotations.label" { 22.0 } else { 26.0 })))
+    d.add(DiveMark.Label { color: drawn_color(v), size, x: std.f64.max(0.0, std.f64.min(w, x)), y: std.f64.max(0.0, std.f64.min(h, y)), text: nako_agent.text.head(text, 500) })
+}
+
+priv fn drawn_size(v: std.json.Value, usual: f64) -> f64 {
+    let raw = nako_gateway.json_get(v, "size")
+    let n = raw.as_f64() ?? return usual
+    if raw.is_number() && n > 0.0 { n } else { usual }
+}
+
+priv fn drawn_color(v: std.json.Value) -> str { let raw = nako_gateway.json_get(v, "color"); if raw.is_null() { dive_color("primary") } else { dive_color(raw.as_str() ?? "") } }
+
+/// Draws one command. False when a pen or eraser had no usable points.
+pub fn DiveDrawing.draw(mut d: DiveDrawing, v: std.json.Value) -> bool {
+    let kind = nako_gateway.json_text(v, "type") ?? return true
+    if kind == "annotations.clear" || kind == "computer.annotations.clear" || kind == "drawing.clear" { d.clear(); return true }
+    let parts = kind.split(".")
+    let short = parts[parts.len() - 1].clone()
+    let tool = if kind == "computer.ink" { nako_gateway.json_text(v, "tool") ?? "pen" }
+        else if short == "eraser" || PENS.any({ p => p == short }) { short.clone() }
+        else if ["text1", "computer.text1", "drawing.text1", "annotations.label", "annotations.text", "annotation.text", "drawing.text"].any({ t => t == kind }) { "text1" } else { "" }
+    if tool == "text1" { d.write(v, kind); return true }
+    if tool != "eraser" && !PENS.any({ p => p == tool }) { return true }
+    let path = drawn_points(nako_gateway.json_get(v, "points"), d.ends.lookup(tool))
+    if path.len() == 0 { return false }
+    d.ends.insert(tool.clone(), path[path.len() - 1])
+    let most = std.num.max(d.width, d.height).to_f64()
+    if tool == "eraser" { d.erase(path, std.f64.max(1.0, std.f64.min(2.0 * most, drawn_size(v, 5.0))) / 2.0) }
+    else { d.add(DiveMark.Stroke { color: drawn_color(v), width: std.f64.max(1.0, std.f64.min(most, drawn_size(v, 5.0))), points: thinned(path) }) }
+    true
+}
+
+/// What the viewer shows, or none when nothing is drawn.
+pub fn DiveDrawing.shown(d: DiveDrawing) -> Option<std.json.Value> {
+    if d.marks.len() == 0 { return .None }
+    let items: Vec<std.json.Value> = []
+    for mark in d.marks {
+        items.push(match mark {
+            .Stroke { color, width, points } => nako_gateway.json_object(["kind", "color", "width", "points"], [nako_gateway.json_str("stroke"), nako_gateway.json_str(color), std.json.Value.from_f64(width),
+                nako_gateway.json_list([nako_gateway.json_object(["x", "y"], [std.json.Value.from_f64(p.0), std.json.Value.from_f64(p.1)]) for p in points])]),
+            .Label { color, size, x, y, text } => nako_gateway.json_object(["kind", "color", "size", "x", "y", "text"],
+                [nako_gateway.json_str("label"), nako_gateway.json_str(color), std.json.Value.from_f64(size), std.json.Value.from_f64(x), std.json.Value.from_f64(y), nako_gateway.json_str(text)]),
+        })
+    }
+    .Some(nako_gateway.json_object(["width", "height", "items"], [std.json.Value.from_u64(d.width), std.json.Value.from_u64(d.height), nako_gateway.json_list(items)]))
+}

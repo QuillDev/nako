@@ -1,0 +1,20 @@
+namespace nako_agent.tools
+
+priv fn nth(n: u64) -> CodePlace { CodePlace { round: "t:1", place: n, of: 3 } }
+
+test "code calls get in line in the order they were made, even when a later one is refused first" {
+    provide { ToolState.Memory([]) } {
+        assert ToolState.code_turn(nth(0)) && !ToolState.code_turn(nth(1))
+        ToolState.end_code_place(nth(2))
+        assert !ToolState.code_turn(nth(1))
+        ToolState.pass_code(nth(0))
+        assert ToolState.code_turn(nth(1)) && !ToolState.code_turn(CodePlace { round: "t:2", place: 1, of: 2 })
+    }
+}
+
+test "a round of code calls is forgotten once its last call is over" {
+    let rounds: Vec<CodeRound> = []
+    for n in 0..3 { pass_place(mut rounds, nth(n), false) }
+    for n in 0..3 { assert rounds.len() == 1; pass_place(mut rounds, nth(n), true) }
+    assert rounds.len() == 0
+}

@@ -1,0 +1,37 @@
+/// Commands that wait, poll or scan the disk, so they can be refused or run in the background.
+namespace nako_agent.tools
+
+priv fn matches(pattern: str, body: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { budget: .Runtime }) ?? return false
+    m.find_bytes_at(body, 0).is_some()
+}
+
+/// A single read-only CI watcher, not a script that mentions one.
+pub fn standalone_watch(command: str) -> bool {
+    let words = nako_agent.text.trim(command)
+    if !matches(r"^[\w ./=:@-]+$", words) { return false }
+    matches(r"^gh +run +watch(?: |$)", words) || (matches(r"^gh +pr +checks(?: |$)", words) && matches(r"(?:^| )--watch(?: |$)", words))
+}
+
+/// What a shell command sleeps or polls on, or "" for ordinary work.
+pub fn shell_wait(command: str) -> str {
+    if standalone_watch(command) || matches(r"gh pr checks[^|;&]*--watch", command) { return "ci watch" }
+    if matches(r"(?s)\b(while|until|for)\b.*\bsleep \d", command) {
+        if matches(r"\bgh (pr|run|api)\b", command) { return "poll: ci or review" }
+        if matches(r"systemctl|journalctl", command) { return "poll: systemd unit" }
+        if matches(r"curl|nc -z|ss -l|pg_isready", command) { return "poll: server or port" }
+        if matches(r"pgrep|kill -0|\bps -", command) { return "poll: process" }
+        return "poll: file or log"
+    }
+    if matches(r"(^|[;&|\n]\s*)sleep \d", command) { "fixed sleep" } else { "" }
+}
+
+/// A find over the whole disk or home folder with no depth limit.
+pub fn searches_whole_disk(command: str) -> bool {
+    let m = regex.Matcher.compile(r#"(?:^|[;&|(\n]\s*)(?:timeout\s+\S+\s+)?find\s+(?:(?:~|\$HOME|"\$HOME"|/home/[\w.-]+)/?|/)(?:\s([^;|\n]*)|$)"#, regex.CompileOptions { budget: .Runtime }) ?? return false
+    for found in m.captures_all(command) {
+        let rest = " ${found.text(command, 1) ?? ""}"
+        if !matches(r"\s-maxdepth\s", rest) { return true }
+    }
+    false
+}

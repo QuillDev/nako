@@ -1,0 +1,212 @@
+/// Who a sender is and which permissions apply. The owner's assignments decide, never a self-service link.
+namespace nako_gateway
+
+pub struct Profile {
+    pub team: str,
+    pub permissions: str,
+    /// Absent on the shared default profile.
+    pub individual: Option<bool>,
+    /// Grants and limits added to the defaults.
+    pub extras: Option<str> = .None,
+    pub context: Option<str>,
+    pub portal_account: Option<str>,
+    /// The profile as TypeScript would encode it.
+    pub json: std.json.Value,
+}
+
+pub struct WorkAccounts { pub github: Option<str>, pub erp: Option<str>, pub google: Option<str> }
+
+pub fn WorkAccounts.none() -> WorkAccounts { WorkAccounts { github: .None, erp: .None, google: .None } }
+
+pub fn WorkAccounts.scope(a: WorkAccounts) -> str {
+    if a.github is .None && a.erp is .None && a.google is .None { return "" }
+    sha256_hex(json_list([json_opt(a.github), json_opt(a.erp), json_opt(a.google)]).encode())
+}
+
+priv fn default_profile(c: Config) -> Option<Profile> {
+    let raw = json_get(c.slack(), "default_profile")
+    let .Some(team) = json_text(raw, "team") else { return .None }
+    let .Some(permissions) = json_text(raw, "permissions") else { return .None }
+    .Some(Profile { team, permissions, individual: .None, context: .None, portal_account: .None, json: move raw })
+}
+
+pub fn workspace_enabled(c: Config) -> bool { json_flag(c.slack(), "coworker_access") && default_profile(c) is .Some(_) }
+
+pub fn default_team(c: Config) -> Option<str> { json_text(json_get(c.slack(), "default_profile"), "team") }
+
+priv fn identity_key(source: str) -> Option<str> {
+    match source {
+        "slack" => .Some("slack_id"),
+        "discord" => .Some("discord_id"),
+        "portal" => .Some("portal_account"),
+        _ => .None,
+    }
+}
+
+pub fn person_for(c: Config, source: str, id: str) -> Option<std.json.Value> {
+    if default_profile(c) is .None || id.len() == 0 || id == "default" { return .None }
+    let .Some(key) = identity_key(source) else { return .None }
+    if c.my_account(source) == Option<str>.Some(id.clone()) { return .None }
+    let people = json_get(c.slack(), "people")
+    for i in 0..people.len() {
+        let .Some(person) = people.at_view(i) else { continue }
+        if json_text(person, key) == Option<str>.Some(id.clone()) { return .Some(person.to_owned()) }
+    }
+    .None
+}
+
+pub fn person_profile(c: Config, source: str, id: str) -> Option<Profile> {
+    let .Some(shared) = default_profile(c) else { return .None }
+    let .Some(person) = person_for(c, source, id) else { return .Some(shared) }
+    let own = json_text(person, "permissions")
+    let individual = own is .Some(_)
+    let permissions = own ?? shared.permissions.clone()
+    let context = json_text(person, "context")
+    let account = json_text(person, "portal_account")
+    let json = std.json.object()
+    json.push("team", json_str(shared.team))
+    json.push("permissions", json_str(permissions))
+    json.push("individual", .Bool { value: individual })
+    let extras = json_text(person, "extras")
+    if extras is .Some(text) { json.push("extras", json_str(text)) }
+    if context is .Some(text) { json.push("context", json_str(text)) }
+    if account is .Some(text) { json.push("portal_account", json_str(text)) }
+    .Some(Profile { team: shared.team.clone(), permissions, individual: .Some(individual), extras, context, portal_account: account, json: json.finish() })
+}
+
+priv fn version_text(slack: std.json.Value, key: str) -> Option<str> {
+    let n = json_get(slack, key).as_u64() ?? 0
+    if n == 0 { .None } else { .Some("$n") }
+}
+
+priv fn prompt_versions(slack: std.json.Value, individual: bool) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if version_text(slack, "instructions_version") is .Some(n) { out.push(json_str("instructions:$n")) }
+    if !individual && version_text(slack, "default_permissions_version") is .Some(n) { out.push(json_str("default:$n")) }
+    out
+}
+
+priv fn work_sources(c: Config) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    if json_get(c.slack(), "work_tools") is .Object { keys, .. } {
+        for i in 0..keys.len() { out.push(json_get(json_get(c.root, "mcp_servers"), keys.get(i))) }
+    }
+    json_list(out)
+}
+
+/// What the chat key covers beyond the person: the channel's rules and a linked turn.
+pub struct Workspace { pub channel: Option<str>, pub linked_turn: Option<str> }
+
+/// Part of the chat key. Any change to the identity or the policy starts a new conversation.
+pub fn profile_scope(c: Config, profile: Option<Profile>, workspace: Option<Workspace>, sender: Option<str>) -> str {
+    let slack = c.slack()
+    let .Some(p) = profile else { return "" }
+    if !slack.is_object() { return "" }
+    let policy: Vec<std.json.Value> = [
+        p.json.clone(), json_get(slack, "profile_instructions"), json_get(slack, "work_tools"), json_get(slack, "work_channels"),
+        work_sources(c), c.module("erp"),
+    ]
+    for v in prompt_versions(slack, p.individual ?? false) { policy.push(v.clone()) }
+    let known = match sender {
+        .Some(id) if id.len() > 0 => person_for(c, "slack", id),
+        _ => person_for(c, "portal", p.portal_account ?? ""),
+    }
+    if known is .Some(person) { policy.push(person.clone()) }
+    if p.individual is .None { policy.push(json_str("default")) }
+    match workspace {
+        .None => policy.push(json_str("outside-workspace")),
+        .Some(w) => {
+            if json_flag(slack, "coworker_access") { policy.push(json_str("coworker_access")) }
+            let turn = w.linked_turn ?? ""
+            if turn.len() > 0 { policy.push(json_str(turn)) }
+            policy.push(json_str("team"))
+            policy.push(json_get(slack, "team_invoice_submissions"))
+            policy.push(.Null)
+            policy.push(.Null)
+            match w.channel {
+                .Some(channel) if channel.len() > 0 => {
+                    policy.push(json_get(json_get(slack, "channel_prompts"), channel))
+                    policy.push(json_get(json_get(slack, "draft_channels"), channel))
+                    policy.push(channel_links(slack, channel))
+                }
+                // An empty channel is encoded as itself, a missing one as null.
+                .Some(_) => for _ in 0..3 { policy.push(json_str("")) },
+                .None => for _ in 0..3 { policy.push(.Null) },
+            }
+        }
+    }
+    ":p${sha256_hex(json_list(policy).encode())[0..32]}"
+}
+
+priv fn channel_links(slack: std.json.Value, channel: str) -> std.json.Value {
+    let links = json_get(slack, "thread_links")
+    if !links.is_array() { return .Null }
+    let out: Vec<std.json.Value> = []
+    for i in 0..links.len() {
+        let .Some(link) = links.at_view(i) else { continue }
+        if json_text(link, "channel") == Option<str>.Some(channel.clone()) { out.push(link.to_owned()) }
+    }
+    json_list(out)
+}
+
+pub fn slack_profile(c: Config, sender: str, use_default: bool) -> Option<Profile> {
+    if use_default || person_for(c, "slack", sender) is .Some(_) { person_profile(c, "slack", sender) } else { .None }
+}
+
+/// Discord chat keys have one token slot. It changes on a link or policy change.
+pub fn team_discord_token(c: Config, user: str, binding: Option<str>) -> str {
+    let slack = c.slack()
+    let profile = person_profile(c, "discord", user)
+    let person: std.json.Value = person_for(c, "discord", user) ?? .Null
+    let individual = false
+    let shown: std.json.Value = .Null
+    if profile is .Some(p) { individual = p.individual ?? false; shown = p.json.clone() }
+    let policy: Vec<std.json.Value> = [
+        json_str("team"), json_str(user), json_opt(binding), move person, move shown,
+        json_get(slack, "profile_instructions"), json_get(slack, "team_preset"), .Null, .Null, json_get(slack, "team_invoice_submissions"),
+        c.module("erp"), json_get(slack, "work_tools"), work_sources(c),
+    ]
+    for v in prompt_versions(slack, individual) { policy.push(v.clone()) }
+    if json_flag(slack, "coworker_access") { policy.push(json_str("coworker_access")) }
+    let hash = sha256_hex(json_list(policy).encode())
+    hash[0..32].clone()
+}
+
+pub fn team_preset(c: Config, source: str) -> Option<str> {
+    if source == "slack" && json_text(c.slack(), "chat_preset") is .Some(own) { return .Some(own) }
+    json_text(c.slack(), "team_preset")
+}
+
+pub fn portal_team_workspace(c: Config, account: str) -> bool {
+    if account.len() == 0 || account == "default" || !workspace_enabled(c) { return false }
+    match person_profile(c, "portal", account) { .Some(p) => Option<str>.Some(p.team.clone()) == default_team(c), .None => false }
+}
+
+pub fn slack_workspace(c: Config, sender: str, channel: str) -> bool {
+    if !c.module_enabled("slack") || c.my_account("slack") == Option<str>.Some(sender.clone()) || !workspace_enabled(c) { return false }
+    let .Some(p) = slack_profile(c, sender, true) else { return false }
+    if Option<str>.Some(p.team.clone()) != default_team(c) { return false }
+    let channels = json_get(c.slack(), "work_channels")
+    if channel.starts_with("D") || !channels.is_array() { return true }
+    (string_list(channels) ?? []).contains(channel)
+}
+
+pub fn portal_scope(c: Config, account: str, team_workspace: bool, accounts: WorkAccounts) -> Option<str> {
+    let services = accounts.scope()
+    let .Some(profile) = person_profile(c, "portal", account) else {
+        return if services.len() > 0 { .Some(services) } else { .None }
+    }
+    let owner: str = match person_for(c, "portal", account) {
+        .Some(person) => json_text(person, "slack_id") ?? "portal",
+        .None => "default",
+    }
+    let workspace: Option<Workspace> = if team_workspace { .Some(Workspace { channel: .None, linked_turn: .None }) } else { .None }
+    .Some("$owner${profile_scope(c, .Some(profile), workspace, .None)}$services")
+}
+
+pub fn draft_requester(target: std.json.Value, sender: str, draft_only: bool) -> bool {
+    let only = json_get(target, "draft_only")
+    if draft_only { return only.is_array() && (string_list(only) ?? []).contains(sender) }
+    let requesters = json_get(target, "requesters")
+    if requesters.is_array() { (string_list(requesters) ?? []).contains(sender) } else { !only.is_array() }
+}

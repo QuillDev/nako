@@ -1,0 +1,99 @@
+namespace nako_server
+
+priv const JPEG: [u8; 4] = [255, 216, 255, 217]
+
+priv fn dive_event(mut c: DiveCall, event: str, now: u64) needs { std.sys.Random } {
+    c.hear(js_object([("kind", js_text("dc_recv")), ("raw", js_text(event))]).encode(), now)
+    c.go_on(now)
+}
+
+/// Everything waiting for the program, as text, once it took it all.
+priv fn drain_dive(mut c: DiveCall, now: u64) -> str needs { std.sys.Random } {
+    let said = std.text.from_utf8_lossy(c.out.view_of())
+    let n = c.out.len()
+    c.out.clear()
+    c.wrote(n, now)
+    said
+}
+
+/// A call that is connected and has seen one picture at 0.
+priv fn live_dive() -> DiveCall needs { std.sys.Random } fails { DiveTrouble } {
+    let c = DiveCall.new(std.json.Value.Null, DiveDisplay { macos: true, width: 800, height: 600 }, "", false, false, 0)?
+    c.hear(r#"{"kind":"offer","sdp":"offer"}"#, 0)
+    let _ = c.take_offer()
+    c.answered(.Some("answer"))
+    dive_event(mut c, r#"{"type":"session.created"}"#, 0)
+    c.frame(JPEG.to_vec(), 0)
+    let _ = drain_dive(mut c, 0)
+    c
+}
+
+test "dive goes live only once it has a picture, and a goal waits until then" {
+    provide { std.sys.Random.Live } {
+        let c = DiveCall.new(std.json.Value.Null, DiveDisplay { macos: true, width: 800, height: 600 }, "", false, false, 0)?
+        assert c.send("check the menu", 0)
+        c.hear(r#"{"kind":"offer","sdp":"offer"}"#, 0)
+        assert c.take_offer().contains("800x600") && c.take_offer() == ""
+        c.answered(.Some("answer"))
+        dive_event(mut c, r#"{"type":"session.created"}"#, 0)
+        assert c.news.len() == 0 && !drain_dive(mut c, 0).contains("check the menu")
+        c.frame(JPEG.to_vec(), 1)
+        let _ = drain_dive(mut c, 1)
+        assert c.news.any({ n => n is .Ready }) && drain_dive(mut c, 1).contains("check the menu")
+        c.go_on(1 + FRESH_NS)
+        assert c.is_closed()
+    }
+}
+
+test "a click is reported as done only after the computer's receipt and a newer picture" {
+    provide { std.sys.Random.Live } {
+        let c = live_dive()?
+        dive_event(mut c, r#"{"type":"computer.commands","updates":[{"op":"ready","command_id":"menu","command":{"type":"computer.click","x":799,"y":0}}]}"#, 1)
+        assert c.next_input(1).is_some() && c.next_input(1).is_none()
+        c.receipt(true, 2)
+        c.go_on(2)
+        assert !drain_dive(mut c, 2).contains("computer.command.results")
+        c.frame(JPEG.to_vec(), 3)
+        c.go_on(3)
+        assert drain_dive(mut c, 3).contains(r#""command_id":"menu""#) && c.actions.rows(4) == [("Click", "recent")]
+    }
+}
+
+test "nothing after a confirmation runs except letting go, and a stale picture stops a click" {
+    provide { std.sys.Random.Live } {
+        let c = live_dive()?
+        dive_event(mut c, r#"{"type":"computer.commands","updates":[{"op":"ready","command_id":"a","command":{"type":"computer.confirm"}},{"op":"ready","command_id":"b","command":{"type":"computer.text","text":"yes"}},{"op":"ready","command_id":"c","command":{"type":"computer.release"}}]}"#, 1)
+        let given = c.next_input(1) ?? []
+        assert given.len() == 1 && given[0] is .Release
+        c.receipt(true, 2)
+        c.frame(JPEG.to_vec(), 3)
+        c.go_on(3)
+        let said = drain_dive(mut c, 3)
+        assert said.split(r#""status":"failed""#).len() == 3 && said.split(r#""status":"succeeded""#).len() == 2
+        dive_event(mut c, r#"{"type":"computer.commands","updates":[{"op":"ready","command_id":"d","command":{"type":"computer.click"}}]}"#, 4)
+        assert c.next_input(4 + FRESH_NS).is_none()
+        c.go_on(4)
+        assert drain_dive(mut c, 4).contains(r#""status":"failed""#)
+    }
+}
+
+test "only the signaling helper is told where the Codex login is, and its folder is gone afterwards" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path()
+        let own = "$home/.local/share/nako/skydive"
+        std.sys.Fs.make_dir_all(own)?
+        std.sys.Fs.create_dir_mode("$home/tmp", 0o700)?
+        {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$own/freefall-signal"), .CreateNew, 0o700)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, "#!/bin/sh\nread -r offer\nprintf '%s|%s|%s|%s|%s' \"$$offer\" \"$$HOME\" \"$$PATH\" \"$$CODEX_HOME\" \"$$SECRET\"\n")?
+        }
+        let source = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move source)
+        let parts = signal_dive("offer\n", home, ["PATH=/nowhere", "TMPDIR=$home/tmp", "CODEX_HOME=$home/pretend", "SECRET=no"], source.token())?.split("|")
+        assert parts[0] == "offer" && parts[1].starts_with("$home/tmp/nako-dive-") && parts[2] == parts[1] && parts[3] == "$home/pretend" && parts[4] == ""
+        assert std.sys.Fs.list("$home/tmp")?.len() == 0
+    }
+}

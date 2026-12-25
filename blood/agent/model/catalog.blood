@@ -1,0 +1,393 @@
+/// Asking providers which models they offer. A list that can't be read whole counts as no list, so the saved one stays.
+namespace nako_agent.model
+
+/// A model as its provider lists it. What is left out is filled in from what its name tells.
+priv struct Found { id: str, name: Option<str> = .None, window: Option<i64> = .None, efforts: Option<Vec<str>> = .None, speeds: Vec<str> = [] }
+
+priv struct BadList {}
+
+priv struct ListPage { rows: Vec<Found>, next: str }
+
+priv const LIST_MS: u64 = 8_000
+priv const NOT_CHAT: str = r"(?i)(?:^|[-/_.:])(?:embed(?:ding)?s?|rerank(?:er)?|whisper|transcribe|tts|audio|realtime|live|image|imagen|video|moderation|sora|dall-e|gpt-3\.5-turbo-instruct|nano-banana|veo|lyria|music)(?:[-/_.:]|$)"
+
+/// Trimmed texts, or none when one is empty or isn't text. With `named`, an object's `effort` counts as its text.
+priv fn text_items(v: std.json.Value, named: bool) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let one = v.at(i) ?? std.json.Value.Null
+        let said = nako_agent.text.trim(if named && one.is_object() { text_at(one, "effort") } else { one.as_str() ?? "" })
+        if said == "" { return .None }
+        out.push(said)
+    }
+    .Some(out)
+}
+
+priv fn size_at(v: std.json.Value, key: str) -> Option<i64> {
+    let n = section(v, key)
+    if n is .Bool { .. } { return .None }
+    let size = n.as_f64() ?? return .None
+    if size < 1.0 || size > 9_007_199_254_740_991.0 || std.f64.floor(size) != size { .None } else { .Some(size.to_i64()) }
+}
+
+priv fn need_text(v: std.json.Value, key: str) -> str fails { BadList } {
+    let said = nako_agent.text.trim(section(v, key).as_str() ?? "")
+    if said == "" { fail BadList {} }
+    said
+}
+
+/// Null counts as missing only where `or_null` says so.
+priv fn is_missing(v: std.json.Value, key: str, or_null: bool) -> bool { !has_field(v, key) || (or_null && section(v, key).is_null()) }
+
+priv fn maybe_text(v: std.json.Value, key: str, or_null: bool) -> Option<str> fails { BadList } { if is_missing(v, key, or_null) { .None } else { .Some(need_text(v, key)?) } }
+
+priv fn maybe_flag(v: std.json.Value, key: str, or_null: bool) -> Option<bool> fails { BadList } {
+    if is_missing(v, key, or_null) { return .None }
+    .Some(section(v, key).as_bool() ?? fail BadList {})
+}
+
+priv fn maybe_object(v: std.json.Value, key: str) -> std.json.Value fails { BadList } {
+    let one = section(v, key)
+    if !one.is_null() && !one.is_object() { fail BadList {} }
+    one
+}
+
+priv fn list_rows(body: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadList } {
+    let rows = section(body, key)
+    if !rows.is_array() { fail BadList {} }
+    [rows.at(i) ?? std.json.Value.Null for i in 0..rows.len()]
+}
+
+/// What OpenAI-compatible servers answer.
+priv fn compatible_models(provider: str, body: std.json.Value) -> Vec<Found> fails { BadList } {
+    let out: Vec<Found> = []
+    for row in list_rows(body, "data")? {
+        let id = need_text(row, "id")?
+        if like(NOT_CHAT, id) { continue }
+        if text_items(section(section(row, "architecture"), "output_modalities"), false) is .Some(kinds) && !kinds.contains("text") { continue }
+        if provider == "openai" && !like(r"^(?:ft:)?(?:gpt-|o\d|chatgpt-|codex-)", id) { continue }
+        let thinking = section(row, "reasoning")
+        let given = section(thinking, "supported_efforts")
+        let mandatory = section(thinking, "mandatory")
+        // One field of the wrong type drops the whole section.
+        if !thinking.is_object() || (!given.is_null() && text_items(given, false).is_none()) || !(mandatory.is_null() || mandatory.is_bool()) { thinking = .Null; given = .Null; mandatory = .Null }
+        // OpenRouter says null for every level, and leaves the field out when there is nothing to pick.
+        let efforts: Option<Vec<str>> = if provider == "openrouter" && given.is_null() && has_field(thinking, "supported_efforts") {
+            .Some(["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+        } else if given.is_null() { text_items(section(row, "supported_reasoning_levels"), true) } else { text_items(given, false) }
+        if mandatory.as_bool() == .Some(true) && efforts is .Some(levels) { efforts = .Some([l.clone() for l in levels if l != "none"]) }
+        let name = nako_agent.text.trim(section(row, "name").as_str() ?? "")
+        let window = size_at(row, "context_length")
+        if window is .None { window = size_at(row, "context_window") }
+        out.push(Found { id, name: unless_blank(name), window, efforts })
+    }
+    out
+}
+
+priv fn codex_models(body: std.json.Value) -> Vec<Found> fails { BadList } {
+    let out: Vec<Found> = []
+    for row in list_rows(body, "models")? {
+        let id = need_text(row, "slug")?
+        let name = maybe_text(row, "display_name", true)?
+        let shown = maybe_text(row, "visibility", false)? ?? "list"
+        let efforts: Vec<str> = if is_missing(row, "supported_reasoning_levels", true) { [] } else { text_items(section(row, "supported_reasoning_levels"), true) ?? fail BadList {} }
+        let tiers: Vec<str> = []
+        if !is_missing(row, "service_tiers", true) { for tier in list_rows(row, "service_tiers")? { tiers.push(need_text(tier, "id")?) } }
+        if shown != "list" || like(NOT_CHAT, id) { continue }
+        let speeds: Vec<str> = if tiers.contains("priority") || tiers.contains("ultrafast") { ["normal"] } else { [] }
+        if tiers.contains("priority") { speeds.push("fast") }
+        if tiers.contains("ultrafast") { speeds.push("ultrafast") }
+        out.push(Found { name: .Some(name ?? id.clone()), id, window: size_at(row, "context_window"), efforts: .Some(efforts), speeds })
+    }
+    out
+}
+
+/// The levels a Claude model takes, or none when its provider doesn't say.
+priv fn anthropic_efforts(about: std.json.Value) -> Option<Vec<str>> fails { BadList } {
+    let effort = maybe_object(about, "effort")?
+    let adaptive = maybe_object(maybe_object(maybe_object(about, "thinking")?, "types")?, "adaptive")?
+    let thinks = adaptive.is_null() || (maybe_flag(adaptive, "supported", false)? ?? fail BadList {})
+    if effort.is_null() { return if thinks { .None } else { .Some([]) } }
+    let any = maybe_flag(effort, "supported", false)? ?? fail BadList {}
+    let levels: Vec<str> = []
+    if effort is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            if keys[i] == "supported" { continue }
+            let level = maybe_object(effort, keys[i])?
+            if !level.is_null() && (maybe_flag(level, "supported", false)? ?? fail BadList {}) { levels.push(keys[i].clone()) }
+        }
+    }
+    // An effort is sent together with adaptive thinking.
+    if !thinks || !any { .Some([]) } else if levels.len() > 0 { .Some(levels) } else { .None }
+}
+
+priv fn anthropic_page(body: std.json.Value) -> ListPage fails { BadList } {
+    let rows: Vec<Found> = []
+    for row in list_rows(body, "data")? {
+        let id = need_text(row, "id")?
+        let name = maybe_text(row, "display_name", true)?
+        let retired = maybe_text(row, "lifecycle", true)? == .Some("retired")
+        let efforts = anthropic_efforts(maybe_object(row, "capabilities")?)?
+        if !retired { rows.push(Found { id, name, window: size_at(row, "max_input_tokens"), efforts }) }
+    }
+    let last = maybe_text(body, "last_id", true)?
+    if maybe_flag(body, "has_more", false)? != .Some(true) { return ListPage { rows, next: "" } }
+    ListPage { rows, next: last ?? fail BadList {} }
+}
+
+priv fn next_page(body: std.json.Value) -> str fails { BadList } { if is_missing(body, "nextPageToken", false) { "" } else { section(body, "nextPageToken").as_str() ?? fail BadList {} } }
+
+priv fn gemini_page(body: std.json.Value) -> ListPage fails { BadList } {
+    let rows: Vec<Found> = []
+    for row in list_rows(body, "models")? {
+        let id = need_text(row, "name")?
+        let name = maybe_text(row, "displayName", true)?
+        let can: Vec<str> = if is_missing(row, "supportedGenerationMethods", false) { [] } else { text_items(section(row, "supportedGenerationMethods"), false) ?? fail BadList {} }
+        let thinks = maybe_flag(row, "thinking", false)? ?? true
+        if !can.contains("generateContent") || like(NOT_CHAT, id) { continue }
+        rows.push(Found { id: if id.starts_with("models/") { id[7..].clone() } else { id.clone() }, name, window: size_at(row, "inputTokenLimit"), efforts: if thinks { .None } else { .Some([]) } })
+    }
+    ListPage { rows, next: next_page(body)? }
+}
+
+priv fn fireworks_page(body: std.json.Value) -> ListPage fails { BadList } {
+    let rows: Vec<Found> = []
+    for row in list_rows(body, "models")? {
+        let id = need_text(row, "name")?
+        let name = if is_missing(row, "displayName", false) { "" } else { section(row, "displayName").as_str() ?? fail BadList {} }
+        let kind = maybe_text(row, "kind", false)? ?? "HF_BASE_MODEL"
+        if kind != "HF_BASE_MODEL" || like(NOT_CHAT, id) { continue }
+        rows.push(Found { name: .Some(if name == "" { id.clone() } else { name }), id, window: size_at(row, "contextLength") })
+    }
+    ListPage { rows, next: next_page(body)? }
+}
+
+/// What Claude Code answers when it starts.
+priv fn claude_models(said: std.json.Value) -> Vec<Found> fails { BadList } {
+    let out: Vec<Found> = []
+    for row in list_rows(said, "models")? {
+        let value = section(row, "value").as_str() ?? ""
+        let resolved = if is_missing(row, "resolvedModel", true) { value.clone() } else { section(row, "resolvedModel").as_str() ?? "" }
+        let name = section(row, "displayName").as_str() ?? fail BadList {}
+        let window = size_at(row, "contextWindow")
+        if value == "" || resolved == "" || (window.is_none() && has_field(row, "contextWindow")) { fail BadList {} }
+        let takes = maybe_flag(row, "supportsEffort", false)? ?? true
+        let levels: Option<Vec<str>> = .None
+        if has_field(row, "supportedEffortLevels") {
+            let given: Vec<str> = []
+            for l in list_rows(row, "supportedEffortLevels")? { given.push(l.as_str() ?? fail BadList {}) }
+            levels = .Some(given)
+        }
+        if value != "default" { out.push(Found { id: if value.ends_with("[1m]") { value } else { resolved }, name: .Some(name), window, efforts: if takes { levels } else { .Some([]) } }) }
+    }
+    out
+}
+
+/// `agy models` prints one model a line: its id, a tab and its name.
+priv fn agy_models(said: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for line in said.split("\n") {
+        let cols = line.split("\t")
+        if cols.len() < 2 || nako_agent.text.trim(cols[0]) == "" || cols[0].contains(" ") { continue }
+        out.push(Found { id: nako_agent.text.trim(cols[0]), name: .Some(nako_agent.text.trim(cols[1])) })
+    }
+    out
+}
+
+/// The rows as they are saved. A later one replaces an earlier one with its id.
+priv fn catalog_rows(provider: str, found: Vec<Found>) -> Vec<CatalogModel> {
+    let out: Vec<CatalogModel> = []
+    let places: Map<str, u64> = Map.new()
+    for f in found {
+        let row = named_model(provider, f.id)
+        if f.name is .Some(name) { row.name = name.clone() }
+        if f.window is .Some(size) { row.context_window = size }
+        if f.efforts is .Some(levels) { row.efforts = levels.clone() }
+        row.speeds = f.speeds.clone()
+        if places.lookup(f.id) is .Some(i) { out[i] = row } else { places.insert(f.id.clone(), out.len()); out.push(row) }
+    }
+    if out.len() == 0 { return out }
+    if provider == "claude-subscription" {
+        // Claude Code can list only the plain model while it takes the 1M one too.
+        for long in fallback_models(provider) {
+            if !long.id.ends_with("[1m]") || places.lookup(long.id).is_some() { continue }
+            let plain = long.id[..long.id.len() - 4].clone()
+            let row = long.clone()
+            for f in found { if f.id == plain { row.efforts = f.efforts.clone() ?? long.efforts.clone() } }
+            out.push(row)
+        }
+    }
+    // Nexus Auto picks a model by itself, so it isn't in the list.
+    if provider == "fireworks" && places.lookup("auto").is_none() { let all = fallback_models(provider); all.append_cloned(out); return all }
+    out
+}
+
+/// One GET before `until`. A redirect isn't followed, and an error could hold the key, so it isn't repeated.
+priv fn get_list(url: str, headers: Vec<(str, str)>, until: u64, secure: Secure, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+{
+    let now = std.sys.Clock.now()
+    if now + 1_000_000 > until || !may_dial(secure, url) { fail BadList {} }
+    let left = (until - now) / 1_000_000
+    provide { nako_tls.OpenSsl(secure.test_ca) } {
+        try {
+            let q = http.ClientRequest.get(url).with_header("accept", "application/json")?
+            for h in headers { q = q.with_header(h.0, h.1)? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: left, idle_ms: left })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(16_777_216) }, cancel)?
+            defer http.HttpStream.close(move s)
+            if s.status() < 200 || s.status() > 299 { fail BadList {} }
+            std.json.Value.parse(std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?))?
+        } catch { _ => fail BadList {} }
+    }
+}
+
+/// Reads every page. Only the marker is taken from an answer, never an address, so a key can't be sent elsewhere.
+priv fn get_pages(url: str, marker: str, headers: Vec<(str, str)>, until: u64, secure: Secure, cancel: std.tasks.CancelToken, kind: str) -> Vec<Found>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+{
+    let out: Vec<Found> = []
+    let seen: Set<str> = Set.new()
+    let page = url.clone()
+    while true {
+        let body = get_list(page, headers, until, secure, cancel)?
+        let got = match kind { "anthropic" => anthropic_page(body)?, "gemini" => gemini_page(body)?, _ => fireworks_page(body)? }
+        out.append_cloned(got.rows)
+        if got.next == "" { break }
+        if !seen.insert(got.next.clone()) { fail BadList {} }
+        page = "$url${if url.contains("?") { "&" } else { "?" }}$marker="
+        std.url.encode_form(mut page, got.next)
+    }
+    out
+}
+
+priv fn list_deadline() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() + LIST_MS * 1_000_000 }
+
+/// Asks `<address>/models`, for at most eight seconds. https:// only when the owner turned it on. Empty on any trouble.
+pub fn ask_models(provider: str, address: str, api_key: str, secure: Secure, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    let headers: Vec<(str, str)> = if api_key == "" { [] } else { [("authorization", "Bearer $api_key")] }
+    try { catalog_rows(provider, compatible_models(provider, get_list("$address/models", headers, list_deadline(), secure, cancel)?)?) } catch { _ => [] }
+}
+
+/// The same for an address a member gave. Only a public one is dialed.
+pub fn ask_member_models(provider: str, address: str, api_key: str, secure: Secure, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks }
+{
+    if !is_member_address(address) { return [] }
+    provide { PublicHosts } { ask_models(provider, address, api_key, secure, cancel) }
+}
+
+// Asking everyone someone is connected to
+
+priv enum ListSource {
+    /// This server can't ask it, so its saved list stays.
+    Nobody,
+    Web { login: Login },
+    Custom { address: str, key: str },
+    /// A member's own address.
+    Guarded { address: str, key: str },
+    Claude { login: ClaudeLogin },
+    /// `home` is a member's, or "" for this machine's own login.
+    Agy { command: str, home: str },
+}
+
+/// One provider to ask. `key` is where its list is saved, and changes with the login.
+pub struct ListAsk { pub provider: str, pub key: str, source: ListSource }
+
+priv fn web_source(login: Option<Login>) -> ListSource { match login { .Some(l) => .Web { login: l.clone() }, .None => .Nobody } }
+
+pub fn owner_asks(reach: Reach, config: std.json.Value) -> Vec<ListAsk> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken } {
+    let out: Vec<ListAsk> = []
+    if reach.fixed.is_some() { return out }
+    for p in all_providers() {
+        let seed = owner_seed(reach.home, config, p.id)
+        if seed == "" { continue }
+        let source: ListSource = match p.id {
+            "claude-subscription" => { let logins = claude_logins(reach.home, config); if logins.len() == 0 { .Nobody } else { .Claude { login: logins[0].clone() } } }
+            "antigravity" => .Agy { command: nako_agent.tools.which("agy"), home: "" },
+            _ => web_source(find_login(reach.home, p.id)),
+        }
+        out.push(ListAsk { provider: p.id.clone(), key: catalog_key(p.id, seed), source })
+    }
+    for p in custom_providers(config) {
+        let key = custom_key(reach.home, p)?
+        let address = if p.base_url.starts_with("http://") || reach.proxy == "" { p.base_url.clone() } else { "${reach.proxy}/${p.slug}" }
+        out.push(ListAsk { provider: p.slug.clone(), key: custom_catalog_key(p, "default", key), source: .Custom { address, key } })
+    }
+    out
+}
+
+/// Only with the member's own logins.
+pub fn member_asks(home: str) -> Vec<ListAsk> needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken } {
+    let out: Vec<ListAsk> = []
+    let keys = nako_agent.vault.read_values(home)?
+    let custom = own_custom(home)?
+    for l in own_logins(home)? {
+        // A login that needs connecting again refuses the whole page, so nobody is asked.
+        if l.seed == "" { return [] }
+        let source: ListSource = match l.id {
+            "claude-subscription" => { let logins = folder_logins(home, .Null); if logins.len() == 0 { .Nobody } else { .Claude { login: ClaudeLogin { member: true, ..logins[0].clone() } } } }
+            "antigravity" => .Agy { command: nako_agent.tools.which("agy"), home: home.clone() },
+            "openai-codex" => web_source(codex_login(home)),
+            _ => if custom.find({ p => p.slug == l.id }) is .Some(p) { .Guarded { address: p.base_url.clone(), key: custom_key(home, p)? } } else {
+                let key = first_of([value_of(keys, name) for name in key_names(l.id)])
+                web_source(if key == "" { .None } else { .Some(Login { key }) })
+            }
+        }
+        out.push(ListAsk { provider: l.id.clone(), key: catalog_key(l.id, l.seed), source })
+    }
+    out
+}
+
+priv fn web_models(reach: Reach, provider: str, login: Login, cancel: std.tasks.CancelToken) -> Vec<Found>
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { BadList }
+{
+    let until = list_deadline()
+    let base = if reach.proxy != "" { "${reach.proxy}/$provider" } else { provider_home(provider) }
+    let bearer: Vec<(str, str)> = [("authorization", "Bearer ${login.key}")]
+    match provider {
+        "openrouter" => compatible_models(provider, get_list("$base/models", [], until, reach.secure, cancel)?)?,
+        "anthropic" => get_pages("$base/v1/models", "after_id", [("x-api-key", login.key.clone()), ("anthropic-version", "2023-06-01"), ("anthropic-beta", ANTHROPIC_BETAS)], until, reach.secure, cancel, provider)?,
+        "gemini" => get_pages("$base/v1beta/models", "pageToken", [("x-goog-api-key", login.key.clone())], until, reach.secure, cancel, provider)?,
+        "openai-codex" => {
+            bearer.push(("originator", "nako-agent"))
+            bearer.push(("user-agent", "nako-bun"))
+            if login.account != "" { bearer.push(("ChatGPT-Account-ID", login.account.clone())) }
+            codex_models(get_list("$base/models?client_version=0.177.3", bearer, until, reach.secure, cancel)?)?
+        }
+        // Its list is outside the address that answers chats.
+        "fireworks" => {
+            let at = if reach.proxy != "" { "${reach.proxy}/fireworks-account" } else { "https://api.fireworks.ai/v1/accounts/fireworks" }
+            get_pages("$at/models?filter=supports_serverless%3Dtrue", "pageToken", bearer, until, reach.secure, cancel, provider)?
+        }
+        _ => compatible_models(provider, get_list("$base/models", bearer, until, reach.secure, cancel)?)?,
+    }
+}
+
+/// What the provider offers now. Empty on any trouble, and then the saved list stays.
+pub fn ask_list(ask: ListAsk, reach: Reach, cancel: std.tasks.CancelToken) -> Vec<CatalogModel>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
+{
+    match ask.source {
+        .Nobody => [],
+        .Custom { address, key } => ask_models(ask.provider, address, key, reach.secure, cancel),
+        .Guarded { address, key } => ask_member_models(ask.provider, address, key, reach.secure, cancel),
+        .Web { login } => try {
+            // Only the ChatGPT login has a home, and it may have to be renewed first.
+            let ready = if login.home == "" { login.clone() } else { ready_codex(reach, login.home)? }
+            catalog_rows(ask.provider, web_models(reach, ask.provider, ready, cancel)?)
+        } catch { _ => [] },
+        .Claude { login } => {
+            let question = "{\"subtype\":\"initialize\"}"
+            let said = if login.member { ask_member_claude(login, "models", question, cancel) ?? std.json.Value.Null } else { ask_claude(login, "models", question, cancel) }
+            try { catalog_rows(ask.provider, claude_models(said)?) } catch { _ => [] }
+        }
+        .Agy { command, home } => {
+            let ran: Option<Ran> = if home != "" { member_agy_list(home, command, cancel) ?? .None } else { run_quick(command, ["models"], nako_agent.tools.ToolState.env(), ".", LIST_MS, false, cancel) }
+            match ran { .Some(r) if r.code == 0 => catalog_rows(ask.provider, agy_models(r.out)), _ => [] }
+        }
+    }
+}

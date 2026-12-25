@@ -1,0 +1,169 @@
+/// Which login the ERP's documents are read with, and the reads themselves. Ported from docs/erp.ts and modules/erp/auth.ts.
+namespace nako_server
+
+priv const ERP_MS: u64 = 60_000
+
+priv enum ErpLogin {
+    /// The ERP application whose id and secret the module names.
+    App { app: nako_agent.mcp.AppLogin },
+    /// NAKO_ERP_TOKEN, which nothing here renews.
+    Fixed { token: str },
+    /// The login saved for this MCP server.
+    Saved { name: str },
+}
+
+/// `web` is the ERP's own site, for links. `cookie` names the ERP's session cookie.
+priv struct ErpPlace { origin: str, web: str, cookie: str, login: ErpLogin }
+
+priv struct ErpReply { status: i64, text: str, head: str }
+
+/// The application's secrets come first, then the fixed token, then the saved login. None of these is a teammate's.
+priv fn erp_place(site: Site, set: DocSettings) -> ErpPlace needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { StoreFault } {
+    let origin = web_origin_of(nako_gateway.json_text(set.values, "api_url") ?? "")
+    let named = trimmed_setting(site.home, "FMS_SESSION_COOKIE_NAME")
+    let cookie = if named != "" { named } else { nako_gateway.json_text(set.values, "session_cookie") ?? "" }
+    let web = web_origin_of(nako_gateway.json_text(set.values, "web_url") ?? "")
+    if erp_app(site, set.values) is .Some(app) { return ErpPlace { origin, web, cookie, login: ErpLogin.App { app: app.clone() } } }
+    let fixed = trimmed_setting(site.home, "NAKO_ERP_TOKEN")
+    ErpPlace { origin, web, cookie, login: if fixed != "" { ErpLogin.Fixed { token: fixed } } else { ErpLogin.Saved { name: nako_agent.mcp.erp_server_name(set.config) } } }
+}
+
+/// One request to the ERP's own address. A redirect isn't followed, since the login goes along. Ends early when the server stops.
+priv fn send_erp(site: Site, origin: str, url: str, headers: Vec<(str, str)>) -> ErpReply
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault }
+{
+    let at = erp_address(site.reach, origin, url) ?? fail StoreFault { why: "The ERP can't be reached from this server. It needs the provider proxy or NAKO_BLOOD_HTTPS=1" }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + ERP_MS * 1_000_000)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } {
+        try {
+            let q = http.ClientRequest.get(at).with_header("accept", "application/json")?
+            for (name, value) in headers { q = q.with_header(name, value)? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: ERP_MS, total_ms: ERP_MS, idle_ms: ERP_MS })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(GOOGLE_BYTES) }, call.token())?
+            defer http.HttpStream.close(move s)
+            ErpReply { status: s.status().to_i64(), text: std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?), head: s.raw_headers() }
+        } catch { _ => fail StoreFault { why: "The ERP couldn't be reached" } }
+    }
+}
+
+// Reading
+
+/// The session cookie an answer replaces the login with, and how many seconds it lasts if it says so.
+priv fn rotated_cookie(head: str, name: str) -> Option<(str, Option<f64>)> {
+    for line in head.replace("\r\n", "\n").split("\n") {
+        let colon = line.find(":") ?? continue
+        if std.text.ascii_lower_str(nako_agent.text.trim(line[..colon])) != "set-cookie" { continue }
+        let parts = [nako_agent.text.trim(p) for p in line[colon + 1..].clone().split(";")]
+        if !parts[0].starts_with("$name=") { continue }
+        let value = nako_agent.text.trim(parts[0][name.len() + 1..])
+        if value == "" { continue }
+        let lasts: Option<f64> = .None
+        for p in parts {
+            if !std.text.ascii_lower_str(p).starts_with("max-age=") { continue }
+            let seconds = std.num.parse_f64(nako_agent.text.trim(p[8..])) ?? continue
+            if seconds <= 0.0 { return .None }
+            lasts = .Some(seconds)
+        }
+        return .Some((value, lasts))
+    }
+    .None
+}
+
+/// The saved login, renewed first when it is about to end or says it lasts no time at all. One that can't be renewed is tried as it is.
+priv fn saved_login(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, home: str, name: str) -> str
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+{
+    let file = std.json.Value.parse(std.sys.Fs.read_text("$home/mcp-tokens/$name.json") ?? "") ?? std.json.Value.Null
+    let timeless = !nako_gateway.json_has(file, "expires_at") && nako_gateway.json_get(file, "expires_in").as_f64() == .Some(0.0)
+    let _ = nako_agent.mcp.renew_named(hub, home, name, if timeless { nako_agent.mcp.saved_token(home, name) } else { "" })
+    nako_agent.mcp.saved_token(home, name)
+}
+
+priv fn erp_app_token(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, app: nako_agent.mcp.AppLogin, refused: str) -> str
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault }
+{
+    try { nako_agent.mcp.app_token(hub, site.home, app, refused, HELPERS_OVER)? } catch { nako_agent.mcp.AppFailed { why } => fail StoreFault { why } }
+}
+
+priv fn read_erp(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, place: ErpPlace, path: str) -> std.json.Value
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault }
+{
+    let token = match place.login {
+        .App { app } => erp_app_token(hub, site, app, "")?,
+        .Fixed { token: fixed } => fixed.clone(),
+        .Saved { name } => saved_login(hub, site.home, name),
+    }
+    let said = ErpReply { status: 0, text: "", head: "" }
+    for again in [false, true] {
+        let header = if place.login is .App { .. } { ("authorization", "Bearer $token") } else { ("cookie", "${place.cookie}=$token") }
+        said = send_erp(site, place.origin, "${place.origin}$path", [header])?
+        if said.status != 401 || again { break }
+        match place.login {
+            .App { app } => { token = erp_app_token(hub, site, app, token)? }
+            .Saved { name } => {
+                if nako_agent.mcp.renew_named(hub, site.home, name, token) != "" { break }
+                let fresh = nako_agent.mcp.saved_token(site.home, name)
+                if fresh == token { break }
+                token = fresh
+            }
+            .Fixed { .. } => break,
+        }
+    }
+    if said.status < 200 || said.status > 299 { fail StoreFault { why: "ERP context API error ${said.status} for $path" } }
+    // The ERP may replace the login with any answer. A newer one saved meanwhile stays.
+    if place.login is .Saved { name } && rotated_cookie(said.head, place.cookie) is .Some((next, lasts)) { let _ = nako_agent.mcp.save_rotated(hub, site.home, name, token, next, lasts) }
+    std.json.Value.parse(said.text) ?? fail StoreFault { why: "The ERP's answer can't be read" }
+}
+
+pub layer ErpWeb.Https(hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, place: ErpPlace): ErpWeb
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    fn read(path: str) -> std.json.Value fails { StoreFault } { read_erp(hub, site, place, path)? }
+}
+
+/// One sync on the thread `is_due` took.
+pub fn run_erp_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
+    let set = document_settings(site, "erp") ?? return
+    let s = DocStore { root: site.doc_store.clone(), env: nako_agent.tools.ToolState.env() }
+    let alert = try { sync_erp(s, realm, hub, site, set)? } catch {
+        StoreFault { why } => { std.sys.Stdio.eprintln("ERP document sync: $why"); return }
+        _ => { std.sys.Stdio.eprintln("ERP document sync: the document store couldn't be used"); return }
+    }
+    tell_sync(calls, set.target, alert)
+}
+
+/// Syncs under the store's lock and notes how it went. Answers what to tell the owner, or "".
+priv fn sync_erp(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, hub: std.sync.Shared<std.sync.Mutex<nako_agent.mcp.Hub>>, site: Site, set: DocSettings) -> str
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError }
+{
+    let lock = s.lock(realm)?
+    defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
+    let result = std.json.Value.Null
+    let (warnings, errors): (Vec<str>, Vec<str>) = ([], [])
+    let began = std.sys.Clock.now()
+    try {
+        s.prepare()?
+        let place = erp_place(site, set)?
+        let missing = match place.login { .Saved { name } => if nako_agent.mcp.saved_token(site.home, name) == "" { name.clone() } else { "" }, _ => "" }
+        if missing != "" { warnings.push("erp_context: skipped (no saved login for $missing)") } else {
+            let rules = ChunkRules.compile() ?? fail StoreFault { why: "A pattern didn't compile" }
+            let y: ErpSync = provide { ErpWeb.Https(hub, site, place) } { sync_erp_docs(s, realm, rules, place.web)? }
+            result = y.report(((std.sys.Clock.now() - began) / 1_000_000).to_i64())
+            if y.left_alone.len() > 0 { warnings.push("erp_context: ${y.left_alone.len()} dirty doc(s) skipped") }
+            if y.errors.len() > 0 { errors.push("erp_context: ${y.errors.len()} error(s), first=${nako_agent.text.head(nako_gateway.json_text(y.errors[0], "error") ?? "", 120)}") }
+        }
+    } catch {
+        StoreFault { why } => errors.push("erp_context: $why"),
+        std.sys.IoError { kind, .. } => errors.push("erp_context: ${kind.message()}"),
+        _ => errors.push("erp_context: The document index couldn't be used"),
+    }
+    // Stopping isn't a failure.
+    if is_closing(realm) { return "" }
+    s.note_pass(ERP_SOURCE, "ERP", result, warnings, errors)?
+}

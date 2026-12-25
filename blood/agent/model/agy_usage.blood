@@ -1,0 +1,133 @@
+/// The Antigravity plan's limits, through its `agy` command.
+namespace nako_agent.model
+
+priv struct Ran { code: i64, out: str, err: str }
+
+/// Runs a short command and answers what it printed, or none when it couldn't start or was stopped. It is killed after `limit_ms`, which
+/// counts as a failure. With `until_json` it ends as soon as its output is a whole usage report, since agy can keep running after that.
+priv fn run_quick(command: str, args: Vec<str>, env: Vec<str>, cwd: str, limit_ms: u64, until_json: bool, cancel: std.tasks.CancelToken) -> Option<Ran>
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    let cmd = std.sys.command(command)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.detached = true
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let open = [true, true]
+    let early = false
+    while (open[0] || open[1]) && !early && std.sys.Clock.now() < deadline && !cancel.is_cancelled() {
+        if open[0] {
+            let had = out.len()
+            open[0] = try { child.read_stdout_within(mut out, 20_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+            early = until_json && out.len() > had && agy_report(std.text.from_utf8_lossy(out.view_of())).len() > 0
+        }
+        if open[1] && !early { open[1] = try { child.read_stderr_within(mut err, if open[0] { 1_000_000 } else { 20_000_000 })? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut } }
+    }
+    let now = std.sys.Clock.now()
+    let ended: Option<std.sys.Exit> = if early || now >= deadline || cancel.is_cancelled() { .None } else { child.wait_within(deadline - now) ?? .None }
+    std.sys.IoChild.abort(move child)
+    if cancel.is_cancelled() { return .None }
+    let code: i64 = if early { 0 } else { match ended { .Some(e) => match e { .Code { code } => code.to_i64(), _ => -1 }, .None => -1 } }
+    .Some(Ran { code, out: std.text.from_utf8_lossy(out.view_of()), err: std.text.from_utf8_lossy(err.view_of()) })
+}
+
+/// The first 1.2.3 in what a program says about itself, or "".
+priv fn first_version(said: str) -> str {
+    let m = regex.Matcher.compile(r"[0-9]+\.[0-9]+\.[0-9]+", regex.CompileOptions { budget: .Runtime }) ?? return ""
+    match m.find_bytes_at(said, 0) { .Some(s) => said[s.lo..s.hi].clone(), .None => "" }
+}
+
+/// "Gemini Models" as "Gemini", "Claude and GPT models" as "Claude/GPT".
+priv fn agy_group(name: str) -> str {
+    let words = nako_agent.text.words(name)
+    if words.len() > 0 && std.text.lower(words[words.len() - 1]) == "models" { words.truncate(words.len() - 1) }
+    let joined = std.text.join(words, " ")
+    let found = joined.find(" and ") ?? return joined
+    "${joined[..found]}/${joined[found + 5..]}"
+}
+
+/// One limit per quota bucket. A bucket that doesn't say what is left is skipped, never shown as unused.
+priv fn agy_report(said: str) -> Vec<UsageLimit> {
+    let body = std.json.Value.parse(said) ?? return []
+    let command = at(body, "command")
+    let data = body.clone()
+    if !command.is_null() {
+        if field(body, "status") != "SUCCESS" || at(body, "num_turns").as_f64() != .Some(0.0) || field(command, "name") != "usage" { return [] }
+        data = at(command, "data")
+    }
+    let out: Vec<UsageLimit> = []
+    let groups = at(data, "groups")
+    if !groups.is_array() { return [] }
+    for i in 0..groups.len() {
+        let group = groups.at(i) ?? std.json.Value.Null
+        let buckets = at(group, "buckets")
+        if !buckets.is_array() { continue }
+        for j in 0..buckets.len() {
+            let bucket = buckets.at(j) ?? std.json.Value.Null
+            let left = at(bucket, "remaining_fraction").as_f64() ?? continue
+            let window = at(bucket, "window")
+            let period = window.as_str() ?? if window.is_null() { "" } else { window.encode() }
+            let name = agy_group(field(group, "name"))
+            let label = std.text.join([p.clone() for p in [name, if period == "weekly" { "7d" } else { period }] if p != ""], " ")
+            out.push(UsageLimit { label, used_percent: (1.0 - std.f64.min(1.0, std.f64.max(0.0, left))) * 100.0, resets_at: iso_moment(moment(field(bucket, "reset_time")).to_f64()) })
+        }
+    }
+    out
+}
+
+priv fn read_agy(command: str, args: Vec<str>, cwd: str, env: Vec<str>, cancel: std.tasks.CancelToken) -> UsageAccount needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { UsageFailed } {
+    let direct = args[0] == "usage"
+    let ran = run_quick(command, args, env, cwd, 8_000, direct, cancel) ?? fail UsageFailed { why: "agy couldn't be run" }
+    let says = std.text.lower(ran.err)
+    if ran.code == 1 && (says.contains("please sign in") || says.contains("not signed in")) {
+        return UsageAccount { label: "", windows: [], note: .Some("Signed out. Go to Settings > Providers > Add > Antigravity to reconnect.") }
+    }
+    let windows = if ran.code == 0 { agy_report(ran.out) } else { [] }
+    let who = run_quick(command, ["login", "--status"], env, cwd, 3_000, false, cancel) ?? Ran { code: 1, out: "", err: "" }
+    UsageAccount { label: if who.code == 0 { agy_email(who.out) } else { "" }, windows, note: if windows.len() > 0 { .None } else { .Some("Usage could not be read from Antigravity") } }
+}
+
+/// The owner's, through this machine's own agy login.
+pub fn agy_usage(command: str, cancel: std.tasks.CancelToken) -> UsageAccount
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { UsageFailed }
+{
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { entry => !entry.starts_with("AGY_CLI_DISABLE_AUTO_UPDATE=") }
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    let cwd = "${temp_root()}/nako-agy-usage-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(cwd, 0o700) ?? fail UsageFailed { why: "A folder for agy couldn't be made" }
+    defer { let _ = (try std.sys.Fs.remove_tree(cwd)).ok() }
+    let ran = run_quick(command, ["--version"], env, cwd, 3_000, false, cancel) ?? fail UsageFailed { why: "agy couldn't be run" }
+    let version = if ran.code == 0 { first_version(ran.out) } else { "" }
+    // Before 1.1.11 "/usage" would go to the model and spend quota.
+    if !version_from(version, [1, 1, 11]) { fail UsageFailed { why: "Unsupported agy version" } }
+    let args: Vec<str> = if version_from(version, [1, 5, 22]) { ["usage", "--json"] } else { ["-p", "/usage", "--output-format", "json", "--print-timeout", "6s"] }
+    read_agy(command, args, cwd, env, cancel)?
+}
+
+/// A member's, from their own login folder: the report, or the lines of `agy models` with `models`. Nothing of the owner's or of this machine's login reaches the command.
+priv fn ask_member_agy(home: str, command: str, models: bool, cancel: std.tasks.CancelToken) -> (UsageAccount, Option<Ran>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ClaudePool } fails { UsageFailed } {
+    let folder = "$home/antigravity"
+    if !ClaudePool.hold(folder) { fail UsageFailed { why: "Antigravity login unavailable" } }
+    defer ClaudePool.let_go(folder)
+    let lock = lock_login_use(folder, ClaudePool.shared_logins()) ?? fail UsageFailed { why: "Antigravity login unavailable" }
+    defer LoginLock.release(move lock)
+    if (agy_saved(home) ?? []).len() == 0 { fail UsageFailed { why: "Antigravity login unavailable" } }
+    if std.sys.Fs.exists("/etc/antigravity/admin_settings.json") ?? true { fail UsageFailed { why: "Cannot isolate system-wide Antigravity settings." } }
+    let env: Vec<str> = ["HOME=$folder", "TMPDIR=$folder", "PATH=/usr/bin:/bin", "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true"]
+    let ran = run_quick(command, ["--version"], env, folder, 3_000, false, cancel) ?? fail UsageFailed { why: "agy couldn't be run" }
+    if ran.code != 0 || !version_from(nako_agent.text.trim(ran.out), [1, 5, 32]) { fail UsageFailed { why: "Personal Antigravity requires agy 1.5.32 or newer on Linux." } }
+    if models { return (UsageAccount { label: "", windows: [], note: .None }, run_quick(command, ["models"], env, folder, 8_000, false, cancel)) }
+    (read_agy(command, ["usage", "--json"], folder, env, cancel)?, .None)
+}
+
+pub fn member_agy_usage(home: str, command: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ClaudePool } fails { UsageFailed } { ask_member_agy(home, command, false, cancel)?.0 }
+
+priv fn member_agy_list(home: str, command: str, cancel: std.tasks.CancelToken) -> Option<Ran> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, ClaudePool } fails { UsageFailed } { ask_member_agy(home, command, true, cancel)?.1 }

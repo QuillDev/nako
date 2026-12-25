@@ -1,0 +1,86 @@
+/// The feed of failed turns, provider retries and failed tool calls.
+namespace nako_agent.db
+
+@derive(std.Json)
+pub struct AgentError {
+    pub id: i64, pub session: str, pub title: Option<str>, pub source: str, pub at: f64,
+    pub tool: Option<str>, pub kind: str, pub detail: str,
+}
+
+@derive(std.Json)
+pub struct ErrorPage { pub errors: Vec<AgentError>, pub before: Option<i64> }
+
+@derive(sql.Row)
+priv struct ErrorRow {
+    id: i64, timestamp: f64, session_id: str, content: Option<str>, tool_name: Option<str>,
+    tool_call_id: Option<str>, role: str, finish_reason: Option<str>, title: Option<str>, source: str,
+}
+
+/// What to show when a tool was marked failed but its result doesn't say why.
+priv fn bare_detail(content: str, value: std.json.Value) -> str {
+    if value is .Object { keys, .. } {
+        if value.get_view("output") is .Some(output) && output.as_str() is .Some(text) {
+            let trimmed = nako_agent.text.trim(text)
+            if trimmed != "" { return trimmed }
+            if keys.len() == 1 { return "Tool failed with no output" }
+        }
+        if keys.len() == 0 { return "Tool failed with no output" }
+    }
+    let trimmed = nako_agent.text.trim(content)
+    if trimmed == "" { "Tool failed" } else { trimmed }
+}
+
+priv fn detail_of(row: ErrorRow, shell_exits: bool) -> Option<str> {
+    let content = row.content.clone() ?? ""
+    if row.role != "tool" { return if content == "" { .None } else { .Some(content) } }
+    let value: std.json.Value = .Str { value: content.clone() }
+    if content.starts_with("{") { value = std.json.Value.parse(content) ?? .Str { value: content.clone() } }
+    let name = row.tool_name.clone() ?? ""
+    if !shell_exits && name == "terminal" && (nako_agent.tools.exit_code_of(value) ?? 0) != 0 {
+        let error = match value.get_view("error") { .Some(e) => e.as_str() ?? "", .None => "" }
+        if nako_agent.text.is_blank(error) { return .None }
+    }
+    match nako_agent.tools.tool_failure(name, value) {
+        .Some(reason) => .Some(reason.clone()),
+        .None => if (row.finish_reason ?? "") == "tool_error" { .Some(bare_detail(content, value)) } else { .None },
+    }
+}
+
+/// The command a failed shell call ran, on one line.
+priv fn command_of(row: ErrorRow) -> str needs { sql.Db } fails { sql.Error } {
+    let tool = row.tool_name.clone() ?? ""
+    let id = row.tool_call_id.clone() ?? ""
+    if id == "" || (tool != "terminal" && tool != "agy_execute") { return "" }
+    let .Some(call) = tool_call_before(row.session_id, row.id, id)? else { return "" }
+    for key in ["command", "CommandLine", "title"] {
+        if call.arguments.get_view(key) is .Some(raw) && !raw.is_null() {
+            let first = nako_agent.text.trim(nako_agent.text.trim(raw.as_str() ?? "").split("\n")[0])
+            return if nako_agent.text.units(first) > 140 { "${nako_agent.text.head(first, 139)}…" } else { first }
+        }
+    }
+    ""
+}
+
+/// Fifty errors at a time, newest first.
+pub fn agent_errors(account: str, before: Option<i64>, shell_exits: bool) -> ErrorPage needs { sql.Db } fails { sql.Error } {
+    let errors: Vec<AgentError> = []
+    let cursor = before ?? std.i64.MAX
+    // Old transcripts predate tool_error, so likely rows are read and their results checked.
+    while true {
+        let rows = sql"SELECT m.id AS id, m.timestamp AS timestamp, m.session_id AS session_id, m.content AS content, m.tool_name AS tool_name, m.tool_call_id AS tool_call_id, m.role AS role, m.finish_reason AS finish_reason, s.title AS title, s.source AS source FROM messages m JOIN (SELECT id AS sid, title, source FROM sessions WHERE hidden = 0 AND ${in_account(account)}) s ON s.sid = m.session_id WHERE m.id < $cursor AND ((m.role = 'system' AND m.finish_reason = 'provider_fallback') OR (m.role = 'assistant' AND m.finish_reason IN ('failure', 'error')) OR (m.role = 'tool' AND (m.finish_reason = 'tool_error' OR m.content LIKE 'Error: %' OR m.content LIKE '{\"error\":%' OR (m.tool_name = 'terminal' AND m.content LIKE '{\"exit_code\":%' AND m.content NOT LIKE '{\"exit_code\":0,%') OR (m.tool_name = 'tool_call' AND m.content LIKE '%\"error\":%')))) ORDER BY m.id DESC LIMIT 64".query_as<ErrorRow>()?
+        for row in rows {
+            cursor = row.id
+            let .Some(detail) = detail_of(row, shell_exits) else { continue }
+            if errors.len() == 50 { let last = errors[49].id; return ErrorPage { errors: move errors, before: .Some(last) } }
+            let command = command_of(row)?
+            let shown = if command == "" { detail } else { "$$ $command\n$detail" }
+            errors.push(AgentError {
+                id: row.id, session: row.session_id.clone(), title: row.title.clone(), source: row.source.clone(), at: row.timestamp,
+                tool: row.tool_name.clone(), kind: if row.role == "system" { "Provider retry" } else { "Agent turn" },
+                detail: nako_agent.text.head(shown, 1200),
+            })
+        }
+        if rows.len() < 64 { break }
+    }
+    ErrorPage { errors: move errors, before: .None }
+}

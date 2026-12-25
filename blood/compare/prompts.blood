@@ -1,0 +1,13 @@
+/// Answers the cases of prompts.ts, one line each.
+namespace nako_compare
+
+fn run_prompts(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    for raw in std.sys.Fs.read_text(path)?.split("\n") {
+        let c = std.json.Value.parse(raw) ?? std.json.Value.Null
+        let config = c.get("config") ?? std.json.Value.Null
+        let given = c.get("values") ?? std.json.Value.Null
+        let values: Vec<(str, str)> = []
+        for i in 0..given.len() { let one = given.at(i) ?? std.json.Value.Null; values.push(((one.at(0) ?? std.json.Value.Null).as_str() ?? "", (one.at(1) ?? std.json.Value.Null).as_str() ?? "")) }
+        line([t(nako_agent.prompts.prompt(config, nako_agent.tools.arg_text(c, "path"), values)), t(nako_agent.prompts.prompt_error(config))])?
+    }
+}

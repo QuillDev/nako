@@ -1,0 +1,101 @@
+/// Which workers a request goes to.
+namespace nako_server
+
+/// Searches and error pages that may run or wait at once. The app sends one for every letter typed.
+priv const WAITING_SEARCHES: u64 = 256
+
+/// The workers for slow page requests. `searches` runs searches and error pages, `slow` everything else.
+pub struct ReaderCrew { priv slow: http.WorkerPool, priv searches: http.WorkerPool }
+
+/// Shares `count` threads between the two. The second pool needs one to run its workers from, and that comes out of the searches' half.
+pub fn ReaderCrew.new(count: u64) -> ReaderCrew needs { std.tasks.Tasks } fails { http.WorkerLimitExceeded } {
+    let half = count / 2
+    let searchers = std.num.max<u64>(half, 2) - 1
+    let slow = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: count - half }, workers: count - half, max_response_bytes: MAX_BODY })?
+    errdefer http.WorkerPool.release(move slow)
+    let searches = http.WorkerPool.new(http.WorkerConfig { offload: http.OffloadOptions { max_in_flight: WAITING_SEARCHES }, workers: searchers, max_response_bytes: MAX_BODY })?
+    ReaderCrew { slow, searches }
+}
+
+/// Works until `close`.
+pub fn ReaderCrew.run(c: ReaderCrew) needs { http.WorkerHandler, http.SseHub, std.tasks.Tasks } {
+    scope {
+        let other = fork { c.searches.run() }
+        c.slow.run()
+        other.join_ok()
+    }
+}
+
+pub fn ReaderCrew.close(c: ReaderCrew) { c.slow.close(); c.searches.close() }
+
+pub fn ReaderCrew.release(move c: ReaderCrew) {
+    let ReaderCrew { slow, searches } = move c
+    http.WorkerPool.release(move slow)
+    http.WorkerPool.release(move searches)
+}
+
+/// Searches and error pages have workers and a queue of their own, so many at once wait for each other and hold up nothing else.
+/// "Send now" for a chat this server holds takes no worker at all, see `start_send`.
+pub layer TwoLanes(crew: ReaderCrew, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str): http.WorkerLane needs { nako_tls.C, http.SseHub, Gateway, sql.Db, PortalStore, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } {
+    fn is_active() -> bool { true }
+    fn is_closed() -> bool {
+        provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.is_closed() } || provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.is_closed() }
+    }
+    fn max_response_bytes() -> u64 { provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.max_response_bytes() } }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool {
+        let other = wake.share()
+        let first = provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.claim_reactor(reactor_id, move wake) }
+        let second = provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.claim_reactor(reactor_id, move other) }
+        first && second
+    }
+    fn release_reactor(reactor_id: u64) {
+        realm.with_mutex { mut r => r.sends = []; r.sends_done = []; r.files = [] }
+        provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.release_reactor(reactor_id) }
+        provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.release_reactor(reactor_id) }
+    }
+    fn try_submit(reactor_id: u64, conn: http.ConnId, meta: http.RequestMeta, move req: http.Request, move body: http.CompletedBody) -> Result<(), (http.Overloaded, http.Request)> {
+        if route_of(meta) is .SendNow && (site.server == "" || (held_by(path_param(req), site) ?? .None).is_none()) {
+            if (try start_send(req, conn, meta.request_id, realm)) is .Err(why) { realm.with_mutex { mut r => r.sends_done.push((conn, why.clone())) } }
+            return .Ok(())
+        }
+        // Only a preview needs a worker. Files are opened here, where a closed connection also closes them.
+        if route_of(meta) is .File && !realm.with_mutex({ mut r => r.thumbs.contains(meta.request_id) }) {
+            realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: .File, req: req.clone() }) }
+            return .Ok(())
+        }
+        if takes_desk_token(route_of(meta)) && !has_desk_token(req) {
+            realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() }) }
+            return .Ok(())
+        }
+        if route_of(meta) is .Send | .Create {
+            // A teammate's pictures are made on a worker, once the message is known to be allowed. The rest is answered here.
+            let heavy = try { keep_member_form(route_of(meta), req, meta.request_id, realm)? } catch {
+                Refused { status, message } => { realm.with_mutex { mut r => r.sends_done.push((conn, Refused { status, message })) }; return .Ok(()) }
+                _ => { realm.with_mutex { mut r => r.sends_done.push((conn, Refused { status: 500, message: "The database failed" })) }; return .Ok(()) }
+            }
+            if !heavy && (site.server == "" || route_of(meta) is .Create) {
+                realm.with_mutex { mut r => r.files.push(FileWait { conn, id: meta.request_id, route: route_of(meta), req: req.clone() }) }
+                return .Ok(())
+            }
+        }
+        if route_of(meta) is .Search | .Errors | .File { return provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) } }
+        provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.try_submit(reactor_id, conn, meta, move req, move body) }
+    }
+    fn drain_into(reactor_id: u64, mut out: Vec<http.OffloadResult<http.Outcome>>) -> u64 {
+        let first = provide { http.WorkerLane.FromPool(crew.slow) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        let second = provide { http.WorkerLane.FromPool(crew.searches) } { http.WorkerLane.drain_into(reactor_id, mut out) }
+        let sent = settled_sends(realm)
+        for (conn, why) in realm.with_mutex({ mut r => std.mem.replace(mut r.sends_done, []) }) { sent.push(http.OffloadResult { conn, value: http.Outcome.Reply(refusal(why)) }) }
+        for f in realm.with_mutex({ mut r => std.mem.replace(mut r.files, []) }) {
+            let value = try { answer_waiting(f, realm, site, token)? } catch {
+                Refused { status, message } => http.Outcome.Reply(refusal(Refused { status, message })),
+                _ => { std.sys.Stdio.eprintln("portal: a file or message request failed"); http.Outcome.Reply(http.Response.text(500, "500 Internal Server Error\n\nServer got itself in trouble")) }
+            }
+            sent.push(http.OffloadResult { conn: f.conn, value })
+        }
+        let third = sent.len()
+        out.append_move(move sent)
+        first + second + third
+    }
+    fn in_flight() -> u64 { crew.slow.in_flight() + crew.searches.in_flight() + realm.with_mutex({ mut r => r.sends.len() + r.sends_done.len() + r.files.len() }) }
+}

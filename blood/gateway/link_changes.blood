@@ -1,0 +1,247 @@
+/// Changes to the links between chat identities and Portal accounts, and the contacts the owner can link.
+/// The TypeScript server edits the same row, so every change is written only over the exact state it was decided on.
+namespace nako_gateway
+
+@derive(std.Json, std.Eq)
+pub struct ChatUser { pub platform: str, pub user_id: str }
+
+@derive(std.Json, std.Eq)
+pub struct Connection { pub account_id: str, pub platform: str, pub user_id: str }
+
+@derive(std.Json, std.Eq)
+pub struct Contact { pub platform: str, pub user_id: str, pub name: str }
+
+pub enum LinkChange {
+    /// A one-time code for a chat user to enter in Portal.
+    Issue { who: ChatUser },
+    /// Uses a code. `platform` limits which kind of chat it may link.
+    Claim { account: str, code: str, platform: Option<str> },
+    /// The owner's own choice, without a code.
+    Assign { account: str, who: ChatUser },
+    Unlink { account: str, who: ChatUser },
+    Clear { account: str },
+}
+
+priv struct LinkCode { who: ChatUser, hash: str, issued: f64 }
+
+priv struct LinkFailure { account_id: str, at: f64 }
+
+priv struct LinkBook { revision: i64, links: Vec<Link>, former: Vec<Link>, codes: Vec<LinkCode>, redacted: Vec<str>, failures: Vec<LinkFailure> }
+
+priv const MINUTE_MS: f64 = 60000.0
+priv const CODE_LETTERS: str = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+
+priv fn json_num(n: f64) -> std.json.Value { .Number { value: std.json.Number { text: js_number(n) } } }
+
+priv fn num_at(v: std.json.Value, key: str) -> f64 { json_get(v, key).as_f64() ?? 0.0 }
+
+priv fn read_book(state: std.json.Value) -> LinkBook fails { Refused } {
+    let codes: Vec<LinkCode> = []
+    let failures: Vec<LinkFailure> = []
+    let raw_codes = json_get(state, "codes")
+    for i in 0..raw_codes.len() {
+        let .Some(row) = raw_codes.at_view(i) else { continue }
+        codes.push(LinkCode { who: ChatUser { platform: need_text(row, "platform")?, user_id: need_text(row, "user_id")? }, hash: need_text(row, "hash")?, issued: num_at(row, "issued") })
+    }
+    let raw_failures = json_get(state, "failures")
+    for i in 0..raw_failures.len() {
+        let .Some(row) = raw_failures.at_view(i) else { continue }
+        failures.push(LinkFailure { account_id: need_text(row, "account_id")?, at: num_at(row, "at") })
+    }
+    LinkBook {
+        revision: json_get(state, "revision").as_i64() ?? 0, links: read_links(state, "links", true)?, former: read_links(state, "former", false)?,
+        codes, redacted: if json_has(state, "redacted") { string_list(json_get(state, "redacted"))? } else { [] }, failures,
+    }
+}
+
+priv fn link_rows(rows: Vec<Link>, tokens: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for l in rows {
+        let row = std.json.object()
+        row.push("platform", json_str(l.platform))
+        row.push("user_id", json_str(l.user_id))
+        row.push("account_id", json_str(l.account_id))
+        if tokens { row.push("token", json_str(l.token)) }
+        out.push(row.finish())
+    }
+    json_list(out)
+}
+
+priv fn write_book(b: LinkBook) -> str {
+    let codes: Vec<std.json.Value> = []
+    for c in b.codes {
+        let row = std.json.object()
+        row.push("platform", json_str(c.who.platform))
+        row.push("user_id", json_str(c.who.user_id))
+        row.push("hash", json_str(c.hash))
+        row.push("issued", json_num(c.issued))
+        codes.push(row.finish())
+    }
+    let failures: Vec<std.json.Value> = []
+    for f in b.failures {
+        let row = std.json.object()
+        row.push("account_id", json_str(f.account_id))
+        row.push("at", json_num(f.at))
+        failures.push(row.finish())
+    }
+    let out = std.json.object()
+    out.push("revision", json_num(b.revision.to_f64()))
+    out.push("links", link_rows(b.links, true))
+    out.push("former", link_rows(b.former, false))
+    out.push("codes", json_list(codes))
+    out.push("redacted", json_strings(b.redacted))
+    out.push("failures", json_list(failures))
+    out.finish().encode()
+}
+
+/// Only the first dash is dropped, as the TypeScript does.
+priv fn code_hash(code: str) -> str {
+    let typed = std.text.upper(nako_agent.text.trim(code))
+    let tail = if typed.contains("-") { typed[before(typed, "-").len() + 1..].clone() } else { "" }
+    sha256_hex("${before(typed, "-")}$tail")
+}
+
+/// Ten letters nobody can mistake for each other, as two groups.
+priv fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    while out.len() < 11 {
+        if out.len() == 5 { out = "$out-" }
+        let b = std.sys.Random.bytes(1)?[0].to_u64()
+        // 248 is the last multiple of 31, so every letter stays equally likely.
+        if b < 248 { std.text.push_byte(mut out, CODE_LETTERS.byte(b % 31)) }
+    }
+    out
+}
+
+priv fn same_user(a: ChatUser, platform: str, user: str) -> bool { a.platform == platform && a.user_id == user }
+
+priv fn may_link(c: Config, who: ChatUser) -> bool {
+    valid_chat_user(who.platform, who.user_id) && c.module_enabled(who.platform) && c.my_account(who.platform) != Option<str>.Some(who.user_id.clone())
+}
+
+priv fn bind(mut b: LinkBook, c: Config, account: str, who: ChatUser) -> bool needs { std.sys.Random } fails { std.os.Errno } {
+    if !may_link(c, who) || !consistent(c, account, who.platform, who.user_id) { return false }
+    if b.links.any({ l => l.platform == who.platform && (l.account_id == account || l.user_id == who.user_id) }) { return false }
+    b.codes.retain { k => k.who != who }
+    b.links.push(Link { platform: who.platform.clone(), user_id: who.user_id.clone(), account_id: account.clone(), token: random_hex(16)? })
+    true
+}
+
+/// Drops the matching links but remembers whose they were, so unlinking never brings back a shared login.
+priv fn forget_links(mut b: LinkBook, account: str, who: Option<ChatUser>) -> bool {
+    let kept: Vec<Link> = []
+    let found = false
+    for l in b.links {
+        let named = match who { .Some(w) => same_user(w, l.platform, l.user_id), .None => true }
+        if l.account_id != account || !named { kept.push(l.clone()); continue }
+        found = true
+        if !b.former.any({ f => f.platform == l.platform && f.user_id == l.user_id && f.account_id == l.account_id }) { b.former.push(Link { token: "", ..l.clone() }) }
+    }
+    b.links = kept
+    found
+}
+
+/// The answer to one change: none when it is refused, and the new code for `Issue`.
+priv fn apply_change(mut b: LinkBook, change: LinkChange, now: f64) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    match change {
+        .Issue { who } => {
+            if !may_link(get_config()?, who) { return .None }
+            if b.links.any({ l => same_user(who, l.platform, l.user_id) }) || b.codes.any({ k => k.who == who && now - k.issued < MINUTE_MS }) { return .None }
+            let code = new_code()?
+            let hash = code_hash(code)
+            if b.codes.any({ k => k.hash == hash }) { return .None }
+            b.codes.retain { k => k.who != who }
+            if b.codes.len() >= 256 { return .None }
+            b.codes.push(LinkCode { who: who.clone(), hash, issued: now })
+            .Some(code)
+        }
+        .Claim { account, code, platform } => {
+            let tries: u64 = 0
+            for f in b.failures { if f.account_id == account { tries += 1 } }
+            if !is_member(account)? || tries >= 5 { return .None }
+            let hash = code_hash(code)
+            if b.codes.find_index({ k => k.hash == hash }) is .Some(i) {
+                let who = b.codes[i].who.clone()
+                if (platform is .None || platform == Option<str>.Some(who.platform.clone())) && bind(mut b, get_config()?, account, who)? { return .Some("") }
+            }
+            b.failures.push(LinkFailure { account_id: account.clone(), at: now })
+            .None
+        }
+        .Assign { account, who } => if is_member(account)? && bind(mut b, get_config()?, account, who)? { .Some("") } else { .None },
+        .Unlink { account, who } => if forget_links(mut b, account, .Some(who.clone())) { .Some("") } else { .None },
+        .Clear { account } => {
+            let _ = forget_links(mut b, account, .None)
+            b.failures.retain { f => f.account_id != account }
+            .Some("")
+        }
+    }
+}
+
+/// Makes one change. None when it was refused.
+pub fn change_links(change: LinkChange) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno } {
+    while true {
+        let raw = nako_agent.db.get_kv(LINKS_KEY)?
+        let b = read_book(link_state()?)?
+        let now = now_ms()
+        // Hashes of recent codes stay, so a pasted code is kept out of history even after it is used.
+        for c in b.codes { if !b.redacted.contains(c.hash) { b.redacted.push(c.hash.clone()) } }
+        if b.redacted.len() > 2048 { b.redacted = b.redacted.slice(b.redacted.len() - 2048, b.redacted.len()) }
+        b.codes.retain { c => now - c.issued < 10.0 * MINUTE_MS }
+        b.failures.retain { f => now - f.at < MINUTE_MS }
+        let answer = apply_change(mut b, change, now)?
+        // Clearing always writes, so a change decided while the account still had its role can't land after it.
+        if !(change is .Clear { .. }) && raw == Option<str>.Some(write_book(b)) { return answer }
+        b.revision += 1
+        if swap_kv(LINKS_KEY, raw, write_book(b))? { return answer }
+    }
+    .None
+}
+
+pub fn connections(account: Option<str>) -> Vec<Connection> needs { sql.Db } fails { sql.Error, Refused } {
+    let out: Vec<Connection> = []
+    for l in read_links(link_state()?, "links", true)? {
+        if account is .None || account == Option<str>.Some(l.account_id.clone()) { out.push(Connection { account_id: l.account_id.clone(), platform: l.platform.clone(), user_id: l.user_id.clone() }) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct ChatSender { source: str, user_id: Option<str>, display_name: Option<str>, chat_type: Option<str>, sender_id: Option<str>, started_at: f64 }
+
+@derive(sql.Row)
+priv struct EventName { platform: str, user_id: str, user_name: str }
+
+priv fn remember(mut found: Map<str, Contact>, c: Config, platform: str, user: str, label: str) {
+    if !valid_chat_user(platform, user) || c.my_account(platform) == Option<str>.Some(user.clone()) { return }
+    let key = "$platform:$user"
+    let name = nako_agent.text.head_chars(nako_agent.text.trim(label), 100)
+    if name == "" { name = match found.lookup(key) { .Some(known) => known.name.clone(), .None => user.clone() } }
+    found.insert(key, Contact { platform: platform.clone(), user_id: user.clone(), name })
+}
+
+/// People who asked for access or wrote to the agent and aren't linked yet, in no set order. Not everyone the platforms mention.
+pub fn unlinked_contacts() -> Vec<Contact> needs { sql.Db } fails { sql.Error, Refused } {
+    let c = get_config()?
+    let found: Map<str, Contact> = Map.new()
+    for row in nako_agent.db.kv_with_prefix("team-admission:")? {
+        let asked = parse_json(row.value)?
+        if json_text(asked, "status") != Option<str>.Some("decline") { remember(mut found, c, json_text(asked, "platform") ?? "", json_text(asked, "user") ?? "", json_text(asked, "name") ?? "") }
+    }
+    for row in sql"SELECT DISTINCT s.source, s.user_id, s.display_name, s.chat_type, m.sender_id, s.started_at FROM sessions s JOIN messages m ON m.session_id = s.id WHERE s.source IN ('slack', 'discord') AND m.role = 'user' AND (m.sender_type = 'user' OR (m.sender_type IS NULL AND s.chat_type = 'dm')) ORDER BY s.started_at".query_as<ChatSender>()? {
+        let id = row.sender_id.clone() ?? row.user_id.clone() ?? ""
+        // A shared chat's name belongs to the channel, not the person.
+        let own = (row.chat_type ?? "") == "dm" && row.user_id == Option<str>.Some(id.clone())
+        remember(mut found, c, row.source, id, if own { row.display_name.clone() ?? "" } else { "" })
+    }
+    for link in connections(.None)? { let _ = found.shift_remove("${link.platform}:${link.user_id}") }
+    let ids: Vec<str> = []
+    for contact in found.values_view() { ids.push(contact.user_id.clone()) }
+    if ids.len() > 0 {
+        for row in sql"SELECT platform, user_id, user_name FROM (SELECT platform, user_id, user_name, row_number() OVER (PARTITION BY platform, user_id ORDER BY at DESC, id DESC) AS rank FROM platform_events WHERE profile = 'default' AND platform IN ('slack', 'discord') AND kind = 'message' AND user_id IN ${sql.list(ids)} AND trim(user_name) <> '' AND user_name <> user_id) WHERE rank = 1".query_as<EventName>()? {
+            if found.contains("${row.platform}:${row.user_id}") { remember(mut found, c, row.platform, row.user_id, row.user_name) }
+        }
+    }
+    let out: Vec<Contact> = []
+    for contact in found.values_view() { out.push(contact.clone()) }
+    out
+}

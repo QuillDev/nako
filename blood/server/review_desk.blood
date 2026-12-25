@@ -1,0 +1,223 @@
+/// The database side of pull request reviews: what is watched, which thread owns a review, and what may be sent to it.
+/// Workers ask here and the database thread answers. Everything is saved where the TypeScript keeps it, so either server can go on with it.
+/// Ported from review/watches.ts, review/start.ts and the parts of modules/host.ts they use.
+namespace nako_server
+
+priv const REVIEWS: str = "module:review:default:"
+priv const THREADS: str = "module-thread:"
+
+priv enum ReviewAsk {
+    Watch { repo: str, pr: i64 },
+    Watches,
+    /// Saves a new watch. What was already told stays told, except CI results when it now waits for CI.
+    Put { watch: ReviewWatch },
+    Drop { repo: str, pr: i64 },
+    /// Ends a watch, unless the thread replaced it meanwhile.
+    End { watch: ReviewWatch },
+    /// Changes a watch, unless the thread replaced or ended it meanwhile.
+    Update { watch: ReviewWatch, seen: Vec<str>, checks: Vec<str>, session: str, fails: Option<i64> },
+    IsThread { session: str },
+    IsReviewed { key: str },
+    /// Whether a new commit may be reviewed again, and where. Queues the request when a thread takes it.
+    Request { watch: ReviewWatch, sha: str, reviewed: bool, give_up_ms: i64 },
+    /// The thread an earlier start made, or "" to make one now.
+    Start { id: str },
+    Started { id: str, key: str, head: str, session: str },
+    Queue { session: str, message: DriveMessage },
+    Waiting,
+    /// Posts a notice, or answers the turn to start.
+    Send { id: str },
+    /// `why` is empty once the thread has it.
+    Sent { id: str, why: str },
+    Log { pr: i64, event: nako_gateway.LogEvent },
+    Notify { text: str },
+}
+
+priv enum ReviewAnswer {
+    Done, Watch { watch: Option<ReviewWatch> }, Watches { all: Vec<ReviewWatch> }, Yes { yes: bool }, Text { text: str }, Ids { ids: Vec<str> }, Turn { session: str, text: str },
+    /// `attempt` is noted as told, so a commit is asked for once, and once more when the first try never reached a model.
+    Asked { session: str, attempt: str, id: str }, Fresh { previous: str, attempt: str },
+    No { why: str },
+}
+
+pub service ReviewDesk { fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault }; }
+
+pub layer ReviewDesk.Remote(realm: std.sync.Shared<std.sync.Mutex<Realm>>): ReviewDesk needs { std.sys.Clock } {
+    fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault } {
+        let id = realm.with_mutex { mut r => r.review.count += 1; r.review.asks.push((r.review.count, ask.clone())); r.review.count }
+        while !is_closing(realm) {
+            if realm.with_mutex({ mut r => r.review.answers.remove(id) }) is .Some(told) {
+                if told is .No { why } { fail ReviewFault { why: why.clone() } }
+                return told
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        fail ReviewFault { why: "Nako is stopping" }
+    }
+}
+
+/// Answers the waiting workers and tools.
+pub fn tick_review(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for (id, ask) in realm.with_mutex({ mut r => std.mem.replace(mut r.review.asks, []) }) {
+        let posted: Vec<nako_gateway.PortalPost> = []
+        let told = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { take_review_ask(ask, mut posted)? } })? } catch {
+            ReviewFault { why, .. } => ReviewAnswer.No { why },
+            nako_gateway.Refused { why } => ReviewAnswer.No { why },
+            _ => { std.sys.Stdio.eprintln("reviews: the database failed"); ReviewAnswer.No { why: "The database failed" } }
+        }
+        // Nothing is shown unless it was saved.
+        if !(told is .No { .. }) && posted.len() > 0 {
+            for p in posted { let _ = try apply_event(realm, .Outgoing { chat: p.chat.clone(), id: new_id(), text: p.text.clone() }, now_ms) }
+            changed(realm)
+        }
+        realm.with_mutex { mut r => r.review.answers.insert(id, told.clone()) }
+    }
+}
+
+priv fn saved_watch(repo: str, pr: i64) -> Option<ReviewWatch> needs { sql.Db } fails { sql.Error, ReviewFault } {
+    match nako_agent.db.get_kv("${REVIEWS}watch:${pr_key(repo, pr)}")? { .Some(raw) => .Some(read_review_watch(std.json.Value.parse(raw) ?? fail unreadable("watch"))?), .None => .None }
+}
+
+priv fn save_review_watch(w: ReviewWatch) needs { sql.Db } fails { sql.Error } { nako_agent.db.set_kv("${REVIEWS}watch:${pr_key(w.repo, w.pr)}", watch_json(w).encode())? }
+
+/// The watch as it is now, when it is still this one.
+priv fn same_watch(w: ReviewWatch) -> Option<ReviewWatch> needs { sql.Db } fails { sql.Error, ReviewFault } {
+    match saved_watch(w.repo, w.pr)? { .Some(live) if live.added == w.added => .Some(live), _ => .None }
+}
+
+/// The commit an automatic review started on, and its thread. The thread is "" when there is none.
+priv fn reviewed(key: str) -> (str, str) needs { sql.Db } fails { sql.Error } {
+    let v = std.json.Value.parse(nako_agent.db.get_kv("${REVIEWS}reviewed:$key")? ?? "") ?? std.json.Value.Null
+    (nako_gateway.json_text(v, "head") ?? "", nako_gateway.json_text(v, "session") ?? "")
+}
+
+/// The owner's Portal thread this one goes on in now, or "".
+priv fn current_thread(session: str) -> str needs { sql.Db } fails { sql.Error } {
+    let row = nako_agent.db.live_session(session)? ?? return ""
+    if row.source == "portal" && row.account_id == "default" && row.user_id != .Some("member") { row.id.clone() } else { "" }
+}
+
+priv fn take_review_ask(ask: ReviewAsk, mut posted: Vec<nako_gateway.PortalPost>) -> ReviewAnswer needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, ReviewFault, nako_gateway.Refused } {
+    match ask {
+        .Watch { repo, pr } => return .Watch { watch: saved_watch(repo, pr)? },
+        .Watches => {
+            let all: Vec<ReviewWatch> = []
+            let prefix = "${REVIEWS}watch:"
+            // LIKE takes _ for any character.
+            for row in nako_agent.db.kv_with_prefix(prefix)? { if row.key.starts_with(prefix) { all.push(read_review_watch(std.json.Value.parse(row.value) ?? fail unreadable("watch"))?) } }
+            return .Watches { all }
+        }
+        .Put { watch } => {
+            let next = watch.clone()
+            if saved_watch(watch.repo, watch.pr)? is .Some(before) {
+                for key in before.seen { if !(watch.wait_ci && key.starts_with("ci:${watch.head}")) && !next.seen.contains(key) { next.seen.push(key.clone()) } }
+                next.checks = before.checks.clone()
+            }
+            next.seen.sort()
+            save_review_watch(next)?
+        }
+        .Drop { repo, pr } => {
+            let was = saved_watch(repo, pr)?.is_some()
+            nako_agent.db.delete_kv("${REVIEWS}watch:${pr_key(repo, pr)}")?
+            return .Yes { yes: was }
+        }
+        .End { watch } => if same_watch(watch)? is .Some(w) { nako_agent.db.delete_kv("${REVIEWS}watch:${pr_key(w.repo, w.pr)}")? },
+        .Update { watch, seen, checks, session, fails } => {
+            let live = same_watch(watch)? ?? return .Done
+            for key in seen { if !live.seen.contains(key) { live.seen.push(key.clone()) } }
+            live.seen.sort()
+            if checks.len() > 0 { live.checks = checks.clone() }
+            if session != "" { live.session = session.clone() }
+            if fails is .Some(n) { live.fails = n }
+            save_review_watch(live)?
+        }
+        .IsThread { session } => return .Yes { yes: is_owner_thread(session)? },
+        .IsReviewed { key } => return .Yes { yes: reviewed(key)?.1 != "" },
+        .Request { watch, sha, reviewed: landed, give_up_ms } => return plan_request(watch, sha, landed, give_up_ms)?,
+        .Start { id } => return .Text { text: find_started(id)? },
+        .Started { id, key, head, session } => {
+            let at = nako_gateway.json_get(std.json.Value.parse(nako_agent.db.get_kv("$THREADS$id")? ?? "") ?? std.json.Value.Null, "at").as_i64() ?? work_now()
+            nako_agent.db.set_kv("$THREADS$id", js_object([("at", std.json.Value.from_i64(at)), ("session", js_text(session))]).encode())?
+            nako_agent.db.set_kv("${REVIEWS}reviewed:$key", js_object([("head", js_text(head)), ("at", json_float(nako_agent.db.now())), ("session", js_text(session))]).encode())?
+        }
+        .Queue { session, message } => return .Text { text: queue_message(REVIEW_MODULE, session, message)? },
+        .Waiting => return .Ids { ids: waiting_messages(REVIEW_MODULE)? },
+        .Send { id } => return match send_waiting(id, mut posted)? { .Turn { session, text } => .Turn { session: session.clone(), text: text.clone() }, _ => .Done },
+        .Sent { id, why } => if why == "" { end_message(id)? } else { give_up(id, why, mut posted)? },
+        .Log { pr, event } => {
+            let key = pr_key(event.channel, pr)
+            let session = match saved_watch(event.channel, pr)? { .Some(w) => w.session.clone(), .None => reviewed(key)?.1 }
+            log_once(nako_gateway.LogEvent { session_id: some_text(.Some(session)), ..event.clone() })?
+        }
+        .Notify { text } => posted.push(nako_gateway.post_portal("inbox", text)?),
+    }
+    .Done
+}
+
+/// Only the thread that was started for this pull request, or the one it goes on in, is asked to review it again.
+priv fn plan_request(w: ReviewWatch, sha: str, landed: bool, give_up_ms: i64) -> ReviewAnswer needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+    let first = "review:$sha"
+    let retry = w.seen.contains(first)
+    let attempt = if retry { "retry:$sha" } else { first }
+    if retry && (landed || w.seen.contains(attempt)) { return .Done }
+    let key = pr_key(w.repo, w.pr)
+    let (head, started) = reviewed(key)?
+    if started == "" { return .Done }
+    let current = current_thread(started)?
+    if current == "" || (started != w.session && current != current_thread(w.session)?) { return .Done }
+    if !is_owner_thread(current)? {
+        // A thread that once took unverified instructions isn't woken. A clean one takes over.
+        return if retry { .Done } else { .Fresh { previous: started, attempt } }
+    }
+    let delivery = "$key:${nako_gateway.js_number(w.added)}:review:$sha"
+    if retry && !never_started(current, message_id(REVIEW_MODULE, delivery), head == sha)? { return .Done }
+    let text = nako_gateway.prompt_settings().prompt("review.again", [("pr", key), ("head", sha.clone())])
+    let id = queue_message(REVIEW_MODULE, current, DriveMessage { key: if retry { "$delivery:retry" } else { delivery }, text, notice: false, give_up_ms })?
+    .Asked { session: current, attempt, id }
+}
+
+@derive(sql.Row)
+priv struct TurnEnd { id: i64, role: str, finish_reason: Option<str>, content: Option<str>, timestamp: f64, sender_type: Option<str>, sender_id: Option<str> }
+
+@derive(sql.Row)
+priv struct LastTrace { started_by: Option<str>, outcome: str, status: Option<str>, rounds: i64, provider: Option<str>, started_at: f64, duration_ms: f64 }
+
+/// Whether the thread's last turn was this very request and failed before any model answered. Only then is it safe to ask again.
+/// `first` also takes the message the thread was started with. Anything unclear is a no.
+priv fn never_started(session: str, id: str, first: bool) -> bool needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error } {
+    let row = nako_agent.db.get_session(session)? ?? return false
+    if Gateway.is_running(session) || nako_agent.db.is_claimed(row)? { return false }
+    // A plain post, such as a review notice, has no finish reason and isn't a turn's end.
+    let ends = sql"SELECT id, role, finish_reason, content, timestamp, sender_type, sender_id FROM messages WHERE session_id = $session AND (role != 'assistant' OR finish_reason IS NOT NULL) ORDER BY id DESC LIMIT 2".query_as<TurnEnd>()?
+    if ends.len() < 2 { return false }
+    let result = ends[0].clone()
+    let prompt = ends[1].clone()
+    if result.role != "assistant" || result.finish_reason != .Some("failure") || prompt.role != "user" || prompt.sender_type != .Some("user") || prompt.sender_id != .Some("owner") { return false }
+    if nako_agent.db.get_kv("never_started:$session")? != .Some("${result.id}") && !trace_never_started(session, prompt.timestamp)? { return false }
+    let text = prompt.content ?? ""
+    if text.ends_with("\n\n($REVIEW_MARK:$id)") { return true }
+    if !first { return false }
+    let mark = "\n\n($REVIEW_MARK:"
+    let at = text.rfind(mark) ?? return false
+    let tail = text[at + mark.len()..].clone()
+    if !nako_gateway.text_matches("[0-9a-f]{24}\\)", tail) { return false }
+    nako_gateway.json_text(std.json.Value.parse(nako_agent.db.get_kv("$THREADS${tail[..24]}")? ?? "") ?? std.json.Value.Null, "session") == .Some(session.clone())
+}
+
+/// The same from the turn's saved timings, whichever server wrote them. The message must fall inside that turn.
+priv fn trace_never_started(session: str, said_at: f64) -> bool needs { sql.Db } fails { sql.Error } {
+    let t = sql"SELECT started_by, outcome, status, rounds, provider, started_at, duration_ms FROM turn_traces WHERE session_id = $session AND profile = 'default' ORDER BY started_at DESC LIMIT 1".query_opt<LastTrace>()? ?? return false
+    t.started_by == .Some("message") && t.outcome == "failure" && t.status == .Some("error") && t.rounds == 1 && t.provider.is_none() && said_at >= t.started_at && said_at <= t.started_at + t.duration_ms / 1000.0
+}
+
+/// Notes that a start is under way, so one whose answer was lost is found again instead of made twice.
+priv fn find_started(id: str) -> str needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let raw = nako_agent.db.get_kv("$THREADS$id")? ?? ""
+    if raw == "" { nako_agent.db.set_kv("$THREADS$id", js_object([("at", std.json.Value.from_i64(work_now()))]).encode())?; return "" }
+    let saved = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if nako_gateway.json_text(saved, "session") is .Some(session) && session != "" { return session.clone() }
+    let since = (nako_gateway.json_get(saved, "at").as_f64() ?? 0.0) / 1000.0 - 60.0
+    let mark = "%($REVIEW_MARK:$id)%"
+    let old = "%($REVIEW_MODULE:$id)%"
+    sql"SELECT s.id FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND (s.user_id IS NULL OR s.user_id != 'member') AND s.source = 'portal' AND s.started_at >= $since AND (m.content LIKE $mark OR m.content LIKE $old) ORDER BY s.started_at LIMIT 1".scalar_opt<str>()? ?? ""
+}

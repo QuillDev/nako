@@ -1,0 +1,106 @@
+/// Stops chats' desktops that nobody used for a while, and deletes those whose chat is finished. Ported from `reapDesktops` in desktops/manager.ts.
+/// Desktops without an owner, with a task or pinned are left alone. So is one whose chat isn't in this database, which the TypeScript deletes.
+namespace nako_server
+
+priv const REAP_NS: u64 = 300_000_000_000
+/// How soon a pass that found no thread is tried again.
+priv const REAP_AGAIN_NS: u64 = 10_000_000_000
+priv const IDLE_MINUTES: f64 = 120.0
+priv const REAPING: str = "stopping"
+
+/// What the database says about a desktop's chat, after following handoffs.
+priv enum OwnerChat { Unknown, Finished, Open { active: f64 } }
+
+priv fn owner_chat(owner: str) -> OwnerChat needs { sql.Db } fails { sql.Error } {
+    let row = nako_agent.db.live_session(owner)? ?? return .Unknown
+    if row.ended_at.is_some() || row.archived != 0 { return .Finished }
+    .Open { active: nako_agent.db.last_shown_timestamp(row.id)? ?? 0.0 }
+}
+
+/// None when the database can't be read. Nothing may be stopped or deleted then.
+priv fn look_up_owner(site: Site, owner: str) -> Option<OwnerChat> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } {
+    try { provide { nako_sqlite.OpenAs(site.db, true) } { .Some(owner_chat(owner)?) } } catch { _ => Option<OwnerChat>.None }
+}
+
+/// How long a desktop may go unused, in seconds. 0 never stops one.
+priv fn idle_seconds(config: std.json.Value) -> f64 {
+    let given = given_field(nako_gateway.json_get(config, "desktops"), "idle_minutes") ?? return IDLE_MINUTES * 60.0
+    (given.as_f64() ?? 0.0) * 60.0
+}
+
+/// When a desktop was last used or made, going by its own file.
+priv fn last_use(r: DesktopRoot, name: str) -> f64 needs { std.sys.Fs } {
+    let env = read_pairs(std.sys.Fs.read_text("${r.root}/$name/env") ?? "")
+    std.num.max(all_digits(pair_in(env, "LAST_USED")) ?? 0, all_digits(pair_in(env, "CREATED_AT")) ?? 0).to_f64()
+}
+
+priv fn may_reap(d: HostedDesktop) -> bool { d.owner != "" && d.task == "" && !d.pinned }
+
+/// Whether a pass is due and a spare thread was taken for it. Only on a server that doesn't load Nakopass, whose own thread does this.
+pub fn may_run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, mut due: u64) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let now = std.sys.Clock.now()
+    if !site.background || loads_nakopass(site) || now < due { return false }
+    let got = !realm.with_mutex({ mut r => r.nakopass.reaping }) && nako_agent.tools.ToolState.take_thread()
+    due = now + (if got { REAP_NS } else { REAP_AGAIN_NS })
+    if got { realm.with_mutex { mut r => r.nakopass.reaping = true } }
+    got
+}
+
+/// One pass on the thread `may_run_reaper` took.
+pub fn run_reaper(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.reaping = false } }
+    if module_config(site, "desktops") is .Some(config) { reap_desktops(config, site, nako_agent.db.now(), realm) }
+}
+
+/// One pass over every desktop, at `now` in Unix seconds.
+pub fn reap_desktops(config: std.json.Value, site: Site, now: f64, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState }
+{
+    let r = desktop_root(config, site, nako_agent.tools.ToolState.env())
+    let idle = idle_seconds(config)
+    for d in list_desktops(r) {
+        if is_closing(realm) { return }
+        if !may_reap(d) { continue }
+        let chat = look_up_owner(site, d.owner) ?? return
+        if chat is .Unknown { continue }
+        // A load or a sign-in under way there. The next pass looks again.
+        let key = chrome_key(r, d)
+        if claim_chrome(realm, key, REAPING) != "" { continue }
+        let (done, why) = try {
+            match chat {
+                .Finished => (if purge_finished(r, d, site, realm)? { "deleted ${d.name}, because its chat is finished" } else { "" }, ""),
+                .Open { active } => (if idle > 0.0 && now - std.num.max(active, last_use(r, d.name)) >= idle && stop_idle(r, d, realm)? { "stopped ${d.name}, because nobody used it" } else { "" }, ""),
+                .Unknown => ("", ""),
+            }
+        } catch {
+            Refused { message, .. } => ("", message),
+            std.sys.IoError { kind, .. } => ("", "its files can't be changed: ${kind.message()}"),
+        }
+        free_chrome(realm, key)
+        if done != "" { std.sys.Stdio.eprintln("desktops: $done") }
+        if why != "" { std.sys.Stdio.eprintln("desktops: couldn't stop or delete ${d.name}: $why") }
+    }
+}
+
+priv fn stop_idle(r: DesktopRoot, d: HostedDesktop, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+{
+    if desktop_status(r, d, realm)?.state == "stopped" { return false }
+    stop_desktop(r, d.name, realm)?
+    true
+}
+
+/// Deletes a desktop, unless it or its chat changed since `seen`. Both are read again under the lock that opening and deleting desktops take.
+pub fn purge_finished(r: DesktopRoot, seen: HostedDesktop, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused, std.sys.IoError }
+{
+    let lock = lock_slots(r)?
+    defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
+    let d = read_desktop(r, seen.name) ?? return false
+    if !may_reap(d) || d.owner != seen.owner || d.instance != seen.instance { return false }
+    if !(look_up_owner(site, d.owner) is .Some(.Finished)) { return false }
+    remove_desktop(r, d, realm)?
+    true
+}

@@ -1,0 +1,118 @@
+/// What the running Antigravity processes share: the tools each may call, answers to their questions, and conversations kept warm.
+namespace nako_agent.model
+
+/// The turn a process works for now, and where its tools run.
+pub struct AgyTurn { pub tools: Vec<nako_agent.tools.ToolSpec>, pub context: nako_agent.tools.ToolContext }
+
+/// A message for the running prompt.
+pub struct AgySteer { pub id: str, pub message: ChatMessage }
+
+/// One process's way to Nako's tools.
+pub struct AgyBridge { pub tools: Vec<nako_agent.tools.ToolSpec>, pub turn: Option<AgyTurn> = .None }
+
+/// A chat's conversation between turns.
+pub linear struct AgyWarm { key: str, session: AgySession, seen: AgySeen, images: Vec<AgyImage>, until: u64 }
+
+/// Busy means the chat's conversation is answering something else.
+pub linear enum AgyClaim { Busy, Free { warm: Option<AgyWarm> } }
+
+/// A long result cut into pages, for the process with this token.
+priv struct AgyPages { token: str, id: str, pages: Vec<str> }
+
+pub linear struct AgyMemory { bridges: Map<str, AgyBridge>, long: Vec<AgyPages>, count: u64, answers: Map<str, str>, steers: Map<str, AgySteer>, busy: Set<str>, chats: Vec<str>, warm: Vec<AgyWarm> }
+
+pub shareable service AgyDesk {
+    /// Where a process's tool server connects, as host:port.
+    fn address() -> str;
+    fn set_bridge(token: str, bridge: AgyBridge);
+    fn bridge(token: str) -> Option<AgyBridge>;
+    fn drop_bridge(token: str);
+    /// Keeps a long result for the process and names it. The oldest go first.
+    fn keep_pages(token: str, pages: Vec<str>) -> str;
+    fn pages(token: str, id: str) -> Option<Vec<str>>;
+    fn answer(ask: str, choice: str);
+    fn take_answer(ask: str) -> Option<str>;
+    fn steer(turn: str, message: AgySteer);
+    fn take_steer(turn: str) -> Option<AgySteer>;
+    fn claim(chat: str) -> AgyClaim;
+    /// Ends a claim, keeping the conversation when there is one.
+    fn give_back(chat: str, move warm: Option<AgyWarm>);
+    /// One conversation that idled past its time.
+    fn take_idle(now: u64) -> Option<AgyWarm>;
+}
+
+pub fn AgyMemory.new() -> AgyMemory { AgyMemory { bridges: Map.new(), long: [], count: 0, answers: Map.new(), steers: Map.new(), busy: Set.new(), chats: [], warm: Vec.new_linear() } }
+
+pub fn drop_agy_memory(move m: AgyMemory) needs { std.sys.Process, std.sys.Fs } {
+    let AgyMemory { bridges: _, long: _, count: _, answers: _, steers: _, busy: _, chats: _, warm } = move m
+    Vec.drain_with(move warm, { move w => end_warm(move w) })
+}
+
+priv fn end_warm(move w: AgyWarm) needs { std.sys.Process, std.sys.Fs } {
+    let AgyWarm { key: _, session, seen: _, images: _, until: _ } = move w
+    end_agy(move session)
+}
+
+priv fn pull_warm(mut m: AgyMemory, i: u64) -> Option<AgyWarm> {
+    let _ = (try m.chats.swap_remove(i)).ok()
+    match move (try m.warm.swap_remove(i)) { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+priv fn claim_chat(mut m: AgyMemory, chat: str) -> AgyClaim {
+    if !m.busy.insert(chat.clone()) { return .Busy }
+    for i in 0..m.chats.len() { if m.chats[i] == chat { return .Free { warm: pull_warm(mut m, i) } } }
+    .Free { warm: .None }
+}
+
+priv fn end_claim(mut m: AgyMemory, chat: str, move warm: Option<AgyWarm>) {
+    let _ = m.busy.remove(chat)
+    match move warm {
+        .Some(w) => { m.chats.push(chat.clone()); m.warm.push_linear(move w) }
+        .None => {}
+    }
+}
+
+priv fn pull_idle(mut m: AgyMemory, now: u64) -> Option<AgyWarm> {
+    for i in 0..m.chats.len() { if m.warm[i].until <= now { return pull_warm(mut m, i) } }
+    .None
+}
+
+priv fn read_bridge(m: AgyMemory, token: str) -> Option<AgyBridge> { m.bridges.lookup(token) }
+
+priv const KEPT_RESULTS: u64 = 32
+
+priv fn store_pages(mut m: AgyMemory, token: str, pages: Vec<str>) -> str {
+    m.count += 1
+    let id = "r${m.count}"
+    m.long.push(AgyPages { token: token.clone(), id: id.clone(), pages: pages.clone() })
+    let mine: u64 = 0
+    for l in m.long { if l.token == token { mine += 1 } }
+    if mine > KEPT_RESULTS && m.long.find_index({ l => l.token == token }) is .Some(i) { let _ = (try m.long.remove(i)).ok() }
+    id
+}
+
+priv fn find_pages(m: AgyMemory, token: str, id: str) -> Option<Vec<str>> {
+    for l in m.long { if l.token == token && l.id == id { return .Some(l.pages.clone()) } }
+    .None
+}
+
+priv fn forget_bridge(mut m: AgyMemory, token: str) {
+    let _ = m.bridges.remove(token)
+    m.long.retain { l => l.token != token }
+}
+
+pub layer AgyDesk.Memory(held: std.sync.Shared<std.sync.Mutex<AgyMemory>>, move at: str): AgyDesk {
+    fn address() -> str { at.clone() }
+    fn set_bridge(token: str, bridge: AgyBridge) { held.with_mutex { mut m => m.bridges.insert(token.clone(), bridge.clone()) } }
+    fn bridge(token: str) -> Option<AgyBridge> { held.with_mutex { mut m => read_bridge(m, token) } }
+    fn drop_bridge(token: str) { held.with_mutex { mut m => forget_bridge(mut m, token) } }
+    fn keep_pages(token: str, pages: Vec<str>) -> str { held.with_mutex { mut m => store_pages(mut m, token, pages) } }
+    fn pages(token: str, id: str) -> Option<Vec<str>> { held.with_mutex { mut m => find_pages(m, token, id) } }
+    fn answer(ask: str, choice: str) { held.with_mutex { mut m => m.answers.insert(ask.clone(), choice.clone()) } }
+    fn take_answer(ask: str) -> Option<str> { held.with_mutex { mut m => m.answers.remove(ask) } }
+    fn steer(turn: str, message: AgySteer) { held.with_mutex { mut m => m.steers.insert(turn.clone(), message.clone()) } }
+    fn take_steer(turn: str) -> Option<AgySteer> { held.with_mutex { mut m => m.steers.remove(turn) } }
+    fn claim(chat: str) -> AgyClaim { held.with_mutex { mut m => claim_chat(mut m, chat) } }
+    fn give_back(chat: str, move warm: Option<AgyWarm>) { held.with_mutex { mut m => end_claim(mut m, chat, move warm) } }
+    fn take_idle(now: u64) -> Option<AgyWarm> { held.with_mutex { mut m => pull_idle(mut m, now) } }
+}

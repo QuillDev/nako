@@ -1,0 +1,426 @@
+/// Files a chat showed: anything a reply delivered, pictures a person attached, and their uploads.
+namespace nako_server
+
+priv const MAX_PREVIEW: u64 = 26_214_400
+/// Blood closes a stream whose queue passes 256 KB, so each piece stays well under that.
+priv const CHUNK: u64 = 65_536
+
+/// The same patterns as agent/src/transcript/media.ts.
+pub struct MediaRules { priv media: regex.PcreMatcher, priv user_image: regex.PcreMatcher, priv code: regex.PcreMatcher }
+
+pub fn MediaRules.compile() -> MediaRules fails { regex.Refused } {
+    MediaRules {
+        media: regex.compile_pcre(r##"(?im)MEDIA:[^\S\n]*(?<path>`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|(?:~\/|\/|[A-Za-z]:[\\/])[^\n]*?\.(?:geojson|jpeg|webp|tiff|webm|opus|flac|docx|epub|xlsx|json|yaml|pptx|html|png|jpg|gif|bmp|svg|mp4|mov|avi|mkv|3gp|mp3|m2a|wav|ogg|m4a|pdf|doc|odt|rtf|txt|xls|ods|csv|tsv|xml|yml|kmz|kml|gpx|ppt|odp|key|zip|tar|tgz|bz2|rar|apk|ipa|htm|md|gz|xz|7z))(?=(?:\s|[`"'*_,;:)\]}\[])|MEDIA:|\.(?:\s|$)|$)|^MEDIA:(?<line>(?:~\/|\/|[A-Za-z]:[\\/])[^\n]+?)[^\S\n]*$"##)?,
+        user_image: regex.compile_pcre(r##"(?m)\[Image attached at: (?<hint>[^\n\]]+)\]|^@image:(?<ref>`[^`\n]+`|"[^"\n]+"|'[^'\n]+'|\S+)[^\S\n]*$"##)?,
+        code: regex.compile_pcre(r##"```[\s\S]*?(?:```|\z)|(?<!MEDIA:)(?<!@image:)`[^`\n]*`"##)?,
+    }
+}
+
+/// A large download being sent. `raw` is its open descriptor.
+pub struct Sending { priv raw: i32, priv at: u64, priv end: u64 }
+
+/// Code blocks hold examples, never deliveries, so they are blanked out.
+priv fn masked(rules: MediaRules, text: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while rules.code.captures_at(text, at) is .Some(groups) {
+        let .Some(hit) = groups[0] else { break }
+        if hit.hi <= at { break }
+        out.push(text[at..hit.lo])
+        out.push(std.text.repeat(" ", hit.hi - hit.lo))
+        at = hit.hi
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn media_path(raw: str) -> str {
+    let path = nako_agent.text.trim(raw)
+    if path.len() < 2 { return path }
+    let mark = path.byte(0)
+    if (mark == '`' || mark == '"' || mark == '\'') && path.byte(path.len() - 1) == mark { nako_agent.text.trim(path[1..path.len() - 1]) } else { path }
+}
+
+/// The path in every match: whichever of the two groups took part.
+priv fn paths_in(m: regex.PcreMatcher, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while m.captures_at(text, at) is .Some(groups) {
+        let .Some(hit) = groups[0] else { break }
+        if hit.hi <= at { break }
+        for i in 1..groups.len() { if groups[i] is .Some(span) { out.push(media_path(text[span.lo..span.hi])) } }
+        at = hit.hi
+    }
+    out
+}
+
+priv fn is_shown_image(path: str) -> bool {
+    let lower = std.text.ascii_lower_str(path)
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"].any({ end => lower.ends_with(end) })
+}
+
+/// Whether one message shows `path`. Uploads are checked separately, against the folder they were saved in.
+pub fn shows_file(rules: MediaRules, role: str, text: str, path: str) -> bool {
+    if role == "assistant" { return paths_in(rules.media, masked(rules, text)).contains(path) }
+    role == "user" && is_shown_image(path) && paths_in(rules.user_image, masked(rules, text)).contains(path)
+}
+
+/// Whether a person's message names `path` as an upload, outside code blocks.
+pub fn names_upload(text: str, path: str) -> bool {
+    let fenced = false
+    for raw in text.split("\n") {
+        let line = if raw.ends_with("\r") { raw[..raw.len() - 1].clone() } else { raw.clone() }
+        if nako_agent.text.trim_start(line).starts_with("```") { fenced = !fenced }
+        if !fenced && line == "[attached: $path]" { return true }
+    }
+    false
+}
+
+/// Anyone can type an upload marker, so the file itself has to be in the uploads folder and not a link.
+priv fn is_upload(session: str, path: str, home: str) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let cut = path.rfind("/") ?? return false
+    let name = path[cut + 1..].clone()
+    if name.len() < 10 || name.byte(8) != '-' { return false }
+    for i in 0..8 { let c = name.byte(i); if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    let dir = path[..cut].clone()
+    if dir != std.path.join(home, "attachments") {
+        // Chats from before accounts keep their files under the home they came from.
+        let old = sql"SELECT coalesce(profile_name, '') FROM sessions WHERE id = $session AND account_id = 'default' AND source = 'portal' AND coalesce(user_id, '') <> 'member'".scalar_opt<str>()? ?? ""
+        if old == "" || old == "default" || old.len() > 64 || old.byte(0) == '-' || old.byte(0) == '_' { return false }
+        for i in 0..old.len() { let c = old.byte(i); if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false } }
+        if dir != "$home/profiles/$old/attachments" { return false }
+    }
+    (std.sys.Fs.resolve(path) ?? return false) == path
+}
+
+/// The message that lately showed a file in an owner's chat. Only its place is kept: every request reads it again, so nothing outlives the chat, the message or the owner's access.
+pub struct ShownFile { priv session: str, priv path: str, priv row: i64, priv until: u64 }
+
+priv const SHOWN_NS: u64 = 30_000_000_000
+priv const MAX_SHOWN: u64 = 2_000
+
+/// Every path a message shows or names as an upload.
+priv fn named_paths(rules: MediaRules, role: str, text: str) -> Vec<str> {
+    if role == "assistant" { return if text.contains(":") { paths_in(rules.media, masked(rules, text)) } else { [] } }
+    if role != "user" { return [] }
+    let out: Vec<str> = if text.contains("[Image attached at: ") || text.contains("@image:") { [p.clone() for p in paths_in(rules.user_image, masked(rules, text)) if is_shown_image(p)] } else { [] }
+    for line in text.split("\n") {
+        let end = if line.ends_with("\r") { line.len() - 1 } else { line.len() }
+        if end > 12 && line.starts_with("[attached: ") && line.byte(end - 1) == ']' { let path = line[11..end - 1].clone(); if names_upload(text, path) { out.push(path) } }
+    }
+    out
+}
+
+/// Remembers which messages of a page showed files, so those open for a while from links that name another row, as in the TypeScript.
+pub fn note_files(realm: std.sync.Shared<std.sync.Mutex<Realm>>, rules: MediaRules, session: str, entries: Vec<nako_agent.transcript.Entry>) needs { std.sys.Clock } {
+    let found: Vec<(str, i64)> = []
+    for m in entries { for path in named_paths(rules, m.role, m.text.clone() ?? "") { found.push((path.clone(), m.row_id)) } }
+    if found.len() == 0 { return }
+    let now = std.sys.Clock.now()
+    realm.with_mutex { mut r =>
+        r.shown_files.retain { f => f.until >= now && !(f.session == session && found.any({ n => n.0 == f.path })) }
+        for (path, row) in found { r.shown_files.push(ShownFile { session: session.clone(), path: path.clone(), row, until: now + SHOWN_NS }) }
+        while r.shown_files.len() > MAX_SHOWN { let _ = try r.shown_files.remove(0) }
+    }
+}
+
+/// Whether a message that showed the file lately, or the page asked for, shows it now. Reads two pages at most.
+priv fn chat_shows(session: str, path: str, before: Option<i64>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused }
+{
+    let row = owner_session(session)? ?? fail refuse("No such chat")
+    if row.source == "tool" { fail refuse("No such chat") }
+    let live = nako_agent.db.live_session(session)? ?? row.clone()
+    if live.id != session { return false }
+    let now = std.sys.Clock.now()
+    let lately: Option<i64> = realm.with_mutex { mut r =>
+        let at: Option<i64> = .None
+        for f in r.shown_files { if f.session == session && f.path == path && f.until >= now { at = .Some(f.row) } }
+        at
+    }
+    if lately is .Some(at) {
+        let page = nako_agent.transcript.read_page(live, .Some(at + 1), .None)?
+        if page_shows(live, page, path, site)? { return true }
+    }
+    let page = nako_agent.transcript.read_page(live, before, .None)?
+    note_files(realm, site.media, session, page.messages)
+    page_shows(live, page, path, site)?
+}
+
+priv fn page_shows(live: nako_agent.db.Session, page: nako_agent.transcript.Page, path: str, site: Site) -> bool needs { sql.Db, std.sys.Fs } fails { sql.Error } {
+    let named = false
+    for m in page.messages {
+        let text = m.text.clone() ?? ""
+        if shows_file(site.media, m.role, text, path) { return true }
+        if m.role == "user" && names_upload(text, path) { named = true }
+    }
+    named && is_upload(live.id, path, site.home)?
+}
+
+/// The file's name, whichever slashes its path uses.
+priv fn shown_name(raw: str) -> str {
+    let parts = [p.clone() for p in raw.replace("/", "\\").split("\\") if p != "" && p != "."]
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+pub fn disposition(name: str, inline: bool) -> str {
+    let plain = ""
+    for c in name.chars() { if c >= 32 && c < 127 && c != '"' && c != '\\' { plain.push_scalar(c) } else { plain.push("_") } }
+    let encoded = ""
+    std.url.encode_component(mut encoded, name)
+    "${if inline { "inline" } else { "attachment" }}; filename=\"$plain\"; filename*=UTF-8''$encoded"
+}
+
+// Conditional and partial replies
+
+priv enum Part { Whole, Slice { from: u64, to: u64 }, Bad }
+
+priv fn digits_or_most(s: str) -> u64 { std.num.parse_u64(s) ?? std.i64.MAX.to_u64() }
+
+/// Reads `bytes=a-b`, `bytes=a-` or `bytes=-n`.
+pub fn read_range(raw: str, size: u64) -> Part {
+    let lower = std.text.ascii_lower_str(raw)
+    if !lower.starts_with("bytes=") { return .Bad }
+    let spec = lower[6..].clone()
+    let dash = spec.find("-") ?? return .Bad
+    let left = spec[..dash].clone()
+    let right = spec[dash + 1..].clone()
+    for s in [left.clone(), right.clone()] { for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return .Bad } } }
+    if left == "" && right == "" { return .Bad }
+    if left == "" {
+        let last = digits_or_most(right)
+        // "-0" means the whole file, as in the TypeScript.
+        let from = if last > size || last == 0 { 0 } else { size - last }
+        return if from >= size { .Bad } else { .Slice { from, to: size } }
+    }
+    let from = digits_or_most(left)
+    let to = if right == "" { size } else { std.num.min(digits_or_most(right) + 1, size) }
+    if from >= size || to <= from { .Bad } else { .Slice { from, to } }
+}
+
+/// Whether an entity tag list names `tag`. Weak tags only count where `weak` allows them.
+priv fn names_tag(raw: str, tag: str, weak: bool) -> bool {
+    if raw == "*" { return true }
+    for part in raw.split(",") {
+        let one = nako_agent.text.trim(part)
+        if one == "\"$tag\"" || (weak && one == "W/\"$tag\"") { return true }
+    }
+    false
+}
+
+priv fn date_ns(req: http.Request, name: str) -> Option<i64> {
+    let at = http.parse_date(req.header(name) ?? return .None) ?? return .None
+    .Some(at.ns)
+}
+
+priv struct Plan { status: u16, from: u64, to: u64 }
+
+priv fn plan_reply(req: http.Request, tag: str, changed: i64, size: u64) -> Plan {
+    let given = req.header("If-Match") ?? ""
+    if given != "" { if !names_tag(given, tag, false) { return Plan { status: 412, from: 0, to: 0 } } }
+    else if date_ns(req, "If-Unmodified-Since") is .Some(at) { if changed > at { return Plan { status: 412, from: 0, to: 0 } } }
+    let known = req.header("If-None-Match") ?? ""
+    if known != "" { if names_tag(known, tag, true) { return Plan { status: 304, from: 0, to: 0 } } }
+    else if date_ns(req, "If-Modified-Since") is .Some(at) { if changed <= at { return Plan { status: 304, from: 0, to: 0 } } }
+    let stale = match date_ns(req, "If-Range") { .Some(at) => changed > at, .None => false }
+    let range = req.header("Range") ?? ""
+    if range == "" || stale { return Plan { status: 200, from: 0, to: size } }
+    match read_range(range, size) {
+        .Slice { from, to } => Plan { status: 206, from, to },
+        _ => Plan { status: 416, from: 0, to: 0 },
+    }
+}
+
+priv fn http_time(ns: i64) -> str {
+    let seconds = if ns % 1_000_000_000 == 0 { ns / 1_000_000_000 } else { ns / 1_000_000_000 + 1 }
+    let line = http.date_header(std.time.Timestamp { ns: seconds * 1_000_000_000 })
+    std.text.from_utf8_lossy(line[6..35])
+}
+
+priv const HTML_PAGE: str = "sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox; frame-ancestors 'self'"
+priv const HTML_THUMBNAIL: str = "sandbox allow-scripts; frame-ancestors 'self'; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'"
+
+priv fn no_file() -> Refused { Refused { status: 404, message: "" } }
+
+priv fn headers_for(name: str, kind: str, download: bool, thumbnail: bool) -> Vec<(str, str)> {
+    let html = kind == "text/html"
+    let inline = kind.starts_with("image/") || kind.starts_with("audio/") || kind.starts_with("video/") || kind == "application/pdf" || html
+    let film = kind == "video/mp4" || kind == "video/quicktime"
+    [
+        ("Content-Disposition", disposition(name, inline && !download)),
+        ("Cache-Control", if film { "private, no-store" } else { "private, max-age=86400" }),
+        ("X-Content-Type-Options", "nosniff"),
+        ("Content-Security-Policy", if thumbnail { HTML_THUMBNAIL.clone() } else if html && !download { HTML_PAGE.clone() } else { "sandbox" }),
+    ]
+}
+
+priv fn send_file(req: http.Request, request_id: u64, path: str, name: str, download: bool, thumbnail: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome
+    needs { std.sys.Fs } fails { Refused }
+{
+    let kind = guess_type(name) ?? "application/octet-stream"
+    // The other previews went to a worker.
+    if thumbnail && kind != "text/html" { fail no_file() }
+    let shown = if kind == "text/html" { "text/html; charset=utf-8" } else { kind.clone() }
+    let most: Option<u64> = if thumbnail { .Some(8_388_608) } else if download { .None } else { .Some(MAX_PREVIEW) }
+    send_path(req, request_id, path, shown, headers_for(name, kind, download, thumbnail), most, realm)?
+}
+
+/// Sends a file, or the part asked for. `most` is the largest file allowed.
+pub fn send_path(req: http.Request, request_id: u64, path: str, shown: str, given: Vec<(str, str)>, most: Option<u64>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome
+    needs { std.sys.Fs } fails { Refused }
+{
+    let headers = given.clone()
+    let fd = std.sys.Fs.open(path, .ReadNonBlock) ?? fail no_file()
+    let raw = std.os.into_raw(move fd)
+    let keep = false
+    defer { if !keep { std.sys.Fs.close_quiet(std.os.from_raw(raw)) } }
+    let st = stat_raw(raw) ?? fail no_file()
+    if !(st.kind is .File) || st.len > (most ?? std.u64.MAX) { fail no_file() }
+    let tag = ""
+    std.text.push_hex_u64(mut tag, st.modified.ns.to_u64(), 1)
+    tag.push("-")
+    std.text.push_hex_u64(mut tag, st.len, 1)
+    let plan = plan_reply(req, tag, st.modified.ns, st.len)
+    if plan.status != 412 && plan.status != 416 {
+        headers.push(("ETag", "\"$tag\""))
+        headers.push(("Last-Modified", http_time(st.modified.ns)))
+    }
+    if plan.status == 200 || plan.status == 206 { headers.push(("Accept-Ranges", "bytes")) }
+    if plan.status == 206 { headers.push(("Content-Range", "bytes ${plan.from}-${plan.to - 1}/${st.len}")) }
+    if plan.status == 416 { headers.push(("Content-Range", "bytes */${st.len}")) }
+    if plan.to - plan.from > MAX_PREVIEW && !(req.method() is .Head) {
+        let head = http.ResponseHead.new(plan.status)
+        try {
+            head.headers.set("Content-Type", shown)?
+            for h in headers { head.headers.set(h.0, h.1)? }
+        } catch { _ => fail no_file() }
+        keep = true
+        realm.with_mutex { mut r => r.sending.insert(request_id, Sending { raw, at: plan.from, end: plan.to }) }
+        return .Pull { head }
+    }
+    let body = std.bytes.Bytes.new()
+    if plan.to > plan.from {
+        if !read_raw(raw, plan.from, plan.to - plan.from, mut body) { fail no_file() }
+    }
+    let reply = http.Response.bytes(plan.status, std.bytes.Bytes.into_vec(move body)).with_content_type(shown)
+    for h in headers { reply = reply.with_header(h.0, h.1) }
+    .Reply(reply)
+}
+
+priv fn stat_raw(raw: i32) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (try std.sys.Fs.stat_fd(fd)).ok()
+}
+
+/// False when the file ended early or couldn't be read.
+priv fn read_raw(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    defer { let _ = std.os.into_raw(move fd) }
+    (std.sys.Fs.read_at(fd, at, len, mut into) ?? 0) == len
+}
+
+/// The next piece of a large download.
+pub fn send_more(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request_id: u64, mut out: std.bytes.Bytes) -> http.PullStep needs { std.sys.Fs } {
+    let found: Option<Sending> = realm.with_mutex { mut r => r.sending.lookup(request_id) }
+    let s = found ?? return .Abort
+    let n = std.num.min(CHUNK, s.end - s.at)
+    if !read_raw(s.raw, s.at, n, mut out) { return .Abort }
+    s.at += n
+    if s.at == s.end { return .Done }
+    realm.with_mutex { mut r => r.sending.insert(request_id, s.clone()) }
+    .More
+}
+
+pub fn stop_sending(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request_id: u64) needs { std.sys.Fs } {
+    let found: Option<Sending> = realm.with_mutex { mut r => r.sending.shift_remove(request_id) }
+    if found is .Some(s) { std.sys.Fs.close_quiet(std.os.from_raw(s.raw)) }
+}
+
+/// Where the asked file is, once its chat is known to show it.
+priv fn shown_path(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let session = query_value(req, "session") ?? ""
+    let raw = query_value(req, "path") ?? ""
+    if !is_session_id(session) { fail no_file() }
+    if !Gateway.online() { fail offline() }
+    if !raw.starts_with("/") && !raw.starts_with("~/") { fail no_file() }
+    let before: Option<i64> = match query_value(req, "row") { .Some(row) => .Some(std.num.min(position(row)?, 9_007_199_254_740_990) + 1), .None => .None }
+    if !chat_shows(session, raw, before, realm, site)? { fail no_file() }
+    if raw.starts_with("~/") { std.path.join(site.user_home, raw[2..].clone()) } else { raw.clone() }
+}
+
+/// The file a request is about, once the person asking may have it.
+pub fn asked_path(req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    if account == "default" { shown_path(req, realm, site)? } else { member_path(req, account, site)? }
+}
+
+pub fn is_team_export(path: str) -> bool {
+    nako_gateway.text_matches("/team-exports/[a-zA-Z0-9_-]{1,120}/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}/[A-Za-z0-9][A-Za-z0-9_.-]{0,119}", path)
+}
+
+/// Whether a reply delivered `path` on a line of its own, outside code.
+pub fn has_media_line(rules: MediaRules, text: str, path: str) -> bool {
+    masked(rules, text).split("\n").any({ line => line == "MEDIA:$path" || line == "MEDIA:$path\r" })
+}
+
+/// A teammate gets only what a reply in their own open chat delivered, and only while they are in the team workspace.
+priv fn member_path(req: http.Request, account: str, site: Site) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let denied = Refused { status: 403, message: "" }
+    let session = query_value(req, "session") ?? fail denied
+    let path = query_value(req, "path") ?? fail denied
+    let row: i64 = 0
+    if query_value(req, "row") is .Some(raw) {
+        row = std.num.parse_i64(raw) ?? fail denied
+        if !nako_gateway.text_matches("[1-9][0-9]*", raw) || row > 9_007_199_254_740_991 { fail denied }
+    }
+    let export = is_team_export(path)
+    if export && (path.split("/")[2] != session || query_value(req, "download") != .Some("1") || query_value(req, "thumbnail").is_some()) { fail denied }
+    if !path.starts_with("/") && !path.starts_with("~/") { fail denied }
+    let chat = member_chat(session, account)? ?? fail no_file()
+    if chat.archived != 0 || chat.ended_at.is_some() { fail no_file() }
+    let like = "%MEDIA:$path%"
+    let said = if row > 0 {
+        sql.column<str>(sql"SELECT coalesce(content, '') FROM messages WHERE session_id = $session AND role = 'assistant' AND display_kind IS NULL AND id = $row")?
+    } else {
+        sql.column<str>(sql"SELECT coalesce(content, '') FROM messages WHERE session_id = $session AND role = 'assistant' AND display_kind IS NULL AND content LIKE $like ORDER BY id DESC LIMIT 10")?
+    }
+    if !said.any({ text => has_media_line(site.media, text, path) }) { fail no_file() }
+    let team = try { nako_gateway.portal_team_workspace(nako_gateway.get_config()?, account) } catch { nako_gateway.Refused { .. } => false, err => fail err }
+    if !team { fail denied }
+    if export { "${site.home}$path" } else if path.starts_with("~/") { std.path.join(site.user_home, path[2..].clone()) } else { path }
+}
+
+/// Whether the open file has no other hard link.
+priv fn has_one_name(raw: i32) -> bool needs { std.os.Libc } {
+    let st = std.sys.CStat { words: [0; 18] }
+    if (try std.os.Libc.fstat(raw, mut st)) is .Err(_) { return false }
+    let at = std.sys.stat_layout()
+    let word = st.words[at.nlink_at].to_u64()
+    (word >> at.nlink_shift) & at.nlink_mask == 1
+}
+
+/// A file made for a teammate. One reached through a link, or with a second name, isn't sent.
+priv fn export_reply(path: str, name: str) -> http.Response needs { std.sys.Fs, std.os.Libc } fails { Refused } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) ?? fail no_file()
+    let raw = std.os.into_raw(move fd)
+    defer std.sys.Fs.close_quiet(std.os.from_raw(raw))
+    let st = stat_raw(raw) ?? fail no_file()
+    if !(st.kind is .File) || st.len < 1 || st.len > 8_388_608 || !has_one_name(raw) { fail no_file() }
+    if (std.sys.Fs.read_link("/proc/self/fd/$raw") ?? "") != path { fail no_file() }
+    let body = std.bytes.Bytes.new()
+    if !read_raw(raw, 0, st.len, mut body) { fail no_file() }
+    http.Response.bytes(200, std.bytes.Bytes.into_vec(move body)).with_content_type("application/octet-stream")
+        .with_header("Content-Disposition", "attachment; filename=\"$name\"").with_header("Content-Security-Policy", "sandbox; default-src 'none'")
+        .with_header("Cache-Control", "private, no-store")
+}
+
+pub fn file_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
+    needs { std.sys.Clock, sql.Db, Gateway, std.sys.Fs, std.os.Libc } fails { sql.Error, Refused }
+{
+    let account = realm.with_mutex({ mut r => r.askers.remove(request_id) }) ?? fail no_file()
+    let path = asked_path(req, account, realm, site)?
+    let raw = query_value(req, "path") ?? ""
+    if account != "default" && is_team_export(raw) { return .Reply(export_reply(path, shown_name(raw))?) }
+    let download = query_value(req, "download") == .Some("1")
+    send_file(req, request_id, path, shown_name(raw), download, !download && query_value(req, "thumbnail") == .Some("1"), realm)?
+}

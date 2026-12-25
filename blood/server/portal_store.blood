@@ -1,0 +1,359 @@
+/// Portal's own database: settings, passkeys and sign-ins. Tokens are only ever stored as hashes.
+namespace nako_server
+
+pub const LOGIN_SECONDS: u64 = 2_592_000
+priv const RENEW_SECONDS: f64 = 300.0
+priv const SETUP_SECONDS: f64 = 3600.0
+
+pub struct Account { pub account_id: str, pub role: str, pub name: str }
+
+/// A member as the owner named them, whatever they call themselves.
+@derive(sql.Row)
+pub struct TeamMember { pub account_id: str, pub name: str, pub role: str, pub status: str }
+
+@derive(sql.Row)
+pub struct StoredKey { pub cose_key: Vec<u8>, pub sign_count: i64 }
+
+@derive(sql.Row)
+pub struct PasskeyRow { pub id: Vec<u8>, pub label: str, pub created_at: f64, pub last_used_at: Option<f64> }
+
+@derive(sql.Row)
+priv struct LoginRow { credential_id: Vec<u8>, expires_at: f64 }
+
+@derive(sql.Row)
+priv struct AccountRow { profile: str, name: str, role: str }
+
+@derive(sql.Row, std.Json)
+pub struct InboxItem { pub id: i64, pub chat: str, pub text: str, pub created_at: f64 }
+
+pub struct NewPasskey { pub account: str, pub key: Registered, pub label: str }
+
+pub struct NewInvite { pub account: str, pub name: str, pub role: str, pub again: bool, pub link: str,
+    /// The chat contact to link once the invite is used, as JSON.
+    pub connection: Option<str> = .None,
+}
+
+pub enum Invited { Made { label: str }, Refused { why: str } }
+
+@derive(sql.Row)
+priv struct InvitedRow { profile: str, name: str, status: str }
+
+/// What lets someone add a passkey: a one-time setup link or their own sign-in. Both are hashes.
+pub enum Permit { Setup(str), Login(str) }
+
+@derive(Copy, std.Eq)
+pub enum Added { Yes, Duplicate, Refused }
+
+/// `Removed` is a key whose computer was forgotten. Only a new key pairs it again.
+pub enum Pairing { Paired { id: str }, Removed, Full }
+
+pub service PortalStore {
+    /// False on a read-only server, which must not try to save.
+    fn saves() -> bool;
+    /// A setting's JSON.
+    fn meta(key: str) -> Option<str> fails { sql.Error };
+    fn set_meta(key: str, json: str) fails { sql.Error };
+    /// Whether the owner has a passkey.
+    fn has_credentials() -> bool fails { sql.Error };
+    fn account_of(credential: Vec<u8>) -> Option<Account> fails { sql.Error };
+    /// What the owner calls this account, which members can't edit.
+    fn account_label(account: str) -> str fails { sql.Error };
+    fn set_name(account: str, name: str) fails { sql.Error };
+    fn passkey(id: Vec<u8>) -> Option<StoredKey> fails { sql.Error };
+    fn passkeys(account: str) -> Vec<PasskeyRow> fails { sql.Error };
+    /// Saves a passkey and signs it in as `login`.
+    fn add_passkey(new: NewPasskey, by: Permit, login: str, now: f64) -> Added fails { sql.Error };
+    /// Also ends the sign-ins made with it.
+    fn remove_passkey(id: Vec<u8>, account: str) -> bool fails { sql.Error };
+    /// The passkey behind a live sign-in, which stays live for another 30 days.
+    fn login(login: str, now: f64) -> Option<Vec<u8>> fails { sql.Error };
+    /// Signs a passkey in. False when its count changed since it was read.
+    fn start_login(id: Vec<u8>, was: i64, count: u32, login: str, now: f64) -> bool fails { sql.Error };
+    /// Records a use that signs nobody in. False when the count changed since it was read.
+    fn used_passkey(id: Vec<u8>, was: i64, count: u32, now: f64) -> bool fails { sql.Error };
+    /// A second sign-in for whoever holds `from`.
+    fn copy_login(from: str, login: str, now: f64) -> bool fails { sql.Error };
+    fn end_login(login: str) fails { sql.Error };
+    /// Whose account an open setup or invite link is for.
+    fn setup_account(link: str, now: f64) -> Option<str> fails { sql.Error };
+    /// Makes a member's invite, or a new one for a member who isn't active.
+    fn invite(new: NewInvite, now: f64) -> Invited fails { sql.Error };
+    /// False unless the member is active.
+    fn set_role(account: str, role: str) -> bool fails { sql.Error };
+    fn members() -> Vec<TeamMember> fails { sql.Error };
+    /// Ends a member's sign-ins, passkeys, paired desktops and open invite.
+    fn revoke(account: str) fails { sql.Error };
+    /// The account's own paired computers, without the ones it removed.
+    fn machines(account: str) -> Vec<MachineRow> fails { sql.Error };
+    /// The computer with this key, made as `id` if it is new.
+    fn pair_machine(id: str, account: str, key: str, name: str, platform: str) -> Pairing fails { sql.Error };
+    /// Whether the account still has this computer and, given a key, whether it is that computer's.
+    fn has_machine(account: str, id: str, key: Option<str>) -> bool fails { sql.Error };
+    /// Whether a sign-in is live and the account's own. Doesn't extend it.
+    fn login_active(account: str, login: str, now: f64) -> bool fails { sql.Error };
+    /// False when the account has no such computer.
+    fn forget_machine(account: str, id: str) -> bool fails { sql.Error };
+    fn add_setup_link(link: str, now: f64) fails { sql.Error };
+    fn inbox() -> Vec<InboxItem> fails { sql.Error };
+    fn add_push(endpoint: str, keys: str, now: f64) fails { sql.Error };
+    fn pushes() -> Vec<PushRow> fails { sql.Error };
+    fn remove_push(endpoint: str) fails { sql.Error };
+}
+
+/// The same tables the TypeScript Portal makes. `profile` is the account id.
+priv const TABLES: [str; 11] = [
+    "CREATE TABLE IF NOT EXISTS credentials (id BLOB PRIMARY KEY, cose_key BLOB NOT NULL, sign_count INTEGER NOT NULL, label TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL)",
+    "CREATE TABLE IF NOT EXISTS members (profile TEXT PRIMARY KEY CHECK (profile <> 'default' AND profile <> ''), name TEXT NOT NULL, role TEXT NOT NULL CHECK (role IN ('admin','user')), status TEXT NOT NULL CHECK (status IN ('active','invited','revoked')), invite_hash TEXT UNIQUE, expires_at REAL)",
+    "CREATE TABLE IF NOT EXISTS member_credentials (id BLOB PRIMARY KEY, cose_key BLOB NOT NULL, sign_count INTEGER NOT NULL, label TEXT NOT NULL, created_at REAL NOT NULL, last_used_at REAL, profile TEXT NOT NULL REFERENCES members(profile))",
+    "CREATE VIEW IF NOT EXISTS portal_credentials AS SELECT id, cose_key, sign_count, label, created_at, last_used_at, 'default' AS profile FROM credentials UNION ALL SELECT id, cose_key, sign_count, label, created_at, last_used_at, profile FROM member_credentials JOIN members USING(profile) WHERE status='active'",
+    "CREATE TABLE IF NOT EXISTS logins (token_hash TEXT PRIMARY KEY, credential_id BLOB NOT NULL, created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS local_machines (id TEXT PRIMARY KEY, profile TEXT NOT NULL, key_hash TEXT NOT NULL, name TEXT, platform TEXT NOT NULL, UNIQUE(profile, key_hash))",
+    "CREATE TABLE IF NOT EXISTS setup_links (token_hash TEXT PRIMARY KEY, expires_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS push_subscriptions (endpoint TEXT PRIMARY KEY, keys_json TEXT NOT NULL, created_at REAL NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS inbox (id INTEGER PRIMARY KEY AUTOINCREMENT, chat TEXT NOT NULL, text TEXT NOT NULL, created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_logins_credential ON logins(credential_id)",
+]
+
+pub fn create_portal_tables() needs { sql.Db } fails { sql.Error } {
+    for statement in TABLES { let _ = sql.exec(statement, [])? }
+}
+
+pub fn missing_portal_tables() -> Vec<str> needs { sql.Db } fails { sql.Error } { nako_agent.db.missing_parts(TABLES)? }
+
+priv fn json_text(raw: Option<str>) -> str { std.json.decode<str>(raw ?? "\"\"") ?? "" }
+
+priv fn insert_login(tx: sql.Tx, id: Vec<u8>, login: str, now: f64) needs { sql.Db } fails { sql.Error } {
+    let _ = tx.exec(sql"DELETE FROM logins WHERE expires_at < $now")?
+    let until = now + LOGIN_SECONDS.to_f64()
+    let _ = tx.exec(sql"INSERT INTO logins (token_hash, credential_id, created_at, expires_at) VALUES ($login, $id, $now, $until)")?
+}
+
+priv fn credential_for(tx: sql.Tx, login: str, now: f64) -> Option<Vec<u8>> needs { sql.Db } fails { sql.Error } {
+    tx.scalar_opt<Vec<u8>>(sql"SELECT l.credential_id FROM logins l JOIN portal_credentials c ON c.id = l.credential_id WHERE l.token_hash = $login AND l.expires_at >= $now")?
+}
+
+pub layer PortalStore.Sqlite(read_only: bool): PortalStore needs { sql.Db } {
+    fn saves() -> bool { !read_only }
+
+    fn meta(key: str) -> Option<str> fails { sql.Error } { sql"SELECT value FROM meta WHERE key = $key".scalar_opt<str>()? }
+
+    fn set_meta(key: str, json: str) fails { sql.Error } {
+        let _ = sql"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $json)".exec()?
+    }
+
+    fn has_credentials() -> bool fails { sql.Error } { sql"SELECT 1 FROM credentials LIMIT 1".scalar_opt<i64>()?.is_some() }
+
+    fn account_of(credential: Vec<u8>) -> Option<Account> fails { sql.Error } {
+        if sql"SELECT 1 FROM credentials WHERE id = $credential".scalar_opt<i64>()?.is_some() {
+            let name = json_text(sql"SELECT value FROM meta WHERE key = 'name'".scalar_opt<str>()?)
+            return .Some(Account { account_id: "default", role: "owner", name })
+        }
+        let found = sql"SELECT profile, name, role FROM members JOIN member_credentials USING(profile) WHERE id = $credential AND status = 'active'".query_opt<AccountRow>()?
+        match found { .Some(m) => .Some(Account { account_id: m.profile.clone(), role: m.role.clone(), name: m.name.clone() }), .None => .None }
+    }
+
+    fn account_label(account: str) -> str fails { sql.Error } {
+        if account == "default" { return "owner" }
+        let key = "invite-name:$account"
+        let label = json_text(sql"SELECT value FROM meta WHERE key = $key".scalar_opt<str>()?)
+        if label == "" { account.clone() } else { label }
+    }
+
+    fn set_name(account: str, name: str) fails { sql.Error } {
+        let json = std.json.encode(name)
+        let _ = if account == "default" {
+            sql"INSERT OR REPLACE INTO meta (key, value) VALUES ('name', $json)".exec()?
+        } else {
+            sql"UPDATE members SET name = $name WHERE profile = $account AND status = 'active'".exec()?
+        }
+    }
+
+    fn passkey(id: Vec<u8>) -> Option<StoredKey> fails { sql.Error } {
+        sql"SELECT cose_key, sign_count FROM portal_credentials WHERE id = $id".query_opt<StoredKey>()?
+    }
+
+    fn passkeys(account: str) -> Vec<PasskeyRow> fails { sql.Error } {
+        sql"SELECT id, label, created_at, last_used_at FROM portal_credentials WHERE profile = $account ORDER BY created_at".query_as<PasskeyRow>()?
+    }
+
+    fn add_passkey(new: NewPasskey, by: Permit, login: str, now: f64) -> Added fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let id = new.key.id.clone()
+            let taken = tx.scalar_opt<i64>(sql"SELECT 1 FROM credentials WHERE id = $id UNION SELECT 1 FROM member_credentials WHERE id = $id")?.is_some()
+            let allowed = match by {
+                .Setup(link) => if new.account == "default" { tx.scalar_opt<i64>(sql"SELECT 1 FROM setup_links WHERE token_hash = $link AND expires_at >= $now")?.is_some() } else {
+                    tx.scalar_opt<i64>(sql"SELECT 1 FROM members WHERE invite_hash = $link AND expires_at >= $now AND profile = ${new.account} AND status = 'invited'")?.is_some()
+                },
+                .Login(from) => credential_for(tx, from, now)?.is_some(),
+            }
+            if !allowed { Added.Refused } else if taken || id.len() == 0 { Added.Duplicate } else {
+                if by is .Setup(link) {
+                    let _ = if new.account == "default" { tx.exec(sql"DELETE FROM setup_links WHERE token_hash = $link")? } else { tx.exec(sql"UPDATE members SET invite_hash = NULL, expires_at = NULL, status = 'active' WHERE profile = ${new.account} AND invite_hash = $link")? }
+                    let key = "invite-connection:${new.account}"
+                    let _ = tx.exec(sql"DELETE FROM meta WHERE key = $key")?
+                }
+                let count = new.key.sign_count.to_i64()
+                if new.account == "default" {
+                    let _ = tx.exec(sql"INSERT INTO credentials (id, cose_key, sign_count, label, created_at) VALUES ($id, ${new.key.cose_key}, $count, ${new.label}, $now)")?
+                } else {
+                    // A chat contact named in the invite is only good for the sign-up it came with.
+                    let contact = "invite-connection:${new.account}"
+                    let _ = tx.exec(sql"INSERT OR REPLACE INTO meta (key, value) VALUES ($contact, 'null')")?
+                    let _ = tx.exec(sql"INSERT INTO member_credentials (id, cose_key, sign_count, label, created_at, profile) VALUES ($id, ${new.key.cose_key}, $count, ${new.label}, $now, ${new.account})")?
+                }
+                insert_login(tx, id, login, now)?
+                Added.Yes
+            }
+        }?
+    }
+
+    fn remove_passkey(id: Vec<u8>, account: str) -> bool fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let gone = if account == "default" { tx.exec(sql"DELETE FROM credentials WHERE id = $id")? } else { tx.exec(sql"DELETE FROM member_credentials WHERE id = $id AND profile = $account")? }
+            if gone > 0 { let _ = tx.exec(sql"DELETE FROM logins WHERE credential_id = $id")? }
+            gone > 0
+        }?
+    }
+
+    fn login(login: str, now: f64) -> Option<Vec<u8>> fails { sql.Error } {
+        let row = sql"SELECT l.credential_id, l.expires_at FROM logins l JOIN portal_credentials c ON c.id = l.credential_id WHERE l.token_hash = $login AND l.expires_at >= $now".query_opt<LoginRow>()? ?? return .None
+        let until = now + LOGIN_SECONDS.to_f64()
+        if !read_only && row.expires_at <= until - RENEW_SECONDS { let _ = sql"UPDATE logins SET expires_at = $until WHERE token_hash = $login".exec()? }
+        .Some(row.credential_id.clone())
+    }
+
+    fn start_login(id: Vec<u8>, was: i64, count: u32, login: str, now: f64) -> bool fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let next = count.to_i64()
+            let used = tx.exec(sql"UPDATE credentials SET sign_count = $next, last_used_at = $now WHERE id = $id AND sign_count = $was")?
+                + tx.exec(sql"UPDATE member_credentials SET sign_count = $next, last_used_at = $now WHERE id = $id AND sign_count = $was")?
+            if used > 0 { insert_login(tx, id, login, now)? }
+            used > 0
+        }?
+    }
+
+    fn used_passkey(id: Vec<u8>, was: i64, count: u32, now: f64) -> bool fails { sql.Error } {
+        let next = count.to_i64()
+        sql"UPDATE credentials SET sign_count = $next, last_used_at = $now WHERE id = $id AND sign_count = $was".exec()? > 0
+    }
+
+    fn copy_login(from: str, login: str, now: f64) -> bool fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let holder = credential_for(tx, from, now)?
+            if holder is .Some(id) { insert_login(tx, id, login, now)? }
+            holder.is_some()
+        }?
+    }
+
+    fn end_login(login: str) fails { sql.Error } { let _ = sql"DELETE FROM logins WHERE token_hash = $login".exec()? }
+
+    fn setup_account(link: str, now: f64) -> Option<str> fails { sql.Error } {
+        if sql"SELECT 1 FROM setup_links WHERE token_hash = $link AND expires_at >= $now".scalar_opt<i64>()?.is_some() { return .Some("default") }
+        sql"SELECT profile FROM members WHERE invite_hash = $link AND expires_at >= $now AND status = 'invited'".scalar_opt<str>()?
+    }
+
+    fn invite(new: NewInvite, now: f64) -> Invited fails { sql.Error } {
+        let until = now + SETUP_SECONDS
+        sql.tx_write { mut tx =>
+            let taken = false
+            let known: Option<str> = .None
+            let label = if new.again { new.name.clone() } else { nako_agent.text.squash(new.name) }
+            for m in tx.query_as<InvitedRow>(sql"SELECT profile, name, status FROM members")? {
+                // The owner's name for a member, which the member can't change.
+                let key = "invite-name:${m.profile}"
+                let given = json_text(tx.scalar_opt<str>(sql"SELECT value FROM meta WHERE key = $key")?)
+                let shown = if given == "" { m.profile.clone() } else { given }
+                if std.text.lower(shown) == std.text.lower(label) { taken = true }
+                if m.profile == new.account && shown == new.name && m.status != "active" { known = .Some(m.profile.clone()) }
+            }
+            let owner = json_text(tx.scalar_opt<str>(sql"SELECT value FROM meta WHERE key = 'name'")?)
+            if std.text.lower(label) == "owner" || std.text.lower(label) == std.text.lower(owner) { taken = true }
+            let size = nako_agent.text.count_chars(label)
+            if new.again {
+                if known is .None { Invited.Refused { why: "Cannot re-invite this account" } } else {
+                    let _ = tx.exec(sql"UPDATE members SET role = ${new.role}, status = 'invited', invite_hash = ${new.link}, expires_at = $until WHERE profile = ${new.account}")?
+                    Invited.Made { label }
+                }
+            } else if size == 0 || size > 40 { Invited.Refused { why: "Use a name between 1 and 40 characters" } } else if taken { Invited.Refused { why: "That name is already in use" } } else {
+                let _ = tx.exec(sql"INSERT INTO members (profile, name, role, status, invite_hash, expires_at) VALUES (${new.account}, $label, ${new.role}, 'invited', ${new.link}, $until)")?
+                let key = "invite-name:${new.account}"
+                let _ = tx.exec(sql"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, ${std.json.encode(label)})")?
+                if new.connection is .Some(contact) {
+                    let key = "invite-connection:${new.account}"
+                    let _ = tx.exec(sql"INSERT OR REPLACE INTO meta (key, value) VALUES ($key, $contact)")?
+                }
+                Invited.Made { label }
+            }
+        }?
+    }
+
+    fn set_role(account: str, role: str) -> bool fails { sql.Error } {
+        sql"UPDATE members SET role = $role WHERE profile = $account AND status = 'active'".exec()? == 1
+    }
+
+    fn members() -> Vec<TeamMember> fails { sql.Error } {
+        sql"SELECT profile AS account_id, coalesce(json_extract(value, '$$'), profile) AS name, role, status FROM members LEFT JOIN meta ON meta.key = 'invite-name:' || profile ORDER BY name".query_as<TeamMember>()?
+    }
+
+    fn revoke(account: str) fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM logins WHERE credential_id IN (SELECT id FROM member_credentials WHERE profile = $account)")?
+            let _ = tx.exec(sql"DELETE FROM member_credentials WHERE profile = $account")?
+            let _ = tx.exec(sql"DELETE FROM local_machines WHERE profile = $account")?
+            let key = "invite-connection:$account"
+            let _ = tx.exec(sql"DELETE FROM meta WHERE key = $key")?
+            let _ = tx.exec(sql"UPDATE members SET status = 'revoked', invite_hash = NULL, expires_at = NULL WHERE profile = $account")?
+        }?
+    }
+
+    fn machines(account: str) -> Vec<MachineRow> fails { sql.Error } {
+        sql"SELECT id, name, platform FROM local_machines WHERE profile = $account AND name IS NOT NULL ORDER BY name, id".query_as<MachineRow>()?
+    }
+
+    fn pair_machine(id: str, account: str, key: str, name: str, platform: str) -> Pairing fails { sql.Error } {
+        let hash = nako_gateway.sha256_hex(key)
+        sql.tx_write { mut tx =>
+            let known = tx.scalar_opt<str>(sql"SELECT id FROM local_machines WHERE profile = $account AND key_hash = $hash")?
+            if known is .Some(old) {
+                let kept = tx.scalar_opt<i64>(sql"SELECT 1 FROM local_machines WHERE id = $old AND name IS NOT NULL")?.is_some()
+                if kept { Pairing.Paired { id: old.clone() } } else { Pairing.Removed }
+            } else if (tx.scalar_opt<i64>(sql"SELECT count(*) FROM local_machines WHERE profile = $account AND name IS NOT NULL")? ?? 0) >= 32 { Pairing.Full } else {
+                let _ = tx.exec(sql"INSERT INTO local_machines (id, profile, key_hash, name, platform) VALUES ($id, $account, $hash, $name, $platform)")?
+                Pairing.Paired { id: id.clone() }
+            }
+        }?
+    }
+
+    fn has_machine(account: str, id: str, key: Option<str>) -> bool fails { sql.Error } {
+        let hash = sql"SELECT key_hash FROM local_machines WHERE profile = $account AND id = $id AND name IS NOT NULL".scalar_opt<str>()? ?? return false
+        match key { .Some(k) => hash == nako_gateway.sha256_hex(k), .None => true }
+    }
+
+    fn login_active(account: str, login: str, now: f64) -> bool fails { sql.Error } {
+        sql"SELECT 1 FROM logins l JOIN portal_credentials c ON c.id = l.credential_id WHERE c.profile = $account AND l.token_hash = $login AND l.expires_at >= $now".scalar_opt<i64>()?.is_some()
+    }
+
+    fn forget_machine(account: str, id: str) -> bool fails { sql.Error } {
+        // The row stays without a name, so its key can't pair it again by itself.
+        sql"UPDATE local_machines SET name = NULL WHERE profile = $account AND id = $id AND name IS NOT NULL".exec()? == 1
+    }
+
+    fn add_setup_link(link: str, now: f64) fails { sql.Error } {
+        sql.tx_write { mut tx =>
+            let _ = tx.exec(sql"DELETE FROM setup_links WHERE expires_at < $now")?
+            let until = now + SETUP_SECONDS
+            let _ = tx.exec(sql"INSERT INTO setup_links (token_hash, expires_at) VALUES ($link, $until)")?
+        }?
+    }
+
+    fn inbox() -> Vec<InboxItem> fails { sql.Error } { sql"SELECT id, chat, text, created_at FROM inbox ORDER BY id DESC LIMIT 200".query_as<InboxItem>()? }
+
+    fn add_push(endpoint: str, keys: str, now: f64) fails { sql.Error } {
+        let _ = sql"INSERT OR REPLACE INTO push_subscriptions (endpoint, keys_json, created_at) VALUES ($endpoint, $keys, $now)".exec()?
+    }
+
+    fn pushes() -> Vec<PushRow> fails { sql.Error } { sql"SELECT endpoint, keys_json FROM push_subscriptions".query_as<PushRow>()? }
+
+    fn remove_push(endpoint: str) fails { sql.Error } { let _ = sql"DELETE FROM push_subscriptions WHERE endpoint = $endpoint".exec()? }
+}

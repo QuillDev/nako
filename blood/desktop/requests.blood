@@ -1,0 +1,317 @@
+/// The requests inbox: what coworkers asked Nako for, and private replies to it.
+namespace nako_desktop
+
+/// `asked`, `handled` and `until` are the times as shown, worked out here from the ones above them.
+@derive(std.Json)
+pub struct OwnerRequest {
+    pub id: str,
+    pub requester: str,
+    pub place: str,
+    pub ask: str,
+    pub nako_ask: Option<str>,
+    pub link: Option<str>,
+    pub created: f64,
+    pub expires: Option<f64>,
+    pub decision: Option<str>,
+    pub response: Option<str>,
+    pub answered: Option<f64>,
+    pub expired: bool,
+    pub delivery: Option<str>,
+    pub asked: str = "",
+    pub handled: str = "",
+    pub clock: str = "",
+    pub until: str = "",
+}
+
+@derive(std.Json)
+pub struct RequestInbox { pub pending: i64, pub items: Vec<OwnerRequest>, pub reply_session: Option<str> }
+
+@derive(std.Json, Copy)
+pub struct RequestCount { pub pending: i64 }
+
+@derive(std.Json)
+pub struct RequestThread { pub lines: Vec<str> }
+
+priv fn handled_at(r: OwnerRequest) -> f64 { r.answered ?? r.expires ?? r.created }
+
+priv fn is_open(r: OwnerRequest) -> bool { r.decision is .None && !r.expired }
+
+/// Fills in the shown times and puts the newest handled request first in the history.
+pub fn arrange(inbox: RequestInbox) -> RequestInbox needs { std.sys.Clock } {
+    let open: Vec<OwnerRequest> = []
+    let done: Vec<OwnerRequest> = []
+    for r in inbox.items {
+        let row = r.clone()
+        row.asked = date_time(r.created)
+        row.handled = date_time(handled_at(r))
+        row.clock = clock_time(handled_at(r))
+        if r.expires is .Some(at) { row.until = date_time(at) }
+        if is_open(r) { open.push(move row); continue }
+        let at: u64 = 0
+        while at < done.len() && handled_at(done[at]) >= handled_at(row) { at += 1 }
+        let _ = try done.insert(at, move row)
+    }
+    open.append_move(move done)
+    RequestInbox { pending: inbox.pending, items: move open, reply_session: inbox.reply_session.clone() }
+}
+
+/// What was typed and attached in a message box that isn't showing.
+pub struct SetAside { pub text: str = "", pub files: Vec<str> = [], pub model: Option<ModelSelection> = .None }
+
+/// Swaps the message box to `now` and returns what it held.
+priv fn swap_box(mut s: State, move now: SetAside) -> SetAside {
+    let had = SetAside { text: s.draft.clone(), files: std.mem.replace(mut s.attached, now.files.clone()), model: std.mem.replace(mut s.new_model, now.model.clone()) }
+    set_draft(mut s, now.text.clone())
+    s.attached_from = 0
+    had
+}
+
+/// Closes the private reply. What was typed waits for the next time, and the chat gets its own draft back.
+pub fn close_reply(mut s: State) {
+    if s.replying.len() == 0 { return }
+    cancel_dictation(mut s)
+    s.picking = false
+    let back = std.mem.replace(mut s.aside, SetAside {})
+    let id = std.mem.replace(mut s.replying, "")
+    let had = swap_box(mut s, move back)
+    s.reply_drafts.insert(id, had)
+}
+
+pub fn toggle_reply(mut s: State, move id: str) {
+    if s.reply_sending || s.me.role != "owner" { return }
+    let closing = s.replying == id
+    close_reply(mut s)
+    if closing { return }
+    cancel_dictation(mut s)
+    keep_draft(mut s)
+    let had = s.reply_drafts.remove(id) ?? SetAside {}
+    // A chat opened since then forgot the pictures.
+    for path in had.files { let _ = s.asked.insert(path.clone()); s.file_asks.push(.Peek { path: path.clone() }) }
+    s.aside = swap_box(mut s, move had)
+    s.replying = move id
+}
+
+pub fn send_reply(mut s: State) {
+    if !can_send(s) { return }
+    s.reply_sending = true
+    s.set.error = ""
+    s.tab_asks.push(.Instruct { id: s.replying.clone(), text: s.draft.clone(), files: s.attached.clone(), model: s.new_model.clone() })
+}
+
+/// Shows the requests, and drops replies to ones that are no longer waiting.
+pub fn take_inbox(mut s: State, inbox: RequestInbox) needs { std.sys.Clock } {
+    s.pending = inbox.pending
+    let waiting: Set<str> = Set.new()
+    for r in inbox.items { if is_open(r) { let _ = waiting.insert(r.id.clone()) } }
+    if s.replying.len() > 0 && !waiting.contains(s.replying) { close_reply(mut s) }
+    for id in [k.clone() for k in s.reply_drafts.keys_view()] { if !waiting.contains(id) { let _ = s.reply_drafts.remove(id) } }
+    if s.tab == "requests" { s.set.inbox = .Some(arrange(inbox)) }
+}
+
+/// Notes where a reply's or a new chat's box is, for the menus that open beside it. Returns whether it moved.
+pub fn place_reply(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if s.replying.len() == 0 && (s.tab.len() > 0 || s.open.len() > 0) { return false }
+    let .Some(r) = scene.rect_of(if s.replying.len() > 0 { reply_id(s) } else { ui.Id.root().child("all").child("root").child("pane").child("dock").child("pill") }) else { return false }
+    if s.reply_at.x == r.x && s.reply_at.y == r.y && s.reply_at.w == r.w && s.reply_at.h == r.h { return false }
+    s.reply_at = r
+    true
+}
+
+pub fn reply_id(s: State) -> ui.Id { ui.Id.root().child("all").child("root").child("page").child("scroll-requests").child("center").child("content").child("request-${s.replying}").child("pill") }
+
+priv const LIST_PAD: f32 = 32.0
+
+/// How wide the list is in a window `w` points wide.
+pub fn requests_room(s: State, w: f32) -> f32 { std.num.min(w - side_width(s, w) - 1.0, 780.0) - 2.0 * LIST_PAD }
+
+/// One line of exactly `h` points.
+pub fn flat(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, rgb: u32, h: f32) needs { Theme } { v.text_box(key, text, .Fill, .Fixed(h), v.style(ui.Style { color: ink(rgb), font: ui.Font.sized(size, face) })) }
+
+priv fn note(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { flat(mut v, key, text, 11.0, SANS, MUTED, 12.0) }
+
+/// Words broken into lines `room` points wide and `h` points tall, inside a word when it is too long for one.
+pub fn block(mut v: ui.View<Msg>, key: str, text: str, size: f32, rgb: u32, h: f32, room: f32, face: u8 = SANS) needs { Theme } {
+    let font = ui.Font.sized(size, face)
+    let lines: Vec<str> = []
+    for part in text.replace("\r", "").split("\n") {
+        let line: str = ""
+        for word in part.split(" ") {
+            let next: str = if line.len() == 0 { word.clone() } else { "$line $word" }
+            if v.measure_text(next, font) <= room { line = next; continue }
+            if line.len() > 0 { lines.push(line) }
+            line = word.clone()
+            while v.measure_text(line, font) > room {
+                let end = std.text.next_grapheme(line, 0)
+                while end < line.len() && v.measure_text(cut(line, 0, std.text.next_grapheme(line, end)), font) <= room { end = std.text.next_grapheme(line, end) }
+                if end >= line.len() { break }
+                lines.push(cut(line, 0, end))
+                line = cut(line, end, line.len())
+            }
+        }
+        lines.push(line)
+    }
+    v.col(key, ui.Box {}) { mut v => for i in 0..lines.len() { flat(mut v, "line-$i", lines[i], size, face, rgb, h) } }
+}
+
+priv fn status_of(r: OwnerRequest) -> str {
+    match r.decision ?? "" {
+        "accept" => "Accepted",
+        "decline" => "Declined",
+        "reply" => if (r.delivery ?? "") == "sent" { "Replied" } else { "Private chat" },
+        _ => "Expired",
+    }
+}
+
+priv fn outcome_of(r: OwnerRequest) -> str {
+    let out = status_of(r)
+    if r.answered is .Some(_) { out.push(" · ${r.handled}") }
+    match r.delivery ?? "" {
+        "sent" => (),
+        "private" => (),
+        "blocked" => out.push(" · Not delivered. Check the original thread."),
+        "uncertain" => out.push(" · Delivery unconfirmed. Check the original thread."),
+        _ => out.push(" · Sending…"),
+    }
+    if (r.response ?? "").len() > 0 { out.push(" · ${r.response ?? ""}") }
+    out
+}
+
+priv fn thread_button(s: State, mut v: ui.View<Msg>, r: OwnerRequest) needs { Theme } {
+    if r.link is .Some(url) { ghost_button(mut v, "thread", "Open thread", true, .OpenLink(url.clone())); return }
+    ghost_button(mut v, "thread", if s.set.thread_of == r.id { "Close thread" } else { "Open thread" }, true, .OpenThread(r.id.clone()))
+}
+
+priv fn draw_thread(s: State, mut v: ui.View<Msg>, r: OwnerRequest, room: f32) needs { Theme } {
+    if s.set.thread_of != r.id { return }
+    let .Some(lines) = s.set.thread else { note(mut v, "loading", "Loading…"); return }
+    if lines.len() == 0 { note(mut v, "gone", "Thread unavailable.") }
+    for i in 0..lines.len() { block(mut v, "line-$i", lines[i], 14.0, TEXT, 21.0, room) }
+}
+
+priv fn draw_question(mut v: ui.View<Msg>, question: str, room: f32) needs { Theme } {
+    v.col("nako", ui.Box { gap: 2.0 }) { mut v =>
+        flat(mut v, "who", "Nako asks", 14.0, SANS_MEDIUM, TEXT, 21.0)
+        block(mut v, "text", question, 14.0, TEXT, 21.0, room)
+    }
+}
+
+priv fn draw_ask(s: State, mut v: ui.View<Msg>, r: OwnerRequest, room: f32) needs { Theme } {
+    // The thread shows the same words, unless the request needs doing by hand.
+    let thread = s.set.thread_of == r.id && s.set.thread is .Some(lines) && lines.len() > 0
+    if thread && r.expires is .None { return }
+    let key = "ask ${r.id}"
+    let full = s.expanded.contains(key)
+    if !r.ask.contains("\n") && v.measure_text(r.ask, ui.Font.sized(14.0, SANS)) <= room { flat(mut v, "ask", r.ask, 14.0, SANS, TEXT, 21.0); return }
+    v.col("long", ui.Box { gap: 4.0 }) { mut v =>
+        if full { block(mut v, "ask", r.ask, 14.0, TEXT, 21.0, room) } else { flat(mut v, "ask", r.ask.replace("\n", " "), 14.0, SANS, TEXT, 21.0) }
+        v.row("more", ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, hover_bg: veil(0.06) }) }) { mut v =>
+            v.on_click(.Toggle(key.clone()))
+            words_in(mut v, "text", if full { "Show less" } else { "Show more" }, 11.0, SANS_MEDIUM, TEXT)
+        }
+    }
+}
+
+priv fn draw_open_request(s: State, mut v: ui.View<Msg>, r: OwnerRequest, room: f32) needs { Theme } {
+    let open = s.replying == r.id
+    let beside = room - 48.0
+    v.col("request-${r.id}", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 20.0, right: 0.0, bottom: 19.0 } }) { mut v =>
+        v.row("head", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("who", ui.Box { gap: 3.0 }) { mut v =>
+                flat(mut v, "name", r.requester, 14.0, SANS_MEDIUM, TEXT, 21.0)
+                note(mut v, "place", "${r.place} · ${r.asked}")
+            }
+            thread_button(s, mut v, r)
+        }
+        if r.nako_ask is .Some(_) { v.col("words", ui.Box { gap: 12.0 }) { mut v => draw_ask(s, mut v, r, room); draw_thread(s, mut v, r, room) } }
+        v.row("body", ui.Box { gap: 18.0 }) { mut v =>
+            v.col("beside", ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: 4.5, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if r.nako_ask is .Some(question) { draw_question(mut v, question, beside) } else { draw_ask(s, mut v, r, beside); draw_thread(s, mut v, r, beside) }
+            }
+            v.row("respond", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 15.0, bg: ink(SECOND), hover_bg: edge_on(SECOND, 0.06) }) }) { mut v =>
+                v.on_click(.ReplyTo(r.id.clone()))
+                v.describe(0, if open { "Close composer" } else { "Respond privately" })
+                icon_in(s, mut v, "icon", if open { "chevron_up" } else { "chevron_down" }, 20.0, 1.0)
+            }
+        }
+        if r.until.len() > 0 { note(mut v, "until", "Expires ${r.until}. Verify and act manually.") }
+        if open { draw_composer(s, mut v) }
+    }
+    v.rect("rule-${r.id}", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+}
+
+priv fn draw_past_request(s: State, mut v: ui.View<Msg>, r: OwnerRequest, room: f32) needs { Theme } {
+    let key = "past ${r.id}"
+    let open = s.expanded.contains(key)
+    let status = status_of(r)
+    v.rect("rule-${r.id}", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) })
+    v.row("past-${r.id}", ui.Box { min_h: 35.0, gap: 12.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 5.5, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Toggle(key.clone()))
+        v.row("who", ui.Box { w: .Fixed(114.0) }) { mut v => if open { block(mut v, "name", r.requester, 13.0, TEXT, 19.5, 114.0, SANS_MEDIUM) } else { flat(mut v, "name", r.requester, 13.0, SANS_MEDIUM, TEXT, 19.5) } }
+        let wide = v.measure_text(status, ui.Font.sized(11.0, SANS)) + 1.0
+        if open { v.col("ask", ui.Box { pad: ui.Insets.xy(0.0, 7.0) }) { mut v => block(mut v, "text", r.ask, 13.0, TEXT, 19.5, room - 126.0 - wide - 24.0 - 56.0 - 41.0) } } else { flat(mut v, "ask", r.ask.replace("\n", " "), 13.0, SANS, TEXT, 19.5) }
+        words_in(mut v, "status", status, 11.0, SANS, MUTED)
+        v.row("when", ui.Box { w: .Fixed(56.0), justify: .End }) { mut v => words_in(mut v, "text", r.clock, 11.0, SANS, MUTED) }
+        v.row("arrow", ui.Box { w: .Fixed(23.5), justify: .End }) { mut v => icon_in(s, mut v, "icon", if open { "chevron_down" } else { "chevron_right" }, 14.0, 0.6) }
+    }
+    if !open { return }
+    v.col("detail-${r.id}", ui.Box { gap: 4.0, pad: ui.Insets { left: 126.0, top: 4.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+        let wide = room - 126.0
+        if r.nako_ask is .Some(question) { v.col("asked", ui.Box { pad: ui.Insets.xy(0.0, 6.0) }) { mut v => draw_question(mut v, question, wide) } }
+        v.row("meta", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                note(mut v, "place", "${r.place} · ${r.asked}")
+                if r.until.len() > 0 { note(mut v, "until", "${if r.expired { "Expired" } else { "Expires" }} ${r.until}. Verify and act manually.") }
+                if r.decision is .Some(_) { block(mut v, "outcome", outcome_of(r), 11.0, MUTED, 12.0, wide - 100.0) }
+            }
+            thread_button(s, mut v, r)
+        }
+        draw_thread(s, mut v, r, wide)
+    }
+}
+
+/// A full page with a title and a refresh button, for what isn't a chat or a setting.
+@inline
+pub fn page_in(s: State, mut v: ui.View<Msg>, title: str, most: f32, extra: |mut ui.View<Msg>| -> (), body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.col("page", ui.Box { h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            line_in(mut v, "title", title, 14.0, SANS_MEDIUM, TEXT)
+            icon_button(s, mut v, "reload", "refresh", "Refresh", .ReloadTab)
+            extra(mut v)
+            draw_captions(s, mut v)
+        }
+        drags_window(s, mut v)
+        v.scroll("scroll-${s.tab}", ui.Box { h: .Fill }) { mut v =>
+            v.col("center", ui.Box { align: if s.tab == "requests" { .Start } else { .Center } }) { mut v =>
+                v.col("content", ui.Box { max_w: most, pad: ui.Insets { left: 32.0, top: 0.0, right: 32.0, bottom: 32.0 } }) { mut v =>
+                    if s.set.error.len() > 0 && s.tab != "requests" { words_in(mut v, "error", s.set.error, 13.0, SANS, DANGER) }
+                    body(mut v)
+                }
+            }
+        }
+    }
+}
+
+pub fn draw_requests(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    page_in(s, mut v, "Requests", 780.0, { mut _v => () }) { mut v =>
+        let room = requests_room(s, v.width())
+        if s.set.error.len() > 0 { v.col("error", ui.Box { pad: ui.Insets { left: 0.0, top: 16.0, right: 0.0, bottom: 0.0 } }) { mut v => block(mut v, "text", s.set.error, 11.0, MUTED, 12.0, room) } }
+        let .Some(inbox) = s.set.inbox else {
+            if s.set.error.len() == 0 { v.col("loading", ui.Box { pad: ui.Insets { left: 0.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v => draw_waiting(mut v, 4, true, room) } }
+            return
+        }
+        if inbox.items.len() == 0 { v.row("none", ui.Box { pad: ui.Insets.xy(0.0, 12.0) }) { mut v => note(mut v, "text", "No pending requests.") } }
+        for r in inbox.items { if is_open(r) { draw_open_request(s, mut v, r, room) } }
+        if !inbox.items.any({ r => !is_open(r) }) { return }
+        let open = s.expanded.contains("history")
+        v.row("history", ui.Box { h: .Fixed(31.0), align: .Center }) { mut v =>
+            v.on_click(.Toggle("history"))
+            words_in(mut v, "text", "History", 13.0, SANS_MEDIUM, TEXT)
+            v.spacer("gap", .Fixed(13.0), .Fixed(1.0))
+            icon_in(s, mut v, "arrow", if open { "chevron_down" } else { "chevron_right" }, 14.0, 0.6)
+            v.spacer("space", .Fill, .Fixed(1.0))
+            if inbox.pending == 0 { words_in(mut v, "none", "No pending requests.", 11.0, SANS, MUTED) }
+        }
+        if open { for r in inbox.items { if !is_open(r) { draw_past_request(s, mut v, r, room) } } }
+    }
+}

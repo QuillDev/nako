@@ -1,0 +1,257 @@
+/// Who sent a Slack message and who can see the chat. Slack's own answers are fetched first, off the
+/// database thread. The settings are read after that, so a change made during the fetch still counts.
+namespace nako_gateway
+
+/// This installation: its workspace, the bot's user and the owner's account.
+pub struct SlackSelf { pub team: str, pub bot_user: str, pub my_account: str }
+
+/// `tz` is the time zone they set in Slack, or "".
+pub struct SlackPerson { pub internal: bool, pub name: str, pub email: str, pub tz: str = "" }
+
+/// What Slack says about one person in one channel. `channel_type` is "channel", "mpim" or "".
+pub struct SlackFacts { pub user: str, pub channel: str, pub person: Option<SlackPerson>, pub member: bool, pub channel_type: str }
+
+priv fn one(key: str, value: str) -> std.json.Value { json_object([key.clone()], [json_str(value)]) }
+
+/// A field that may be missing but must have the right type when it is there.
+priv fn text_or_missing(v: std.json.Value, key: str) -> bool { !json_has(v, key) || json_get(v, key).is_str() }
+
+priv fn flag_or_missing(v: std.json.Value, key: str) -> bool { !json_has(v, key) || json_get(v, key).is_bool() }
+
+priv fn is_false(v: std.json.Value, key: str) -> bool { json_get(v, key).as_bool() == Option<bool>.Some(false) }
+
+/// Slack's record of an active human, or none. Fails when Slack can't answer now.
+pub fn slack_user(user: str) -> Option<std.json.Value> needs { SlackWeb } fails { Refused } {
+    if user == "USLACKBOT" { return .None }
+    let r = SlackWeb.send("users.info", one("user", user), false)?
+    if r.status == 429 || r.status >= 500 { fail Refused { why: "Slack user lookup unavailable" } }
+    if r.status < 200 || r.status >= 300 || !json_flag(r.body, "ok") { return .None }
+    let u = json_get(r.body, "user")
+    if (json_text(u, "id") ?? "") != user || !is_false(u, "is_bot") || !is_false(u, "deleted") { return .None }
+    if json_has(u, "is_app_user") && !is_false(u, "is_app_user") { return .None }
+    for key in ["name", "real_name", "team_id", "tz"] { if !text_or_missing(u, key) { return .None } }
+    for key in ["is_restricted", "is_ultra_restricted", "is_stranger", "is_email_confirmed"] { if !flag_or_missing(u, key) { return .None } }
+    let profile = json_get(u, "profile")
+    if json_has(u, "profile") && (!profile.is_object() || !text_or_missing(profile, "display_name")) { return .None }
+    .Some(u)
+}
+
+/// What a person goes by, from Slack's record of them.
+priv fn slack_name(u: std.json.Value) -> str {
+    let name = json_text(json_get(u, "profile"), "display_name") ?? ""
+    if name.len() == 0 { name = json_text(u, "real_name") ?? "" }
+    if name.len() == 0 { name = json_text(u, "name") ?? "" }
+    name
+}
+
+/// An active human, or none. Fails when Slack can't answer now.
+pub fn slack_person(me: SlackSelf, user: str) -> Option<SlackPerson> needs { SlackWeb } fails { Refused } {
+    let u = slack_user(user)? ?? return .None
+    let profile = json_get(u, "profile")
+    let name = slack_name(u)
+    // The event's team is the app's own, not a Slack Connect sender's home workspace.
+    let internal = me.team.len() > 0 && (json_text(u, "team_id") ?? "") == me.team && is_false(u, "is_restricted") && is_false(u, "is_ultra_restricted") && !json_flag(u, "is_stranger")
+    let email = std.text.lower(json_text(profile, "email") ?? "")
+    let confirmed = internal && json_flag(u, "is_email_confirmed") && is_email(email)
+    .Some(SlackPerson { internal, name, email: if confirmed { email } else { "" }, tz: json_text(u, "tz") ?? "" })
+}
+
+/// The DM Slack opens for exactly this person.
+pub fn slack_dm(user: str) -> str needs { SlackWeb } fails { Refused } {
+    let r = slack_read("conversations.open", one("users", user))? ?? fail Refused { why: "Slack is rate limiting" }
+    let id = json_text(json_get(r, "channel"), "id") ?? ""
+    if !is_platform_id(id, "D", 1, NO_LIMIT) { fail Refused { why: "Slack opened no DM" } }
+    id
+}
+
+/// Every member of a channel, across pages.
+pub fn slack_members(channel: str) -> Vec<str> needs { SlackWeb } fails { Refused } {
+    let out: Vec<str> = []
+    let cursor: str = ""
+    let seen: Set<str> = Set.new()
+    while true {
+        let body = json_object(["channel", "cursor", "limit"], [json_str(channel), json_str(cursor), std.json.Value.from_i64(200)])
+        let page = slack_read("conversations.members", body)? ?? fail Refused { why: "Slack is rate limiting" }
+        for id in string_list(json_get(page, "members"))? { out.push(id.clone()) }
+        cursor = json_text(json_get(page, "response_metadata"), "next_cursor") ?? ""
+        if cursor.len() == 0 { break }
+        if !seen.insert(cursor.clone()) { fail Refused { why: "Slack repeated a page" } }
+    }
+    out
+}
+
+/// The one active person in the workspace who goes by this name. None when nobody does, or more than one.
+pub fn slack_recipient(name: str) -> Option<str> needs { SlackWeb } fails { Refused } {
+    let wanted = std.text.lower(name)
+    let found: Option<str> = .None
+    let cursor: str = ""
+    let seen: Set<str> = Set.new()
+    while true {
+        let page = slack_read("users.list", json_object(["cursor", "limit"], [json_str(cursor), std.json.Value.from_i64(200)]))? ?? fail Refused { why: "Slack is rate limiting" }
+        let members = json_get(page, "members")
+        if !members.is_array() { fail Refused { why: "Slack users.list failed" } }
+        for i in 0..members.len() {
+            let .Some(item) = members.at_view(i) else { continue }
+            let u = item.to_owned()
+            let profile = json_get(u, "profile")
+            let id = json_text(u, "id") ?? fail Refused { why: "Slack users.list failed" }
+            let good = text_or_missing(u, "name") && text_or_missing(u, "real_name") && flag_or_missing(u, "deleted") && flag_or_missing(u, "is_bot")
+            if !good || (json_has(u, "profile") && (!profile.is_object() || !text_or_missing(profile, "display_name"))) { fail Refused { why: "Slack users.list failed" } }
+            if json_flag(u, "deleted") || json_flag(u, "is_bot") { continue }
+            let real = json_text(u, "real_name")
+            let names: Vec<Option<str>> = [json_text(u, "name"), real.clone(), json_text(profile, "display_name")]
+            if real is .Some(full) { names.push(.Some(full.split(" ")[0].clone())) }
+            if !names.any({ n => n is .Some(text) && std.text.lower(text) == wanted }) { continue }
+            if found is .Some(other) && other != id { return .None }
+            found = .Some(id)
+        }
+        cursor = json_text(json_get(page, "response_metadata"), "next_cursor") ?? ""
+        if cursor.len() == 0 { return found }
+        if !seen.insert(cursor.clone()) { fail Refused { why: "Slack repeated a page" } }
+    }
+    .None
+}
+
+/// "channel" or "mpim" for a channel the bot is in that no other workspace can see, else "".
+pub fn slack_channel_type(channel: str) -> str needs { SlackWeb } fails { Refused } {
+    let r = slack_read("conversations.info", one("channel", channel))? ?? return ""
+    channel_type_of(channel, json_get(r, "channel"))
+}
+
+/// The same check for a private channel that isn't a group DM.
+pub fn slack_private_channel(channel: str) -> bool needs { SlackWeb } fails { Refused } {
+    let r = slack_read("conversations.info", one("channel", channel))? ?? return false
+    let c = json_get(r, "channel")
+    channel_type_of(channel, c) == "channel" && json_flag(c, "is_private")
+}
+
+priv fn channel_type_of(channel: str, c: std.json.Value) -> str {
+    if (json_text(c, "id") ?? "") != channel || !json_flag(c, "is_member") || !is_false(c, "is_shared") || !is_false(c, "is_ext_shared") || !is_false(c, "is_im") { return "" }
+    if !json_get(c, "is_mpim").is_bool() || !json_get(c, "is_private").is_bool() || !flag_or_missing(c, "is_channel") || !flag_or_missing(c, "is_group") { return "" }
+    if json_flag(c, "is_mpim") { return "mpim" }
+    if json_flag(c, "is_channel") || json_flag(c, "is_group") { "channel" } else { "" }
+}
+
+/// What Slack says about a channel, for a reply that has no single reader.
+pub fn slack_channel_facts(channel: str) -> SlackFacts needs { SlackWeb } fails { Refused } {
+    SlackFacts { user: "", channel: channel.clone(), person: .None, member: false, channel_type: slack_channel_type(channel)? }
+}
+
+/// Asks Slack about a person in a channel. A person outside the workspace is not looked up further.
+pub fn slack_facts(me: SlackSelf, user: str, channel: str) -> SlackFacts needs { SlackWeb } fails { Refused } {
+    let person = slack_person(me, user)?
+    let internal = match person { .Some(p) => p.internal, .None => false }
+    let member = false
+    let kind: str = ""
+    if internal {
+        if channel.starts_with("D") { member = slack_dm(user)? == channel } else {
+            kind = slack_channel_type(channel)?
+            if kind.len() > 0 { member = slack_members(channel)?.contains(user) }
+        }
+    }
+    SlackFacts { user: user.clone(), channel: channel.clone(), person, member, channel_type: kind }
+}
+
+pub enum SlackIdentity { Nobody, Owner, Draft, Member { token: str }, Guest }
+
+priv fn identity_text(i: SlackIdentity) -> str {
+    match i { .Owner => "self", .Draft => "draft", .Guest => "guest", .Member { token } => token.clone(), .Nobody => "" }
+}
+
+/// The configured owner can never fall through to a member link, even after losing admin.
+pub fn slack_identity(c: Config, me: SlackSelf, sender: str, channel: str) -> SlackIdentity needs { sql.Db } fails { sql.Error, Refused } {
+    if sender == me.bot_user || !is_slack_user(sender) || access_list("slack-blocked")?.contains(sender) || !c.module_enabled("slack") { return .Nobody }
+    let owner = c.my_account("slack") ?? ""
+    if sender == owner || sender == me.my_account {
+        return if sender == owner && sender == me.my_account && access_list("slack-admins")?.contains(sender) { .Owner } else { .Nobody }
+    }
+    if work_identity(c, "slack", sender)?.token is .Some(token) { return .Member { token } }
+    let target = json_get(json_get(c.slack(), "draft_channels"), channel)
+    let listed = access_list("slack-users")?.contains(sender)
+    if channel.len() > 0 && json_text(c.slack(), "team_preset") is .Some(_) && target.is_object() && (json_text(target, "team") ?? "") == me.team &&
+        draft_requester(target, sender, true) && person_for(c, "slack", sender) is .None && !(listed && workspace_enabled(c)) { return .Draft }
+    if workspace_enabled(c) { .Guest } else { .Nobody }
+}
+
+/// Whether the access list lets this identity chat.
+pub fn slack_allowed(c: Config, sender: str, who: SlackIdentity) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let users = access_list("slack-users")?
+    match who {
+        .Nobody => false,
+        .Draft => !users.contains(sender),
+        .Owner => users.contains(sender) || users.len() == 0,
+        .Member { .. } | .Guest => users.contains(sender) && workspace_enabled(c),
+    }
+}
+
+/// Whether a teammate may work in this channel, by Slack's answers and the settings as they are now.
+pub fn slack_in_workspace(c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if !(who is .Member { .. }) && !(who is .Guest) { return false }
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    if !internal || !f.member || (!f.channel.starts_with("D") && f.channel_type != "channel") { return false }
+    if (default_team(c) ?? "") != me.team || me.team.len() == 0 { return false }
+    if !access_list("slack-users")?.contains(f.user) || access_list("slack-blocked")?.contains(f.user) { return false }
+    identity_text(who) == (work_identity(c, "slack", f.user)?.token ?? "guest") && slack_workspace(c, f.user, f.channel)
+}
+
+/// The end of a chat key: who is speaking and under which policy. None when they can't chat here.
+pub fn slack_suffix(c: Config, me: SlackSelf, who: SlackIdentity, f: SlackFacts, workspace: Option<Workspace>) -> Option<str>
+    needs { sql.Db } fails { sql.Error, Refused }
+{
+    let dm = f.channel.starts_with("D")
+    if who is .Nobody { return .None }
+    if who is .Owner { return .Some(":${if dm { "owner" } else { "owner-channel" }}:${f.user}") }
+    let listed = access_list("slack-users")?.contains(f.user)
+    let internal = match f.person { .Some(p) => p.internal, .None => false }
+    let known = workspace is .Some(_) || (dm && listed && internal && (default_team(c) ?? "") == me.team)
+    let profile = slack_profile(c, f.user, known)
+    if profile is .Some(p) && (p.team != me.team || !listed || (!dm && f.channel_type != "channel")) { return .None }
+    .Some(":${identity_text(who)}${profile_scope(c, profile, workspace, .Some(f.user.clone()))}:${if dm { "dm" } else { "team" }}:${f.user}")
+}
+
+/// `user` is "" for a shared thread.
+pub struct SlackChat { pub base: str, pub suffix: str, pub user: str }
+
+/// Splits a chat key into where it is and who it belongs to.
+pub fn parse_slack_chat(chat: str) -> Option<SlackChat> {
+    let m = regex.compile_pcre(r":(?:shared|(?:owner(?:-channel)?|(?:guest|draft|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team)):([UW][A-Z0-9]+))\z") ?? return .None
+    let caps = m.captures_at(chat, 0) ?? return .None
+    let whole = caps[0] ?? return .None
+    let base: str = chat[0..whole.lo].clone()
+    let user: str = match caps[1] { .Some(at) => chat[at.lo..at.hi].clone(), .None => if is_shared_key("slack", chat) { "" } else { return .None } }
+    let channel = chat_channel(base)
+    if !is_platform_id(channel, "CDG", 1, NO_LIMIT) { return .None }
+    if channel.len() < base.len() && !is_timestamp(base[channel.len() + 1..base.len()], NO_LIMIT, NO_LIMIT) { return .None }
+    .Some(SlackChat { base, suffix: chat[whole.lo..chat.len()].clone(), user })
+}
+
+/// Whether this is still a shared thread in a channel no other workspace can see.
+priv fn shared_thread_current(c: Config, chat: str, f: SlackFacts) -> bool {
+    is_shared_key("slack", chat) && f.channel == chat_channel(chat) && f.channel_type == "channel" && shares_threads(c, f.channel)
+}
+
+/// Whether a note about changed access may still go to a chat's sender. The change also changed the chat key. The note holds no work,
+/// so someone who may still work in the channel gets it.
+pub fn slack_notice_allowed(me: SlackSelf, chat: str, f: SlackFacts) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let at = parse_slack_chat(chat) ?? return false
+    if f.user.len() == 0 || at.user != f.user || chat_channel(at.base) != f.channel { return false }
+    let c = get_config()?
+    let who = slack_identity(c, me, f.user, f.channel)?
+    slack_allowed(c, f.user, who)? && (slack_in_workspace(c, me, who, f)? || (who is .Draft && is_inside(f)))
+}
+
+/// Whether this chat key is still exactly the one its sender would get now. Checked before every reply.
+pub fn slack_chat_current(me: SlackSelf, chat: str, f: SlackFacts, linked_turn: Option<str>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(at) = parse_slack_chat(chat) else { return false }
+    let shared = at.suffix == SHARED
+    if f.user.len() == 0 || (!shared && at.user != f.user) || chat_channel(at.base) != f.channel { return false }
+    let c = get_config()?
+    let who = slack_identity(c, me, f.user, f.channel)?
+    if who is .Nobody || !slack_allowed(c, f.user, who)? { return false }
+    if shared { return shared_thread_current(c, chat, f) && (who is .Owner || slack_in_workspace(c, me, who, f)?) }
+    let workspace: Option<Workspace> = .None
+    if at.suffix.contains(":p") && slack_in_workspace(c, me, who, f)? { workspace = .Some(Workspace { channel: .Some(f.channel.clone()), linked_turn: linked_turn.clone() }) }
+    // Only the owner and draft-only senders can pass without a verified workspace.
+    if workspace is .None && !(who is .Owner) && !(who is .Draft && is_inside(f)) { return false }
+    match slack_suffix(c, me, who, f, workspace)? { .Some(now) => now == at.suffix, .None => false }
+}

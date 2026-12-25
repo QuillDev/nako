@@ -1,0 +1,17 @@
+/// The model that answers members who connected no provider of their own.
+namespace nako_gateway
+
+/// The team's preset for members of the team workspace, else the owner's first default model that isn't a subscription.
+pub fn member_shared_model(reach: nako_agent.model.Reach, account: str) -> Option<nako_agent.model.Choice>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let c = get_config()?
+    if json_text(c.slack(), "team_preset") is .Some(id) && id != "" && portal_team_workspace(c, account) {
+        let found = [p.clone() for p in nako_agent.model.read_presets()? if p.id == id]
+        if found.len() != 1 || !is_shared_model(c, "portal", nako_agent.model.canonical_provider(found[0].provider), found[0].model) { fail Refused { why: "Shared preset unavailable" } }
+        return .Some(nako_agent.model.Choice { provider: found[0].provider.clone(), model: found[0].model.clone() })
+    }
+    let routes = try { nako_agent.model.default_routes(reach, c.root, false)? } catch { nako_agent.vault.BadToken { why } => fail Refused { why } }
+    let own: [str; 3] = ["openai-codex", "claude-subscription", "antigravity"]
+    match routes.find({ r => !own.any({ o => o == r.provider }) }) { .Some(r) => .Some(nako_agent.model.Choice { provider: r.provider.clone(), model: r.model.clone() }), .None => .None }
+}

@@ -1,0 +1,110 @@
+/// Ties a Dive call to the viewer it was started from. The call has the computer only while that viewer holds its lease, so whatever
+/// ends the viewer, its sharing or either sign-in ends the call.
+namespace nako_server
+
+/// A viewer that closed while Dive had its computer. `asked_at` is when its client was last heard from.
+pub struct DiveOver { pub lease: str, pub why: str, pub framed_at: u64, pub polled_at: u64, pub asked_at: u64, pub waiting: u64 }
+
+/// Nobody has the computer now.
+pub fn MachineViewer.free(mut v: MachineViewer) { v.lease = ""; v.mode = ""; v.for_dive = [] }
+
+/// Ends the calls whose viewer is gone.
+pub fn tie_dives(mut r: Realm, now: u64) needs { std.sys.Random } {
+    for o in std.mem.replace(mut r.machines.dives_over, []) {
+        let n: Vec<std.json.Value> = [std.json.Value.from_u64(ms_since(at, now)) for at in [o.framed_at, o.polled_at, o.asked_at]]
+        r.dives.stop_for(o.lease, js_object([("reason", js_text(o.why)), ("sinceVideoMs", n[0].clone()), ("sinceCheckInMs", n[1].clone()), ("sinceUpdateMs", n[2].clone()), ("waitingForInput", std.json.Value.from_u64(o.waiting))]))
+    }
+    for lease in [s.lease.id.clone() for s in r.dives.sessions if s.lease.desk.is_none()] { if !r.machines.viewers.any({ v => v.lease == lease }) { r.dives.stop(lease, "The viewer closed") } }
+    tie_hosted(mut r, now)
+}
+
+/// Gives the call the newest picture and the computer its next input. `hand` is the input it hasn't confirmed, and when that was sent.
+pub fn pass_screen(mut r: Realm, lease: str, mut hand: Option<(u32, u64)>, now: u64) needs { std.sys.Net } {
+    let i = r.dives.at(lease) ?? return
+    let machine = r.dives.sessions[i].lease.machine.clone()
+    r.machines.hear_view(machine, now)
+    let v = r.machines.viewers.find_index({ v => v.lease == lease }) ?? return
+    let jpeg = std.mem.replace(mut r.machines.viewers[v].for_dive, [])
+    if jpeg.len() > 0 {
+        r.dives.sessions[i].call.frame(jpeg, now)
+        r.dives.sessions[i].picture = jpeg
+        r.dives.sessions[i].picture_at = now
+    }
+    if hand is .Some((sequence, at)) {
+        if r.machines.viewers[v].answer_to(sequence) is .Some(ok) { hand = .None; r.dives.sessions[i].call.receipt(ok, now) }
+        else if now >= at + ANSWER_NS { r.machines.close_view(machine, 1011, NO_RECEIPT) }
+        return
+    }
+    let events = r.dives.sessions[i].call.next_input(now) ?? return
+    let good: Option<()> = try check_events(events)
+    if good.is_none() { r.dives.sessions[i].call.receipt(false, now); return }
+    hand = .Some((r.machines.viewers[v].send(std.text.join([event_json(e).encode() for e in events], ",")), now))
+    r.machines.hear_view(machine, now)
+}
+
+/// After a call ended by itself: the computer lets go of what it held, and only then may its viewer do anything else.
+pub fn release_dive(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) needs { std.sys.Net, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    if realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].lease.desk.is_some(), .None => false } }) { realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) } }; return }
+    let held: Option<(str, str)> = realm.with_mutex { mut r =>
+        if r.dives.at(lease) is .Some(i) { r.dives.hear_one(i, now) }
+        for v in r.machines.viewers { if v.lease == lease { return .Some((v.machine.clone(), v.ticket.clone())) } }
+        .None
+    }
+    if held is .Some((machine, ticket)) && !is_closing(realm) {
+        let done = try { send_input(machine, ticket, "", realm)? } catch { _ => false }
+        realm.with_mutex { mut r =>
+            let v = r.machines.viewers.find_index({ v => v.lease == lease }) ?? return
+            if !done { r.machines.close_view(machine, 1011, NOT_LET_GO); return }
+            if r.dives.at(lease) is .Some(i) { r.machines.viewers[v].status = .Some(r.dives.sessions[i].status(now)) }
+            r.machines.viewers[v].free()
+        }
+    }
+    realm.with_mutex { mut r => r.dives.stop(lease, "Dive ended") }
+}
+
+/// Waits while `release_dive` is at work on this viewer.
+priv fn await_dive_release(ticket: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Clock } fails { Refused } {
+    let until = std.sys.Clock.now() + ANSWER_NS + 2_000_000_000
+    while realm.with_mutex({ mut r =>
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket }) ?? return false
+        if !r.machines.viewers[i].is_diving() { return false }
+        let at = r.dives.at(r.machines.viewers[i].lease) ?? return false
+        !r.dives.sessions[at].is_live() || r.dives.sessions[at].call.is_closed()
+    }) {
+        if std.sys.Clock.now() >= until || is_closing(realm) { fail disconnected() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Starts Dive on a viewer's computer or tells it something more.
+priv fn tell_dive_session(t: MachineTicket, id: str, ticket: str, kind: str, text: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let running = realm.with_mutex { mut r => r.machines.viewers.any({ v => v.ticket == ticket && v.lease != "" }) }
+    // The computer has to drop what the owner was doing first.
+    if !running && !send_input(id, ticket, "", realm)? { fail disconnected() }
+    let fresh = new_uuid() ?? fail Refused { status: 500, message: "" }
+    let started_at = nako_gateway.iso_time(std.sys.Clock.wall().ns / 1_000_000).replace("+00:00", "Z")
+    let now = std.sys.Clock.now()
+    // 0 when it is gone, 1 while the call goes on, 2 when it couldn't start.
+    let came: u64 = realm.with_mutex { mut r =>
+        let i = r.machines.viewers.find_index({ v => v.ticket == ticket && v.peer.len() > 0 }) ?? return 0
+        let (w, h) = r.machines.viewers[i].screen ?? return 0
+        // It ended meanwhile, and its viewer is about to be let go.
+        if running && r.machines.viewers[i].lease == "" { return 1 }
+        if !running {
+            r.machines.viewers[i].lease = fresh.clone()
+            r.machines.viewers[i].mode = kind.clone()
+            let _ = r.machines.last.modify(id) { mut l => l.lease = fresh.clone() }
+        }
+        let lease = r.machines.viewers[i].lease.clone()
+        let shown = r.dives.command(DiveLease { id: lease.clone(), account: t.account.clone(), machine: id.clone(), display: DiveDisplay { macos: t.macos, width: w, height: h } }, kind, text, pcm, t.logs, started_at, now)
+        r.machines.viewers[i].status = .Some(shown.clone())
+        if running || nako_gateway.json_flag(shown, "active") { return 1 }
+        r.machines.viewers[i].free()
+        r.dives.fresh.retain { l => l != lease }
+        r.dives.stop(lease, "It couldn't start")
+        2
+    }
+    if came == 0 { fail disconnected() }
+    if came == 2 && !send_input(id, ticket, "", realm)? { realm.with_mutex { mut r => r.machines.close_view(id, 1011, NOT_LET_GO) }; fail disconnected() }
+}

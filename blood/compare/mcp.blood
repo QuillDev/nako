@@ -1,0 +1,81 @@
+/// Drives one command-run MCP server through its channel, for mcp.py.
+namespace nako_compare
+
+fn ask_server(asks: std.sync.Channel<nako_agent.mcp.Ask>, method: str, params: str, timeout_ms: u64) -> nako_agent.mcp.Answer {
+    nako_agent.mcp.request(asks, method, std.json.Value.parse(params) ?? .Null, "", timeout_ms)
+}
+
+fn show_answer(mut out: Vec<Vec<std.json.Value>>, what: str, a: nako_agent.mcp.Answer) { out.push([t(what), a.result.clone(), t(a.error)]) }
+
+fn serve_mcp(c: nako_agent.mcp.ServerConfig, asks: std.sync.Channel<nako_agent.mcp.Ask>) -> str needs { std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    try { nako_agent.mcp.run_stdio(c, [("WORD", "filled")], asks)? } catch { std.sys.IoError { kind, .. } => "couldn't start: $kind" }
+}
+
+fn run_mcp(program: str, script: str)
+    needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState } fails { std.sys.IoError }
+{
+    let asks: std.sync.Channel<nako_agent.mcp.Ask> = std.sync.Channel.unbounded()
+    let c = nako_agent.mcp.ServerConfig { name: "made-up", command: program.clone(), args: [script.clone()], env: [("GIVEN", "$${WORD}")] }
+    let out: Vec<Vec<std.json.Value>> = []
+    let tail = scope {
+        let server = fork { serve_mcp(c, asks) }
+        show_answer(mut out, "initialize", ask_server(asks, "initialize", nako_agent.mcp.hello().encode(), 5000))
+        show_answer(mut out, "ready", ask_server(asks, "notifications/initialized", "null", 5000))
+        show_answer(mut out, "env", ask_server(asks, "env", "{}", 5000))
+        let started = std.sys.Clock.now()
+        let slow = fork { ask_server(asks, "slow", "{}", 5000) }
+        let quick = fork { ask_server(asks, "quick", "{}", 5000) }
+        show_answer(mut out, "quick", quick.join_ok())
+        let quick_ms = (std.sys.Clock.now() - started) / 1_000_000
+        show_answer(mut out, "slow", slow.join_ok())
+        out.push([t("quick first"), .Bool { value: quick_ms < 400 }])
+        show_answer(mut out, "refused", ask_server(asks, "refuse", "{}", 5000))
+        show_answer(mut out, "late", ask_server(asks, "never", "{}", 300))
+        show_answer(mut out, "cancelled", ask_server(asks, "cancelled", "{}", 5000))
+        show_answer(mut out, "big", ask_server(asks, "big", "{\"pad\":\"${std.text.repeat("x", 300_000)}\"}", 5000))
+        show_answer(mut out, "crash", ask_server(asks, "crash", "{}", 5000))
+        asks.close()
+        server.join_ok()
+    }
+    nako_agent.mcp.close_asks(move asks)
+    for row in out { line(row)? }
+    line([t("tail"), t(tail)])?
+}
+
+/// The same, against a server over HTTP.
+fn run_mcp_http(url: str)
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { std.sys.IoError }
+{
+    let r = nako_agent.mcp.Remote { url: "$url/mcp", headers: [("X-Own", "yes")], token: "made-up" }
+    let first = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, r, .Some(0), "initialize", nako_agent.mcp.hello(), "", 5000)
+    line([t("initialize"), first.answer.result.clone(), t(first.answer.error)])?
+    r.session = first.session.clone()
+    r.protocol = "2025-11-25"
+    let ready = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, r, .None, "notifications/initialized", .Null, "", 5000)
+    line([t("ready"), ready.answer.result.clone(), t(ready.answer.error)])?
+    let id: i64 = 1
+    for method in ["json", "stream", "resume", "cut", "refuse", "login", "text", "late", "seen"] {
+        let got = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, r, .Some(id), method, .Null, "", if method == "late" { 400 } else { 5000 })
+        line([t(method), got.answer.result.clone(), t(got.answer.error), n(.Some(got.status.to_i64())), t(got.challenge)])?
+        id += 1
+    }
+    for path in ["near", "far"] {
+        let got = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, nako_agent.mcp.Remote { url: "$url/$path", ..r.clone() }, .Some(id), "json", .Null, "", 5000)
+        line([t(path), got.answer.result.clone(), t(got.answer.error)])?
+    }
+    nako_agent.tools.ToolState.stop("stopped-turn")
+    let stopped = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, r, .Some(id), "late", .Null, "stopped-turn", 5000)
+    line([t("stopped"), stopped.answer.result.clone(), t(stopped.answer.error)])?
+    let secure = nako_agent.mcp.send_remote(nako_agent.model.Secure {}, nako_agent.mcp.Remote { url: "https://127.0.0.1:1/mcp" }, .Some(id), "json", .Null, "", 5000)
+    line([t("https"), secure.answer.result.clone(), t(secure.answer.error)])?
+}
+
+/// Renews each made-up login under `home` and prints what came of it.
+fn run_mcp_renew(home: str, names: Vec<str>)
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    for name in names {
+        let why = try { nako_agent.mcp.renew_login(nako_agent.model.Secure {}, home, name, false)?; "" } catch { nako_agent.mcp.SignInFailed { why } => why.clone() }
+        line([t(name), t(why), t(nako_agent.mcp.saved_token(home, name))])?
+    }
+}

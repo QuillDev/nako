@@ -1,0 +1,143 @@
+/// Hears the owner over Nako's own voice coming back through their speakers. Ported from barge-in.ts.
+namespace nako_server
+
+priv const EAR_RATE: i64 = 8000
+/// 20 ms.
+priv const EAR_STEP: u64 = 160
+/// Network, speakers and room return her voice within 450 ms.
+priv const EAR_TAPS: u64 = 3600
+priv const EAR_SIZE: i64 = 8192
+
+/// 48 kHz sound to 8 kHz, without the hum and thumps below a voice.
+priv struct Resampler { sum: f32 = 0.0, count: u64 = 0, last: f32 = 0.0, out: f32 = 0.0 }
+
+pub struct DiveEar {
+    /// What she says, by the microphone sample it plays at.
+    priv said: Vec<f32>, priv filter: Vec<f32>, priv window: Vec<f32>, priv loud: Vec<f32>,
+    priv clock: i64 = 0, priv sent: i64 = 0,
+    /// Where her last sound ends.
+    priv spoken: i64 = -8000,
+    priv energy: f32 = 0.0, priv heard: f32 = 0.0, priv left: f32 = 0.0, priv hers: f32 = 0.0, priv noise: f32 = 0.000001,
+    /// How much of her is left after cancelling, against how loud she was.
+    priv leak: f32 = 0.3,
+    priv hits: Vec<bool> = [], priv owner: bool = false, priv muted: bool = false, priv mic: Resampler = Resampler {}, priv line: Resampler = Resampler {},
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { let out: Vec<f32> = []; for _ in 0..n { out.push(0.0) }; out }
+
+pub fn DiveEar.new() -> DiveEar { DiveEar { said: zeros(EAR_SIZE.to_u64()), filter: zeros(EAR_TAPS), window: zeros(EAR_STEP * 2), loud: zeros(24) } }
+
+priv fn Resampler.take(mut r: Resampler, pcm: Vec<u8>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let at: u64 = 0
+    while at + 2 <= pcm.len() {
+        r.sum += std.bytes.load_i16_le(pcm.view_of(), at).to_f32()
+        r.count += 1
+        at += 2
+        if r.count < 6 { continue }
+        let x = r.sum / 6.0 / 32768.0
+        r.out = 0.88 * (r.out + x - r.last)
+        r.last = x
+        r.sum = 0.0
+        r.count = 0
+        out.push(r.out)
+    }
+    out
+}
+
+/// How strongly a sound repeats at the pitch of a voice. Coughs, keys and fans barely do.
+priv fn pitch_of(x: Vec<f32>) -> f32 {
+    let best: f32 = 0.0
+    for lag in 20..101 {
+        let ab: f32 = 0.0
+        let aa: f32 = 0.000000001
+        let bb: f32 = 0.000000001
+        for i in lag..x.len() { ab += x[i] * x[i - lag]; aa += x[i] * x[i]; bb += x[i - lag] * x[i - lag] }
+        best = std.num.max(best, ab / std.f32.sqrt(aa * bb))
+    }
+    best
+}
+
+priv fn ear_at(n: i64) -> u64 { (n & (EAR_SIZE - 1)).to_u64() }
+
+/// Sound on its way to the owner, starting this many ms from now.
+pub fn DiveEar.played(mut e: DiveEar, pcm: Vec<u8>, ahead_ms: f64) {
+    let ahead = js_round(ahead_ms * 8.0).to_i64()
+    let behind = e.sent - e.clock - ahead
+    if behind > (if e.muted { 0 } else { EAR_RATE / 5 }) {
+        // The microphone was muted or lost sound. Skipping ahead lines up what she says with it again.
+        e.clock += behind
+        e.energy = 0.0
+        for k in 1..EAR_TAPS + 1 { let x = e.said[ear_at(e.clock - k.to_i64())]; e.energy += x * x }
+    }
+    let start = e.clock + ahead
+    if start - e.spoken > EAR_RATE / 5 {
+        // Each line comes back with its own delay, and what the owner said before it doesn't count.
+        e.filter = zeros(EAR_TAPS)
+        e.leak = 0.3
+        e.hits = []
+    }
+    while e.sent < start { e.said[ear_at(e.sent)] = 0.0; e.sent += 1 }
+    for x in e.line.take(pcm) { e.said[ear_at(e.sent)] = x; e.sent += 1 }
+    e.spoken = e.sent
+}
+
+/// Takes in the microphone. True once the owner is talking.
+pub fn DiveEar.hears_owner(mut e: DiveEar, pcm: Vec<u8>) -> bool {
+    e.owner = false
+    e.muted = false
+    let end = e.clock + (pcm.len() / 12).to_i64() + 1
+    while e.sent < end { e.said[ear_at(e.sent)] = 0.0; e.sent += 1 }
+    for x in e.mic.take(pcm) { e.listen(x) }
+    e.owner
+}
+
+pub fn DiveEar.mute(mut e: DiveEar) { e.muted = true; e.hits = [] }
+
+priv fn DiveEar.listen(mut e: DiveEar, mic: f32) {
+    let now = e.clock
+    e.clock += 1
+    let x = e.said[ear_at(now)]
+    let gone = e.said[ear_at(now - EAR_TAPS.to_i64())]
+    e.energy = std.num.max(0.0, e.energy + x * x - gone * gone)
+    let left = mic
+    if e.energy > 0.0001 {
+        let echo: f32 = 0.0
+        for k in 0..EAR_TAPS { echo += e.filter[k] * e.said[ear_at(now - k.to_i64())] }
+        left = mic - echo
+        // What is loud and left over is probably the owner. Learning from it would unlearn the echo.
+        let g = (if std.f32.abs(left) > std.f32.abs(echo) * 2.0 + 0.01 { 0.05 } else { 0.5 }) * left / (e.energy + 0.01)
+        for k in 0..EAR_TAPS { e.filter[k] += g * e.said[ear_at(now - k.to_i64())] }
+    }
+    // Always the last 320 samples once a step is over.
+    let at = (now % (EAR_STEP * 2).to_i64()).to_u64()
+    e.window[at] = left
+    e.heard += mic * mic
+    e.left += left * left
+    e.hers += x * x
+    if e.clock % EAR_STEP.to_i64() == 0 { e.decide((at + 1) % (EAR_STEP * 2)) }
+}
+
+/// Judges 20 ms. `first` is the oldest sample in the window.
+priv fn DiveEar.decide(mut e: DiveEar, first: u64) {
+    let step = EAR_STEP.to_f32()
+    e.loud = e.loud[1..].to_vec()
+    e.loud.push(e.hers / step)
+    let her: f32 = 0.0
+    for x in e.loud { her = std.num.max(her, x) }
+    let left = std.num.min(e.left, e.heard) / step
+    e.heard = 0.0
+    e.left = 0.0
+    e.hers = 0.0
+    let clear = left > her * e.leak * 4.0 + e.noise * 6.0 + 0.000001
+    if her > 0.000001 {
+        let now = std.num.max(0.0, left - e.noise) / her
+        if now < e.leak { e.leak += (now - e.leak) * 0.15 } else { e.leak += (std.num.min(now, e.leak * 4.0) - e.leak) * (if clear { 0.01 } else { 0.05 }) }
+    }
+    e.noise += (left - e.noise) * (if left < e.noise { 0.2 } else if clear || her > 0.000001 { 0.002 } else { 0.02 })
+    if e.hits.len() > 7 { e.hits = e.hits[e.hits.len() - 7..].to_vec() }
+    let ordered = e.window[first..].to_vec()
+    ordered.append_cloned(e.window[..first].to_vec())
+    e.hits.push(clear && pitch_of(ordered) > 0.6)
+    if e.hits.filter({ h => h }).len() >= 5 { e.owner = true }
+}

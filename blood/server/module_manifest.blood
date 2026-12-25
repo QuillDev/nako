@@ -1,0 +1,175 @@
+/// Reads the `module.json` of a module the owner keeps in the home's `modules` folder. See docs/modules.md.
+namespace nako_server
+
+/// The interface version modules are written for. It changes only when existing modules would break.
+priv const MODULE_VERSION: i64 = 1
+/// What a module may ask Nako for, by the names it lists in `can`.
+priv const MODULE_CAN: [str; 6] = ["images", "store", "timers", "notify", "post", "log"]
+priv const SETTING_KINDS: [str; 7] = ["text", "longtext", "number", "switch", "list", "secret", "preset"]
+
+/// Which field of a tool's answer holds the file it made, and which argument says where the file goes.
+pub struct ToolFile { pub answer: str, pub to: str }
+
+pub struct ModuleTool { pub name: str, pub description: str, pub schema: str, pub timeout_ms: u64, pub file: Option<ToolFile> }
+
+pub struct ModuleTimer { pub name: str, pub every_ms: u64 }
+
+/// A service teammates can connect with their own account. `servers` are the shared MCP servers such an account replaces, and `matches` the hosts
+/// of other servers that reach the same service. A host that starts with a dot covers its subdomains too.
+pub struct ModuleService { pub label: str, pub issuer: str, pub signs_in: bool, pub app_sign_in: bool, pub member_tools: bool, pub servers: Vec<str>, pub matches: Vec<str> }
+
+pub struct Manifest { pub name: str, pub title: str, pub version: str, pub run: Vec<str>, pub can: Vec<str>, pub fields: Vec<FieldSpec>, pub tools: Vec<ModuleTool>, pub timers: Vec<ModuleTimer>, pub service: Option<ModuleService> = .None }
+
+/// `why` is shown in Settings.
+pub struct BadManifest { pub why: str }
+
+priv fn bad_manifest(why: str) -> BadManifest { BadManifest { why: why.clone() } }
+
+priv fn filled_text(v: std.json.Value, key: str, at: str) -> str fails { BadManifest } {
+    let s = nako_gateway.json_text(v, key) ?? ""
+    if nako_agent.text.trim(s) == "" { fail bad_manifest("$at needs \"$key\"") }
+    s
+}
+
+/// The objects under `key`. A missing key is an empty list.
+priv fn rows_of(v: std.json.Value, key: str) -> Vec<std.json.Value> fails { BadManifest } {
+    let all = nako_gateway.json_get(v, key)
+    if all.is_null() { return [] }
+    if !all.is_array() { fail bad_manifest("\"$key\" must be a list") }
+    let out: Vec<std.json.Value> = []
+    for i in 0..all.len() {
+        let one = all.at(i) ?? std.json.Value.Null
+        if !one.is_object() { fail bad_manifest("\"$key\" must hold objects") }
+        out.push(one)
+    }
+    out
+}
+
+priv fn words_of(v: std.json.Value, key: str) -> Vec<str> fails { BadManifest } {
+    let all = nako_gateway.json_get(v, key)
+    if all.is_null() { return [] }
+    nako_gateway.string_list(all) ?? fail bad_manifest("\"$key\" must be a list of text")
+}
+
+/// None when it isn't a list of choices.
+priv fn read_choices(v: std.json.Value) -> Option<Vec<PickedAccount>> { if v.is_array() { (try std.json.decode<Vec<PickedAccount>>(v.encode())).ok() } else { .None } }
+
+/// One of a setting's rules, as its manifest has it.
+priv fn own_limit(f: FieldSpec, key: str) -> std.json.Value { if f.rule is .Own { limits, .. } { nako_gateway.json_get(limits, key) } else { .Null } }
+
+priv fn read_setting(v: std.json.Value) -> FieldSpec fails { BadManifest } {
+    let key = filled_text(v, "key", "A setting")?
+    let at = "Setting \"$key\""
+    if !nako_gateway.text_matches("[a-z][a-z0-9_]*", key) { fail bad_manifest("$at: use lowercase letters, numbers and underscores") }
+    let kind = filled_text(v, "kind", at)?
+    if !SETTING_KINDS.any({ k => k == kind }) { fail bad_manifest("$at has an unknown kind \"$kind\"") }
+    for limit in ["above", "at_least", "most"] { if nako_gateway.json_has(v, limit) && !nako_gateway.json_get(v, limit).is_number() { fail bad_manifest("$at: \"$limit\" must be a number") } }
+    let choices = nako_gateway.json_get(v, "choices")
+    if !choices.is_null() {
+        if kind != "list" { fail bad_manifest("$at: only a list can have \"choices\"") }
+        if choices.as_str() != .Some("ask") && read_choices(choices) is .None { fail bad_manifest("$at: \"choices\" must be \"ask\" or a list of objects with \"id\" and \"label\"") }
+    }
+    let pattern = nako_gateway.json_get(v, "pattern")
+    if !pattern.is_null() && (try regex.Matcher.compile(pattern.as_str() ?? "(", regex.CompileOptions { unicode: true, budget: .Runtime })).is_err() { fail bad_manifest("$at has a pattern that can't be used") }
+    let rule = FieldRule.Own { kind: kind.clone(), optional: nako_gateway.json_flag(v, "optional"), limits: v.clone() }
+    let fallback = if nako_gateway.json_has(v, "default") { nako_gateway.json_get(v, "default").encode() } else { "" }
+    if kind == "secret" && fallback != "" { fail bad_manifest("$at is a secret and can't have a default") }
+    if fallback != "" { try { let _ = check_value(rule, .Some(nako_gateway.json_get(v, "default")))? } catch { BadValue { why } => fail bad_manifest("$at has a default that isn't allowed: $why") } }
+    FieldSpec { key, label: filled_text(v, "label", at)?, kind, rule, fallback }
+}
+
+priv fn read_tool(module: str, v: std.json.Value) -> ModuleTool fails { BadManifest } {
+    let name = filled_text(v, "name", "A tool")?
+    if !nako_gateway.text_matches("[a-z][a-z0-9_]{0,63}", name) || !name.starts_with("${module}_") { fail bad_manifest("Tool \"$name\" must start with \"${module}_\" and use lowercase letters, numbers and underscores") }
+    let schema = nako_gateway.json_get(v, "schema")
+    if nako_gateway.json_text(schema, "type") != .Some("object") { fail bad_manifest("Tool \"$name\" needs a schema for an object") }
+    let seconds: f64 = 120.0
+    if nako_gateway.json_has(v, "timeout_s") { seconds = nako_gateway.json_get(v, "timeout_s").as_f64() ?? 0.0 }
+    if !(seconds >= 1.0 && seconds <= 3600.0) { fail bad_manifest("Tool \"$name\": \"timeout_s\" must be from 1 to 3600") }
+    let file: Option<ToolFile> = .None
+    let given = nako_gateway.json_get(v, "file")
+    if !given.is_null() { file = .Some(ToolFile { answer: filled_text(given, "answer", "The file of tool \"$name\"")?, to: filled_text(given, "to", "The file of tool \"$name\"")? }) }
+    ModuleTool { description: filled_text(v, "description", "Tool \"$name\"")?, name, schema: schema.encode(), timeout_ms: (seconds * 1000.0).to_u64(), file }
+}
+
+priv fn read_timer(v: std.json.Value) -> ModuleTimer fails { BadManifest } {
+    let name = filled_text(v, "name", "A timer")?
+    let seconds = nako_gateway.json_get(v, "every_s").as_f64() ?? 0.0
+    if !(seconds >= 1.0 && seconds <= 31_536_000.0) { fail bad_manifest("Timer \"$name\": \"every_s\" must be from 1 to 31536000") }
+    ModuleTimer { name, every_ms: (seconds * 1000.0).to_u64() }
+}
+
+priv fn read_module_service(module: str, v: std.json.Value) -> ModuleService fails { BadManifest } {
+    if module == "github" || module == "google" { fail bad_manifest("Nako already connects this service") }
+    if !v.is_object() { fail bad_manifest("\"service\" must be an object") }
+    let issuer = filled_text(v, "issuer", "\"service\"")?
+    if web_origin_of(issuer) == "" { fail bad_manifest("\"service\": \"issuer\" must be a web address") }
+    let servers = words_of(v, "servers")?
+    for name in servers { if !nako_gateway.text_matches("[A-Za-z0-9_.-]+", name) { fail bad_manifest("\"service\": \"$name\" isn't an MCP server's name") } }
+    let matches = [std.text.lower(host) for host in words_of(v, "matches")?]
+    for host in matches { if !nako_gateway.text_matches("\\.?[a-z0-9-]+(?:\\.[a-z0-9-]+)*", host) { fail bad_manifest("\"service\": \"$host\" isn't a host name") } }
+    let member_tools = nako_gateway.json_flag(v, "member_tools")
+    if member_tools && servers.len() == 0 { fail bad_manifest("\"service\": member tools need a name in \"servers\"") }
+    ModuleService { label: filled_text(v, "label", "\"service\"")?, issuer, signs_in: nako_gateway.json_flag(v, "signs_in"), app_sign_in: nako_gateway.json_flag(v, "app_sign_in"), member_tools, servers, matches }
+}
+
+priv fn no_twins(names: Vec<str>, what: str) fails { BadManifest } {
+    for i in 0..names.len() { for j in 0..i { if names[i] == names[j] { fail bad_manifest("$what \"${names[i]}\" is listed twice") } } }
+}
+
+/// `name` is the module's folder.
+pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
+    if !nako_gateway.text_matches("[a-z][a-z0-9_]*", name) { fail bad_manifest("the folder name can only use lowercase letters, numbers and underscores") }
+    let v = std.json.Value.parse(raw) ?? fail bad_manifest("module.json isn't valid JSON")
+    if !v.is_object() { fail bad_manifest("module.json must hold an object") }
+    let version = nako_gateway.json_get(v, "nako").as_i64() ?? fail bad_manifest("module.json needs \"nako\": $MODULE_VERSION")
+    if version != MODULE_VERSION { fail bad_manifest("made for ${if version > MODULE_VERSION { "a newer" } else { "an older" }} version of Nako") }
+    let run = words_of(v, "run")?
+    if run.len() == 0 || run[0] == "" { fail bad_manifest("module.json needs \"run\"") }
+    let can = words_of(v, "can")?
+    for one in can { if !MODULE_CAN.any({ c => c == one }) { fail bad_manifest("it asks for \"$one\", which this version of Nako doesn't have") } }
+    let fields = [read_setting(one)? for one in rows_of(v, "settings")?]
+    let tools = [read_tool(name, one)? for one in rows_of(v, "tools")?]
+    let timers = [read_timer(one)? for one in rows_of(v, "timers")?]
+    no_twins([f.key.clone() for f in fields], "Setting")?
+    no_twins([t.name.clone() for t in tools], "Tool")?
+    no_twins([t.name.clone() for t in timers], "Timer")?
+    if tools.any({ t => t.file.is_some() }) && !can.contains("images") { fail bad_manifest("a tool that hands over a file needs \"images\" in \"can\"") }
+    if timers.len() > 0 && !can.contains("timers") { fail bad_manifest("timers need \"timers\" in \"can\"") }
+    let given = nako_gateway.json_get(v, "service")
+    let service: Option<ModuleService> = if given.is_null() { .None } else { .Some(read_module_service(name, given)?) }
+    Manifest { service, name: name.clone(), title: filled_text(v, "title", "module.json")?, version: nako_gateway.json_text(v, "version") ?? "", run, can, fields, tools, timers }
+}
+
+/// Whether `pattern` is found anywhere in `s`, as in JavaScript.
+priv fn finds(pattern: str, s: str) -> bool {
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions { unicode: true, budget: .Runtime }) ?? return false
+    m.find_bytes_at(s, 0).is_some()
+}
+
+/// A setting of the owner's own module, as the module would read it. An empty optional one is null.
+priv fn check_own(kind: str, optional: bool, limits: std.json.Value, v: Option<std.json.Value>) -> std.json.Value fails { BadValue } {
+    let given = v.clone() ?? std.json.Value.Null
+    let empty = given.is_null() || given.as_str() == .Some("")
+    if optional && empty { return .Null }
+    let read = match kind {
+        "switch" => check_value(.Flag, v)?,
+        "list" => check_value(.Names, v)?,
+        "number" => { if given.as_f64().is_none() { fail wrong_type("number", v) }; given }
+        "secret" | "preset" => check_value(.Pick { why: "Pick a $kind" }, v)?,
+        _ => check_value(.Text, v)?,
+    }
+    let why = nako_gateway.json_text(limits, "why")
+    if kind == "list" && read_choices(nako_gateway.json_get(limits, "choices")) is .Some(all) {
+        for one in texts_in(v)? { if !all.any({ c => c.id == one }) { fail BadValue { why: why ?? "\"$one\" isn't one of the choices" } } }
+    }
+    if read.as_f64() is .Some(n) {
+        if nako_gateway.json_get(limits, "above").as_f64() is .Some(low) && !(n > low) { fail BadValue { why: why ?? "Too small: expected number to be >${nako_gateway.json_get(limits, "above").encode()}" } }
+        if nako_gateway.json_get(limits, "at_least").as_f64() is .Some(low) && n < low { fail BadValue { why: why ?? "Too small: expected number to be >=${nako_gateway.json_get(limits, "at_least").encode()}" } }
+        if nako_gateway.json_get(limits, "most").as_f64() is .Some(high) && n > high { fail BadValue { why: why ?? "Too big: expected number to be <=${nako_gateway.json_get(limits, "most").encode()}" } }
+    }
+    if read.as_str() is .Some(s) && nako_gateway.json_text(limits, "pattern") is .Some(pattern) {
+        if !finds(pattern, s) { fail BadValue { why: why ?? "Invalid string: must match pattern /$pattern/" } }
+    }
+    read
+}

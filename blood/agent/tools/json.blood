@@ -1,0 +1,23 @@
+/// Short ways to read arguments and build results.
+namespace nako_agent.tools
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn int(n: i64) -> std.json.Value { std.json.Value.from_i64(n) }
+pub fn yes_no(b: bool) -> std.json.Value { .Bool { value: b } }
+
+pub fn text_list(items: Vec<str>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for item in items { out.push(text(item)) }
+    .List { items: move out }
+}
+
+pub fn error(message: str) -> std.json.Value {
+    let o = std.json.object()
+    o.push("error", text(message))
+    o.finish()
+}
+
+pub fn arg_text(args: std.json.Value, key: str) -> str { arg_opt(args, key) ?? "" }
+pub fn arg_opt(args: std.json.Value, key: str) -> Option<str> { match args.get_view(key) { .Some(v) => v.as_str(), .None => .None } }
+pub fn arg_int(args: std.json.Value, key: str) -> i64 { match args.get_view(key) { .Some(v) => v.as_i64() ?? 0, .None => 0 } }
+pub fn arg_bool(args: std.json.Value, key: str) -> bool { match args.get_view(key) { .Some(v) => v.as_bool() ?? false, .None => false } }

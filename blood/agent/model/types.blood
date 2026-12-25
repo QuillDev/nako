@@ -1,0 +1,165 @@
+/// What goes to a model and what comes back, whichever provider answers.
+namespace nako_agent.model
+
+pub enum Part { Text { text: str }, Image { mime: str, data: str } }
+
+pub enum Content { Text { text: str }, Parts { parts: Vec<Part> } }
+
+pub struct ChatMessage {
+    pub role: str,
+    pub content: Content,
+    pub tool_calls: Vec<nako_agent.db.ToolCall> = [],
+    pub tool_call_id: str = "",
+    pub tool_name: str = "",
+    pub reasoning: str = "",
+    /// Anthropic's thinking signature, replayed so a tool round keeps its thinking block.
+    pub signature: str = "",
+}
+
+pub fn Content.plain(c: Content) -> str {
+    match c {
+        .Text { text } => text.clone(),
+        .Parts { parts } => {
+            let out = ""
+            for p in parts { if p is .Text { text } { out.push(text) } }
+            out
+        }
+    }
+}
+
+pub fn Content.parts(c: Content) -> Vec<Part> {
+    match c { .Text { text } => [Part.Text { text: text.clone() }], .Parts { parts } => parts.clone() }
+}
+
+/// What a provider that runs tools itself may do in this turn.
+pub struct HostRules {
+    /// Its own file and shell tools are allowed, each asking first.
+    pub native: bool = false,
+    /// Someone can answer its questions.
+    pub can_ask: bool = false,
+    /// The owner's own chat, where a file may be allowed for the whole conversation.
+    pub owner_chat: bool = false,
+    /// Messages may be sent into the reply.
+    pub steerable: bool = false,
+}
+
+/// `Unsure` means the provider may have read it.
+@derive(std.Eq)
+pub enum SteerFate { Sent, Refused, Unsure }
+
+pub struct Request {
+    pub session: str = "",
+    /// Where the chat lives: portal, slack, cron and so on.
+    pub source: str = "",
+    pub system: str = "",
+    pub messages: Vec<ChatMessage>,
+    pub tools: Vec<nako_agent.tools.ToolSpec> = [],
+    pub max_tokens: Option<i64> = .None,
+    pub effort: str = "",
+    /// None when the provider may run nothing.
+    pub rules: Option<HostRules> = .None,
+}
+
+pub struct TokenUse {
+    pub input: i64 = 0,
+    pub output: i64 = 0,
+    /// None when the provider didn't report it.
+    pub cache_read: Option<i64> = .None,
+    pub cache_write: Option<i64> = .None,
+    pub reasoning: Option<i64> = .None,
+}
+
+pub enum StreamEvent {
+    Accepted,
+    BlockStart { kind: str, name: str },
+    BlockEnd,
+    Text { text: str },
+    Reasoning { text: str },
+    Signature { signature: str },
+    Call { call: nako_agent.db.ToolCall },
+    /// A tool the provider ran itself.
+    ToolStart { call: nako_agent.db.ToolCall },
+    ToolEnd { call: nako_agent.db.ToolCall, content: str, failed: bool },
+    /// The provider waits for the owner before running a tool.
+    Ask { ask: ToolAsk },
+    AskClosed { id: str },
+    /// Whether a message may be sent into the reply now.
+    Steerable { on: bool },
+    /// What became of one that was.
+    SteerSent { id: str, fate: SteerFate },
+    Usage { usage: TokenUse },
+    Done { reason: str },
+    /// Not part of the reply: something to save for the chat.
+    Note { note: ClaudeNote },
+}
+
+@derive(std.Eq)
+pub enum FailureKind { Http, Connection, Interrupted, Other }
+
+pub struct ModelError {
+    pub kind: FailureKind,
+    pub message: str,
+    pub status: i64 = 0,
+    pub body: str = "",
+    pub retry_after: Option<i64> = .None,
+    /// The most bytes the provider takes, when the prompt was over that.
+    pub limit_bytes: u64 = 0,
+}
+
+pub fn http_error(provider: str, status: i64, body: str, retry_after: Option<i64>) -> ModelError {
+    ModelError { kind: .Http, status, body: body.clone(), retry_after, message: "$provider request failed with HTTP $status: ${nako_agent.text.head(body, 500)}" }
+}
+
+pub fn too_many_bytes(provider: str, limit: u64, actual: u64) -> ModelError {
+    ModelError { kind: .Other, message: "$provider prompt is $actual UTF-8 bytes; its safe input limit is $limit bytes", limit_bytes: limit }
+}
+
+/// Worth trying on another route: rate limits, overload, server errors and dropped connections.
+pub fn ModelError.retryable(e: ModelError) -> bool {
+    e.kind == .Connection || (e.kind == .Http && (e.status == 408 || e.status == 409 || e.status == 429 || e.status >= 500))
+}
+
+/// The provider failed on its own side.
+pub fn ModelError.server_failed(e: ModelError) -> bool { e.kind == .Http && e.status >= 500 }
+
+pub fn ModelError.context_overflow(e: ModelError) -> bool {
+    if e.limit_bytes > 0 { return true }
+    if e.kind != .Http || (e.status != 400 && e.status != 413) { return false }
+    let body = std.text.lower(e.body)
+    for sign in ["context_length_exceeded", "exceeds the context window", "exceeds this model", "exceeds context window", "maximum context length", "prompt is too long"] {
+        if body.contains(sign) && (sign != "exceeds this model" || body.contains("s context window")) { return true }
+    }
+    false
+}
+
+/// Which wire format a route speaks.
+@derive(std.Eq)
+pub enum Wire { Chat, Responses, Codex, Anthropic, Gemini }
+
+pub struct Route {
+    pub provider: str,
+    pub model: str,
+    pub wire: Wire,
+    pub base_url: str,
+    pub key: str,
+    pub account: str = "",
+    /// The home whose ChatGPT login this uses. It is read again, and renewed if needed, when the call starts.
+    pub login_home: str = "",
+    /// The ChatGPT login this chat last used, when the home has several.
+    pub pinned: str = "",
+    /// Whether this server may renew that login, and through which proxy.
+    pub renews: bool = false,
+    pub proxy: str = "",
+    pub speed: str = "",
+    pub context_window: i64 = 200_000,
+    /// Whether its address may be https://.
+    pub secure: Secure = Secure {},
+    /// The address came from a member, so only a public one may be dialed and nothing it says in an error is repeated.
+    pub guarded: bool = false,
+    /// Why this route can't be called, or "".
+    pub problem: str = "",
+    /// Set when the reply comes from the `claude` command instead of an address.
+    pub claude: Option<ClaudePlan> = .None,
+    /// Set when the reply comes from the `agy` command.
+    pub agy: Option<AgyPlan> = .None,
+}

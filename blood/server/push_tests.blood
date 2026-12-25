@@ -1,0 +1,43 @@
+namespace nako_server
+
+test "a push message is sealed as the example in RFC 8291" {
+    let secret: [u8; 32] = [0; 32]
+    let raw = unb64url("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw")?
+    for i in 0..32 { secret[i] = raw[i] }
+    let browser = unb64url("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")?
+    let sealed = seal_push(std.bytes.of_str("When I grow up, I want to be a watermelon"), browser, unb64url("BTBZMqHH6r4Tts7J_aSIgg")?, secret, unb64url("DGv6ra1nlYgDCS1FRnbzlw")?)?
+    assert b64url(sealed) == "DGv6ra1nlYgDCS1FRnbzlwAAEABBBP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A_yl95bQpu6cVPTpK4Mqgkf1CXztLVBSt2Ks3oZwbuwXPXLWyouBWLVWGNWQexSgSxsj_Qulcy4a-fN"
+}
+
+test "a signature's numbers keep their place when DER drops or adds a zero" {
+    let short: Vec<u8> = [0x30, 7, 2, 1, 5, 2, 2, 0, 0x80]
+    let raw = raw_signature(short)?
+    assert raw[31] == 5 && raw[30] == 0 && raw[63] == 0x80 && raw[62] == 0
+}
+
+test "an alert is queued for a subscribed browser, but not on a read-only server, with https off, or for a member's chat" {
+    let site = Site {
+        background: false, db: "", server: "", peer_token: "", read_only: false, origin: "", home: "", user_home: "", own_host: "", preview_host: "",
+        rules: OverviewRules.compile()?, media: MediaRules.compile()?, clips: "", speech: SpeechRules.compile()?, doc_store: "", doc_rules: DocRules.compile()?, request_rules: RequestRules.compile()?,
+        environments: .None, reach: nako_agent.model.Reach { home: "", secure: nako_agent.model.Secure { on: true } }, hex: .None, proxies: nako_gateway.ConnectorProxies {},
+    }
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        nako_agent.db.migrate()?
+        create_portal_tables()?
+        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("mine") })?.id
+        let theirs = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("theirs"), user_id: .Some("member"), account_id: "ann" })?.id
+        provide { PortalStore.Sqlite(false) } {
+            PortalStore.add_push("https://push.test/made-up", "{}", 1.0)?
+            let off = Site { reach: nako_agent.model.Reach { home: "" }, ..site.clone() }
+            let cases: Vec<(Site, str, u64)> = [(site.clone(), mine.clone(), 1), (Site { read_only: true, ..site.clone() }, mine.clone(), 0), (off, mine.clone(), 0), (site.clone(), theirs.clone(), 0)]
+            for (at, session, want) in cases {
+                realm.with_mutex { mut r => r.hub.notify(session, "made up") }
+                tick_wake(realm, at)
+                assert realm.with_mutex({ mut r => std.mem.replace(mut r.alarm.web.due, []).len() }) == want
+            }
+            assert PortalStore.pushes()?.len() == 1
+        }
+    }
+}

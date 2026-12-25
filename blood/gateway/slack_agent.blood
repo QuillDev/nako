@@ -1,0 +1,597 @@
+/// Runs Slack and Discord turns with the ported agent, each under its own policy. Turns live on the database thread; workers do the model calls and tools.
+namespace nako_gateway
+
+pub struct SlackSetup {
+    /// Named in the timings of its turns.
+    pub build: str = "",
+    pub reach: nako_agent.model.Reach,
+    pub cwd: str,
+    /// Whether this server can run the private chat an accept or reply opens.
+    pub private_chats: bool = false,
+}
+
+/// A tool call waiting for Slack to confirm its sender.
+priv struct SlackHeld { id: str, step: u64, index: u64, call: nako_agent.db.ToolCall }
+
+/// `session` is the chat the turn runs in. A worker's plan names the person's own chat instead. `route` is set once findings are involved.
+priv struct SlackLive { session: str, route: str = "", back: Option<SlackBack> = .None, worker: bool = false, task: str, plan: TurnPlan, turn: nako_agent.turn.Turn, home: str, private_chats: bool, sent: SentMessage, offer: Option<HelpOffer> = .None, joined: bool = false, used: bool = false, held: Vec<SlackHeld> = [],
+    /// Folders of files sent with the message, removed when the turn ends.
+    uploads: Vec<str> = [],
+    /// Messages in a shared thread that wait for this turn's next step, because someone else sent them.
+    waiting: Vec<SlackTask> = [],
+    /// Whether this turn asked for a code change, what came of it, and whether nothing was proposed.
+    drafting: bool = false, drafted: Option<std.json.Value> = .None, no_proposal: bool = false,
+    /// The same for the message that began this work, once the turn went on for a later one. The answer is logged under that first message.
+    first_try: Option<bool> = .None,
+    /// A teammate's access ended, so the turn failed instead of being stopped by them.
+    lost: bool = false,
+    /// Whose links to their own messages this turn was given. Its answer needs each of them to still be allowed.
+    links: Vec<EventLinks> = [] }
+
+/// A teammate's session whose background commands are still running. `turn` is the turn that started them.
+priv struct SlackWatch { session: str, turn: str, plan: TurnPlan }
+
+pub struct SlackTurns { traces: Vec<nako_agent.db.SavedTrace> = [], build: str = "", live: Map<str, SlackLive> = Map.new(), moves: Vec<SlackMove> = [], switches: Vec<SlackLive> = [], done: Vec<SlackDone> = [], watched: Vec<SlackWatch> = [], checks: Vec<SlackCheck> = [], checked: u64 = 0, queue: Vec<SlackNext> = [], ended: Vec<nako_agent.tools.JobNotice> = [], places: Map<str, JobPlace> = Map.new(), count: u64 = 0,
+    /// Discord's connection has ended and everything it brought was handed to the workers. Slack's is in its own state.
+    heard_all: bool = false,
+    /// Turns the last run left were looked for.
+    resumed: bool = false,
+    /// Checks a worker waits for before it changes something, with Slack's answer once it is in.
+    writes: Map<str, Option<bool>> = Map.new(),
+    /// Calls to a turn's own tools that a worker waits for.
+    own: Vec<OwnAsk> = [], pub sends: Vec<HostSend> = [] }
+
+priv const COULD_NOT: str = "The chat could not complete this request."
+/// Written for the requester, so any chat may show it.
+pub const ACCESS_CHANGED: str = "your access or the work settings changed, so i stopped before finishing. send it again if you still need it."
+priv const NO_MODEL: str = "This chat needs a model configured by the owner."
+
+/// A router or proxy could pick another model, so shared chats only use providers reached directly.
+/// The Claude subscription only answers in Slack and Discord.
+priv fn is_shared_model(c: Config, source: str, provider: str, model: str) -> bool {
+    let direct = ["openai", "openai-codex", "anthropic", "gemini"].any({ p => p == provider }) || (source != "portal" && provider == "claude-subscription")
+    for key in ["model", "fallback_model"] {
+        let m = json_get(c.root, key)
+        if (json_text(m, "base_url") ?? "").len() > 0 && std.text.lower(nako_agent.text.trim(json_text(m, "provider") ?? "")) == provider { return false }
+    }
+    direct && !nako_agent.text.is_blank(model) && !says(r"deepseek|(^|/)auto(\z|:|-)", nako_agent.text.trim(model))
+}
+
+/// The team's model for a shared chat. It never falls back to the owner's private choice.
+priv fn team_model(c: Config, reach: nako_agent.model.Reach, source: str, preset: Option<str>, owner: bool) -> nako_agent.model.TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let m = try { nako_agent.model.shared_model(reach, c.root, preset, owner)? } catch {
+        nako_agent.model.NoChoice { why } => fail Refused { why },
+        nako_agent.vault.BadToken { why } => fail Refused { why },
+        e => fail e,
+    }
+    m.routes.retain { r => is_shared_model(c, source, r.provider, r.model) }
+    m
+}
+
+/// The model a Slack channel's settings pin for the owner's turns.
+priv fn channel_pin(c: Config, chat: str) -> nako_agent.model.Pin {
+    let v = json_get(json_get(c.slack(), "channel_models"), chat_channel(chat))
+    nako_agent.model.Pin { provider: json_text(v, "provider") ?? "", model: json_text(v, "model") ?? "", effort: json_text(v, "effort") ?? "", speed: json_text(v, "speed") ?? "" }
+}
+
+priv fn plan_model(c: Config, reach: nako_agent.model.Reach, p: TurnPlan) -> nako_agent.model.TurnModel
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    if !p.owner || p.preset is .Some(_) { return team_model(c, reach, p.ask.session.source, p.preset, p.owner)? }
+    let row = p.ask.session.clone()
+    let pin = if row.source == "slack" { channel_pin(c, row.chat_id ?? "") } else { nako_agent.model.Pin {} }
+    try { nako_agent.model.pinned_model(reach, c.root, row, pin)? } catch { nako_agent.vault.BadToken { why } => fail Refused { why }, e => fail e }
+}
+
+/// The system prompt of a turn, saved with its chat when it starts. A turn with only its own tools keeps nothing.
+priv fn plan_system(c: Config, home: str, row: nako_agent.db.Session, p: TurnPlan) -> nako_agent.skills.ChatPrompt needs { sql.Db, std.sys.Fs } fails { sql.Error, Refused } {
+    if p.isolated { return nako_agent.skills.ChatPrompt { text: p.instructions.clone(), stale: false } }
+    let voice: Option<str> = match p.shared { .Some(s) => .Some(s.instructions.clone()), .None => if p.owner { .None } else { .Some(p.instructions.clone()) } }
+    let extra: str = if voice.is_some() { "" } else { p.instructions.clone() }
+    try { nako_agent.skills.session_prompt(c.root, row.id, row.account_id, home, extra, voice)? } catch { std.sys.IoError { .. } => fail Refused { why: "Nako's files couldn't be read" }, e => fail e }
+}
+
+priv fn may_go_on(p: TurnPlan) -> bool needs { sql.Db } {
+    try { check_plan_access(p)?; true } catch { _ => false }
+}
+
+priv fn has_jobs(session: str) -> bool needs { nako_agent.tools.ToolState } {
+    nako_agent.tools.ToolState.has_code(session) || nako_agent.tools.ToolState.jobs().any({ j => j.session == session && j.exit_code is .None })
+}
+
+/// Whether a chat's jobs still run. In a shared thread only the ones this turn started count, since others have their own there.
+priv fn jobs_left(w: SlackWatch) -> bool needs { nako_agent.tools.ToolState } {
+    if w.plan.shared is .None { return has_jobs(w.session) }
+    nako_agent.tools.ToolState.jobs().any({ j => j.turn == w.turn && j.exit_code is .None })
+}
+
+priv fn stop_jobs(w: SlackWatch) needs { std.sys.Fs, std.sys.Process, nako_agent.tools.ToolState } {
+    if w.plan.shared is .None { nako_agent.tools.stop_session_jobs(w.session) } else { nako_agent.tools.stop_turn_jobs(w.turn) }
+}
+
+priv fn watch_of(l: SlackLive) -> SlackWatch { SlackWatch { session: l.session.clone(), turn: l.turn.options.key.clone(), plan: l.plan.clone() } }
+
+/// Keeps checking the sender of jobs that outlive their turn.
+priv fn watch_jobs(mut all: SlackTurns, l: SlackLive) needs { nako_agent.tools.ToolState } {
+    let w = watch_of(l)
+    if !l.plan.owner && jobs_left(w) { all.watched.push(w) }
+}
+
+/// Looks again at permissions and settings before a teammate's or a shared turn takes its next step. When they changed, the turn is
+/// prepared again and goes on.
+priv fn recheck(mut l: SlackLive) needs { sql.Db } {
+    if l.plan.owner && l.plan.shared is .None { return }
+    l.turn.stale = !may_go_on(l.plan)
+    l.turn.changed = l.turn.stale || (l.plan.shared is .Some(s) && speakers_changed(s))
+}
+
+/// Ends a turn whose sender may not go on.
+priv fn stop_lost(mut l: SlackLive) needs { sql.Db, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    l.lost = !l.plan.owner
+    l.turn.stop()?
+}
+
+/// Hands over what others in a shared thread asked meanwhile. Stopping or failing one person's work doesn't drop it.
+priv fn pass_on(mut all: SlackTurns, l: SlackLive, session: str, mut done: SlackDone) {
+    if l.waiting.len() == 0 { return }
+    done.next = .Some(l.waiting[0].user.clone())
+    all.switches.push(SlackLive { session: session.clone(), uploads: [], ..l.clone() })
+}
+
+/// Runs a tool that reads or writes requests. These need the database, so no worker sees them.
+priv fn run_own_tool(mut live: SlackLive, call: nako_agent.db.ToolCall) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
+    if call.name == "owner_requests" {
+        let t = OwnerTurn { ask: live.plan.ask.clone(), sent: live.sent.clone(), joined: live.joined, used: live.used, private_chats: live.private_chats }
+        let said = call_owner_tool(mut t, call.arguments)
+        live.used = t.used
+        return said
+    }
+    call_help_tool(HelpTurn { home: live.home.clone(), plan: live.plan.clone(), sent: live.sent.clone(), offer: live.offer.clone(), worker: live.worker }, call.name, call.arguments)
+}
+
+priv fn hear_own_tool(mut live: SlackLive, step: u64, index: u64, result: std.json.Value) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    recheck(mut live)
+    live.turn.hear(nako_agent.turn.News { turn: live.turn.options.key.clone(), step, what: .ToolEnded { index, result: result.clone() } })?
+}
+
+/// The tools only this plan's sender gets.
+priv fn own_specs(p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> { if p.owner { owner_specs(p) } else { help_specs(p) } }
+
+/// A teammate's request reaches the owner only after Slack confirms them again.
+priv fn needs_check(p: TurnPlan, name: str) -> bool { !p.owner && p.ask.session.source == "slack" && name != "prepare_owner_help" }
+
+/// Sends new work to the workers and runs the gateway's own tools here. Their results can lead to more work.
+priv fn hand_out(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, mut live: SlackLive)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error }
+{
+    let own = own_specs(live.plan)
+    while true {
+        let work = live.turn.take_jobs()
+        if work.len() == 0 { return }
+        if !may_go_on(live.plan) {
+            // The work goes on with what the sender may do now.
+            if still_admitted(live.plan) { live.turn.leave()? } else { stop_lost(mut live)? }
+            return
+        }
+        for job in work {
+            let .Tool { index, call } = job.work else { let _ = jobs.send(job.clone()); continue }
+            if !own.any({ s => s.name == call.name }) { let _ = jobs.send(job.clone()); continue }
+            // Writing a change takes minutes, so a worker does it.
+            if call.name == DRAFT_TOOL { let far = job.clone(); far.context.own = [draft_spec()]; let _ = jobs.send(far); continue }
+            // Slack is asked first, so a worker does this one too.
+            if call.name == LINKS_TOOL { let far = job.clone(); far.context.own = [links_spec()]; let _ = jobs.send(far); continue }
+            if needs_check(live.plan, call.name) {
+                let id = "${job.turn}:${job.step}:$index"
+                live.held.push(SlackHeld { id: id.clone(), step: job.step, index, call: call.clone() })
+                all.checks.push(SlackCheck { id, user: live.plan.ask.requester.clone(), chat: (live.plan.ask.session.chat_id ?? "").clone() })
+                continue
+            }
+            let result = run_own_tool(mut live, call)
+            hear_own_tool(mut live, job.step, index, result)?
+        }
+    }
+}
+
+/// The turn a call came from, while it runs and its sender may still use that tool.
+priv fn own_turn(all: SlackTurns, ask: OwnAsk) -> Option<str> needs { sql.Db } {
+    for key in all.live.keys() {
+        let .Some(l) = all.live.get_view(key) else { continue }
+        if l.turn.options.key != ask.turn { continue }
+        let known = !l.plan.disabled.contains(ask.name) && own_specs(l.plan).any({ s => s.name == ask.name })
+        return if known && !l.turn.is_over() && may_go_on(l.plan) { .Some(key.clone()) } else { .None }
+    }
+    .None
+}
+
+priv fn run_own_ask(mut all: SlackTurns, ask: OwnAsk) -> std.json.Value needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
+    let session = own_turn(all, ask) ?? return tool_error("Unknown tool \"${ask.name}\"")
+    let live = all.live.remove(session) ?? return tool_error("Chat unavailable")
+    let said = run_own_tool(mut live, nako_agent.db.ToolCall { id: ask.id.clone(), name: ask.name.clone(), arguments: ask.args.clone() })
+    all.live.insert(session, move live)
+    said
+}
+
+/// Answers calls to a turn's own tools that came through a worker, by the same rules as the ones its model makes directly.
+priv fn answer_own_asks(mut all: SlackTurns) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
+    for i in 0..all.own.len() {
+        if all.own[i].taken { continue }
+        all.own[i].taken = true
+        let ask = all.own[i].clone()
+        if own_turn(all, ask) is .Some(session) && all.live.get_view(session) is .Some(l) && needs_check(l.plan, ask.name) {
+            let check = SlackCheck { id: ask.id.clone(), user: l.plan.ask.requester.clone(), chat: (l.plan.ask.session.chat_id ?? "").clone() }
+            all.checks.push(check)
+            continue
+        }
+        let said = run_own_ask(mut all, ask)
+        all.own[i].result = .Some(said)
+    }
+}
+
+/// The same once Slack answered about the sender. False when `id` isn't such a call.
+priv fn end_own_ask(mut all: SlackTurns, id: str, allowed: bool) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, OwnerRequests } {
+    if !id.starts_with("own-") { return false }
+    // Nobody waits for it any more when it is gone, so it doesn't run.
+    let at = all.own.find_index({ a => a.id == id && a.result is .None }) ?? return true
+    let ask = all.own[at].clone()
+    let said = if allowed { run_own_ask(mut all, ask) } else { unconfirmed() }
+    all.own[at].result = .Some(said)
+    true
+}
+
+/// Runs the tool call that waited for this check, or refuses it. A turn that ended meanwhile sends nothing.
+priv fn end_held(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, id: str, allowed: bool)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error }
+{
+    let session: str = ""
+    for key in all.live.keys() { if all.live.get_view(key) is .Some(l) && l.held.any({ h => h.id == id }) { session = key.clone() } }
+    let live = all.live.remove(session) ?? return
+    let uploads = live.uploads.clone()
+    errdefer drop_uploads(uploads)
+    for h in std.mem.take(mut live.held) {
+        if h.id != id { live.held.push(h.clone()); continue }
+        let result = if allowed { run_own_tool(mut live, h.call) } else { unconfirmed() }
+        hear_own_tool(mut live, h.step, h.index, result)?
+    }
+    keep_turn(mut all, jobs, live)?
+}
+
+/// Hands out a turn's new work and keeps it until it is over. Access is checked before every model call, tool round and answer.
+priv fn keep_turn(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, move live: SlackLive)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error }
+{
+    let session = live.session.clone()
+    let uploads = live.uploads.clone()
+    errdefer drop_uploads(uploads)
+    hand_out(mut all, jobs, mut live)?
+    for note in live.turn.take_notices() {
+        if note is .Finished { result } {
+            if result.status == "switched" { watch_jobs(mut all, live); all.switches.push(live.clone()); return }
+            if result.status == "paused" {
+                all.traces.push(live.turn.trace_record("cancelled"))
+                // Goes on after the restart, so nothing is posted now.
+                let kept = try { keep_for_restart(live)?; true } catch { Refused { .. } => false, e => fail e }
+                if live.worker { if !kept { return_findings(mut all, live, "failure", COULD_NOT) } }
+                else if kept { all.done.push(SlackDone { id: live.task.clone(), session: session.clone(), outcome: "cancelled", text: "", paused: true, back: back_of(live) }) }
+                else { all.done.push(SlackDone { id: live.task.clone(), session: session.clone(), outcome: "failure", text: COULD_NOT.clone(), back: back_of(live), links: live.links.clone() }) }
+                continue
+            }
+            if result.handoff is .Some(h) { all.moves.push(SlackMove { live: live.clone(), handoff: h.clone() }); return }
+            let done = SlackDone { id: live.task.clone(), session: session.clone(), outcome: "failure", text: result.text.clone() }
+            if result.status == "completed" { done.outcome = "success"; done.no_proposal = live.first_try ?? live.no_proposal }
+            if result.status == "interrupted" { done.outcome = "cancelled" }
+            if done.outcome == "failure" && done.text == "" { done.text = if live.plan.owner && result.error != "" { "The turn failed: ${result.error}" } else { COULD_NOT.clone() } }
+            if done.outcome == "failure" && result.provider_down { done.text = nako_agent.turn.PROVIDER_DOWN.clone(); done.notice = true }
+            if done.outcome == "success" && !may_go_on(live.plan) { done.outcome = "failure"; done.text = COULD_NOT.clone(); live.lost = !live.plan.owner }
+            if live.lost && done.outcome != "success" { done.outcome = "failure"; done.text = ACCESS_CHANGED.clone(); done.notice = true }
+            if live.worker { all.traces.push(live.turn.trace_record(done.outcome)); return_findings(mut all, live, done.outcome, if done.outcome == "failure" && !done.notice { COULD_NOT } else { done.text }); continue }
+            all.traces.push(live.turn.trace_record(done.outcome))
+            done.back = back_of(live)
+            done.links = live.links.clone()
+            pass_on(mut all, live, session, mut done)
+            all.done.push(done)
+        }
+    }
+    if !live.turn.is_over() { all.live.insert(session, move live); return }
+    drop_uploads(uploads)
+    watch_jobs(mut all, live)
+}
+
+/// `on` is the turn this message goes on from in a shared thread. Its answer then goes where that one's would.
+priv fn start_turn(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, task: SlackTask, saved: SavedFiles, row: nako_agent.db.Session, said: i64, on: Option<SlackLive>)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let c = get_config()?
+    let event: Option<ChatEvent> = if task.owner || task.discord is .Some(_) { .None } else { .Some(task.event.clone()) }
+    let plan = chat_plan(setup.reach.home, work_settings(c), TurnAsk { session: row.clone(), requester: task.user.clone(), text: task.text.clone(), row: said, event, discord: task.discord.clone() })?
+    if plan.owner != task.owner { fail Refused { why: "Chat unavailable" } }
+    let sent = SentMessage { inputs: saved.inputs.clone(), missed: task.files.missed, ..task.sent.clone() }
+    let offer: Option<HelpOffer> = if plan.owner || plan.isolated { .None } else { take_help_offer(plan, sent)? }
+    let note: str = if plan.owner { "" } else { hide_secrets(setup.reach.home, join_filled([std.text.join([c.prompt("team.current_upload", [("path", json_str(p).encode())]) for p in saved.paths], "\n"), plan.note.clone()], "\n"))? }
+    // The plan above proved this is the owner. Nobody else's message is read as a command.
+    let command: Option<nako_agent.turn.Command> = if plan.owner { nako_agent.turn.read_command(setup.reach, c.root, row, task.text)? } else { .None }
+    if plan.drafts && offer is .None {
+        match draft_next(setup.reach.home, plan, sent)? {
+            .Go => {}
+            .Say { text } => command = .Some(nako_agent.turn.Command.Say { text: text.clone(), failed: false }),
+            .Retry { past } => plan.retry = .Some(past.clone()),
+            // Slack confirmed the sender right before this message was taken, unless it waited in a shared thread since.
+            .Help { context } => command = .Some(nako_agent.turn.Command.Say { text: draft_help(HelpTurn { home: setup.reach.home.clone(), plan: plan.clone(), sent: sent.clone(), offer: .None }, context, on is .None), failed: false }),
+        }
+    }
+    let l = Launch { task: task.id.clone(), row: row.clone(), plan, sent, offer, route: "", worker: false, uploads: saved.dirs.clone(), note, command }
+    if on is .Some(was) {
+        l.task = was.task.clone()
+        l.back = back_of(was)
+        l.uploads.append_cloned(was.uploads)
+        l.waiting = was.waiting.clone()
+        l.first_try = .Some(was.first_try ?? was.no_proposal)
+        l.links = was.links.clone()
+        l.trace = .Some(was.turn.trace.clone())
+    }
+    launch(mut all, jobs, setup, c, l)?
+}
+
+priv struct Launch { task: str, row: nako_agent.db.Session, plan: TurnPlan, sent: SentMessage, offer: Option<HelpOffer>, route: str, worker: bool, back: Option<SlackBack> = .None, uploads: Vec<str> = [], note: str = "", command: Option<nako_agent.turn.Command> = .None, waiting: Vec<SlackTask> = [], first_try: Option<bool> = .None, links: Vec<EventLinks> = [], started_by: str = "message", trace: Option<nako_agent.turn.TurnTrace> = .None }
+
+/// Starts a turn whose plan is settled.
+priv fn launch(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, c: Config, l: Launch)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let plan = l.plan.clone()
+    let row = l.row.clone()
+    let answers = l.command is .Some(_)
+    // A command still works while no model does.
+    let model = if answers { plan_model(c, setup.reach, plan) ?? nako_agent.model.TurnModel { routes: [] } } else { plan_model(c, setup.reach, plan)? }
+    if model.routes.len() == 0 && !answers { fail Refused { why: NO_MODEL.clone() } }
+    let cwd = row.cwd.clone() ?? ""
+    if cwd == "" { cwd = json_text(json_get(c.root, "terminal"), "cwd") ?? "" }
+    if cwd == "" { cwd = setup.cwd.clone() }
+    let key = random_hex(16) ?? fail Refused { why: "Couldn't start the turn" }
+    // Someone who may only ask for a draft gets no other tool, and this machine's folders aren't named to them.
+    if plan.isolated { cwd = "" }
+    let tools = if plan.isolated { [] } else { nako_agent.tools.request_specs(true, plan.replaced) }
+    tools.append_move(own_specs(plan))
+    tools.retain { t => !plan.disabled.contains(t.name) }
+    let layers = plan.layers.clone()
+    if plan.owner && !plan.isolated { layers.append_move(owner_layers(c.root, setup.reach.home)) }
+    let prompt = plan_system(c, setup.reach.home, row, plan)?
+    let turn = nako_agent.turn.Turn.new(nako_agent.turn.TurnOptions {
+        session: row.id.clone(), key, routes: model.routes.clone(), effort: model.effort.clone(), preset: model.instructions.clone(), disabled: plan.disabled.clone(), connected: !plan.isolated, replaced: plan.replaced.clone(), prompts: nako_agent.prompts.own_prompts(c.root), system: prompt.text.clone(), layers, turn_note: l.note.clone(), coworker: !plan.owner && !plan.isolated, isolated: plan.isolated, shared: match plan.shared { .Some(s) => .Some(nako_agent.turn.SharedChat { owner: s.owner.clone() }), .None => .None },
+        tools, root_home: setup.reach.home.clone(), cwd, platform: row.source.clone(), chat_id: (row.chat_id ?? "").clone(),
+        max_rounds: json_get(json_get(c.root, "agent"), "max_turns").as_u64() ?? 60, command: l.command.clone(), work: work_context(c, plan, l.sent),
+        handoff: if answers || plan.isolated { .None } else { slack_handoff(c, setup, plan, row, model.routes[0].model, prompt.stale)? },
+    })
+    turn.next_speaker = l.waiting.len() > 0
+    turn.trace = l.trace.clone() ?? nako_agent.turn.TurnTrace.new(row.id, l.started_by)
+    all.build = setup.build.clone()
+    turn.begin()?
+    // An ended command in a shared thread is the owner's only when their turn is known to have started it.
+    if plan.owner && plan.shared is .Some(_) { all.places.insert(turn.options.key.clone(), JobPlace { route: "", event: .None }) }
+    if !plan.owner { all.places.insert(turn.options.key.clone(), JobPlace { route: if l.route.len() > 0 { l.route.clone() } else { worker_route(plan, l.sent) }, event: plan.ask.event.clone() }) }
+    keep_turn(mut all, jobs, SlackLive { session: row.id.clone(), route: l.route.clone(), back: l.back.clone(), worker: l.worker, task: l.task.clone(), plan, turn, home: setup.reach.home.clone(), private_chats: setup.private_chats, sent: l.sent.clone(), offer: l.offer.clone(), uploads: l.uploads.clone(), waiting: l.waiting.clone(), first_try: l.first_try, links: l.links.clone() })?
+}
+
+priv fn accept_task(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, task: SlackTask) -> SlackAccepted
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests } fails { sql.Error, Refused }
+{
+    let row = nako_agent.db.get_session(task.session)? ?? fail Refused { why: "Chat unavailable" }
+    let discord = task.discord is .Some(_)
+    if row.source != (if discord { "discord" } else { "slack" }) || (row.chat_id ?? "") != task.chat || (for_person(row, task.user).user_id ?? "") != task.user { fail Refused { why: "Chat unavailable" } }
+    let sender = nako_agent.db.Sender { kind: "user", id: .Some(task.user.clone()) }
+    if task.text == "/stop" {
+        for n in std.mem.take(mut all.queue) {
+            if n.session == task.session && n.task is .Some(held) { all.done.push(SlackDone { id: held.id.clone(), session: n.session.clone(), outcome: "cancelled", text: "" }) } else { all.queue.push(n.clone()) }
+        }
+        if all.live.remove(task.session) is .Some(live) {
+            live.turn.stop()?
+            keep_turn(mut all, jobs, live)?
+            // The next turn must not revive what this person cancelled.
+            if !task.owner && !discord { let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some("stop"), display_kind: .Some("steer"), sender: .Some(sender) })? }
+        }
+        return .Stopped
+    }
+    let c = get_config()?
+    if task.owner && handoffs_off(c.root) && nako_agent.turn.is_handoff_command(task.text) {
+        all.done.push(SlackDone { id: task.id.clone(), session: task.session.clone(), outcome: "success", text: "handoff is off for this chat." })
+        return .Started
+    }
+    let shared = is_shared_key(row.source, task.chat)
+    if shared && all.live.get_view(task.session) is .Some(on) && (on.plan.ask.requester != task.user || on.waiting.len() > 0 || on.route.len() > 0) {
+        // Someone else speaks under their own permissions, so their message waits for the turn to stop first.
+        let live = all.live.remove(task.session) ?? return .Later
+        live.waiting.push(task.clone())
+        live.turn.next_speaker = true
+        all.live.insert(task.session.clone(), move live)
+        return .Queued
+    }
+    if all.live.contains(task.session) {
+        // A teammate's Slack message carries its own verified event, so only a correction may join another message's turn.
+        if !task.owner && !discord && !task.correction && !shared { return .Later }
+        let saved = save_incoming(setup.reach.home, row.id, task.text, task.files, task.owner, !task.owner && !discord)?
+        let live = all.live.remove(task.session) ?? return .Later
+        live.uploads.append_cloned(saved.dirs)
+        live.joined = true
+        live.turn.steer(nako_agent.turn.Steer { id: task.id.clone(), text: saved.text.clone(), images: saved.images.clone(), timestamp: .Some(nako_agent.db.now()), sender: .Some(sender) })
+        keep_turn(mut all, jobs, live)?
+        return .Queued
+    }
+    let saved = save_incoming(setup.reach.home, row.id, task.text, task.files, task.owner, !task.owner && !discord)?
+    errdefer drop_uploads(saved.dirs)
+    let said = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(saved.text.clone()), prompt_images: saved.images.clone(), sender: .Some(sender) })?.id
+    try { start_turn(mut all, jobs, setup, task, saved, row, said, .None)? } catch {
+        // The chat hears a plain failure. The reason stays in the server's log.
+        Refused { why } => {
+            drop_uploads(saved.dirs)
+            std.sys.Stdio.eprintln("slack: a turn was refused: $why")
+            all.done.push(SlackDone { id: task.id.clone(), session: task.session.clone(), outcome: "failure", text: if why == NO_MODEL { why } else { COULD_NOT.clone() } })
+        }
+        err => fail err,
+    }
+    .Started
+}
+
+priv fn accept_safely(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: SlackSetup, task: SlackTask) -> Option<SlackAccepted>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    try { .Some(accept_task(mut all, jobs, setup, task)?) } catch {
+        Refused { why } => { std.sys.Stdio.eprintln("slack: $why"); .None }
+        _ => { std.sys.Stdio.eprintln("slack: the database failed"); .None }
+    }
+}
+
+/// Takes one piece of news from the workers. False when there is none.
+priv fn hear_turn(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>) -> bool
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    let .Ok(item) = news.try_recv() else { return false }
+    let session: str = ""
+    for key in all.live.keys() { if all.live.get_view(key) is .Some(l) && l.turn.options.key == item.turn { session = key.clone() } }
+    let .Some(live) = all.live.remove(session) else { return true }
+    let task = live.task.clone()
+    let uploads = live.uploads.clone()
+    if item.what is .ReplyEnded { .. } || item.what is .ToolEnded { .. } { recheck(mut live) }
+    let saved = try { live.turn.hear(item)?; keep_turn(mut all, jobs, live)?; true } catch { _ => false }
+    if !saved {
+        drop_uploads(uploads)
+        std.sys.Stdio.eprintln("slack: a turn stopped because the database failed")
+        nako_agent.tools.ToolState.stop(item.turn)
+        all.done.push(SlackDone { id: task, session, outcome: "failure", text: "" })
+    }
+    true
+}
+
+/// Twice a second, stops the turns and background commands of anyone who lost access.
+priv fn check_running(mut all: SlackTurns, jobs: std.sync.Channel<nako_agent.turn.Job>)
+    needs { sql.Db, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    let now = std.sys.Clock.now()
+    if now < all.checked + 500_000_000 { return }
+    all.checked = now
+    for session in all.live.keys() {
+        let .Some(live) = all.live.remove(session) else { continue }
+        let plan = live.plan.clone()
+        let uploads = live.uploads.clone()
+        if may_go_on(plan) { all.live.insert(session.clone(), move live); continue }
+        if !plan.owner && !same_sender(plan) { stop_jobs(watch_of(live)) }
+        // The turn itself goes on under the new permissions and settings at its next step.
+        if still_admitted(plan) { all.live.insert(session.clone(), move live); continue }
+        let stopped = try { stop_lost(mut live)?; keep_turn(mut all, jobs, live)?; true } catch { _ => false }
+        if !stopped { drop_uploads(uploads); std.sys.Stdio.eprintln("slack: a stopped turn couldn't be saved") }
+    }
+    forget_places(mut all)
+    for w in std.mem.take(mut all.watched) {
+        if !jobs_left(w) { continue }
+        if same_sender(w.plan) { all.watched.push(w.clone()) } else { stop_jobs(w) }
+    }
+}
+
+/// Lets running tools and replies finish, and then saves each turn for the next start.
+pub fn pause_turns(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) {
+    turns.with_mutex { mut t =>
+        for session in t.live.keys() {
+            let .Some(live) = t.live.remove(session) else { continue }
+            live.turn.pause()
+            t.live.insert(session.clone(), move live)
+        }
+    }
+}
+
+priv fn turns_idle(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool {
+    turns.with_mutex { mut t => t.live.len() == 0 && t.moves.len() == 0 && t.switches.len() == 0 && t.done.len() == 0 }
+}
+
+/// Whether neither platform has work in hand, though both may still listen. A stopping server listens until then, and saves what comes in.
+pub fn chats_quiet(slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, slack_state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord_state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>) -> bool {
+    turns_idle(slack) && turns_idle(discord)
+        && slack_state.with_mutex({ mut held => match held { .Some(s) => s.posting.len() == 0 && s.unsent.len() == 0 && s.waiting.len() == 0 && s.resuming.len() == 0 && s.handling == 0, .None => true } })
+        && discord_state.with_mutex({ mut held => match held { .Some(s) => s.posting.len() == 0 && s.unsent.len() == 0 && s.waiting.len() == 0 && s.handling == 0, .None => true } })
+}
+
+/// Whether no Slack turn runs, no answer is being posted, and the connection has ended with everything it brought dealt with. Slack was told
+/// those arrived, so it won't send them again. Without a state it never listened.
+pub fn slack_idle(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, state: std.sync.Shared<std.sync.Mutex<Option<SlackState>>>) -> bool {
+    turns_idle(turns) && state.with_mutex({ mut held => match held {
+        .Some(s) => s.posting.len() == 0 && s.unsent.len() == 0 && s.waiting.len() == 0 && s.resuming.len() == 0 && s.heard_all && s.handling == 0,
+        .None => true,
+    } })
+}
+
+/// The same for Discord. Its first messages can wait beside the news that makes its state.
+pub fn discord_idle(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, state: std.sync.Shared<std.sync.Mutex<Option<DiscordState>>>, seat: std.sync.Shared<std.sync.Mutex<Seat>>) -> bool {
+    turns_idle(turns) && (seat.with_mutex({ mut k => k.on.is_none() }) || turns.with_mutex({ mut t => t.heard_all })) && state.with_mutex({ mut held => match held {
+        .Some(s) => s.posting.len() == 0 && s.unsent.len() == 0 && s.waiting.len() == 0 && s.handling == 0,
+        .None => true,
+    } })
+}
+
+priv fn save_timings(mut all: SlackTurns) needs { sql.Db, std.sys.Stdio } { nako_agent.db.save_traces(std.mem.take(mut all.traces), all.build) }
+
+/// Ends every turn. What was said so far is saved, and nothing more is posted. With `resume` the next run goes on with them.
+pub fn stop_slack_turns(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, home: str, resume: bool) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } {
+    turns.with_mutex { mut t =>
+        t.heard_all = true
+        for session in t.live.keys() {
+            let .Some(live) = t.live.remove(session) else { continue }
+            let saved = try { if resume { live.turn.stop_for_restart()?; keep_for_restart(live)? } else { live.turn.stop()? }; true } catch { _ => false }
+            if !saved { std.sys.Stdio.eprintln("slack: a stopped turn couldn't be saved") }
+            t.traces.push(live.turn.trace_record("cancelled"))
+            drop_uploads(live.uploads)
+        }
+        save_timings(mut t)
+        if resume { keep_queue(mut t, home) }
+    }
+}
+
+pub layer SlackAgent.Local(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, jobs: std.sync.Channel<nako_agent.turn.Job>, news: std.sync.Channel<nako_agent.turn.News>, move setup: SlackSetup): SlackAgent
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState, OwnerRequests }
+{
+    fn accept(task: SlackTask) -> SlackAccepted fails { Refused } {
+        let got: Option<SlackAccepted> = turns.with_mutex({ mut t =>
+            let now = SlackTask { session: live_id(task.session), ..task.clone() }
+            let said = if wait_behind(mut t, now) { Option<SlackAccepted>.Some(.Started) } else { accept_safely(mut t, jobs, setup, now) }
+            start_moves(mut t, jobs, setup)
+            said
+        })
+        let .Some(taken) = got else { fail Refused { why: "Slack turn refused" } }
+        taken
+    }
+    fn next_done() -> Option<SlackDone> {
+        turns.with_mutex { mut t =>
+            check_running(mut t, jobs)
+            answer_own_asks(mut t)
+            start_moves(mut t, jobs, setup)
+            hear_job_ends(mut t, jobs, setup)
+            start_queued(mut t, jobs, setup)
+            while t.done.len() == 0 && hear_turn(mut t, jobs, news) { start_moves(mut t, jobs, setup) }
+            save_timings(mut t)
+            if t.done.len() == 0 { Option<SlackDone>.None } else { (try t.done.remove(0)).ok() }
+        }
+    }
+    fn next_check() -> Option<SlackCheck> { turns.with_mutex { mut t => if t.checks.len() == 0 { Option<SlackCheck>.None } else { (try t.checks.remove(0)).ok() } } }
+    fn next_send() -> Option<HostSend> {
+        turns.with_mutex { mut t =>
+            let i = t.sends.find_index({ s => !s.taken && s.result is .None }) ?? return Option<HostSend>.None
+            t.sends[i].taken = true
+            Option<HostSend>.Some(t.sends[i].clone())
+        }
+    }
+    fn may_send(id: str) -> bool {
+        let turn = turns.with_mutex { mut t => match t.sends.find_index({ s => s.id == id }) { .Some(i) => Option<str>.Some(t.sends[i].turn.clone()), .None => Option<str>.None } } ?? return false
+        // A turn from another platform was checked when it asked.
+        turn_allowed(turns, turn) ?? true
+    }
+    fn end_send(id: str, value: std.json.Value) { turns.with_mutex { mut t => note_links(mut t, id, value); if t.sends.find_index({ s => s.id == id }) is .Some(i) { t.sends[i].result = .Some(value.clone()) } } }
+    fn end_check(id: str, allowed: bool) {
+        let ended = turns.with_mutex { mut t =>
+            let ok = end_write(mut t, id, allowed) || end_own_ask(mut t, id, allowed) || end_queued(mut t, jobs, setup, id, allowed) || (try end_held(mut t, jobs, id, allowed)).is_ok()
+            start_moves(mut t, jobs, setup)
+            ok
+        }
+        if !ended { std.sys.Stdio.eprintln("slack: a turn stopped because the database failed") }
+    }
+    fn begin_reply(id: str, event: Option<ChatEvent>) -> Option<ReplyWork> { (try start_reply(setup.reach, id, event)).ok() ?? .None }
+    fn judge_setup(chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup> { (try judge_setup(setup.reach, chat, session, rules, hide)).ok() ?? .None }
+    fn end_reply(d: ReplyDraft, text: Option<str>, event: Option<ChatEvent>) -> bool { finish_reply(setup.reach.home, d, text, event) ?? false }
+}

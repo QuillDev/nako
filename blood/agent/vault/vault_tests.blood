@@ -1,0 +1,37 @@
+namespace nako_agent.vault
+
+priv const KEY: str = "cw_0x689RpI-jtRR7oE8h_eQsKImvJapLeSbXpwF4e4="
+
+test "a token opens with its own key only" {
+    // The published Fernet example.
+    let token = "gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODy021cpGVWKZ_eEwCGM4BLLF_5CV9dOPmrhuVUPgJobwOz7JcbmrR64jVmpU4IwqDA=="
+    assert open_token(KEY, "$token\n")? == "hello"
+    let changed = token.replace("DA==", "DQ==")
+    assert (try open_token(KEY, changed)).ok() is .None
+    assert (try open_token("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", token)).ok() is .None
+}
+
+test "sealing makes the published token, and every length opens again" {
+    let iv: Vec<u8> = []
+    for i in 0..16 { iv.push(i.to_u8()) }
+    assert seal_with(KEY, "hello", 499_162_800, iv)? == "gAAAAAAdwJ6wAAECAwQFBgcICQoLDA0ODy021cpGVWKZ_eEwCGM4BLLF_5CV9dOPmrhuVUPgJobwOz7JcbmrR64jVmpU4IwqDA=="
+    provide { std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let key = new_key()?
+        for text in ["", "fifteen letters", "sixteen letters!", "two lines\nand é界😀, longer than one block"] { assert open_token(key, seal_token(key, text)?)? == text }
+    }
+}
+
+test "growing text stops before a secret that may be half printed" {
+    let secrets: Vec<Secret> = [Secret { name: "A", value: "fake-secret-1" }, Secret { name: "B", value: "secret-1-tail" }]
+    let half = "0123456789 fake-sec"
+    assert readable_end(half, secrets) <= 11
+    let whole = "0123456789 fake-secret-1 ab"
+    assert whole[..readable_end(whole, secrets)] == "0123456789 fake-secret-1"
+    let joined = "0123456789 fake-secret-1-tail and more"
+    assert joined[past_secret(joined, 13, secrets)..] == " and more"
+    assert readable_end("anything", []) == 8
+}
+
+test "hidden values keep only their names" {
+    assert redact("x=fake-secret-1;fake-secret-1", [Secret { name: "A", value: "fake-secret-1" }]) == "x=[REDACTED:A];[REDACTED:A]"
+}

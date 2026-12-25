@@ -1,0 +1,363 @@
+/// The Chrome browser_exec drives: finding it, starting it, and one DevTools connection for each named session.
+namespace nako_agent.tools
+
+/// Several calls may use one connection at once, so answers are kept until their call looks for them.
+priv linear struct Tab {
+    key: str, endpoint: str, conn: Vec<nako_tls.Link>, target: str, sent: i64, waiting: Set<i64>, replies: Map<i64, std.json.Value>,
+    /// How many page loads it has seen.
+    loads: u64,
+    /// A call is connecting it.
+    busy: bool,
+    /// The Chrome started for it, or none.
+    chrome: Vec<std.sys.IoChild>,
+}
+
+/// `desktops` holds the session each desktop's code last ran in.
+pub linear struct BrowserRoom { tabs: Vec<Tab>, desktops: Map<str, str> }
+
+pub fn BrowserRoom.new() -> BrowserRoom { BrowserRoom { tabs: Vec.new_linear(), desktops: Map.new() } }
+
+/// The owner's `browser` settings. Empty means not set.
+pub struct BrowserSettings { pub cdp_url: str = "", pub chrome_path: str = "", pub root_home: str, pub secure: nako_agent.model.Secure = nako_agent.model.Secure {} }
+
+/// Which browser a call uses. `endpoint` is set for a desktop's Chrome, which is never started from here.
+pub struct BrowserPage { pub key: str, pub endpoint: str = "", pub folder: str = "",
+    /// The profile folder of a Chrome only this session uses, or "" for the shared one.
+    pub own: str = "" }
+
+/// One helper call. It ends at `until`, with the code `run` that made it, or with `turn`.
+pub struct BrowserAsk { pub page: BrowserPage, pub name: str, pub args: std.json.Value, pub until: u64, pub run: u64 = 0, pub turn: str = "" }
+
+/// Why a helper failed. Code sees it as an exception.
+priv struct Raised { why: str }
+
+priv const CLOSED: str = "CDP connection closed"
+priv const LARGEST_FRAME: u64 = 268_435_456
+priv const CHROME_NAMES: [str; 4] = ["google-chrome", "chromium", "chromium-browser", "google-chrome-stable"]
+
+priv fn is_over(ask: BrowserAsk) -> bool needs { std.sys.Clock, ToolState } {
+    std.sys.Clock.now() >= ask.until || ToolState.code_stopped(ask.run) || ToolState.stopped(ask.turn)
+}
+
+/// Waits a little, or fails when nobody wants the answer any more.
+priv fn wait_on(ask: BrowserAsk, ms: i64) needs { std.sys.Clock, ToolState } fails { Raised } {
+    if is_over(ask) { fail Raised { why: "Interrupted" } }
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+priv fn hang_up(move conn: Vec<nako_tls.Link>) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock } { Vec.drain_with(move conn, { move c => nako_tls.Link.drop(move c) }) }
+
+/// Asks Chrome to quit, so it can save its profile.
+priv fn quit_chrome(move c: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = (try std.sys.Process.kill(c.pid().to_u64(), 15)).ok()
+    let _ = (try c.wait_within(3_000_000_000)).ok()
+    std.sys.IoChild.abort(move c)
+}
+
+priv fn drop_tab(move t: Tab) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let Tab { key: _, endpoint: _, conn, target: _, sent: _, waiting: _, replies: _, loads: _, busy: _, chrome } = move t
+    hang_up(move conn)
+    Vec.drain_with(move chrome, { move c => quit_chrome(move c) })
+}
+
+pub fn drop_browsers(move r: BrowserRoom) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    let BrowserRoom { tabs, desktops: _ } = move r
+    Vec.drain_with(move tabs, { move t => drop_tab(move t) })
+}
+
+priv fn tab_at(r: BrowserRoom, key: str) -> Option<u64> {
+    for i in 0..r.tabs.len() { if r.tabs[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Ends a session's connection, and the Chrome started for it.
+pub fn close_browser(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move room.with_mutex({ mut r => take_tab(mut r, key) }) { .Some(t) => drop_tab(move t), .None => {} }
+}
+
+priv fn take_tab(mut r: BrowserRoom, key: str) -> Option<Tab> {
+    let i = tab_at(r, key) ?? return .None
+    match move (try r.tabs.swap_remove(i)) { .Ok(t) => .Some(move t), .Err(_) => .None }
+}
+
+/// Remembers which session a desktop's name now stands for. When it stood for another allocation, that one's connection ends and `old` names it.
+pub fn note_desktop(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, name: str, move claim: DesktopClaim) -> DesktopClaim needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process } {
+    match move claim {
+        .Missing => .Missing,
+        .Refused { why } => .Refused { why },
+        .Yours { hold } => {
+            let session = hold.session.clone()
+            let old = room.with_mutex { mut r =>
+                let before = r.desktops.lookup(name) ?? ""
+                r.desktops.insert(name.clone(), session.clone())
+                before
+            }
+            if old != "" && old != session { close_browser(room, "desktop:$old"); hold.old = old }
+            .Yours { hold: move hold }
+        }
+    }
+}
+
+priv fn add_tab(mut r: BrowserRoom, page: BrowserPage, settings: BrowserSettings, usual: str) {
+    if tab_at(r, page.key).is_some() { return }
+    let at: str = if page.own != "" { "" } else if page.endpoint != "" { page.endpoint.clone() } else if settings.cdp_url != "" { settings.cdp_url.clone() } else if usual != "" { usual.clone() } else { "http://127.0.0.1:9222" }
+    if at.ends_with("/") { at = at[..at.len() - 1].clone() }
+    r.tabs.push_linear(Tab { key: page.key.clone(), endpoint: at, conn: Vec.new_linear(), target: "", sent: 0, waiting: Set.new(), replies: Map.new(), loads: 0, busy: false, chrome: Vec.new_linear() })
+}
+
+// DevTools over HTTP
+
+/// Why this browser address can't be used, or "".
+priv fn browser_refusal(secure: nako_agent.model.Secure, endpoint: str) -> str {
+    if nako_agent.model.may_dial(secure, endpoint) { return "" }
+    if endpoint.starts_with("https://") && !secure.on { "The browser can't be reached over https while it is turned off on this server" } else { "This browser address can't be used from this server" }
+}
+
+priv fn cdp_http(secure: nako_agent.model.Secure, endpoint: str, path: str, put: bool, ask: BrowserAsk) -> std.json.Value needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, ToolState } fails { Raised } {
+    let refused = browser_refusal(secure, endpoint)
+    if refused != "" { fail Raised { why: refused } }
+    let left = std.num.clamp((ask.until - std.num.min(ask.until, std.sys.Clock.now())) / 1_000_000, 1, 30_000)
+    let wait = http.ClientTimeout { connect_ms: left, headers_ms: left, total_ms: left, idle_ms: left }
+    try {
+        let url = "$endpoint$path"
+        let q = if put { http.ClientRequest.put(url) } else { http.ClientRequest.get(url) }
+        let s = nako_tls.open(q.with_timeout(wait), http.StreamConfig { allow_http: true, allow_private_ips: true })?
+        defer http.HttpStream.close(move s)
+        if !s.is_ok() { fail Raised { why: "CDP $path: HTTP ${s.status()}" } }
+        std.json.Value.parse(s.read_all_text()?)?
+    } catch {
+        Raised { why } => fail Raised { why },
+        _ => fail Raised { why: "Unable to connect to the browser at $endpoint" },
+    }
+}
+
+priv fn answers(secure: nako_agent.model.Secure, endpoint: str, ask: BrowserAsk) -> bool needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, ToolState } { (try cdp_http(secure, endpoint, "/json/version", false, ask)).is_ok() }
+
+// Starting Chrome
+
+priv fn find_chrome(settings: BrowserSettings) -> str needs { std.sys.Fs, ToolState } {
+    if settings.chrome_path != "" { return if settings.chrome_path.contains("/") { settings.chrome_path.clone() } else { which(settings.chrome_path) } }
+    for name in CHROME_NAMES { let found = which(name); if found != "" { return found } }
+    for root in ["${settings.root_home}/tools", expand_path("~/.nako/tools", "/"), expand_path("~/.hermes/tools", "/")] {
+        let names: Vec<str> = [e.name.clone() for e in std.sys.Fs.list(root) ?? [] if e.name.starts_with("chromium")]
+        names.sort()
+        names.reverse()
+        for name in names { let program = "$root/$name/chrome-linux64/chrome"; if stat_of(program).is_some() { return program } }
+    }
+    ""
+}
+
+/// Whether the Chrome started for a session still runs. Another program may have its port by now.
+priv fn own_runs(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) -> bool {
+    room.with_mutex { mut r =>
+        let i = tab_at(r, key) ?? return false
+        if r.tabs[i].chrome.len() == 0 { return false }
+        let gone: Option<std.sys.Exit> = r.tabs[i].chrome[0].try_wait() ?? .None
+        gone.is_none()
+    }
+}
+
+/// The port an own Chrome chose, once it has written it down.
+priv fn own_endpoint(profile: str) -> str needs { std.sys.Fs } {
+    let port = (std.sys.Fs.read_text("$profile/DevToolsActivePort") ?? "").split("\n")[0].clone()
+    if matches(r"^[0-9]+\z", port) { "http://127.0.0.1:$port" } else { "" }
+}
+
+/// Starts Chrome unless something answers at the address already. Answers the address to use.
+priv fn start_chrome(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, endpoint: str, ask: BrowserAsk) -> str
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, ToolState } fails { Raised }
+{
+    let own = ask.page.own != ""
+    let refused = if own { "" } else { browser_refusal(settings.secure, endpoint) }
+    if refused != "" { fail Raised { why: refused } }
+    if (!own || (endpoint != "" && own_runs(room, ask.page.key))) && answers(settings.secure, endpoint, ask) { return endpoint.clone() }
+    if ask.page.endpoint != "" { fail Raised { why: "Desktop Chrome is not reachable. Open the desktop first." } }
+    let program = find_chrome(settings)
+    if program == "" { fail Raised { why: "No Chrome reachable${if own { "" } else { " at $endpoint" }} and none installed to launch" } }
+    // Only an address on this machine can be answered by a Chrome started here.
+    if !own && endpoint.starts_with("https://") { fail Raised { why: "Unable to connect to the browser at $endpoint" } }
+    let port: Option<u16> = match (try std.url.parse(endpoint)) { .Ok(u) => u.port, .Err(_) => .None }
+    let profile = "${settings.root_home}/browser/${if own { ask.page.own.clone() } else { "chrome-profile" }}"
+    std.sys.Fs.make_dir_all(profile) ?? fail Raised { why: "Can't create $profile" }
+    if own { let _ = (try std.sys.Fs.remove("$profile/DevToolsActivePort")).ok() }
+    let cmd = std.sys.command(program)
+    for a in ["--headless=new", "--remote-debugging-port=${if own { 0 } else { port ?? 9222 }}", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--password-store=basic", "about:blank"] { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(ToolState.env())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? fail Raised { why: "Can't run $program" }
+    keep_chrome(room, ask.page.key, move child)?
+    for _ in 0..100 {
+        let at = if own { own_endpoint(profile) } else { endpoint.clone() }
+        if at != "" && answers(settings.secure, at, ask) {
+            room.with_mutex { mut r => if tab_at(r, ask.page.key) is .Some(i) { r.tabs[i].endpoint = at.clone() } }
+            return at
+        }
+        wait_on(ask, 100)?
+    }
+    fail Raised { why: "Chrome did not open its DevTools port" }
+}
+
+priv fn keep_chrome(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str, move child: std.sys.IoChild) needs { std.sys.Process } fails { Raised } {
+    let spare: Vec<std.sys.IoChild> = Vec.new_linear()
+    spare.push_linear(move child)
+    room.with_mutex { mut r => if tab_at(r, key) is .Some(i) { std.mem.swap(mut r.tabs[i].chrome, mut spare) } }
+    let gone = room.with_mutex { mut r => tab_at(r, key).is_none() }
+    // An earlier one that quit by itself, or this one when its session was closed meanwhile.
+    Vec.drain_with(move spare, { move c => std.sys.IoChild.abort(move c) })
+    if gone { fail Raised { why: CLOSED } }
+}
+
+// The connection
+
+priv enum TabClaim { Ready, Wait, Gone, Yours { endpoint: str, target: str } }
+
+priv fn claim_tab(mut r: BrowserRoom, key: str, fresh: bool) -> TabClaim needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = tab_at(r, key) ?? return .Gone
+    hear_tab(mut r.tabs[i])
+    if r.tabs[i].busy { return .Wait }
+    if !fresh && r.tabs[i].conn.len() > 0 { return .Ready }
+    r.tabs[i].busy = true
+    .Yours { endpoint: r.tabs[i].endpoint.clone(), target: r.tabs[i].target.clone() }
+}
+
+/// Connects to a page: a new one when `fresh`, else the one used last, or the first.
+priv fn open_tab(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, fresh: bool)
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let key = ask.page.key.clone()
+    let usual = env_var("NAKO_BROWSER_CDP_URL")
+    room.with_mutex { mut r => add_tab(mut r, ask.page, settings, usual) }
+    while true {
+        match room.with_mutex({ mut r => claim_tab(mut r, key, fresh) }) {
+            .Ready => return,
+            .Gone => fail Raised { why: CLOSED },
+            .Wait => wait_on(ask, 5)?,
+            .Yours { endpoint, target } => {
+                let done = try connect_tab(room, settings, ask, endpoint, target, fresh)
+                room.with_mutex { mut r => if tab_at(r, key) is .Some(i) { r.tabs[i].busy = false } }
+                done?
+                return
+            }
+        }
+    }
+}
+
+priv fn connect_tab(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, given: str, target: str, fresh: bool)
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    let endpoint = start_chrome(room, settings, given, ask)?
+    let page = std.json.Value.Null
+    if !fresh {
+        let all = cdp_http(settings.secure, endpoint, "/json/list", false, ask)?
+        for i in 0..all.len() {
+            let one = all.at(i) ?? std.json.Value.Null
+            if arg_text(one, "type") != "page" || arg_text(one, "url").starts_with("chrome-extension://") { continue }
+            if page.is_null() || arg_text(one, "id") == target { page = one }
+        }
+    }
+    if page.is_null() { page = cdp_http(settings.secure, endpoint, "/json/new?about:blank", true, ask)? }
+    let url = arg_text(page, "webSocketDebuggerUrl")
+    if !(url.starts_with("ws://") || url.starts_with("wss://")) || !nako_agent.model.may_dial(settings.secure, "http${url["ws".len()..]}") { fail Raised { why: "CDP websocket failed to open" } }
+    let limits = http.WsClientConfig { max_frame_bytes: LARGEST_FRAME, max_message_bytes: LARGEST_FRAME }
+    let conn = nako_tls.Link.open(url, limits) ?? fail Raised { why: "CDP websocket failed to open" }
+    let next: Vec<nako_tls.Link> = Vec.new_linear()
+    next.push_linear(move conn)
+    let kept = room.with_mutex { mut r => use_conn(mut r, ask.page.key, arg_text(page, "id"), mut next) }
+    hang_up(move next)
+    if !kept { fail Raised { why: CLOSED } }
+}
+
+/// Puts the new connection in place and leaves the old one in `next`.
+priv fn use_conn(mut r: BrowserRoom, key: str, target: str, mut next: Vec<nako_tls.Link>) -> bool {
+    let i = tab_at(r, key) ?? return false
+    std.mem.swap(mut r.tabs[i].conn, mut next)
+    r.tabs[i].target = target.clone()
+    r.tabs[i].waiting = Set.new()
+    true
+}
+
+/// Reads what has arrived. When the connection has ended, every call still waiting on it fails.
+priv fn hear_tab(mut t: Tab) needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if t.conn.len() == 0 { return }
+    while true {
+        let ended = false
+        match (try t.conn[0].hear(500_000)) {
+            .Ok(.Text { text: raw }) => note_message(mut t, raw),
+            .Ok(.Quiet) => return,
+            .Ok(.Other) => {}
+            .Ok(.Over { .. }) | .Err(_) => ended = true,
+        }
+        if ended {
+            let old: Vec<nako_tls.Link> = Vec.new_linear()
+            std.mem.swap(mut t.conn, mut old)
+            hang_up(move old)
+            t.waiting = Set.new()
+            return
+        }
+    }
+}
+
+priv fn note_message(mut t: Tab, raw: str) {
+    let m = std.json.Value.parse(raw) ?? return
+    if arg_text(m, "method") == "Page.loadEventFired" { t.loads += 1 }
+    let id = (m.get("id") ?? return).as_i64() ?? return
+    if t.waiting.remove(id) { t.replies.insert(id, m) }
+}
+
+priv fn send_cdp(mut r: BrowserRoom, key: str, method: str, params: std.json.Value) -> Option<i64> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = tab_at(r, key) ?? return .None
+    if r.tabs[i].conn.len() == 0 { return .None }
+    r.tabs[i].sent += 1
+    let id = r.tabs[i].sent
+    let o = std.json.object()
+    o.push("id", int(id))
+    o.push("method", text(method))
+    o.push("params", params)
+    if (try r.tabs[i].conn[0].say(o.finish().encode(), 10_000)).is_err() { return .None }
+    let _ = r.tabs[i].waiting.insert(id)
+    .Some(id)
+}
+
+/// None once the connection is gone, and `Some(None)` while the answer is still due.
+priv fn look_for(mut r: BrowserRoom, key: str, id: i64) -> Option<Option<std.json.Value>> needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let i = tab_at(r, key) ?? return .None
+    if !r.tabs[i].replies.contains(id) { hear_tab(mut r.tabs[i]) }
+    if r.tabs[i].replies.remove(id) is .Some(m) { return .Some(.Some(m)) }
+    if r.tabs[i].waiting.contains(id) { .Some(.None) } else { .None }
+}
+
+/// Nobody wants this answer any more.
+priv fn forget_reply(mut r: BrowserRoom, key: str, id: i64) {
+    let i = tab_at(r, key) ?? return
+    let _ = r.tabs[i].waiting.remove(id)
+    let _ = r.tabs[i].replies.remove(id)
+}
+
+/// Sends one DevTools command and waits for its answer. Other calls go on meanwhile, so a dialog can be closed while a script waits on it.
+priv fn cdp(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, settings: BrowserSettings, ask: BrowserAsk, method: str, params: std.json.Value) -> std.json.Value
+    needs { http.Tls, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, ToolState } fails { Raised }
+{
+    open_tab(room, settings, ask, false)?
+    let key = ask.page.key.clone()
+    let id = room.with_mutex({ mut r => send_cdp(mut r, key, method, params) }) ?? fail Raised { why: CLOSED }
+    while true {
+        let seen = room.with_mutex({ mut r => look_for(mut r, key, id) }) ?? fail Raised { why: CLOSED }
+        if seen is .Some(m) {
+            if m.get_view("error") is .Some(e) { fail Raised { why: arg_text(e, "message") } }
+            return m.get("result") ?? std.json.Value.Null
+        }
+        try { wait_on(ask, 1)? } catch { Raised { why } => { room.with_mutex { mut r => forget_reply(mut r, key, id) }; fail Raised { why } } }
+    }
+    .Null
+}
+
+priv fn loads_of(room: std.sync.Shared<std.sync.Mutex<BrowserRoom>>, key: str) -> u64 needs { http.Tls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    room.with_mutex { mut r =>
+        let n: u64 = 0
+        if tab_at(r, key) is .Some(i) { hear_tab(mut r.tabs[i]); n = r.tabs[i].loads }
+        n
+    }
+}

@@ -1,0 +1,445 @@
+/// The Connected accounts page members see: their own GitHub, ERP, Google and Slack accounts.
+namespace nako_desktop
+
+/// `status` is "shared", "connected" or "reconnect".
+@derive(std.Json)
+pub struct WorkAccount {
+    pub service: str,
+    pub status: str,
+    pub label: Option<str> = .None,
+    pub application: bool = false,
+    pub products: Vec<str> = ["drive", "gmail", "calendar"],
+    pub revision: str = "",
+    @std.Json(rename: "regularChats") pub regular_chats: bool = false,
+    /// Whether Nako may also change things, which older sign-ins didn't allow.
+    pub write: bool = false,
+}
+
+@derive(std.Json)
+pub struct WorkServices { pub services: Vec<WorkAccount> }
+
+@derive(std.Json)
+pub struct ServiceLogin { pub url: str }
+
+@derive(std.Json)
+pub struct GoogleChat { pub session: str }
+
+pub enum ServiceDialog {
+    Slack,
+    Github,
+    Google { products: Vec<str>, expanded: bool },
+    Application,
+    Disconnect(str),
+    Unlink(str),
+}
+
+pub enum ServiceOp {
+    Open(ServiceDialog),
+    /// Starts a browser sign-in for a service that needs nothing else first.
+    Start(str),
+    NewGoogleChat,
+    Product(str),
+    Explain,
+    Menu { x: f32, y: f32 },
+    CloseMenu,
+    Submit,
+}
+
+/// A browser sign-in the page is waiting for. `revision` is what was connected before it.
+pub struct PendingLogin { pub service: str, pub revision: str, pub poll_at: u64, pub expires: u64 }
+
+pub struct Connections {
+    pub services: Option<Vec<WorkAccount>> = .None,
+    pub services_error: str = "",
+    pub links: Option<Vec<ChatConnection>> = .None,
+    pub links_failed: bool = false,
+    pub pending: Option<PendingLogin> = .None,
+    /// The service that just connected, and when.
+    pub done: str = "",
+    pub done_at: u64 = 0,
+    /// When the change on its way was sent, so an answer meant for an earlier visit is ignored.
+    pub turn: u64 = 0,
+}
+
+priv const POLL_EVERY_NS: u64 = 2_000_000_000
+priv const LOGIN_LASTS_NS: u64 = 600_000_000_000
+priv const DONE_FOR_NS: u64 = 1_000_000_000
+priv const SERVICE_W: f32 = 390.0
+
+pub fn has_connections(s: State) -> bool { s.me.role == "user" || s.me.role == "admin" }
+
+priv fn service_name(service: str) -> str { match service { "github" => "GitHub", "erp" => "ERP", _ => "Google" } }
+
+/// The member's own Slack ID, or empty.
+priv fn my_slack(s: State) -> str {
+    for c in s.set.accounts.links ?? [] { if c.platform == "slack" && c.account_id == s.me.account_id { return c.user_id.clone() } }
+    ""
+}
+
+priv fn send(mut s: State, service: str, path: str, move body: str, does: str, error: str) needs { std.sys.Clock } {
+    if s.set.busy { return }
+    s.set.busy = true
+    s.set.error = ""
+    s.set.accounts.turn = std.sys.Clock.now()
+    s.tab_asks.push(.Service { turn: s.set.accounts.turn, service: service.clone(), path: path.clone(), body, does: does.clone(), error: error.clone() })
+}
+
+/// Everything the open dialog needs is filled in.
+priv fn can_submit(s: State, d: ServiceDialog) -> bool {
+    match d {
+        .Slack | .Github => s.secret.trim().len() > 0,
+        .Google { products, .. } => products.len() > 0,
+        .Application => s.secret.trim().len() > 0 && typed_in(s, "client-id").trim().len() > 0,
+        _ => true,
+    }
+}
+
+/// Takes the typed secret out of the form, so a failed try has to paste it again.
+priv fn take_secret(mut s: State) -> str {
+    let out = std.json.encode<str>(s.secret.trim())
+    clear_secret(mut s)
+    out
+}
+
+priv fn submit_service(mut s: State) needs { std.sys.Clock } {
+    let .Service(now) = s.modal else { return }
+    let d = now.clone()
+    if s.set.busy || !can_submit(s, d) { return }
+    match d {
+        .Slack => { let code = take_secret(mut s); send(mut s, "slack", "/api/me/connections", "{\"code\":$code}", "links", "Couldn’t link this account. Check the code or request a new one.") },
+        .Github => { let token = take_secret(mut s); send(mut s, "github", "/api/me/services/github", "{\"token\":$token}", "changed", "Couldn’t verify this token. Paste a valid personal access token from GitHub.") },
+        .Google { products, .. } => send(mut s, "google", "/api/me/services/google/start", "{\"products\":${std.json.encode(products)}}", "open", "Couldn’t start sign-in. Try again."),
+        .Application => {
+            let secret = take_secret(mut s)
+            let id = std.json.encode<str>(typed_in(s, "client-id").trim())
+            send(mut s, "erp", "/api/me/services/application", "{\"client_id\":$id,\"client_secret\":$secret}", "changed", "Couldn’t connect the application. Check the credentials and try again.")
+        },
+        .Disconnect(service) => send(mut s, service, "/api/me/services/disconnect", "{\"service\":${std.json.encode<str>(service)}}", "changed", "Couldn’t disconnect this account. Try again."),
+        .Unlink(id) => send(mut s, "slack", "/api/me/disconnect", std.json.encode(ChatAccount { platform: "slack", user_id: id.clone() }), "links", ""),
+    }
+}
+
+pub fn act_service(mut s: State, move op: ServiceOp) needs { std.sys.Clock } {
+    match move op {
+        .Open(d) => {
+            clear_secret(mut s)
+            s.set.typed.insert("client-id", "")
+            s.set.error = ""
+            s.set.unfolded = ""
+            s.modal = .Service(d)
+        },
+        .Start(service) => send(mut s, service, "/api/me/services/start", "{\"service\":${std.json.encode<str>(service)}}", "open", "Couldn’t start sign-in. Try again."),
+        .NewGoogleChat => send(mut s, "google", "/api/me/services/google/chat", "{}", "chat", "Couldn’t start a private Google chat. Try again."),
+        .Product(product) => if s.modal is .Service(.Google { products, expanded }) {
+            let next = products.clone()
+            if next.contains(product) { next.retain { p => p != product } } else { next.push(product) }
+            s.modal = .Service(.Google { products: next, expanded })
+        },
+        .Explain => if s.modal is .Service(.Google { products, expanded }) { s.modal = .Service(.Google { products: products.clone(), expanded: !expanded }) },
+        .Menu { x, y } => { s.set.menu_x = x; s.set.menu_y = y; s.set.unfolded = "erp" },
+        .CloseMenu => s.set.unfolded = "",
+        .Submit => submit_service(mut s),
+    }
+}
+
+/// A change on its way keeps its dialog open.
+pub fn close_service(mut s: State) {
+    if s.set.busy { return }
+    clear_secret(mut s)
+    s.set.error = ""
+    s.modal = .None
+}
+
+pub fn services_read(mut s: State, move services: Vec<WorkAccount>, error: str) needs { std.sys.Clock } {
+    if s.tab != "connections" { return }
+    let now = std.sys.Clock.now()
+    let a = std.mem.replace(mut s.set.accounts, Connections {})
+    if error.len() > 0 { a.services_error = error.clone() } else {
+        if a.pending is .Some(p) {
+            let wanted = p.service.clone()
+            let before = p.revision.clone()
+            if services.any({ r => r.service == wanted && r.status == "connected" && (before.len() == 0 || r.revision != before) }) {
+                a.pending = .None
+                a.done = wanted
+                a.done_at = now
+            }
+        }
+        a.services = .Some(services)
+        a.services_error = ""
+    }
+    if a.pending is .Some(p) { a.pending = .Some(PendingLogin { poll_at: now + POLL_EVERY_NS, ..p.clone() }) }
+    s.set.accounts = move a
+}
+
+pub fn links_read(mut s: State, links: Option<Vec<ChatConnection>>) {
+    if s.tab != "connections" { return }
+    s.set.accounts.links_failed = links is .None
+    s.set.accounts.links = links.clone()
+}
+
+pub fn service_answered(mut s: State, turn: u64, service: str, does: str, reply: str, error: str) -> Vec<Ask> needs { std.sys.Clock } {
+    if s.tab != "connections" || turn != s.set.accounts.turn { return [] }
+    s.set.busy = false
+    if error.len() > 0 { s.set.error = error.clone(); return [] }
+    if s.modal is .Service(_) { close_service(mut s) }
+    match does {
+        "chat" => { leave_tab(mut s); let asks = open_chat(mut s, reply.clone()); asks.push(Ask.List); return asks },
+        "links" => { s.set.accounts.links = .None; s.tab_asks.push(.Links) },
+        "changed" => s.tab_asks.push(.Services),
+        _ => {
+            // A sign-in page anywhere but on this server is refused.
+            if !reply.starts_with("${s.origin}/") { service_not_opened(mut s); return [] }
+            let before: str = ""
+            for r in s.set.accounts.services ?? [] { if r.service == service && r.status == "connected" { before = r.revision.clone() } }
+            let now = std.sys.Clock.now()
+            s.set.accounts.pending = .Some(PendingLogin { service: service.clone(), revision: before, poll_at: now + POLL_EVERY_NS, expires: now + LOGIN_LASTS_NS })
+            s.link = .Some(reply.clone())
+        },
+    }
+    []
+}
+
+pub fn service_not_opened(mut s: State) {
+    s.set.accounts.pending = .None
+    s.set.error = "Couldn’t open the sign-in page. Try again."
+}
+
+/// Looks for a finished browser sign-in. Returns whether what's drawn changed.
+pub fn poll_services(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.tab != "connections" { return false }
+    let now = std.sys.Clock.now()
+    if s.set.accounts.pending is .Some(p) {
+        let next = p.clone()
+        if now >= next.expires { s.set.accounts.pending = .None } else if now >= next.poll_at {
+            next.poll_at = std.u64.MAX
+            s.set.accounts.pending = .Some(next)
+            s.tab_asks.push(.Services)
+        }
+    }
+    if s.set.accounts.done.len() == 0 || now - s.set.accounts.done_at < DONE_FOR_NS { return false }
+    s.set.accounts.done = ""
+    true
+}
+
+@inline
+priv fn account_row(s: State, mut v: ui.View<Msg>, mark: str, size: f32, title: str, status: str, action: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row("account-$mark", ui.Box { min_h: 52.0, gap: 10.0, align: .Center }) { mut v =>
+        v.row("place", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "mark", mark, size, 1.0) }
+        two_lines(mut v, title, status)
+        action(mut v)
+    }
+}
+
+priv fn service_action(s: State, mut v: ui.View<Msg>, a: WorkAccount) needs { Theme } {
+    let free = !s.set.busy
+    if a.status == "connected" {
+        if s.set.accounts.done == a.service {
+            v.row("done", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                icon_in(s, mut v, "icon", "check_green", 14.0, 1.0)
+                words_in(mut v, "text", "Connected", 13.0, SANS, SUCCESS)
+            }
+            return
+        }
+        small_button(mut v, "action", "Disconnect", free, .Service(.Open(.Disconnect(a.service.clone()))))
+        return
+    }
+    let label: str = if a.status == "reconnect" { "Reconnect" } else { "Connect" }
+    if a.service == "github" { small_button(mut v, "action", label, free, .Service(.Open(.Github))); return }
+    if a.service == "google" { small_button(mut v, "action", label, free, .Service(.Open(.Google { products: a.products.clone(), expanded: false }))); return }
+    // One pill with two halves: sign in, and the other ways to.
+    v.row("split", ui.Box { w: .Hug, h: .Fixed(24.0), style: v.style(ui.Style { bg: button_ink(BUTTON, BG, free), radius: 12.0, clip_children: true }) }) { mut v =>
+        let half = v.style(ui.Style { pad: ui.Insets.xy(11.0, 0.0), hover_bg: if free { lit_button(BUTTON) } else { .None }, pressed_bg: if free { held_button(BUTTON) } else { .None } })
+        v.row("connect", ui.Box { w: .Hug, h: .Fill, align: .Center, style: half }) { mut v =>
+            if free { v.on_click(.Service(.Start(a.service.clone()))) }
+            v.text("text", label, v.style(ui.Style { color: button_ink(TEXT, BG, free), font: ui.Font.sized(11.0, SANS_MEDIUM) }))
+        }
+        v.row("more", ui.Box { w: .Fixed(32.0), h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, tab_stop: if free { .Stop } else { .Skip }, hover_bg: if free { lit_button(BUTTON) } else { .None }, pressed_bg: if free { held_button(BUTTON) } else { .None } }) }) { mut v =>
+            v.describe(0, "Other ERP sign-in options")
+            icon_in(s, mut v, "icon", "chevron_down", 14.0, if free { 1.0 } else { 0.5 })
+        }
+        if free { v.on_input { move e => if presses(e) { .Send(.Service(.Menu { x: e.rect.x + e.rect.w, y: e.rect.y + e.rect.h + 5.0 })) } else { .Pass } } }
+    }
+}
+
+pub fn draw_connections(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let a = s.set.accounts.clone()
+    if a.services is .None && a.services_error.len() == 0 { draw_loading(s, mut v, 3, true, 0.0); return }
+    let free = !s.set.busy
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        for r in a.services ?? [] {
+            let google = r.service == "google"
+            let status: str = match r.status {
+                "shared" => if google { "Not connected" } else { "Shared account" },
+                "reconnect" => "Reconnect required",
+                _ => if r.application { "ERP application" } else { r.label ?? "Connected" },
+            }
+            account_row(s, mut v, "account_${r.service}", if r.service == "erp" { 30.0 } else if google { 26.0 } else { 24.0 }, service_name(r.service), status) { mut v => service_action(s, mut v, r) }
+            if google && r.status == "connected" {
+                v.col("google-more", ui.Box { gap: 8.0, pad: ui.Insets { left: 40.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                    quiet(mut v, "scope", if r.regular_chats && r.write { "Works in 1:1 Portal chats and linked Slack." } else if r.regular_chats { "Read-only. Choose Change access and sign in again to let Nako edit." } else { "Private Google chats only. Choose Change access and sign in again for Portal and linked Slack." })
+                    v.row("actions", ui.Box { gap: 8.0 }) { mut v =>
+                        small_button(mut v, "chat", "New private Google chat", free, .Service(.NewGoogleChat))
+                        small_button(mut v, "change", "Change access", free, .Service(.Open(.Google { products: r.products.clone(), expanded: false })))
+                    }
+                }
+            }
+        }
+        if a.links is .Some(_) {
+            let linked = my_slack(s)
+            account_row(s, mut v, "slack", 22.0, "Slack", if linked.len() > 0 { linked } else { "Not linked" }) { mut v =>
+                if linked.len() > 0 { small_button(mut v, "action", "Unlink", free, .Service(.Open(.Unlink(linked.clone())))) } else { small_button(mut v, "action", "Connect", free, .Service(.Open(.Slack))) }
+            }
+        } else if a.links_failed { v.col("slack-failed", ui.Box {}) { mut v => problem(s, mut v, "Couldn’t load Slack. Refresh to try again.") } } else { draw_waiting(mut v, 1, true, 528.0) }
+        if (a.services ?? []).any({ r => r.service != "google" && r.status == "shared" }) {
+            v.col("once", ui.Box { max_w: 490.0, pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 0.0 } }) { mut v => quiet(mut v, "text", "Once you replace a shared account, Nako won’t switch back to it.") }
+        }
+        if a.services_error.len() > 0 { v.col("services-failed", ui.Box {}) { mut v => problem(s, mut v, a.services_error) } }
+        if s.set.error.len() > 0 && s.modal is .None { v.col("failed", ui.Box {}) { mut v => problem(s, mut v, s.set.error) } }
+    }
+}
+
+/// The menu beside the ERP button.
+pub fn draw_service_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.tab != "connections" || s.set.unfolded != "erp" { return }
+    overlay(mut v, "service-menu", FLOAT, 0.0, s.set.menu_x - 190.0, s.set.menu_y, 190.0, .Service(.CloseMenu)) { mut v =>
+        v.col("rows", ui.Box { pad: ui.Insets.all(4.0) }) { mut v => menu_item(s, mut v, "app", "key_round", "Use app credentials", TEXT, .Service(.Open(.Application))) }
+    }
+}
+
+priv fn large_style(mut v: ui.View<Msg>, empty: bool) -> ui.StyleId needs { Theme } {
+    v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 18.0, pad: ui.Insets.xy(14.0, 7.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if empty { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
+}
+
+/// The box for a token, code or secret, shown as dots.
+priv fn hidden_field(s: State, mut v: ui.View<Msg>, hint: str) needs { Theme } {
+    let st = large_style(mut v, s.secret.len() == 0)
+    v.text_field("hidden", hint, s.secret_dots, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move change => Msg.Hidden(move change) }
+    v.on_key(.Enter, ui.Mods {}, .Service(.Submit))
+}
+
+/// A small page link with an arrow out of its corner.
+priv fn link_button(s: State, mut v: ui.View<Msg>, key: str, label: str, outlined: bool, url: str) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: if outlined { 1.0 } else { 0.0 }, border: edge_on(CARD, 0.08), hover_bg: edge_on(CARD, 0.06), pad: ui.Insets.xy(14.0, 0.0) }) }) { mut v =>
+        v.on_click(.OpenLink(url.clone()))
+        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
+        icon_in(s, mut v, "icon", "external", 14.0, 1.0)
+    }
+}
+
+priv fn para(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", SERVICE_W - 40.0) }
+
+priv fn draw_google_form(s: State, mut v: ui.View<Msg>, products: Vec<str>, expanded: bool) needs { Theme } {
+    let drive = products.contains("drive")
+    v.col("google", ui.Box { gap: 8.0 }) { mut v =>
+        para(mut v, "summary", if drive { "Works in 1:1 Portal chats and linked Slack DMs. Channel threads show Drive replies to all readers." } else { "Works in 1:1 Portal chats and linked Slack DMs." })
+        v.col("choices", ui.Box { gap: 4.0 }) { mut v =>
+            for p in [("drive", "Drive"), ("gmail", "Gmail"), ("calendar", "Calendar")] {
+                let id: str = p.0.clone()
+                let on = products.contains(id)
+                setting_row(mut v, id, p.1) { mut v => switch_in(mut v, "switch", p.1, on, .Service(.Product(id.clone()))) }
+            }
+        }
+        v.col("help", ui.Box {}) { mut v =>
+            v.row("explain", ui.Box { h: .Fixed(32.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 6.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.on_click(.Service(.Explain))
+                icon_in(s, mut v, "arrow", if expanded { "chevron_down" } else { "chevron_right" }, 14.0, 0.45)
+                words_in(mut v, "text", "How it works", 13.0, SANS_MEDIUM, TEXT)
+            }
+            if !expanded { return }
+            v.col("details", ui.Box { gap: 8.0 }) { mut v =>
+                para(mut v, "tools", "Nako uses Google with shared work tools when you ask. Private Google chats have no work tools.")
+                if drive { para(mut v, "drive", "Ask in a Slack DM. In internal channels, @mention Nako for Drive files everyone there can access.") }
+                para(mut v, "changes", "Nako can create, change and delete Drive files and Calendar events when you ask. Gmail is read-only.")
+                para(mut v, "sees", "The model interprets requests and sees results. Host admins can read saved chats. No automatic sync or forwarding.")
+                para(mut v, "past", "Changing access or disconnecting makes existing private Google chats read-only. Past messages stay.")
+            }
+        }
+    }
+}
+
+/// Muted words, with `bright` standing out, broken into lines `room` points wide. Blood sets its own wrapped lines closer than Rust does.
+priv fn help_with(mut v: ui.View<Msg>, key: str, text: str, bright: str, room: f32) needs { Theme } {
+    let space: f32 = 3.7
+    let lines: Vec<Vec<str>> = [[]]
+    let used: f32 = 0.0
+    for word in text.split(" ") {
+        let w = v.measure_text(word, ui.Font.sized(13.0, SANS))
+        if used > 0.0 && used + space + w > room { lines.push([]); used = 0.0 }
+        let last = lines.len() - 1
+        lines[last].push(word.clone())
+        used += w + if used > 0.0 { space } else { 0.0 }
+    }
+    v.col(key, ui.Box {}) { mut v =>
+        for l in 0..lines.len() {
+            v.row_ix(l, ui.Box { h: .Fixed(19.5), gap: space, align: .Center }) { mut v =>
+                let part: Vec<str> = []
+                for i in 0..lines[l].len() {
+                    if lines[l][i] != bright { part.push(lines[l][i].clone()); continue }
+                    if part.len() > 0 { words_in(mut v, "before", std.text.join(part, " "), 13.0, SANS, MUTED) }
+                    words_in(mut v, "bright", bright, 13.0, SANS, TEXT)
+                    part = []
+                }
+                if part.len() > 0 { words_in(mut v, "after", std.text.join(part, " "), 13.0, SANS, MUTED) }
+            }
+        }
+    }
+}
+
+priv const FINE_GRAINED: str = "https://github.com/settings/personal-access-tokens/new?name=Nako&expires_in=90&contents=write&pull_requests=write&issues=write&actions=read&statuses=read"
+priv const CLASSIC: str = "https://github.com/settings/tokens/new?description=Nako&scopes=repo"
+priv const TOKEN_GUIDE: str = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
+
+priv fn draw_service_body(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs { Theme } {
+    match d {
+        .Slack => {
+            help_with(mut v, "help", "Send !link to Nako in a Slack DM. Paste the code here within 10 minutes. Don’t share it.", "!link", SERVICE_W - 40.0)
+            hidden_field(s, mut v, "One-time code")
+        },
+        .Github => {
+            v.row("links", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                link_button(s, mut v, "fine", "Fine-grained", true, FINE_GRAINED)
+                link_button(s, mut v, "classic", "Classic", true, CLASSIC)
+                link_button(s, mut v, "guide", "Guide", false, TOKEN_GUIDE)
+            }
+            para(mut v, "which", "Choose repositories with a fine-grained token. A classic token with the repo scope can access all your private repositories.")
+            hidden_field(s, mut v, "Paste github_pat_… or ghp_…")
+            para(mut v, "approval", "Fine-grained tokens may need approval. For classic tokens, use Configure SSO if required.")
+        },
+        .Google { products, expanded } => draw_google_form(s, mut v, products, expanded),
+        .Application => {
+            let id = typed_in(s, "client-id")
+            v.col("client", ui.Box { gap: 6.0 }) { mut v =>
+                words_in(mut v, "label", "Client ID", 13.0, SANS, TEXT)
+                let st = large_style(mut v, id.len() == 0)
+                v.field("id", "From the ERP", id, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move text => Msg.TypeIn { key: "client-id", text } }
+            }
+            v.col("secret", ui.Box { gap: 6.0 }) { mut v =>
+                words_in(mut v, "label", "Client secret", 13.0, SANS, TEXT)
+                hidden_field(s, mut v, "")
+            }
+            para(mut v, "note", "Nako will use this application’s ERP permissions, not your personal ones.")
+        },
+        .Disconnect(service) => para(mut v, "note", if service == "google" { "Google access stops in all chats. Private Google chats become read-only. Past messages stay." } else { "Nako will lose access until you reconnect. It won’t switch back to the shared account." }),
+        .Unlink(id) => para(mut v, "note", "Unlink Slack ID $id from your Portal account? This stops access through that account. Linking again starts a new chat history."),
+    }
+}
+
+pub fn draw_service_dialog(s: State, mut v: ui.View<Msg>, d: ServiceDialog) needs { Theme } {
+    let (title, action, destroys): (str, str, bool) = match d {
+        .Slack => ("Connect Slack", "Connect", false),
+        .Github => ("Connect GitHub", "Connect", false),
+        .Google { .. } => ("Connect Google", "Continue to Google", false),
+        .Application => ("Connect ERP application", "Connect", false),
+        .Disconnect(service) => ("Disconnect ${service_name(service)}?", "Disconnect", true),
+        .Unlink(_) => ("Unlink account?", "Unlink", true),
+    }
+    module_frame(s, mut v, title, "", SERVICE_W, false, true, { mut v => draw_service_body(s, mut v, d) }) { mut v =>
+        v.col("rows", ui.Box { gap: 10.0 }) { mut v =>
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+            v.row("buttons", ui.Box { gap: 8.0, justify: .End }) { mut v =>
+                big_button(mut v, "cancel", "Cancel", BUTTON, !s.set.busy, .CloseModal)
+                big_button(mut v, "confirm", action, if destroys { 0xdc2626 } else { PRIMARY }, !s.set.busy && can_submit(s, d), .Service(.Submit))
+            }
+        }
+    }
+}

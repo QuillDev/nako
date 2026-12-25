@@ -1,0 +1,28 @@
+/// Which approvals two servers on a shared home show each other.
+namespace nako_server
+
+priv fn asked_in(session: str, id: str) -> PeerAskRow { PeerAskRow { session: session.clone(), id: id.clone(), method: "approval", params: std.json.object().finish() } }
+
+test "only the owner's approvals are listed, and only from the server that holds the chat" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let held = member_made("default", "owner", "held")?
+        let free = member_made("default", "owner", "free")?
+        let hers = member_made("ann", "member", "hers")?
+
+        let realm = std.sync.Shared.new_mutex(Realm.new())
+        defer std.sync.Shared.release_mutex(move realm)
+        for (id, session) in [("mine", held.clone()), ("anns", hers.clone())] {
+            realm.with_mutex { mut r => r.hub.ask("chat-$id", session, PortalRequest { id: id.clone(), method: "approval", params: "{}", answerable: true }) }
+        }
+        let listed_here = open_asks(realm)?.encode()
+        assert listed_here.contains("mine") && !listed_here.contains("anns")
+
+        let holders: Map<str, str> = Map.new()
+        for id in [held.clone(), hers.clone()] { holders.insert(nako_agent.db.claim_key(nako_agent.db.get_session(id)? ?? continue), "other") }
+        let shown: Map<str, Vec<PeerAskRow>> = Map.new()
+        shown.insert("other", [asked_in(held, "yes"), asked_in(free, "unclaimed"), asked_in(hers, "member")])
+        shown.insert("third", [asked_in(held, "not its chat")])
+        assert [h.request.id.clone() for h in held_elsewhere(shown, holders)?] == ["yes"]
+    }
+}

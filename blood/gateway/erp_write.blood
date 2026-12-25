@@ -1,0 +1,142 @@
+/// Keeps one ERP change from being sent twice. Ported from delegation/erp-write.ts, and both servers must build the same keys:
+/// they share one database, so a change either of them sent holds back the other.
+namespace nako_gateway
+
+pub const ERP_UNCERTAIN: str = "ERP outcome uncertain. Reconcile records and approvals; do not retry."
+
+pub fn is_erp_write(tool: str, args: std.json.Value) -> bool {
+    if tool == "edit_context" { return !json_flag(args, "preview") }
+    tool == "write" || tool == "write_context" || tool == "share_context" || tool == "link_context"
+}
+
+priv fn is_any_uuid(s: str) -> bool {
+    text_matches("(?:[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}|00000000-0000-0000-0000-000000000000|[fF]{8}-[fF]{4}-[fF]{4}-[fF]{4}-[fF]{12})", s)
+}
+
+/// "read" for a report asked for with POST, "save" for a report or document that may be saved again, "" for any other change.
+pub fn erp_write_kind(tool: str, args: std.json.Value) -> str {
+    if tool != "write" { return "save" }
+    let path = json_text(args, "path") ?? return ""
+    let method = json_text(args, "method") ?? ""
+    let parts = path.split("/")
+    if !path.starts_with("/") || parts.len() > 4 { return "" }
+    if method == "POST" && (path == "/erp-datasets/preview" || path == "/erp-widgets/looks") { return "read" }
+    let resource: str = parts[1].clone()
+    if resource != "erp-datasets" && resource != "erp-widgets" && resource != "erp-dashboards" { return "" }
+    if method == "POST" && parts.len() == 2 { return "save" }
+    if parts.len() < 3 || !is_any_uuid(parts[2]) { return "" }
+    if method == "PUT" && parts.len() == 3 { return "save" }
+    if method != "POST" || parts.len() != 4 { return "" }
+    let action: str = parts[3].clone()
+    if resource == "erp-datasets" && (action == "rows" || action == "groups") { return "read" }
+    if resource == "erp-widgets" && ["data", "page", "export", "column-values", "groups"].any({ a => a == action }) { return "read" }
+    ""
+}
+
+/// Sorted keys, without the ids a client makes up anew each time.
+priv fn settled(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { items } => json_list([settled(items.get(i)) for i in 0..items.len()]),
+        .Object { keys, values } => {
+            let order = [i for i in 0..keys.len() if keys.get(i) != "operationId" && keys.get(i) != "idempotencyKey"]
+            order.sort_by { a, b => std.text.cmp(keys.get(a), keys.get(b)) }
+            json_object([keys.get(i).clone() for i in order], [settled(values.get(i)) for i in order])
+        }
+        _ => v.clone(),
+    }
+}
+
+/// As `String(value)` makes it.
+priv fn js_text(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone(),
+        .List { items } => std.text.join([if items.get(i).is_null() { "" } else { js_text(items.get(i)) } for i in 0..items.len()], ","),
+        .Object { .. } => "[object Object]",
+        _ => v.encode(),
+    }
+}
+
+/// The change itself decides the key, never who asked or where. An invoice is known by its reference alone.
+pub fn erp_write_key(origin: str, tool: str, given: std.json.Value) -> str {
+    let args = canonical(given)
+    let method: std.json.Value = json_get(args, "method")
+    let path: std.json.Value = json_get(args, "path")
+    let body: std.json.Value = json_get(args, "body")
+    let query: std.json.Value = json_get(args, "query")
+    if tool != "write" {
+        method = json_str(tool)
+        path = .Null
+        body = args.clone()
+        query = .Null
+    }
+    if tool == "write_context" {
+        let named = json_has(args, "id")
+        method = json_str(if named { "PUT" } else { "POST" })
+        path = json_str(if named { "/erp-context/${js_text(json_get(args, "id"))}" } else { "/erp-context" })
+        body = json_without(args, ["id"])
+    }
+    if method.as_str() == .Some("POST") && path.as_str() == .Some("/payable-invoices") {
+        let reference = nako_agent.text.trim(json_text(body, "reference") ?? "")
+        if reference != "" { return "erp:invoice:${std.text.upper(reference)}" }
+    }
+    let params = json_object([], [])
+    if query is .Object { keys, values } { params = json_object([keys.get(i).clone() for i in 0..keys.len()], [json_str(js_text(values.get(i))) for i in 0..values.len()]) }
+    "erp:write:${sha256_hex(settled(json_list([json_str(origin), method, path, params, body])).encode())}"
+}
+
+/// Who holds the change, saved before it is sent.
+pub fn erp_intent(actor: str, session: str, origin: str, tool: str, args: std.json.Value) -> std.json.Value {
+    let write = tool == "write"
+    json_object(["requester", "session", "origin", if write { "args" } else { "tool" }], [json_str(actor), json_str(session), json_str(origin), if write { canonical(args) } else { json_str(tool) }])
+}
+
+/// What to save once the ERP confirmed the change. None when its answer doesn't prove it.
+pub fn erp_receipt(intent: std.json.Value, tool: str, answer: std.json.Value) -> Option<str> {
+    let said = std.json.Value.parse(answer.as_str() ?? return .None) ?? return .None
+    let status = json_get(said, "status").as_i64() ?? 0
+    let body = json_get(said, "body")
+    let data = json_get(body, "data")
+    if tool == "edit_context" {
+        if !json_flag(said, "saved") || !is_document(said) { return .None }
+        status = 200
+    } else if tool == "write_context" {
+        if (status != 200 && status != 201) || !is_document(data) { return .None }
+    } else {
+        if !json_flag(body, "success") || !json_has(body, "data") { return .None }
+        if status == 202 {
+            let approval = json_text(data, "approvalId") ?? ""
+            if !is_any_uuid(approval) || json_text(data, "status") != Option<str>.Some("PENDING") { return .None }
+            return .Some(json_with(json_with(intent, "status", std.json.Value.from_i64(202)), "approvalId", json_str(approval)).encode())
+        }
+        if status != 200 && status != 201 { return .None }
+    }
+    .Some(json_with(intent, "status", std.json.Value.from_i64(status)).encode())
+}
+
+priv fn is_document(v: std.json.Value) -> bool { is_any_uuid(json_text(v, "id") ?? "") && json_get(v, "revision").is_number() }
+
+/// Claims a change. Only a save asked for in a new message may follow one the ERP confirmed. Anything else is held for good.
+priv fn hold_write(key: str, value: str, event: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let held = false
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        held = claim_write(key, value, event)?
+    } }?
+    held
+}
+
+priv fn claim_write(key: str, value: str, event: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if event != "" {
+        let once = "$key:${sha256_hex(event)}"
+        if sql"INSERT INTO kv(key, value) VALUES($once, '1') ON CONFLICT(key) DO NOTHING".exec()? != 1 { return false }
+        if nako_agent.db.get_kv(key)? is .Some(before) {
+            let status = json_get(std.json.Value.parse(before) ?? std.json.Value.Null, "status").as_i64() ?? 0
+            if status != 200 && status != 201 { return false }
+            return sql"UPDATE kv SET value = $value WHERE key = $key AND value = $before".exec()? == 1
+        }
+    }
+    sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()? == 1
+}
+
+priv fn end_hold(key: str, value: str, next: Option<str>) needs { sql.Db } fails { sql.Error } {
+    if next is .Some(done) { nako_agent.db.set_kv(key, done)? } else { let _ = sql"DELETE FROM kv WHERE key = $key AND value = $value".exec()? }
+}

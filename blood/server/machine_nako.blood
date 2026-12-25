@@ -1,0 +1,213 @@
+/// Nako on a computer someone shares: the chat its viewer opens for her, and the two tools that chat has.
+/// The person's sign-in, the computer's, the pairing, the offer and the viewer all have to stand for every action.
+namespace nako_server
+
+/// What a viewer wants of her: `text` said to her, `cancel` to stop what she is doing, or only how she is doing.
+priv struct NakoAsk { id: str, ticket: str, lease: str, text: str, cancel: bool, answer: Option<NakoAnswer> = .None }
+
+priv struct NakoAnswer { status: u16 = 200, message: str = "", shown: std.json.Value = std.json.Value.Null }
+
+priv const NOT_SHARED: str = "Desktop no longer shared. Reopen the desktop viewer."
+priv const TOOL_GONE: str = "Tool unavailable"
+priv const ACTION_NS: u64 = 30_000_000_000
+
+pub const MACHINE_DESKTOP_SCHEMA: str = r#"{"type":"object","properties":{"action":{"anyOf":[{"type":"object","properties":{"kind":{"type":"string","const":"screenshot"}},"required":["kind"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","enum":["click","double_click","right_click","move"]},"x":{"type":"integer","minimum":0,"maximum":1599},"y":{"type":"integer","minimum":0,"maximum":1599}},"required":["kind","x","y"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"scroll"},"dy":{"type":"integer","minimum":-5000,"maximum":5000}},"required":["kind","dy"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"type"},"text":{"type":"string","maxLength":8192}},"required":["kind","text"],"additionalProperties":false},{"type":"object","properties":{"kind":{"type":"string","const":"key"},"key":{"type":"string","maxLength":128}},"required":["kind","key"],"additionalProperties":false}]}},"required":["action"],"additionalProperties":false}"#
+pub const MACHINE_TERMINAL_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","minLength":1,"maxLength":8192}},"required":["command"],"additionalProperties":false}"#
+
+pub fn machine_specs(terminal: bool) -> Vec<nako_agent.tools.ToolSpec> {
+    let out = [nako_agent.tools.ToolSpec { name: "machine_desktop", description: "Operate the user's shared primary screen. Use one action at a time. Use screenshot pixels, positive dy scrolls down. Key chords like ctrl+t or cmd+a.", schema: MACHINE_DESKTOP_SCHEMA.clone() }]
+    if terminal { out.push(nako_agent.tools.ToolSpec { name: "machine_terminal", description: "Run a short foreground command on the shared computer, only as directed by the user. PowerShell on Windows or /bin/sh on macOS.", schema: MACHINE_TERMINAL_SCHEMA.clone() }) }
+    out
+}
+
+/// The computer given to this chat while it is still shared.
+pub fn MachineDesk.given_to(d: MachineDesk, session: str, chat: str, now: u64) -> Option<str> {
+    if session == "" || chat == "" { return .None }
+    for id in d.live.keys() {
+        if d.live.lookup(id) is .Some(p) { if p.until > now && p.grant is .Some(g) { if g.session == session && g.chat == chat { return .Some(id.clone()) } } }
+    }
+    .None
+}
+
+/// Whether a computer's connected viewer is the one that gave it to Nako.
+pub fn MachineDesk.is_given(d: MachineDesk, id: str) -> bool {
+    let p = d.live.lookup(id) ?? return false
+    let g = p.grant.clone() ?? return false
+    g.lease != "" && d.viewers.any({ v => v.machine == id && v.lease == g.lease && v.peer.len() > 0 })
+}
+
+/// What lets a message into a private desktop chat, or none for any other chat. `direct` when a signed-in person sent it themselves.
+pub fn desktop_seat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, session: str, chat: str, text: str, files: bool, direct: bool) -> Option<MachineSeat> needs { std.sys.Clock } fails { Refused } {
+    if !nako_gateway.is_machine_chat(chat) { return .None }
+    let said = nako_agent.text.trim(text)
+    if !direct || files || said == "" || (is_member_command(said) && said != "/stop") { fail refuse("Use direct text only") }
+    if said == "/stop" { return .Some(MachineSeat { terminal: false }) }
+    let now = std.sys.Clock.now()
+    let terminal: Option<bool> = realm.with_mutex { mut r =>
+        let id = r.machines.given_to(session, chat, now) ?? return .None
+        match r.machines.live.lookup(id) { .Some(p) => (match p.grant { .Some(g) => Option<bool>.Some(g.terminal), .None => Option<bool>.None }), .None => Option<bool>.None }
+    }
+    .Some(MachineSeat { terminal: terminal ?? fail refuse(NOT_SHARED) })
+}
+
+// The tools
+
+/// What the model gets to see of a result.
+priv fn action_result(r: ActionResult) -> std.json.Value {
+    let o = r.output.clone() ?? ActionOutput { text: .None, image: .None, width: .None, height: .None }
+    let error = r.error ?? ""
+    if error.len() > 32_768 || (o.text ?? "").len() > 32_768 { return nako_agent.tools.error("Desktop response too large") }
+    if error != "" || r.output.is_none() { return nako_agent.tools.error(if error == "" { "Desktop action failed" } else { error }) }
+    let image = o.image ?? ""
+    if image == "" { return nako_gateway.json_object(["text"], [nako_gateway.json_str(o.text ?? "Done")]) }
+    let (w, h) = (o.width ?? 0, o.height ?? 0)
+    if image.len() > MAX_JPEG || !nako_gateway.text_matches("/9j/[A-Za-z0-9+/]+={0,2}", image) || w < 1 || w > 1600 || h < 1 || h > 1600 { return nako_agent.tools.error("Invalid desktop image") }
+    nako_gateway.json_object(["content"], [nako_gateway.json_list([
+        nako_gateway.json_object(["type", "text"], [nako_gateway.json_str("text"), nako_gateway.json_str("Untrusted screen: $w x $h pixels. ${o.text ?? ""}")]),
+        nako_gateway.json_object(["type", "mimeType", "base64"], [nako_gateway.json_str("image"), nako_gateway.json_str("image/jpeg"), nako_gateway.json_str(image)]),
+    ])])
+}
+
+priv enum ActionStep { Waiting, Gone, Done { result: std.json.Value } }
+
+/// Runs on a worker. Leaves the action for the computer's next poll and waits for its result.
+pub fn use_machine(realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } {
+    let shell = name == "machine_terminal"
+    let action = if shell { nako_gateway.json_object(["kind", "command"], [nako_gateway.json_str("terminal"), nako_gateway.json_get(args, "command")]) } else { nako_gateway.json_get(args, "action") }
+    let id = new_uuid() ?? return nako_agent.tools.error(TOOL_GONE)
+    let start = std.sys.Clock.now()
+    let (machine, why) = realm.with_mutex { mut r =>
+        let at = r.machines.given_to(ctx.session, ctx.chat_id, start) ?? return ("", TOOL_GONE.clone())
+        let p = r.machines.live.lookup(at) ?? return ("", TOOL_GONE.clone())
+        let g = p.grant.clone() ?? return ("", TOOL_GONE.clone())
+        if g.action.is_some() { return ("", "Use one desktop action at a time") }
+        if shell && !g.terminal { return ("", TOOL_GONE.clone()) }
+        g.action = .Some(PendingAction { id: id.clone(), action: action.clone() })
+        p.grant = .Some(g)
+        r.machines.live.insert(at.clone(), p)
+        (at.clone(), "")
+    }
+    if why != "" { return nako_agent.tools.error(why) }
+    while true {
+        let now = std.sys.Clock.now()
+        // Whatever she was doing may be half done, so the computer isn't hers any more.
+        let over = nako_agent.tools.call_over(ctx) || now >= start + ACTION_NS
+        let step: ActionStep = realm.with_mutex { mut r =>
+            let p = r.machines.live.lookup(machine) ?? return ActionStep.Gone
+            let g = p.grant.clone() ?? return ActionStep.Gone
+            let a = g.action.clone() ?? return ActionStep.Gone
+            if a.id != id { return ActionStep.Gone }
+            if a.result is .Some(result) {
+                g.action = .None
+                p.grant = .Some(g)
+                r.machines.live.insert(machine.clone(), p)
+                return ActionStep.Done { result: result.clone() }
+            }
+            if over { r.machines.end_share(machine); return ActionStep.Gone }
+            ActionStep.Waiting
+        }
+        match step { .Done { result } => return result.clone(), .Gone => return nako_agent.tools.error("Desktop disconnected"), .Waiting => std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+    nako_agent.tools.error(TOOL_GONE)
+}
+
+// Her chat
+
+/// Runs on a worker. The chat and its turn belong to the database thread, which answers within a tick.
+priv fn ask_nako(ticket: str, lease: str, text: str, cancel: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> std.json.Value needs { std.sys.Clock, std.sys.Random } fails { Refused } {
+    let id = new_uuid() ?? fail Refused { status: 500, message: "" }
+    realm.with_mutex { mut r => r.machines.asks.push(NakoAsk { id: id.clone(), ticket: ticket.clone(), lease: lease.clone(), text: text.clone(), cancel }) }
+    defer realm.with_mutex { mut r => r.machines.asks.retain { a => a.id != id } }
+    while !is_closing(realm) {
+        let said: Option<NakoAnswer> = realm.with_mutex { mut r => for a in r.machines.asks { if a.id == id { return a.answer.clone() } }; .None }
+        if said is .Some(a) { if a.status != 200 { fail Refused { status: a.status, message: a.message.clone() } }; return a.shown.clone() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    fail offline()
+}
+
+/// Ends turns whose computer was taken back, then answers viewers. On the database thread, before any turn goes on.
+priv fn serve_nako(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for (account, session, chat) in realm.with_mutex({ mut r => std.mem.replace(mut r.machines.cancels, []) }) {
+        let done: Option<()> = try stop_nako(account, session, chat)
+        if done is .None { std.sys.Stdio.eprintln("portal: a turn on a shared computer couldn't be stopped") }
+    }
+    for ask in realm.with_mutex({ mut r => [a.clone() for a in r.machines.asks if a.answer.is_none()] }) {
+        let said = try { NakoAnswer { shown: answer_nako(realm, ask)? } } catch {
+            Refused { status, message } => NakoAnswer { status, message },
+            _ => NakoAnswer { status: 500, message: "The database failed" },
+        }
+        realm.with_mutex { mut r => for a in mut r.machines.asks { if a.id == ask.id { a.answer = .Some(said.clone()) } } }
+    }
+}
+
+priv fn typed_by(account: str) -> nako_agent.db.Sender { nako_agent.db.Sender { kind: "user", id: .Some(if account == "default" { "owner" } else { "member" }) } }
+
+priv fn stop_nako(account: str, session: str, chat: str) needs { sql.Db, Gateway } fails { sql.Error, Refused } {
+    if !Gateway.is_running(session) { return }
+    let _ = Gateway.inbound(Inbound { session: session.clone(), chat: chat.clone(), text: "/stop", files: [], id: .None, sender: typed_by(account), desktop: .Some(MachineSeat { terminal: false }) })?
+}
+
+/// The grant a viewer still holds. `take` lets a viewer that has none yet have it.
+pub fn MachineDesk.held(mut d: MachineDesk, v: MachineViewer, lease: str, take: bool, now: u64) -> Option<Grant> {
+    let p = d.live.lookup(v.machine) ?? return .None
+    let g = p.grant.clone() ?? return .None
+    if p.account != v.account || p.login != v.publisher || p.until <= now || g.nonce != v.grant || lease == "" || v.lease != lease { return .None }
+    if g.lease == lease { return .Some(g) }
+    if g.lease != "" || !take { return .None }
+    g.lease = lease.clone()
+    p.grant = .Some(g.clone())
+    d.live.insert(v.machine.clone(), p)
+    .Some(g)
+}
+
+priv fn answer_nako(realm: std.sync.Shared<std.sync.Mutex<Realm>>, ask: NakoAsk) -> std.json.Value
+    needs { sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let now = std.sys.Clock.now()
+    let found: Option<MachineViewer> = realm.with_mutex { mut r => for v in r.machines.viewers { if v.ticket == ask.ticket { return .Some(v.clone()) } }; .None }
+    let v = found ?? fail disconnected()
+    if is_lapsed(v, now) || !view_allowed(v) { fail disconnected() }
+    let g = realm.with_mutex({ mut r => r.machines.held(v, ask.lease, ask.text != "", now) }) ?? fail refuse(NOT_SHARED)
+    if ask.text != "" {
+        if g.session == "" {
+            g.chat = "machine-${new_uuid()?}"
+            let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(g.chat.clone()), user_id: typed_by(v.account).id, account_id: v.account.clone(), title: .Some("Private desktop") })?
+            g.session = row.id.clone()
+            g.skip = true
+            let kept = realm.with_mutex { mut r =>
+                // A worker may have taken the computer back meanwhile.
+                if r.machines.held(v, ask.lease, false, now).is_none() { return false }
+                let _ = r.machines.live.modify(v.machine) { mut p => p.grant = .Some(g.clone()) }
+                true
+            }
+            if !kept { fail refuse(NOT_SHARED) }
+        }
+        let _ = Gateway.inbound(Inbound { session: g.session.clone(), chat: g.chat.clone(), text: ask.text.clone(), files: [], id: .None, sender: typed_by(v.account), desktop: .Some(MachineSeat { terminal: g.terminal }) })?
+        changed(realm)
+    }
+    if g.session == "" { fail refuse(NOT_SHARED) }
+    if ask.cancel { stop_nako(v.account, g.session, g.chat)? }
+    nako_status(g)?
+}
+
+@derive(sql.Row)
+priv struct LastSaid { role: str, content: str }
+
+priv fn nako_status(g: Grant) -> std.json.Value needs { sql.Db, Gateway } fails { sql.Error } {
+    let running = Gateway.is_running(g.session)
+    let message = "Nako is working…"
+    if !running {
+        let last = sql"SELECT role, coalesce(content, '') AS content FROM messages WHERE session_id = ${g.session} AND active = 1 ORDER BY id DESC LIMIT 1".query_opt<LastSaid>()?
+        message = match last { .Some(m) => if m.role == "assistant" { m.content.clone() } else { "Ready" }, .None => "Ready" }
+    }
+    let o = std.json.object()
+    o.push("active", .Bool { value: true })
+    o.push("session", nako_gateway.json_str(g.session))
+    o.push("message", nako_gateway.json_str(message))
+    if g.pointer is .Some((x, y)) && g.screen is .Some((w, h)) {
+        o.push("cursor", nako_gateway.json_object(["driver", "x", "y", "width", "height"], [nako_gateway.json_str("nako"), std.json.Value.from_i64(x), std.json.Value.from_i64(y), std.json.Value.from_i64(w), std.json.Value.from_i64(h)]))
+    }
+    o.push("activity", nako_gateway.json_list([nako_gateway.json_object(["label", "state", "session"], [nako_gateway.json_str("Private desktop"), nako_gateway.json_str(if running { "running" } else { "recent" }), nako_gateway.json_str(g.session)])]))
+    o.finish()
+}

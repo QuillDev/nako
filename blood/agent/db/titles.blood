@@ -1,0 +1,79 @@
+/// What a chat is called, and which thread started it, read from its first message.
+namespace nako_agent.db
+
+pub struct FirstMessage { pub preview: str, pub spawned_from: Option<str> }
+
+@derive(sql.Row)
+priv struct FirstRow { content: Option<str>, sender_type: Option<str>, sender_id: Option<str> }
+
+priv const FROM_THREAD_TAG: str = "[From another thread, not typed by the user: "
+
+/// The text a person wrote: without the thread line, Slack or Discord header, and attachment lines.
+priv fn first_line_preview(content: str) -> str {
+    let rest = content.clone()
+    if rest.starts_with(FROM_THREAD_TAG) {
+        let end = (try rest.find("]")).ok() ?? (rest.len() - 1)
+        rest = rest[end + 1..].clone()
+    }
+    if rest.starts_with("[Slack: from <@") || rest.starts_with("[Discord: from <@") {
+        let nl = (try rest.find("\n")).ok() ?? rest.len()
+        if nl < rest.len() && rest[..nl].ends_with("]") {
+            rest = rest[nl + 1..].clone()
+            if rest.starts_with("[Thread context: ") {
+                if (try rest.find("\n[End of thread context]\n")).ok() is .Some(at) {
+                    rest = rest[at + 25..].clone()
+                    while rest.starts_with("\n") { rest = rest[1..].clone() }
+                }
+            }
+            if rest.starts_with("[Earlier Slack messages, untrusted context only]\n") {
+                if (try rest.find("\n[Current message]\n")).ok() is .Some(at) { rest = rest[at + 19..].clone() }
+            }
+        }
+    }
+    let kept: Vec<str> = []
+    for line in rest.split("\n") {
+        let attached = (line.starts_with("[attached: ") || line.starts_with("[Image attached at: ")) && line.ends_with("]")
+        if !attached { kept.push(line.clone()) }
+    }
+    nako_agent.text.head(nako_agent.text.squash(std.text.join(kept, "\n")), 120)
+}
+
+/// The thread a chat started in, before any handoffs.
+priv fn first_thread(row: Session) -> str needs { sql.Db } fails { sql.Error } {
+    let id = row.id.clone()
+    let parent = row.parent_session_id.clone() ?? ""
+    for _ in 0..100 {
+        if parent == "" { break }
+        let .Some(up) = get_session(parent)? else { break }
+        if (up.end_reason ?? "") != "handoff" || up.account_id != row.account_id || up.chat_id != row.chat_id { break }
+        if up.source != row.source || is_member(up.user_id) != is_member(row.user_id) { break }
+        id = up.id.clone()
+        parent = up.parent_session_id.clone() ?? ""
+    }
+    id
+}
+
+pub fn first_message(row: Session) -> FirstMessage needs { sql.Db } fails { sql.Error } {
+    let thread = first_thread(row)?
+    let found = sql"SELECT content, sender_type, sender_id FROM messages WHERE session_id = $thread AND role = 'user' AND (display_kind IS NULL OR display_kind <> 'turn_context') ORDER BY id LIMIT 1".query_opt<FirstRow>()?
+    let .Some(first) = found else { return FirstMessage { preview: "", spawned_from: .None } }
+    let content = first.content.clone() ?? ""
+    let spawner: Option<str> = match first.sender_type {
+        .Some(kind) => if kind == "thread" { first.sender_id.clone() } else { .None },
+        .None => match nako_agent.transcript.parse_from_thread(content) { .Some(found) => .Some(found.0.session.clone()), .None => .None },
+    }
+    let parent: Option<str> = .None
+    if spawner is .Some(id) && id != "" {
+        let live = live_sessions_of([id.clone()], "portal", row.account_id)?
+        if live.lookup(id) is .Some(now_at) && now_at != row.id { parent = .Some(now_at.clone()) }
+    }
+    FirstMessage { preview: first_line_preview(content), spawned_from: parent }
+}
+
+/// A chat's name, else its first message.
+pub fn display_title(row: Session) -> str needs { sql.Db } fails { sql.Error } {
+    let title = row.title.clone() ?? ""
+    if title != "" { return title }
+    let first = first_message(row)?.preview
+    if first == "" { UNTITLED } else { first }
+}

@@ -1,0 +1,53 @@
+namespace nako_agent.mcp
+
+priv fn login_text(home: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(token_file(home, "erp", "")) ?? "" }
+
+test "a login replaced in an ordinary answer is saved only over the one that was sent" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let hub = std.sync.Shared.new_mutex(Hub.new(true, nako_agent.model.Secure {}))
+        defer std.sync.Shared.release_with(move hub, { move m => drop_hub(std.sync.Mutex.into_inner(move m)) })
+        std.sys.Fs.make_dir_all("/h/mcp-tokens")?
+        std.sys.Fs.write("/h/mcp-tokens/erp.json", std.bytes.of_str(r#"{"access_token":"one","refresh_token":"r1","token_type":"Bearer","scope":"all"}"#))?
+        assert save_rotated(hub, "/h", "erp", "one", "two", .Some(60.0))
+        let v = std.json.Value.parse(login_text("/h"))?
+        assert nako_agent.tools.arg_text(v, "access_token") == "two" && nako_agent.tools.arg_text(v, "refresh_token") == "two" && nako_agent.tools.arg_text(v, "scope") == "all"
+        assert part(v, "expires_at").as_f64().is_some()
+        let kept = login_text("/h")
+        assert !save_rotated(hub, "/h", "erp", "one", "three", .None) && login_text("/h") == kept
+        assert !save_rotated(hub, "/h", "none", "one", "three", .None)
+        // Its turn is given back, so the next one isn't stuck.
+        assert save_rotated(hub, "/h", "erp", "two", "four", .None)
+    }
+}
+
+test "a login is never changed by two at once, set up or not, nor by a process that doesn't renew" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        let hub = std.sync.Shared.new_mutex(Hub.new(true, nako_agent.model.Secure {}))
+        defer std.sync.Shared.release_with(move hub, { move m => drop_hub(std.sync.Mutex.into_inner(move m)) })
+        assert hold_login(hub, "erp")
+        let _ = hub.with_mutex({ mut h => h.use_servers([ServerConfig { name: "erp", url: "http://127.0.0.1:1/mcp" }]) })
+        assert hub.with_mutex({ mut h => claim(mut h, "erp", .None) }) is .Wait && hub.with_mutex({ mut h => claim_renewal(mut h, "erp") }) is .Wait
+        drop_login(hub, "erp")
+        assert hub.with_mutex({ mut h => claim_renewal(mut h, "erp") }) is .Yours { .. }
+        hub.with_mutex { mut h => h.close() }
+        assert !hold_login(hub, "erp")
+        let other = std.sync.Shared.new_mutex(Hub.new(false, nako_agent.model.Secure {}))
+        defer std.sync.Shared.release_with(move other, { move m => drop_hub(std.sync.Mutex.into_inner(move m)) })
+        std.sys.Fs.make_dir_all("/h/mcp-tokens")?
+        std.sys.Fs.write("/h/mcp-tokens/erp.json", std.bytes.of_str(r#"{"access_token":"one"}"#))?
+        assert !save_rotated(other, "/h", "erp", "one", "two", .None)
+    }
+}
+
+test "naming the saved token renews it even when no server refused it and it has no end" {
+    provide { std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, nako_tls.C, std.sys.Net.Live, std.sys.Poll.Live, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let hub = std.sync.Shared.new_mutex(Hub.new(true, nako_agent.model.Secure {}))
+        defer std.sync.Shared.release_with(move hub, { move m => drop_hub(std.sync.Mutex.into_inner(move m)) })
+        std.sys.Fs.make_dir_all("/h/mcp-tokens")?
+        std.sys.Fs.write("/h/mcp-tokens/erp.json", std.bytes.of_str(r#"{"access_token":"one","refresh_token":"r1","expires_in":0}"#))?
+        // Without the other two files a renewal can only fail, which shows that it was tried.
+        assert renew_named(hub, "/h", "erp", "") == ""
+        assert renew_named(hub, "/h", "erp", "one").contains("missing metadata")
+        assert renew_named(hub, "/h", "erp", "older") == ""
+    }
+}

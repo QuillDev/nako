@@ -1,0 +1,356 @@
+/// Signing in through the browser, and the screens shown until that's done.
+namespace nako_desktop
+
+priv const TICK: u64 = 100_000_000
+priv const SIGN_IN_NS: u64 = 300_000_000_000
+priv const HEAD_NS: u64 = 2_000_000_000
+priv const MAX_HEAD: u64 = 4096
+priv const MAX_REPLY: u64 = 65536
+priv const DIAL_NS: u64 = 10_000_000_000
+priv const REPLY_NS: u64 = 15_000_000_000
+priv const SIGNED_IN_HTML: str = r##"<!doctype html><meta charset=utf-8><title>Nako</title><body style="background:#09090b;color:#ececef;font:16px Inter,system-ui,sans-serif;display:grid;place-items:center;height:90vh;margin:0"><div style="text-align:center"><p style="margin:0 0 6px;font-weight:500">Signed in to Nako</p><p style="margin:0;color:#8e8e99;font-size:14px">You can close this tab and go back to the app.</p></div></body>"##
+
+@derive(Copy, std.Eq)
+pub enum Screen { Connect, SignIn, Main }
+
+pub enum SignAsk {
+    Start { origin: str, test_tls: bool },
+    Cancel,
+    /// Ends the login on the server.
+    End { server: Server },
+}
+
+/// `scheme://host[:port]` for what the user typed, or empty when it isn't a server address.
+pub fn origin_of(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() == 0 { return "" }
+    let local = text.starts_with("127.0.0.1") || text.starts_with("localhost")
+    let full = if text.contains("://") { text } else if local { "http://$text" } else { "https://$text" }
+    let .Some(url) = (try std.url.parse(full)).ok() else { return "" }
+    if url.host.len() == 0 || !(url.scheme == "http" || url.scheme == "https") { return "" }
+    "${url.scheme}://${url.host}${if url.port is .Some(port) { ":$port" } else { "" }}"
+}
+
+priv fn proof_text(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+priv fn param_of(query: str, key: str) -> str { (try std.url.query_param(query, key)).ok() ?? "" }
+
+/// The code in a callback request, or empty when this app didn't start that sign-in.
+priv fn code_of(head: str, state: str) -> str {
+    if !head.starts_with("GET /callback?") { return "" }
+    let rest = cut(head, "GET /callback?".len(), head.len())
+    let query = cut(rest, 0, rest.find(" ") ?? rest.len())
+    if param_of(query, "state") == state { param_of(query, "code") } else { "" }
+}
+
+/// Reads one request from the browser and answers it. Returns the code, or empty.
+priv fn hear(conn: std.os.Fd, state: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + HEAD_NS
+    while got.len() < MAX_HEAD && !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        let n = try { std.sys.Net.recv_upto(conn, mut got, MAX_HEAD - got.len())? } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() > until { fail std.sys.IoError { kind, path } }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+        }
+        if n == 0 { break }
+    }
+    let code = code_of(std.text.from_utf8_lossy(got.view_of()), state)
+    let (status, kind, body) = if code.len() > 0 { ("200 OK", "text/html", SIGNED_IN_HTML) } else { ("400 Bad Request", "text/plain", "This isn't a sign-in this app started.") }
+    std.sys.Net.send(conn, std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: $kind; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"))?
+    std.sys.Net.shutdown_write(conn)?
+    code
+}
+
+/// Waits for the browser to come back with a code. Empty means the user cancelled.
+priv fn wait_for_code(listener: std.os.Fd, state: str, asks: std.sync.Channel<SignAsk>) -> str
+    needs { std.sys.Net, std.sys.Clock } fails { Refused }
+{
+    let until = std.sys.Clock.now() + SIGN_IN_NS
+    while std.sys.Clock.now() < until {
+        let conn = (try std.sys.Net.accept_nonblocking(listener)).ok()
+        if move conn is .Some(fd) {
+            defer std.sys.Net.close_quiet(move fd)
+            let code = (try hear(fd, state)).ok() ?? ""
+            if code.len() > 0 { return code }
+            continue
+        }
+        match asks.recv_timeout(TICK) {
+            .Ok(_) => return "",
+            .Err(why) => if why is .Closed { return "" },
+        }
+    }
+    fail Refused { message: "Sign-in timed out. Try again." }
+}
+
+/// Sends `text` and reads the reply's headers. The server ends the connection itself.
+priv fn swap_plain(fd: std.os.Fd, text: str) -> str needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.send(fd, std.bytes.of_str(text))?
+    std.sys.Net.set_nonblocking(fd, true)?
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + REPLY_NS
+    while got.len() < MAX_REPLY && !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        let n = try { std.sys.Net.recv_upto(fd, mut got, MAX_REPLY - got.len())? } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() > until { fail std.sys.IoError { kind, path } }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            },
+        }
+        if n == 0 { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+priv fn swap_tls(tls: http.TlsStream, text: str) -> str needs { http.Tls } fails { http.ClientError } {
+    let bytes = std.bytes.of_str(text)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        let n = http.Tls.write_some_within(tls, bytes[sent..], .Some(REPLY_NS))? ?? return ""
+        sent += n
+    }
+    let _ = http.Tls.write_some_within(tls, [], .Some(REPLY_NS))?
+    let got = std.bytes.Bytes.new()
+    while got.len() < MAX_REPLY && !std.text.from_utf8_lossy(got.view_of()).contains("\r\n\r\n") {
+        let more = http.Tls.read_within(tls, MAX_REPLY, .Some(REPLY_NS))? ?? return ""
+        if more.len() == 0 { break }
+        got.push_bytes(more.view_of())
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Fetches the headers of `origin` + `target` as the desktop app. `http` always calls itself
+/// "blood", and the server only gives a login to a client that says it is NakoDesktop.
+priv fn head_of(origin: str, target: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    let away = Refused { message: AWAY }
+    let url = (try std.url.parse(origin)).ok() ?? { fail away }
+    let secure = url.scheme == "https"
+    let port = url.port ?? if secure { 443 } else { 80 }
+    let host = if url.port is .Some(p) { "${url.host}:$p" } else { url.host.clone() }
+    let text = "GET $target HTTP/1.1\r\nHost: $host\r\nUser-Agent: NakoDesktop/0.1.0 (Blood)\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+    let dialed = (try nako_tls.dial(url.host, port, std.sys.Clock.now() + DIAL_NS)).ok()
+    let .Some(fd) = move dialed else { fail away }
+    if !secure {
+        defer std.sys.Net.close_quiet(move fd)
+        return (try swap_plain(fd, text)).ok() ?? { fail away }
+    }
+    let made = try nako_tls.secured(move fd, url.host, DIAL_NS / 1_000_000)
+    let stream = match move made { .Ok(stream) => stream, .Err(e) => fail Refused { message: trouble(e) } }
+    defer http.Tls.close(move stream)
+    (try swap_tls(stream, text)).ok() ?? { fail away }
+}
+
+/// Trades the code for the login cookie, as `name=value`.
+priv fn cookie_for(origin: str, code: str, verifier: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls, http.HostLookup } fails { Refused }
+{
+    let head = head_of(origin, "/api/desktop/session?code=${segment(code)}&verifier=$verifier")?
+    for line in cut(head, 0, head.find("\r\n\r\n") ?? head.len()).split("\r\n") {
+        if !lower(line).starts_with("set-cookie:") { continue }
+        let value = cut(line, "set-cookie:".len(), line.len())
+        let pair = cut(value, 0, value.find(";") ?? value.len()).trim()
+        for name in ["__Host-portal=", "portal="] { if pair.starts_with(name) && pair.len() > name.len() && !pair.ends_with("=\"\"") { return pair } }
+    }
+    fail Refused { message: "Portal rejected the sign-in code. Make sure you are signed in in your browser." }
+}
+
+priv fn sign_in(origin: str, asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused, std.sys.IoError, std.os.Errno }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let state = proof_text(std.sys.Random.bytes(32)?)
+    let verifier = proof_text(std.sys.Random.bytes(32)?)
+    let challenge = proof_text(std.crypto.sha256(std.bytes.of_str(verifier)))
+    let _ = news.send(News.SignInUrl { url: "$origin/#/desktop?port=${std.sys.Net.local_port(listener)?}&state=$state&challenge=$challenge" })
+    let code = wait_for_code(listener, state, asks)?
+    if code.len() == 0 { "" } else { cookie_for(origin, code, verifier)? }
+}
+
+pub fn answer_signs(asks: std.sync.Channel<SignAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup }
+{
+    while (try asks.recv()).ok() is .Some(ask) {
+        match ask {
+            .Cancel => (),
+            .End { server } => { let _ = try call(server, http.ClientRequest.post("${server.url}/api/logout").with_json_body("{}")) },
+            .Start { origin, test_tls } => {
+                let item = try {
+                    if !may_dial(origin, test_tls) { fail Refused { message: ONLY_HERE } }
+                    let cookie = sign_in(origin, asks, news)?
+                    if cookie.len() == 0 { continue }
+                    News.SignedIn { origin: origin.clone(), cookie }
+                } catch {
+                    Refused { message } => News.SignInFailed { error: message },
+                    std.sys.IoError { .. } | std.os.Errno { .. } => News.SignInFailed { error: "Could not start local sign-in listener" },
+                }
+                let _ = news.send(move item)
+            },
+        }
+    }
+}
+
+/// Forgets everything the last login showed, but keeps the window as it is.
+priv fn clear_login(mut s: State) {
+    let old = std.mem.replace(mut s, State {})
+    s.revs = old.revs
+    s.icons = old.icons.clone()
+    s.icons_light = old.icons_light
+    s.system_light = old.system_light
+    s.part = old.part.clone()
+    s.window_w = old.window_w
+    s.window_h = old.window_h
+    s.origin = old.origin.clone()
+    s.test_tls = old.test_tls
+    s.in_tab = old.in_tab
+    s.app = old.app.clone()
+    s.app_at = old.app_at
+    s.updates_on = old.updates_on
+    s.server = Server { url: "", token: "", cookie: "", turn: old.server.turn + 1 }
+    s.prefs = Prefs { origin: old.origin.clone(), cookie: "", last_chat: "", dismissed: Map.new(), ..old.prefs }
+    s.dropped = old.dropped.clone()
+    for p in old.pictures.values_view() { s.dropped.push(p.id) }
+    for p in old.shots.values_view() { s.dropped.push(p.id) }
+    if old.look.full is .Some(p) { s.dropped.push(p.id) }
+    if old.player is .Some(p) { if p.picture is .Some(had) { s.dropped.push(had.id) }; s.media_asks.push(.Close) }
+    if old.folder is .Some(id) { s.dropped.push(id) }
+}
+
+pub fn sign_out(mut s: State) {
+    let old = s.server.clone()
+    clear_login(mut s)
+    s.screen = .SignIn
+    if old.cookie.len() > 0 { s.sign_asks.push(.End { server: old }) }
+}
+
+/// The server no longer knows this login.
+pub fn signed_out(mut s: State) { clear_login(mut s); s.screen = .SignIn }
+
+pub fn start_sign_in(mut s: State) {
+    if !may_dial(s.origin, s.test_tls) { s.origin_text = s.origin.clone(); s.auth_error = ONLY_HERE; s.screen = .Connect; return }
+    s.prefs.origin = s.origin.clone()
+    // A login belongs to the server that gave it.
+    s.prefs.cookie = ""
+    s.auth_error = ""
+    s.signing_in = true
+    s.screen = .SignIn
+    s.sign_asks.push(.Start { origin: s.origin.clone(), test_tls: s.test_tls })
+}
+
+pub fn cancel_sign_in(mut s: State) {
+    if s.signing_in { s.sign_asks.push(.Cancel) }
+    s.signing_in = false
+}
+
+pub fn submit_origin(mut s: State) {
+    let origin = origin_of(s.origin_text)
+    if origin.len() == 0 { s.auth_error = "Enter a portal server URL."; return }
+    s.origin = origin
+    start_sign_in(mut s)
+}
+
+pub fn change_server(mut s: State) {
+    cancel_sign_in(mut s)
+    s.auth_error = ""
+    s.origin_text = s.origin.clone()
+    s.screen = .Connect
+}
+
+/// Moves to the server typed on the settings page.
+pub fn save_server(mut s: State) {
+    let origin = origin_of(typed_in(s, "server"))
+    if origin.len() == 0 { s.set.error = "Enter a valid portal server URL."; return }
+    s.set.unfolded = ""
+    s.set.error = ""
+    if origin == s.origin { return }
+    if !may_dial(origin, s.test_tls) { s.set.error = ONLY_HERE; s.set.unfolded = "server"; return }
+    sign_out(mut s)
+    s.origin = origin
+    start_sign_in(mut s)
+}
+
+pub fn take_login(mut s: State, move origin: str, move cookie: str) {
+    if !s.signing_in { return }
+    s.signing_in = false
+    s.auth_error = ""
+    s.origin = origin.clone()
+    s.prefs.origin = origin.clone()
+    s.prefs.cookie = cookie.clone()
+    s.server = Server { url: origin, token: "", cookie, turn: s.server.turn + 1, test_tls: s.test_tls }
+    s.screen = .Main
+}
+
+pub fn origin_id() -> ui.Id { ui.Id.root().child("all").child("auth").child("form").child("server").child("origin") }
+
+/// What the server address starts as.
+pub const DEFAULT_ORIGIN: str = "https://portal.nako.bot"
+
+pub fn draw_auth(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let most: f32 = if s.screen == .Connect { 360.0 } else { 380.0 }
+    let room = std.num.min(v.width(), most) - 48.0
+    v.col("auth", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets { left: 0.0, top: 40.0, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { bg: ink(BG) }) }) { mut v =>
+        v.col("form", ui.Box { max_w: most, gap: 16.0, pad: ui.Insets.all(24.0) }) { mut v =>
+            if s.screen == .Connect { draw_connect(s, mut v, room) } else { draw_sign_in(s, mut v, room) }
+        }
+    }
+}
+
+priv fn draw_auth_head(s: State, mut v: ui.View<Msg>, title: str, under: str) needs { Theme } {
+    v.row("head", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        v.stack("face", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), style: v.style(ui.Style { radius: 8.0, clip_children: true }) }) { mut v => v.image("nako", ui.Size { w: 32.0, h: 32.0 }, s.icons.lookup("nako") ?? ui.ImageId.none()) }
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            flat(mut v, "title", title, 14.0, SANS_MEDIUM, TEXT, 20.0)
+            flat(mut v, "under", under, 13.0, SANS, MUTED, 20.0)
+        }
+    }
+}
+
+priv fn draw_auth_error(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    if s.auth_error.len() > 0 { block(mut v, "error", s.auth_error, 13.0, DANGER, 20.0, room) }
+}
+
+priv fn draw_connect(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    draw_auth_head(s, mut v, "Nako Portal", "Connect to your portal server")
+    v.col("server", ui.Box { gap: 5.0 }) { mut v =>
+        flat(mut v, "label", "Server URL", 11.0, SANS_MEDIUM, MUTED, 12.0)
+        let st = v.style(ui.Style { focus_look: .Fill, pressed_border: typing_edge(), radius: 18.0, pad: ui.Insets.xy(14.0, 6.0), bg: ink(BG), border_w: 1.0, border: field_edge(), color: ink(if s.origin_text.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(13.0, SANS) })
+        v.field("origin", DEFAULT_ORIGIN, s.origin_text, ui.FieldSpec { h: .Fixed(35.0), style: st }) { move text => Msg.TypeOrigin(move text) }
+        v.on_key(.Enter, ui.Mods {}, .SubmitOrigin)
+    }
+    draw_auth_error(s, mut v, room)
+    v.row("actions", ui.Box { justify: .End }) { mut v => pill_button(mut v, "continue", "Continue", true, true, .SubmitOrigin) }
+}
+
+/// A button without a fill until the pointer is on it.
+priv fn quiet_button(mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn draw_sign_in(s: State, mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    draw_auth_head(s, mut v, "Sign in to Nako", s.origin)
+    block(mut v, "how", if s.in_tab { "Sign in on the Portal page with your passkey, then come back here." } else { "Approve sign-in in your browser using your passkey. Your session will link back to this app automatically." }, 13.0, MUTED, 20.0, room)
+    draw_auth_error(s, mut v, room)
+    v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+        if s.signing_in {
+            icon_in(s, mut v, "wait", "loader", 16.0, 0.6)
+            line_in(mut v, "waiting", "Waiting for browser...", 13.0, SANS, MUTED)
+            quiet_button(mut v, "cancel", "Cancel", .CancelSignIn)
+        } else {
+            if !s.in_tab { quiet_button(mut v, "change", "Change server", .ChangeServer) }
+            v.spacer("space", .Fill, .Fixed(1.0))
+            v.row("browser", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 0.0), bg: ink(PRIMARY), hover_bg: lit_button(PRIMARY), pressed_bg: held_button(PRIMARY) }) }) { mut v =>
+                v.on_click(.StartSignIn)
+                white_icon(s, mut v, "icon", "external", 14.0)
+                words_in(mut v, "text", if s.in_tab { "Sign in" } else { "Sign in with browser" }, 13.0, SANS_MEDIUM, 0xffffff)
+            }
+        }
+    }
+}

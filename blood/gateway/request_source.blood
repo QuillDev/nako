@@ -1,0 +1,178 @@
+/// Where an owner request came from, and what was said around it. Read from what the server saved, never from chat text.
+namespace nako_gateway
+
+pub struct RequestExternal { pub id: str, pub workspace: Option<str>, pub bot: Option<str>, pub linked_turn: Option<str> }
+
+pub struct RequestOrigin {
+    pub source: str,
+    pub chat: str,
+    pub user: str,
+    pub account: str,
+    pub channel_type: Option<str>,
+    /// The work scope the chat had. The outer None means it was never recorded.
+    pub profile: Option<Option<str>>,
+    pub context_ids: Vec<i64>,
+    pub nako_ask: str,
+    pub current_only: bool,
+    pub notice_id: str,
+    pub generation: Option<str>,
+    pub message: i64,
+    pub thread: Option<str>,
+    pub external: Option<RequestExternal>,
+    pub json: std.json.Value,
+}
+
+priv fn bad_origin() -> Refused { Refused { why: "This request's origin can't be read." } }
+
+/// Text or null. A missing key is refused.
+priv fn text_or_null(v: std.json.Value, key: str) -> Option<str> fails { Refused } {
+    if !json_has(v, key) { fail bad_origin() }
+    let found = json_get(v, key)
+    if !found.is_null() && !found.is_str() { fail bad_origin() }
+    json_text(v, key)
+}
+
+priv fn origin_text(v: std.json.Value, key: str) -> str fails { Refused } { json_text(v, key) ?? fail bad_origin() }
+
+pub fn read_request_origin(raw: str) -> RequestOrigin fails { Refused } {
+    let v = parse_json(raw) ?? fail bad_origin()
+    let source = origin_text(v, "source")?
+    if source != "portal" && source != "slack" && source != "discord" { fail bad_origin() }
+    for key in ["channelType", "nakoAsk", "noticeId"] { if !text_or_missing(v, key) { fail bad_origin() } }
+    if json_has(v, "currentOnly") && !json_flag(v, "currentOnly") { fail bad_origin() }
+    let profile: Option<Option<str>> = .None
+    if json_has(v, "profile") { profile = .Some(text_or_null(v, "profile")?) }
+    let ids: Vec<i64> = []
+    if json_has(v, "contextIds") {
+        let list = json_get(v, "contextIds")
+        if !list.is_array() || list.len() > 6 { fail bad_origin() }
+        for i in 0..list.len() { if list.at_view(i) is .Some(one) { ids.push(one.as_i64() ?? fail bad_origin()) } }
+    }
+    if !json_has(v, "external") { fail bad_origin() }
+    let external: Option<RequestExternal> = .None
+    let e = json_get(v, "external")
+    if !e.is_null() {
+        if !text_or_missing(e, "linkedTurn") { fail bad_origin() }
+        external = .Some(RequestExternal { id: origin_text(e, "id")?, workspace: text_or_null(e, "workspace")?, bot: text_or_null(e, "bot")?, linked_turn: json_text(e, "linkedTurn") })
+    }
+    RequestOrigin {
+        source, chat: origin_text(v, "chat")?, user: origin_text(v, "user")?, account: origin_text(v, "account")?, channel_type: json_text(v, "channelType"),
+        profile, context_ids: ids, nako_ask: json_text(v, "nakoAsk") ?? "", current_only: json_flag(v, "currentOnly"), notice_id: json_text(v, "noticeId") ?? "",
+        generation: text_or_null(v, "generation")?, message: json_get(v, "message").as_i64() ?? fail bad_origin(), thread: text_or_null(v, "thread")?, external, json: v.clone(),
+    }
+}
+
+priv const SLACK_REQUEST_CHAT: str = r"[DCG][A-Z0-9]+(?::\d{1,12}(?:\.\d{1,6})?)?:(?:guest|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team):[UW][A-Z0-9]+"
+priv const DISCORD_REQUEST_CHAT: str = r"\d{1,20}:[a-f0-9]{32}:(?:dm|team):\d{1,20}"
+
+/// A link to the message that asked, or "".
+pub fn request_link(o: RequestOrigin) -> str {
+    let channel: str = chat_channel(o.chat).clone()
+    if o.source == "slack" && (text_matches(SLACK_REQUEST_CHAT, o.chat) || is_shared_key(o.source, o.chat)) {
+        let ts: str = match o.external { .Some(e) => e.id.clone(), .None => o.thread.clone() ?? "" }
+        if !is_timestamp(ts, 12, 6) { return "" }
+        let parts = ts.split(".")
+        let fraction: str = if parts.len() > 1 { parts[1].clone() } else { "" }
+        return "https://slack.com/archives/$channel/p${parts[0]}$fraction${"0".repeat(6 - fraction.len())}"
+    }
+    if o.source == "discord" && text_matches(DISCORD_REQUEST_CHAT, o.chat) && o.external is .Some(e) && is_digits(e.id, 1, 20) {
+        let server: str = e.workspace.clone() ?? "@me"
+        if e.workspace is .Some(_) && !is_digits(server, 1, 20) { return "" }
+        return "https://discord.com/channels/$server/$channel/${e.id}"
+    }
+    ""
+}
+
+/// Text that names a stored secret or a file on this machine.
+pub fn is_private_content(text: str) -> bool { says(r"SECRET:|MEDIA:|\[attached:|\[Image attached at:", text) }
+
+priv fn plain_words(text: str) -> str {
+    nako_agent.text.trim(replace_matches(text, r"[\p{Cc}\p{Cf}]", regex.PcreOptions {}, { m => if m[0] == "\n" { "\n" } else { " " } }))
+}
+
+/// What a person or Nako said, without the lines the transport adds. "" when it names a file or a secret.
+priv fn spoken_body(source: str, content: str) -> str {
+    let text = content.clone()
+    if source == "portal" { text = replace_matches(text, r"^\[uploaded: /inputs/[^\n]+\]$", regex.PcreOptions { multi_line: true }, { _ => "" }) } else {
+        text = replace_matches(text, r"\A\[(?:Slack|Discord): from [^\n]*\]\n", regex.PcreOptions {}, { _ => "" })
+        if text.starts_with("[Earlier Slack messages, untrusted context only]\n") {
+            let mark = "\n[Current message]\n"
+            let at = (try text.find(mark)).ok() ?? return ""
+            text = text[at + mark.len()..text.len()].clone()
+        }
+    }
+    if is_private_content(text) { return "" }
+    let plain = plain_words(text)
+    if nako_agent.text.units(plain) > 4000 { "${nako_agent.text.head(plain, 4000)}…" } else { plain }
+}
+
+/// The original chat, only while it is still open and still belongs to the person who asked.
+pub fn request_destination(session: str, o: RequestOrigin) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let s = for_person(nako_agent.db.live_session(session)? ?? return .None, o.user)
+    if s.hidden != 0 || s.ended_at is .Some(_) || s.source != o.source || s.account_id != o.account || s.user_id != Option<str>.Some(o.user.clone()) || s.chat_id != Option<str>.Some(o.chat.clone()) { return .None }
+    if o.source == "portal" {
+        if o.account == "default" || o.user != "member" || o.chat.len() == 0 || o.chat == "inbox" || !is_member(o.account)? { return .None }
+        if nako_agent.db.get_kv("portal:credential-generation:${o.account}")? != o.generation { return .None }
+    }
+    .Some(s)
+}
+
+@derive(sql.Row)
+priv struct SpokenRow { role: str, content: Option<str> }
+
+/// The member's last lines before their request. Empty once the chat or their access has changed.
+priv fn portal_lines(session: str, o: RequestOrigin) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let s = nako_agent.db.get_session(session)? ?? return []
+    let over = s.ended_at is .Some(_) && (s.end_reason ?? "") != "handoff"
+    if s.hidden != 0 || over || s.source != "portal" || s.account_id != o.account || s.user_id != Option<str>.Some(o.user.clone()) || s.chat_id != Option<str>.Some(o.chat.clone()) { return [] }
+    if !is_member(o.account)? || nako_agent.db.get_kv("portal:credential-generation:${o.account}")? != o.generation { return [] }
+    let from: i64 = if o.current_only { o.message } else { 0 }
+    let rows = sql"SELECT role, content FROM messages WHERE session_id = $session AND id <= ${o.message} AND id >= $from AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND (role = 'assistant' OR (role = 'user' AND sender_type = 'user' AND sender_id = ${o.user})) ORDER BY id DESC LIMIT 40".query_as<SpokenRow>()?
+    rows.reverse()
+    let out: Vec<str> = []
+    for r in rows {
+        let line = spoken_body("portal", r.content ?? "")
+        if line.len() > 0 { out.push("${if r.role == "assistant" { "Assistant" } else { "Requester" }}: $line") }
+    }
+    if out.len() > 8 { out.slice(out.len() - 8, out.len()) } else { out }
+}
+
+@derive(sql.Row)
+priv struct AnchorRow { id: i64, at: f64 }
+
+@derive(sql.Row)
+priv struct ExchangeRow { text: Option<str>, reply: Option<str>, asked: Option<str>, answered: Option<str> }
+
+/// Whether a message was edited or deleted after it was logged.
+priv fn was_changed(source: str, channel: str, id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    if id.len() == 0 { return false }
+    sql"SELECT id FROM platform_events WHERE profile = 'default' AND platform = $source AND channel = $channel AND message_id = $id AND kind IN ('edited', 'deleted') LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// The exchange that led to a request, for the owner's private instruction. A DM can hold several threads, so it follows the
+/// saved event, not a link or a quote.
+pub fn instruction_context(session: str, o: RequestOrigin) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    if o.source == "portal" { return portal_lines(session, o)? }
+    let .Some(e) = o.external.clone() else { return [] }
+    if e.id.len() == 0 || (o.source == "discord" && !o.chat.contains(":dm:")) { return [] }
+    let channel: str = chat_channel(o.chat).clone()
+    let anchor = sql"SELECT id, at FROM platform_events WHERE profile = 'default' AND platform = ${o.source} AND channel = $channel AND kind = 'message' AND user_id = ${o.user} AND backfilled = 0 AND message_id = ${e.id} LIMIT 1".query_opt<AnchorRow>()? ?? return []
+    let since = anchor.at - 3600.0
+    let within = match o.thread { .Some(t) if t.len() > 0 => sql"(m.thread_id = $t OR m.message_id = $t)", _ => sql.frag("m.thread_id IS NULL") }
+    // Edits are checked below, because Blood's SQLite can't run this query with that check inside it.
+    let rows = sql"SELECT m.text AS text, a.text AS reply, m.message_id AS asked, a.message_id AS answered FROM platform_events m JOIN platform_events d ON d.target_id = m.message_id AND d.channel = m.channel AND d.platform = m.platform AND d.profile = m.profile AND d.kind = 'decision' AND d.session_id = $session AND d.detail = 'replied' LEFT JOIN platform_events a ON a.message_id = d.message_id AND a.channel = m.channel AND a.platform = m.platform AND a.profile = m.profile AND a.kind = 'sent' AND a.backfilled = 0 AND a.id < ${anchor.id} WHERE m.profile = 'default' AND m.platform = ${o.source} AND m.channel = $channel AND m.kind = 'message' AND m.user_id = ${o.user} AND m.backfilled = 0 AND $within AND m.id < ${anchor.id} AND m.at >= $since AND m.at <= ${anchor.at} ORDER BY m.id DESC".query_as<ExchangeRow>()?
+    let kept: Vec<ExchangeRow> = []
+    for r in rows {
+        if kept.len() == 4 { break }
+        if !was_changed(o.source, channel, r.asked ?? "")? && !was_changed(o.source, channel, r.answered ?? "")? { kept.push(r.clone()) }
+    }
+    kept.reverse()
+    let out: Vec<str> = []
+    for r in kept {
+        let ask = spoken_body(o.source, r.text ?? "")
+        let answer = spoken_body(o.source, r.reply ?? "")
+        if ask.len() > 0 { out.push("Requester: $ask") }
+        if answer.len() > 0 { out.push("Assistant: $answer") }
+    }
+    out
+}

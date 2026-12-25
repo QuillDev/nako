@@ -1,0 +1,152 @@
+/// The two programs that run execute_code's code. They match the TypeScript's byte for byte, because both servers write them to the same place in a home.
+/// One JSON message per line. To the program: `init` with each tool's parameter names, `exec` with code, `tool_result`. From it: `tool` and `done`.
+/// What the code prints is caught inside and comes back with `done`.
+namespace nako_agent.tools
+
+priv const PYTHON_WORKER: str = r#"
+import sys, json, io, shlex, time, traceback, types, contextlib
+_out, _in = sys.stdout, sys.stdin
+_g = {"__name__": "__main__"}
+_seq = [0]
+_params = {}
+
+def json_parse(text):
+    if not isinstance(text, str):
+        return text
+    s = text.strip()
+    try:
+        return json.loads(s)
+    except Exception:
+        for ch_open, ch_close in (("{", "}"), ("[", "]")):
+            i, j = s.find(ch_open), s.rfind(ch_close)
+            if i != -1 and j > i:
+                try:
+                    return json.loads(s[i : j + 1])
+                except Exception:
+                    pass
+        raise
+
+def shell_quote(s):
+    return shlex.quote(str(s))
+
+def retry(fn, max_attempts=3, delay=2):
+    last = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as exc:
+            last = exc
+            if attempt + 1 < max_attempts:
+                time.sleep(delay * (2 ** attempt))
+    raise last
+
+def _send(msg):
+    _out.write(json.dumps(msg, default=str) + "\n")
+    _out.flush()
+
+def call_tool(name, /, *args, **kwargs):
+    payload = {}
+    if len(args) == 1 and isinstance(args[0], dict) and not kwargs:
+        payload = dict(args[0])
+    else:
+        order = _params.get(name, [])
+        if len(args) > len(order):
+            raise TypeError(f"{name}() takes at most {len(order)} positional arguments")
+        payload = dict(zip(order, args))
+    payload.update(kwargs)
+    _seq[0] += 1
+    _send({"type": "tool", "id": _seq[0], "name": name, "arguments": payload})
+    line = _in.readline()
+    if not line:
+        raise RuntimeError("tool host went away")
+    reply = json.loads(line)
+    if reply.get("raise"):
+        raise RuntimeError(reply["raise"])
+    return reply.get("result")
+
+class _Tools(types.ModuleType):
+    def __getattr__(self, name):
+        if name.startswith("__"):
+            raise AttributeError(name)
+        return lambda *a, **kw: call_tool(name, *a, **kw)
+
+_mod = _Tools("nako_tools")
+_mod.call_tool = call_tool
+_mod.json_parse = json_parse
+_mod.shell_quote = shell_quote
+_mod.retry = retry
+sys.modules["nako_tools"] = _mod
+sys.modules["hermes_tools"] = _mod
+_g["call_tool"] = call_tool
+_g["json_parse"] = json_parse
+_g["shell_quote"] = shell_quote
+_g["retry"] = retry
+
+for _line in _in:
+    _msg = json.loads(_line)
+    if _msg.get("type") == "init":
+        _params.update(_msg.get("params", {}))
+        for _n in _msg.get("globals", []):
+            _g[_n] = (lambda n: lambda *a, **kw: call_tool(n, *a, **kw))(_n)
+        continue
+    if _msg.get("type") != "exec":
+        continue
+    _buf, _err = io.StringIO(), None
+    with contextlib.redirect_stdout(_buf):
+        try:
+            exec(compile(_msg["code"], "<execute_code>", "exec"), _g)
+        except SystemExit:
+            pass
+        except BaseException:
+            _err = traceback.format_exc()
+    _send({"type": "done", "id": _msg["id"], "stdout": _buf.getvalue(), "error": _err})
+"#
+
+priv const BUN_WORKER: str = r#"
+const pending = new Map();
+let seq = 0;
+let params = {};
+const send = (m) => process.stdout.write(JSON.stringify(m) + "\n");
+const call_tool = (name, args = {}) =>
+  new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, { resolve, reject });
+    send({ type: "tool", id, name, arguments: args });
+  });
+const tools = new Proxy({}, { get: (_t, name) => (args) => call_tool(String(name), args) });
+globalThis.call_tool = call_tool;
+globalThis.tools = tools;
+globalThis.state ??= {};
+const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+let chain = Promise.resolve();
+async function runExec(msg) {
+  const lines = [];
+  const original = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  const capture = (...a) => lines.push(a.map((v) => (typeof v === "string" ? v : Bun.inspect(v))).join(" "));
+  Object.assign(console, { log: capture, info: capture, warn: capture, error: capture });
+  let error = null;
+  try {
+    await new AsyncFunction("tools", "call_tool", "state", msg.code)(tools, call_tool, globalThis.state);
+  } catch (e) {
+    error = e instanceof Error ? (e.stack ?? e.message) : String(e);
+  } finally {
+    Object.assign(console, original);
+  }
+  send({ type: "done", id: msg.id, stdout: lines.length ? lines.join("\n") + "\n" : "", error });
+}
+for await (const line of console) {
+  if (!line.trim()) continue;
+  const msg = JSON.parse(line);
+  if (msg.type === "init") {
+    params = msg.params ?? {};
+    for (const n of msg.globals ?? []) globalThis[n] = (args) => call_tool(n, args);
+  } else if (msg.type === "tool_result") {
+    const p = pending.get(msg.id);
+    if (msg.raise) p?.reject(new Error(msg.raise));
+    else p?.resolve(msg.result);
+    pending.delete(msg.id);
+  } else if (msg.type === "exec") {
+    chain = chain.then(() => runExec(msg));
+  }
+}
+"#

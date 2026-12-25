@@ -1,0 +1,55 @@
+/// A WebSocket that may be ws or wss. `http` makes the plain ones and `Wss` the secure ones, so Blood's own TLS is never used.
+namespace nako_tls
+
+pub linear enum Link { Plain { conn: http.WsConn }, Secure { conn: Wss } }
+
+/// The caller has checked the address.
+pub fn Link.open(url: str, limits: http.WsClientConfig = http.WsClientConfig {}, wait_ms: u64 = 10_000) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused }
+{
+    if url.starts_with("wss://") { return Link.Secure { conn: Wss.open(url, [], limits, wait_ms)? } }
+    if !url.starts_with("ws://") { fail Refused { why: "not a WebSocket address" } }
+    provide { std.sys.TlsRoots.Empty } {
+        let made = try http.WsConn.connect(url, [], .None, http.WsDialConfig { allow_insecure: true, allow_private_ips: true, connect_timeout_ms: wait_ms, client: limits })
+        match move made { .Ok(conn) => Link.Plain { conn }, .Err(_) => fail Refused { why: "can't connect" } }
+    }
+}
+
+pub fn Link.say(mut l: Link, text: str, wait_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+    let now: Link = move l
+    let sent = match move now {
+        .Plain { conn } => { let ok = (try conn.send_text(text, http.read_deadline(std.sys.Clock.now(), wait_ms))).is_ok(); l = Link.Plain { conn }; ok },
+        .Secure { conn } => { let ok = (try conn.say(text, wait_ms)).is_ok(); l = Link.Secure { conn }; ok },
+    }
+    if !sent { fail Refused { why: "the connection is closed" } }
+}
+
+/// The next event, or `Quiet` when `wait_ns` passed first.
+pub fn Link.hear(mut l: Link, wait_ns: u64) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } fails { Refused } {
+    let until = std.sys.Clock.now() + wait_ns
+    let now: Link = move l
+    let got: Option<Heard> = match move now {
+        .Plain { conn } => { let said = hear_plain(mut conn, until); l = Link.Plain { conn }; said },
+        .Secure { conn } => { let said = (try conn.hear(until)).ok(); l = Link.Secure { conn }; said },
+    }
+    got ?? fail Refused { why: "the connection failed" }
+}
+
+priv fn hear_plain(mut conn: http.WsConn, until: u64) -> Option<Heard> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    match (try conn.next_event(until)) {
+        .Ok(.Some(e)) => .Some(heard(e)),
+        .Ok(.None) => .Some(Heard.Over { code: 0 }),
+        .Err(.Transport(why)) => if why is .Timeout {} { .Some(Heard.Quiet) } else { .None },
+        .Err(.Protocol(_)) => .None,
+    }
+}
+
+/// Closes at once.
+pub fn Link.drop(move l: Link) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.Tls } {
+    match move l { .Plain { conn } => http.WsConn.abort(move conn), .Secure { conn } => Wss.close(move conn) }
+}
+
+/// Closes after telling the other side why.
+pub fn Link.leave(move l: Link, how: http.WsClose) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls } {
+    match move l { .Plain { conn } => http.WsConn.close(move conn, how, 1000), .Secure { conn } => Wss.leave(move conn, how) }
+}

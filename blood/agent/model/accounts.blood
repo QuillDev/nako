@@ -1,0 +1,320 @@
+/// Settings > Providers: what is connected, API keys, and removing a member's sign-ins.
+namespace nako_agent.model
+
+@derive(std.Json)
+pub struct ProviderAccount {
+    pub id: str, pub label: str, pub email: str, pub plan: str, pub signed_in: bool,
+    @std.Json(omit_empty: true) pub removable: Option<bool> = .None,
+}
+
+/// Built-in rows describe the provider, custom rows its address.
+@derive(std.Json)
+pub struct ProviderStatus {
+    pub slug: str, pub label: str, pub kind: str, pub connected: bool,
+    @std.Json(omit_empty: true) pub description: Option<str> = .None,
+    @std.Json(omit_empty: true) pub command: Option<str> = .None,
+    @std.Json(omit_empty: true) pub source: Option<str> = .None,
+    @std.Json(omit_empty: true) pub env_var: Option<str> = .None,
+    @std.Json(omit_empty: true) pub env_vars: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub signup_url: Option<str> = .None,
+    @std.Json(omit_empty: true) pub login: Option<str> = .None,
+    @std.Json(omit_empty: true) pub accounts: Option<Vec<ProviderAccount>> = .None,
+    @std.Json(omit_empty: true) pub base_url: Option<str> = .None,
+    @std.Json(omit_empty: true) pub models: Option<Vec<str>> = .None,
+    @std.Json(omit_empty: true) pub icon: Option<str> = .None,
+    @std.Json(omit_empty: true) pub has_key: Option<bool> = .None,
+}
+
+priv struct ProviderAbout { text: str, kind: str, command: str, site: str }
+
+priv fn about_provider(id: str) -> ProviderAbout {
+    match id {
+        "claude-subscription" => ProviderAbout { text: "Claude Max / Pro subscription OAuth credentials", kind: "signin", command: "claude login", site: "https://claude.ai" },
+        "anthropic" => ProviderAbout { text: "Anthropic Messages API", kind: "key", command: "", site: "https://console.anthropic.com" },
+        "openai-codex" => ProviderAbout { text: "ChatGPT / Codex subscription OAuth", kind: "signin", command: "codex login", site: "https://chatgpt.com" },
+        "openai" => ProviderAbout { text: "OpenAI Responses API", kind: "key", command: "", site: "https://platform.openai.com/api-keys" },
+        "openrouter" => ProviderAbout { text: "OpenRouter unified model gateway", kind: "key", command: "", site: "https://openrouter.ai/keys" },
+        "fireworks" => ProviderAbout { text: "Fireworks Nexus Auto", kind: "key", command: "", site: "https://nexus.fireworks.ai/settings/api-keys" },
+        "gemini" => ProviderAbout { text: "Google Gemini API", kind: "key", command: "", site: "https://aistudio.google.com/apikey" },
+        _ => ProviderAbout { text: "Google Antigravity CLI (agy)", kind: "cli", command: "agy", site: "https://antigravity.google" },
+    }
+}
+
+/// `identity` tells whether two logins are the same account.
+priv struct SavedLogin { identity: str, row: std.json.Value, account: ProviderAccount }
+
+priv fn first_of(options: Vec<str>) -> str { for o in options { if o != "" { return o.clone() } }; "" }
+
+priv fn codex_saved(row: std.json.Value) -> SavedLogin {
+    let token = text_at(row, "access_token")
+    let said = claims(token)
+    let auth = section(said, "https://api.openai.com/auth")
+    let email = first_of([text_at(section(said, "https://api.openai.com/profile"), "email"), text_at(said, "email")])
+    let who = first_of([text_at(auth, "chatgpt_user_id"), text_at(said, "sub"), std.text.lower(email)])
+    let org = first_of([text_at(auth, "chatgpt_account_id"), text_at(row, "account_id")])
+    let pair: Vec<str> = [who.clone(), org.clone()]
+    SavedLogin {
+        identity: if who != "" || org != "" { std.json.encode(pair) } else { token.clone() }, row: row.clone(),
+        account: ProviderAccount { id: first_of([text_at(row, "id"), "primary"]), label: first_of([email.clone(), text_at(row, "label"), "ChatGPT"]), email, plan: text_at(auth, "chatgpt_plan_type"), signed_in: token != "" },
+    }
+}
+
+/// The ChatGPT logins in auth.json. The tokens in use win over the pool's copy of them, and come first when the pool has none.
+priv fn codex_logins(auth: std.json.Value) -> Vec<SavedLogin> fails { BadSignIns } {
+    let pool = section(section(auth, "credential_pool"), "openai-codex")
+    if !pool.is_null() && !pool.is_array() { fail BadSignIns {} }
+    let out: Vec<SavedLogin> = []
+    for i in 0..pool.len() { out.push(codex_saved(pool.at(i) ?? std.json.Value.Null)) }
+    let active = section(section(section(auth, "providers"), "openai-codex"), "tokens")
+    if text_at(active, "access_token") == "" { return out }
+    let own = codex_saved(active).identity
+    if out.find_index({ l => l.identity == own }) is .Some(at) {
+        let row = out[at].row.clone()
+        if active is .Object { keys, values } { for i in 0..keys.len() { row = nako_agent.mcp.put(row, keys.get(i), .Some(values.get(i).clone())) } }
+        out[at] = codex_saved(row)
+        return out
+    }
+    let named = nako_agent.mcp.put(nako_agent.mcp.put(active, "id", .Some(nako_agent.tools.text("primary"))), "source", .Some(nako_agent.tools.text("device_code")))
+    let all: Vec<SavedLogin> = [codex_saved(named)]
+    all.append_cloned(out)
+    all
+}
+
+/// The Claude logins kept in folders of `home`. Only real folders count, never links.
+priv fn claude_saved(home: str) -> Vec<ProviderAccount> needs { std.sys.Fs } fails { BadSignIns } {
+    let root = "$home/claude-logins"
+    if !(std.sys.Fs.exists(root) ?? true) { return [] }
+    let out: Vec<ProviderAccount> = []
+    let folders = std.sys.Fs.list(root) ?? fail BadSignIns {}
+    for e in folders {
+        if !(e.kind is .Dir) { continue }
+        let who = section(read_own("$root/${e.name}/.claude.json")?, "oauthAccount")
+        let login = section(read_own("$root/${e.name}/.credentials.json")?, "claudeAiOauth")
+        let email = text_at(who, "emailAddress")
+        out.push(ProviderAccount { id: e.name.clone(), label: first_of([email.clone(), "Claude"]), email, plan: first_of([text_at(who, "planDisplayName"), text_at(login, "subscriptionType")]), signed_in: text_at(login, "accessToken") != "" })
+    }
+    out
+}
+
+/// How a provider signs in and the accounts it has, or none when it doesn't keep accounts here.
+priv fn saved_accounts(home: str, provider: str) -> Option<(str, Vec<ProviderAccount>)> needs { std.sys.Fs } fails { BadSignIns } {
+    if provider == "openai-codex" { return .Some(("code", [l.account.clone() for l in codex_logins(read_own("$home/auth.json")?)?])) }
+    if provider == "claude-subscription" { return .Some(("paste", claude_saved(home)?)) }
+    .None
+}
+
+priv fn custom_status(p: CustomProvider, has_key: bool) -> ProviderStatus {
+    ProviderStatus { slug: p.slug.clone(), label: p.label.clone(), kind: "custom", connected: true, base_url: .Some(p.base_url.clone()), models: .Some(p.models.clone()), icon: .Some(p.icon.clone()), has_key: .Some(has_key) }
+}
+
+/// Where the owner's login for a provider comes from, never its value. "" when there is none.
+pub fn login_source(home: str, config: std.json.Value, provider: str) -> str needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    if provider == "claude-subscription" {
+        let logins = claude_logins(home, config)
+        return if logins.len() > 0 { logins[0].source.clone() } else { "" }
+    }
+    if provider == "openai-codex" {
+        let logins = codex_choices(home)
+        return if logins.len() > 0 { codex_source(home, logins[0].id) } else { "" }
+    }
+    if provider == "antigravity" { return nako_agent.tools.which("agy") }
+    for name in key_names(provider) { if setting(home, [name.clone()]) != "" { return "env:$name" } }
+    ""
+}
+
+/// The owner's providers. Antigravity shows as not connected, since only asking its command tells.
+pub fn owner_providers(home: str, config: std.json.Value) -> Vec<ProviderStatus>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken }
+{
+    let out: Vec<ProviderStatus> = []
+    for p in all_providers() {
+        let about = about_provider(p.id)
+        let source = login_source(home, config, p.id)
+        let names = key_names(p.id)
+        let row = ProviderStatus {
+            slug: p.id.clone(), label: p.label.clone(), kind: about.kind.clone(), connected: source != "" && p.id != "antigravity", description: .Some(about.text.clone()), command: .Some(about.command.clone()),
+            source: .Some(source), env_var: .Some(if names.len() > 0 { names[0].clone() } else { "" }), env_vars: .Some(names), signup_url: .Some(about.site.clone()),
+        }
+        if saved_accounts(home, p.id)? is .Some(kept) { row.login = .Some(kept.0.clone()); row.accounts = .Some(kept.1.clone()) }
+        out.push(row)
+    }
+    for p in custom_providers(config) { out.push(custom_status(p, custom_key(home, p)? != "")) }
+    out
+}
+
+/// A member's own providers, read only from their folder.
+pub fn member_providers(home: str) -> Vec<ProviderStatus>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken }
+{
+    let keys = nako_agent.vault.read_values(home)?
+    let custom = own_custom(home)?
+    let out: Vec<ProviderStatus> = []
+    for p in all_providers() {
+        let about = about_provider(p.id)
+        let names = key_names(p.id)
+        let row = ProviderStatus { slug: p.id.clone(), label: p.label.clone(), kind: "signin", connected: false, description: .Some(about.text.clone()), signup_url: .Some(about.site.clone()) }
+        if about.kind == "key" {
+            row.kind = "key"
+            row.env_var = .Some(names[0].clone())
+            row.connected = names.any({ n => value_of(keys, n) != "" })
+        } else {
+            let (login, accounts) = saved_accounts(home, p.id)? ?? ("paste", agy_saved(home)?)
+            row.connected = if p.id == "antigravity" { accounts.len() > 0 && nako_agent.tools.which("agy") != "" } else { accounts.any({ a => a.signed_in }) }
+            row.login = .Some(login.clone())
+            row.accounts = .Some([ProviderAccount { removable: .Some(true), ..a.clone() } for a in accounts])
+        }
+        out.push(row)
+    }
+    for p in custom { out.push(custom_status(p, p.key_id != "" && value_of(keys, custom_key_name(p)) != "")) }
+    out
+}
+
+/// A member's Antigravity login. The folder and the file have to be their own, never links.
+priv fn agy_saved(home: str) -> Vec<ProviderAccount> needs { std.sys.Fs } fails { BadSignIns } {
+    let dir = std.sys.Fs.lstat("$home/antigravity") ?? return []
+    let file = std.sys.Fs.lstat("$home/antigravity/account") ?? return []
+    if !(dir.kind is .Dir) || !(file.kind is .File) { return [] }
+    [ProviderAccount { id: "antigravity", label: "Antigravity", email: std.sys.Fs.read_text("$home/antigravity/account") ?? fail BadSignIns {}, plan: "", signed_in: true }]
+}
+
+/// The address `agy login --status` says it is signed in with, or "" when it names none.
+pub fn agy_email(said: str) -> str {
+    for line in plain_text(said).replace("\r", "\n").split("\n") {
+        if !std.text.ascii_lower_str(line).starts_with("signed in as ") { continue }
+        let word = ""
+        for c in line[13..].chars() { if nako_agent.text.is_space(c) { break }; word.push_scalar(c) }
+        let parts = word.split("@")
+        if parts.len() == 2 && parts[0] != "" && parts[1] != "" { return word }
+    }
+    ""
+}
+
+/// Text without the colors and titles a terminal would act on.
+priv fn plain_text(s: str) -> str {
+    let out = ""
+    // 0 is text, 1 follows an escape, 2 is a control sequence, 3 is a title, 4 is an escape inside a title.
+    let state: u64 = 0
+    for c in s.chars() {
+        if state == 0 { if c == 0x1b { state = 1 } else { out.push_scalar(c) } }
+        else if state == 1 { state = if c == '[' { 2 } else if c == ']' { 3 } else { 0 } }
+        else if state == 2 { if c >= 0x40 && c <= 0x7e { state = 0 } }
+        else if state == 3 { if c == 0x07 { state = 0 } else if c == 0x1b { state = 4 } }
+        else { state = 0 }
+    }
+    out
+}
+
+/// The name a provider's API key is saved under, or none when it takes no key.
+pub fn key_setting(provider: str) -> Option<str> {
+    let names = key_names(provider)
+    if names.len() == 0 { .None } else { .Some(names[0].clone()) }
+}
+
+/// Saves the owner's API key in .env, or removes it.
+pub fn save_owner_key(home: str, provider: str, value: Option<str>) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "$home/.env"
+    // A file that is there but can't be read must not be replaced by an empty one.
+    let body = if std.sys.Fs.exists(path)? { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) } else { "" }
+    if value is .Some(key) { body = env_with(body, key_names(provider)[0], .Some(key.clone())) } else { for name in key_names(provider) { body = env_with(body, name, .None) } }
+    replace_private(path, body)?
+}
+
+priv fn replace_private(path: str, body: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let temp = "$path.tmp.${nako_agent.tools.random_name()}"
+    errdefer { let _ = (try std.sys.Fs.remove(temp)).ok() }
+    write_private(temp, body)?
+    std.sys.Fs.rename(temp, path)?
+}
+
+priv fn names_setting(line: str, name: str) -> bool {
+    let rest = nako_agent.text.trim_start(line)
+    if rest.starts_with("export") {
+        let after = nako_agent.text.trim_start(rest[6..])
+        if after.len() < rest.len() - 6 { rest = after }
+    }
+    rest.starts_with("$name=")
+}
+
+/// The text of .env with `name` set to `value`, or without it.
+priv fn env_with(body: str, name: str, value: Option<str>) -> str {
+    let kept: Vec<str> = []
+    if body != "" { for line in body.replace("\r\n", "\n").split("\n") { if !names_setting(line, name) { kept.push(line.clone()) } } }
+    if value is .Some(v) {
+        let quoted = false
+        for c in v.chars() { if c == '#' || c == '"' || c == '\'' || c == '\\' || nako_agent.text.is_space(c) { quoted = true } }
+        kept.push("$name=${if quoted { std.json.encode(v) } else { v.clone() }}")
+    }
+    if kept.len() > 0 && kept[kept.len() - 1] == "" { kept.truncate(kept.len() - 1) }
+    "${std.text.join(kept, "\n")}\n"
+}
+
+/// The settings without a custom provider, and the name its key has in the vault ("" without one). None when there is no such provider.
+pub fn without_custom(config: std.json.Value, slug: str) -> Option<(std.json.Value, str)> {
+    let gone = custom_providers(config).find({ p => p.slug == slug }) ?? return .None
+    let rows = section(config, "custom_providers")
+    let next = nako_agent.mcp.put(config, "custom_providers", .Some(rows_without(rows, slug)))
+    let model = section(config, "model")
+    if text_at(model, "provider") == slug { next = nako_agent.mcp.put(next, "model", .Some(nako_agent.mcp.put(nako_agent.mcp.put(model, "provider", .None), "default", .None))) }
+    .Some((next, if gone.key_id == "" { "" } else { custom_key_name(gone) }))
+}
+
+priv fn json_list(items: Vec<std.json.Value>) -> std.json.Value {
+    let out: buf<std.json.Value> = std.buf.new()
+    for i in items { out.push(i.clone()) }
+    std.json.Value.List { items: move out }
+}
+
+priv fn rows_without(rows: std.json.Value, slug: str) -> std.json.Value {
+    let kept: Vec<std.json.Value> = []
+    for i in 0..rows.len() { let row = rows.at(i) ?? std.json.Value.Null; if text_at(row, "slug") != slug { kept.push(row) } }
+    json_list(kept)
+}
+
+/// Takes a custom provider out of a member's list. Answers the vault name of its key ("" without one), or none when it isn't in the list.
+pub fn remove_member_custom(home: str, slug: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { BadSignIns, std.sys.IoError } {
+    let gone = own_custom(home)?.find({ p => p.slug == slug }) ?? return .None
+    let path = "$home/providers.json"
+    let rows = std.json.Value.parse(std.sys.Fs.read_text(path) ?? fail BadSignIns {}) ?? fail BadSignIns {}
+    save_json(path, rows_without(rows, slug))?
+    .Some(if gone.key_id == "" { "" } else { custom_key_name(gone) })
+}
+
+priv fn save_json(path: str, v: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    replace_private(path, "${std.json.format_pretty(v.encode()) ?? v.encode()}\n")?
+}
+
+/// Signs a member out of one account. The id only picks from what is really there, so it can't lead anywhere else.
+/// `shared` says another server may run on this home.
+pub fn remove_member_account(home: str, provider: str, id: str, shared: bool = false) needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { BadSignIns, LoginInUse, std.sys.IoError } {
+    if provider == "antigravity" {
+        if id != "antigravity" || agy_saved(home)?.len() == 0 { fail BadSignIns {} }
+        remove_login_folder("$home/antigravity", shared)?
+        return
+    }
+    if provider == "claude-subscription" {
+        let root = std.sys.Fs.lstat("$home/claude-logins") ?? fail BadSignIns {}
+        if !(root.kind is .Dir) || !claude_saved(home)?.any({ a => a.id == id }) { fail BadSignIns {} }
+        remove_login_folder("$home/claude-logins/$id", shared)?
+        return
+    }
+    if provider != "openai-codex" || codex_login(home) is .None { fail BadSignIns {} }
+    change_logins(home) { remove_codex(home, id)? }?
+}
+
+priv fn remove_codex(home: str, id: str) needs { std.sys.Fs, std.sys.Random } fails { BadSignIns, std.sys.IoError } {
+    let auth = read_own("$home/auth.json")?
+    let logins = codex_logins(auth)?
+    let gone = logins.find({ l => l.account.id == id }) ?? fail BadSignIns {}
+    let at: u64 = 0
+    while logins[at].account.id != id { at += 1 }
+    let left: Vec<std.json.Value> = []
+    for i in 0..logins.len() { if i != at { left.push(logins[i].row.clone()) } }
+    let providers = section(auth, "providers")
+    let active = section(section(providers, "openai-codex"), "tokens")
+    if !active.is_null() && codex_saved(active).identity == gone.identity {
+        let next: Option<std.json.Value> = .None
+        if left.find({ r => text_at(r, "access_token") != "" }) is .Some(r) { let o = std.json.object(); o.push("tokens", r.clone()); next = .Some(o.finish()) }
+        auth = nako_agent.mcp.put(auth, "providers", .Some(nako_agent.mcp.put(providers, "openai-codex", next)))
+    }
+    save_json("$home/auth.json", nako_agent.mcp.put(auth, "credential_pool", .Some(nako_agent.mcp.put(section(auth, "credential_pool"), "openai-codex", .Some(json_list(left))))))?
+}

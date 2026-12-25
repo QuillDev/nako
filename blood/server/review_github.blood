@@ -1,0 +1,268 @@
+/// What pull request reviews ask of GitHub and Slack. Ported from review/github.ts and review/slack.ts.
+/// GitHub is only read, with the login of the `gh` command. Nothing here writes to it.
+namespace nako_server
+
+priv const GITHUB_API: str = "https://api.github.com"
+priv const GITHUB_PAGES: u64 = 500
+priv const GITHUB_MS: u64 = 60_000
+priv const GITHUB_BYTES: u64 = 33_554_432
+priv const GITHUB_HOPS: u64 = 5
+priv const CHECKS_QUERY: str = "query($$owner:String!,$$name:String!,$$number:Int!,$$after:String){repository(owner:$$owner,name:$$name){pullRequest(number:$$number){commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100,after:$$after){pageInfo{hasNextPage endCursor}nodes{kind:__typename\n...on CheckRun{name status conclusion startedAt completedAt checkSuite{workflowRun{event workflow{name}}}}\n...on StatusContext{context state createdAt}}}}}}}}}"
+
+/// `next` is the address of the page after this one, or "".
+priv struct GitHubSaid { status: i64, text: str, next: str = "" }
+
+/// A saved answer, sent again by GitHub as "unchanged" while its etag holds.
+priv struct GitHubPage { url: str, etag: str, said: GitHubSaid }
+
+priv struct ReviewFault { why: str, limited: bool = false }
+
+/// Everything reviews reach outside this server's database. Tests answer it themselves.
+pub service ReviewWeb {
+    /// One try. A GET when `body` is "".
+    fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused };
+    /// Has `gh` asked for its login again.
+    fn forget_login();
+    /// This server's own API, as the owner.
+    fn portal(path: str, body: std.json.Value) -> std.json.Value fails { nako_gateway.Refused };
+    /// When this person wrote after our message, in the DM and in the thread under it. None without a Slack login.
+    fn slack(channel: str, user: str, ts: str) -> Vec<str> fails { nako_gateway.Refused };
+    /// False when Nako is stopping.
+    fn rest(ms: u64) -> bool;
+}
+
+pub layer ReviewWeb.Live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site): ReviewWeb
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    fn github(url: str, body: str) -> GitHubSaid fails { nako_gateway.Refused } { ask_github(realm, site, url, body)? }
+    fn forget_login() { realm.with_mutex { mut r => r.review.login = "" } }
+    fn portal(path: str, body: std.json.Value) -> std.json.Value fails { nako_gateway.Refused } {
+        let door = realm.with_mutex({ mut r => r.review.door.clone() }) ?? fail nako_gateway.Refused { why: "Nako is still starting" }
+        nako_gateway.call_portal(door, path, .Some(body.clone()))?
+    }
+    fn slack(channel: str, user: str, ts: str) -> Vec<str> fails { nako_gateway.Refused } {
+        let keys = nako_gateway.account_keys(site.home, site.proxies, "slack")
+        nako_gateway.slack_replies(keys, channel, user, ts)?
+    }
+    fn rest(ms: u64) -> bool {
+        let until = std.sys.Clock.now() + ms * 1_000_000
+        while std.sys.Clock.now() < until {
+            if is_closing(realm) || nako_agent.tools.ToolState.stopped(HELPERS_OVER) { return false }
+            std.sys.Clock.sleep(std.time.millis(50))
+        }
+        true
+    }
+}
+
+/// The login `gh` is signed in with, kept until GitHub refuses it.
+priv fn gh_login(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_gateway.Refused } {
+    let known = realm.with_mutex { mut r => r.review.login.clone() }
+    if known != "" { return known }
+    let out = nako_gateway.Refused { why: "gh isn't signed in to GitHub" }
+    let env = nako_agent.tools.ToolState.env()
+    let program = program_path("gh", env) ?? "/usr/bin/gh"
+    let ran = run_program([program, "auth", "token"], env, "", 30, 100_000, realm) ?? fail out
+    let token = nako_agent.text.trim(std.text.from_utf8_lossy(ran.out))
+    if ran.code != "0" || token == "" { fail nako_gateway.Refused { why: "gh isn't signed in to GitHub" } }
+    realm.with_mutex { mut r => r.review.login = token.clone() }
+    token
+}
+
+/// Where an answer sends a request on, as GitHub does for a renamed repository. None unless that is GitHub again, or its proxy.
+priv fn github_moved(status: i64, posted: bool, target: str, proxy: str) -> Option<str> {
+    if !(status == 307 || status == 308 || (!posted && (status == 301 || status == 302 || status == 303))) { return .None }
+    let own = "$proxy/github/"
+    if proxy != "" && target.starts_with(own) { return .Some("$GITHUB_API/${target[own.len()..]}") }
+    if target.starts_with("/") && !target.starts_with("//") { return .Some("$GITHUB_API$target") }
+    if target.starts_with("$GITHUB_API/") { .Some(target.clone()) } else { .None }
+}
+
+/// The login is only ever sent to GitHub's own address, or to the proxy that stands for it.
+priv fn ask_github(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, url: str, body: str) -> GitHubSaid
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
+{
+    let lost = nako_gateway.Refused { why: "GitHub couldn't be reached" }
+    let token = gh_login(realm)?
+    let saved = if body == "" { realm.with_mutex { mut r => r.review.pages.find({ p => p.url == url }) } } else { Option<GitHubPage>.None }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(HELPERS_OVER, call, std.sys.Clock.now() + GITHUB_MS * 1_000_000)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let (said, etag) = provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } {
+        let to = url.clone()
+        let hops: u64 = 0
+        loop {
+            // A dot segment could reach another service of the proxy, with the login.
+            if !to.starts_with("$GITHUB_API/") || !nako_gateway.is_plain_path(to[GITHUB_API.len()..]) { fail nako_gateway.Refused { why: "That isn't GitHub's address" } }
+            let at = work_address(site.reach, to) ?? fail lost
+            try {
+                let q = if body == "" { http.ClientRequest.get(at) } else { http.ClientRequest.post(at).with_text_body(body).with_header("content-type", "application/json")? }
+                q = q.with_header("accept", "application/vnd.github+json")?.with_header("user-agent", "nako")?.with_header("authorization", "Bearer $token")?
+                if saved is .Some(p) { q = q.with_header("if-none-match", p.etag)? }
+                q = q.with_timeout(http.ClientTimeout { connect_ms: 12_000, headers_ms: GITHUB_MS, total_ms: GITHUB_MS, idle_ms: GITHUB_MS })
+                let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(GITHUB_BYTES) }, call.token())?
+                defer http.HttpStream.close(move s)
+                let text = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(call.token())?)
+                if github_moved(s.status().to_i64(), body != "", s.header("location") ?? "", site.reach.proxy) is .Some(next) && hops < GITHUB_HOPS { hops += 1; to = next.clone(); continue }
+                break (GitHubSaid { status: s.status().to_i64(), text, next: next_link(s.header("link") ?? "") }, s.header("etag") ?? "")
+            } catch { _ => fail nako_gateway.Refused { why: "GitHub couldn't be reached" } }
+        }
+    }
+    if saved is .Some(p) && said.status == 304 { return p.said.clone() }
+    if body == "" && said.status == 200 && etag != "" {
+        realm.with_mutex { mut r =>
+            r.review.pages.retain { p => p.url != url }
+            r.review.pages.push(GitHubPage { url: url.clone(), etag, said: said.clone() })
+            if r.review.pages.len() > GITHUB_PAGES { let _ = (try r.review.pages.remove(0)).ok() }
+        }
+    }
+    said
+}
+
+/// The address marked "next" in a Link header.
+priv fn next_link(link: str) -> str {
+    let mark = link.find(">; rel=\"next\"") ?? return ""
+    let start = link[..mark].rfind("<") ?? return ""
+    link[start + 1..mark].clone()
+}
+
+/// Asks again once, five seconds later, when GitHub had a passing problem or refused the login.
+priv fn read_github(url: str, body: str) -> GitHubSaid needs { ReviewWeb } fails { ReviewFault } {
+    for last in [false, true] {
+        let why = ""
+        if (try ReviewWeb.github(url, body)) is .Ok(said) {
+            if said.status >= 200 && said.status <= 299 { return said.clone() }
+            let text = nako_agent.text.head(said.text, 300)
+            if said.status == 429 || (said.status == 403 && std.text.lower(text).contains("rate limit")) { fail ReviewFault { why: "GitHub rate limit: $text", limited: true } }
+            if said.status == 401 { ReviewWeb.forget_login() }
+            why = "GitHub answered ${said.status} for $url: $text"
+            if said.status < 500 && said.status != 401 { fail ReviewFault { why } }
+        } else { why = "GitHub couldn't be reached, or gh isn't signed in" }
+        if last || !ReviewWeb.rest(5_000) { fail ReviewFault { why } }
+    }
+    fail ReviewFault { why: "GitHub couldn't be reached" }
+}
+
+priv fn unreadable(what: str) -> ReviewFault { ReviewFault { why: "GitHub's $what couldn't be read" } }
+
+priv fn must_text(v: std.json.Value, key: str) -> str fails { ReviewFault } { nako_gateway.json_text(v, key) ?? fail unreadable(key) }
+
+/// A text that may be missing. Anything else there is an error. A null counts as missing where `empty` allows it.
+priv fn may_text(v: std.json.Value, key: str, empty: bool) -> str fails { ReviewFault } {
+    if !nako_gateway.json_has(v, key) { return "" }
+    let found = nako_gateway.json_get(v, key)
+    if found.is_null() && empty { return "" }
+    found.as_str() ?? fail unreadable(key)
+}
+
+/// `id` is 0 when GitHub didn't give one.
+@derive(std.Eq)
+priv struct GitHubUser { id: i64, login: str, kind: str }
+
+priv fn read_user(v: std.json.Value) -> Option<GitHubUser> fails { ReviewFault } {
+    if v.is_null() { return .None }
+    let id: i64 = 0
+    if nako_gateway.json_has(v, "id") {
+        id = nako_gateway.json_get(v, "id").as_i64() ?? fail unreadable("user")
+        if id <= 0 { fail unreadable("user") }
+    }
+    .Some(GitHubUser { id, login: must_text(v, "login")?, kind: may_text(v, "type", false)? })
+}
+
+priv struct ReviewPull { number: i64, title: str, url: str, state: str, draft: bool, merged: bool, mergeable: str, user: Option<GitHubUser>, association: str, sha: str, branch: str, base: str }
+
+priv fn read_review_pull(v: std.json.Value) -> ReviewPull fails { ReviewFault } {
+    let head = nako_gateway.json_get(v, "head")
+    ReviewPull {
+        number: nako_gateway.json_get(v, "number").as_i64() ?? fail unreadable("pull request"), title: must_text(v, "title")?, url: must_text(v, "html_url")?, state: must_text(v, "state")?,
+        draft: nako_gateway.json_flag(v, "draft"), merged: nako_gateway.json_flag(v, "merged"), mergeable: may_text(v, "mergeable_state", false)?,
+        user: read_user(nako_gateway.json_get(v, "user"))?, association: may_text(v, "author_association", false)?,
+        sha: must_text(head, "sha")?, branch: must_text(head, "ref")?, base: must_text(nako_gateway.json_get(v, "base"), "ref")?,
+    }
+}
+
+/// A comment, a reply in the code or a review. `at` is when it was written.
+priv struct ReviewItem { id: i64, user: Option<GitHubUser>, association: str, body: str, url: str, state: str, at: str, commit: str }
+
+priv fn read_item(v: std.json.Value) -> ReviewItem fails { ReviewFault } {
+    let made = may_text(v, "created_at", false)?
+    let sent = may_text(v, "submitted_at", true)?
+    ReviewItem {
+        id: nako_gateway.json_get(v, "id").as_i64() ?? fail unreadable("comment"), user: read_user(nako_gateway.json_get(v, "user"))?, association: may_text(v, "author_association", false)?,
+        body: may_text(v, "body", true)?, url: may_text(v, "html_url", false)?, state: may_text(v, "state", false)?, at: if made != "" { made } else { sent }, commit: may_text(v, "commit_id", true)?,
+    }
+}
+
+priv fn parsed(said: GitHubSaid) -> std.json.Value fails { ReviewFault } { std.json.Value.parse(said.text) ?? fail unreadable("answer") }
+
+priv fn github_pull(repo: str, pr: i64) -> ReviewPull needs { ReviewWeb } fails { ReviewFault } { read_review_pull(parsed(read_github("$GITHUB_API/repos/$repo/pulls/$pr", "")?)?)? }
+
+/// Everything in one of a pull request's lists, over all pages.
+priv fn github_items(repo: str, path: str) -> Vec<ReviewItem> needs { ReviewWeb } fails { ReviewFault } {
+    let out: Vec<ReviewItem> = []
+    let url = "$GITHUB_API/repos/$repo/$path?per_page=100"
+    while url != "" {
+        let said = read_github(url, "")?
+        let page = parsed(said)?
+        if !page.is_array() { fail unreadable("list") }
+        for v in json_items(page) { out.push(read_item(v)?) }
+        url = said.next.clone()
+    }
+    out
+}
+
+/// `result` is "pass", "fail", "pending" or "skipped".
+priv struct PullCheck { name: str, result: str, at: str }
+
+priv fn check_result(said: str) -> str {
+    match said { "SUCCESS" => "pass", "SKIPPED" | "NEUTRAL" => "skipped", "PENDING" | "EXPECTED" => "pending", _ => "fail" }
+}
+
+/// The newest run of each check. One is named by its workflow and event too, as `gh pr checks` does.
+priv fn latest_checks(nodes: Vec<std.json.Value>) -> Vec<PullCheck> fails { ReviewFault } {
+    let found: Vec<(str, str, PullCheck)> = []
+    for n in nodes {
+        let kind = must_text(n, "kind")?
+        let (key, started, check) = match kind {
+            "CheckRun" => {
+                let run = nako_gateway.json_get(nako_gateway.json_get(n, "checkSuite"), "workflowRun")
+                let name = must_text(n, "name")?
+                let done = must_text(n, "status")? == "COMPLETED"
+                let key = nako_gateway.json_list([js_text(name), nako_gateway.json_get(nako_gateway.json_get(run, "workflow"), "name"), nako_gateway.json_get(run, "event")]).encode()
+                (key, may_text(n, "startedAt", true)?, PullCheck { name, result: if done { check_result(may_text(n, "conclusion", true)?) } else { "pending" }, at: may_text(n, "completedAt", true)? })
+            }
+            "StatusContext" => {
+                let name = must_text(n, "context")?
+                let at = must_text(n, "createdAt")?
+                (nako_gateway.json_strings([name.clone()]).encode(), at.clone(), PullCheck { name, result: check_result(must_text(n, "state")?), at })
+            }
+            _ => fail unreadable("checks"),
+        }
+        match found.find_index({ f => f.0 == key }) {
+            .Some(i) => if started >= found[i].1 { found[i] = (key, started, check) },
+            .None => found.push((key, started, check)),
+        }
+    }
+    [f.2.clone() for f in found]
+}
+
+priv fn github_checks(repo: str, pr: i64) -> Vec<PullCheck> needs { ReviewWeb } fails { ReviewFault } {
+    let names = repo.split("/")
+    let nodes: Vec<std.json.Value> = []
+    let after: std.json.Value = .Null
+    loop {
+        let vars = js_object([("owner", js_text(names[0])), ("name", js_text(names[names.len() - 1])), ("number", std.json.Value.from_i64(pr)), ("after", after.clone())])
+        let v = parsed(read_github("$GITHUB_API/graphql", js_object([("query", js_text(CHECKS_QUERY)), ("variables", vars)]).encode())?)?
+        for key in ["data", "repository", "pullRequest", "commits", "nodes"] { v = nako_gateway.json_get(v, key) }
+        if !v.is_array() { fail unreadable("checks") }
+        if v.len() == 0 { return latest_checks(nodes)? }
+        let commit = nako_gateway.json_get(v.at(0) ?? std.json.Value.Null, "commit")
+        if !commit.is_object() { fail unreadable("checks") }
+        let contexts = nako_gateway.json_get(nako_gateway.json_get(commit, "statusCheckRollup"), "contexts")
+        nodes.append_move(json_items(nako_gateway.json_get(contexts, "nodes")))
+        let page = nako_gateway.json_get(contexts, "pageInfo")
+        if !nako_gateway.json_flag(page, "hasNextPage") { return latest_checks(nodes)? }
+        after = nako_gateway.json_get(page, "endCursor")
+        if after.is_null() { fail unreadable("checks") }
+    }
+}

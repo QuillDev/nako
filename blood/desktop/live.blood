@@ -1,0 +1,163 @@
+/// The small live picture of the desktop a chat is using. It sits in the files panel or over the chat, and can be dragged.
+namespace nako_desktop
+
+@derive(Copy)
+pub struct LivePress { x: f32, y: f32, from_x: f32, from_y: f32, last_x: f32, last_y: f32, at: u64, speed_x: f32 = 0.0, speed_y: f32 = 0.0, moved: bool = false }
+
+@derive(Copy)
+pub struct LiveSlide { from: (f32, f32), to: (f32, f32), start: u64, home: bool }
+
+pub struct LivePicture {
+    pub small: bool = false,
+    /// Where it was dragged to, or nothing while it is in its own place.
+    pub at: Option<(f32, f32)> = .None,
+    pub press: Option<LivePress> = .None,
+    pub slide: Option<LiveSlide> = .None,
+}
+
+pub enum LiveOp { Press { x: f32, y: f32 }, Move { x: f32, y: f32 }, Release, Cancel }
+
+priv const LIVE_W: f32 = 304.0
+priv const LIVE_BAR: f32 = 44.0
+priv const SLIDE_NS: u64 = 340_000_000
+
+/// The desktop the chat is using now, unless its picture was dismissed.
+pub fn live_desk(s: State) -> Option<DesktopInfo> {
+    if s.tab.len() > 0 || s.desks.of != s.open || s.desks.active.len() == 0 { return .None }
+    for d in s.desks.rows ?? [] {
+        if d.name == s.desks.active && d.state == "running" { return if s.prefs.dismissed.lookup(s.open) == .Some(run_of(d)) { .None } else { .Some(d.clone()) } }
+    }
+    .None
+}
+
+/// Names one run of a desktop, so a dismissal ends when the desktop restarts.
+pub fn run_of(d: DesktopInfo) -> str { "${d.name} ${d.instance} ${(d.since ?? 0.0).to_u64()}" }
+
+priv fn live_width(s: State) -> f32 { if files_shown(s) && s.live.at is .None { std.num.min(files_width(s, s.window_w) - 10.0, LIVE_W) } else { LIVE_W } }
+
+priv fn live_height(s: State) -> f32 { LIVE_BAR + if s.live.small { 0.0 } else { (live_width(s) - 14.0) * 9.0 / 16.0 } }
+
+/// The room the files panel keeps for it.
+pub fn live_slot(s: State) -> f32 { if s.live.at is .None && live_desk(s) is .Some(_) { live_height(s) + 12.0 } else { 0.0 } }
+
+priv fn live_bounds(s: State) -> (f32, f32) { (std.num.max(s.window_w - live_width(s) - 10.0, 10.0), std.num.max(s.window_h - live_height(s) - 10.0, 10.0)) }
+
+priv fn live_home(s: State) -> (f32, f32) {
+    let (x, y) = live_bounds(s)
+    if files_shown(s) { return (x + 5.0, y) }
+    let chat = s.window_h - box_height(s, attached_height(s)) - if dock_height(s) > 0.0 && !read_only(s) { 21.0 } else { 20.0 }
+    (x, std.num.clamp(chat - live_height(s) - 10.0, 10.0, y))
+}
+
+priv fn live_within(s: State, x: f32, y: f32) -> (f32, f32) {
+    let (most_x, most_y) = live_bounds(s)
+    (std.num.clamp(x, 10.0, most_x), std.num.clamp(y, 10.0, most_y))
+}
+
+priv fn live_place(s: State) -> (f32, f32) { if s.live.at is .Some(p) { live_within(s, p.0, p.1) } else { live_home(s) } }
+
+pub fn act_live(mut s: State, move op: LiveOp) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match move op {
+        .Press { x, y } => {
+            let (from_x, from_y) = live_place(s)
+            s.live.slide = .None
+            s.live.press = .Some(LivePress { x, y, from_x, from_y, last_x: x, last_y: y, at: now })
+        },
+        .Move { x, y } => {
+            let .Some(p) = s.live.press else { return }
+            let dx = x - p.x
+            let dy = y - p.y
+            if !p.moved && dx * dx + dy * dy < 25.0 { return }
+            let gap = std.num.max((now - std.num.min(p.at, now)).to_f32() / 1_000_000_000.0, 0.001)
+            s.live.press = .Some(LivePress { moved: true, last_x: x, last_y: y, at: now, speed_x: (p.speed_x + (x - p.last_x) / gap) / 2.0, speed_y: (p.speed_y + (y - p.last_y) / gap) / 2.0, ..p })
+            // It takes its floating size as soon as it leaves the panel.
+            if s.live.at is .None { s.live.at = .Some((p.from_x, p.from_y)) }
+            s.live.at = .Some(live_within(s, p.from_x + dx, p.from_y + dy))
+        },
+        .Cancel => s.live.press = .None,
+        .Release => {
+            let .Some(p) = s.live.press else { return }
+            s.live.press = .None
+            if !p.moved {
+                if live_desk(s) is .Some(d) && primary_of(d) is .Some(does) && does.1 is .OpenDesktop { name, instance } { open_viewer(mut s, name, instance, "") }
+                return
+            }
+            // A quick throw carries on a little, and one held still first doesn't.
+            let fast = now - std.num.min(p.at, now) < 50_000_000 && p.speed_x * p.speed_x + p.speed_y * p.speed_y > 480.0 * 480.0
+            let coast: f32 = if fast { 0.145 } else { 0.0 }
+            let from = live_place(s)
+            let to = live_within(s, from.0 + p.speed_x * coast, from.1 + p.speed_y * coast)
+            let (most_x, most_y) = live_bounds(s)
+            let home = files_shown(s) && to.0 > most_x - 48.0 && to.1 > most_y - 88.0
+            if home { to = live_home(s) }
+            if home || to != from { s.live.slide = .Some(LiveSlide { from, to, start: now, home }) }
+        },
+    }
+}
+
+/// Moves it along after it was let go. Returns whether to draw again.
+pub fn poll_live(mut s: State) -> bool needs { std.sys.Clock } {
+    let .Some(m) = s.live.slide else { return false }
+    let now = std.sys.Clock.now()
+    let t = std.num.min((now - std.num.min(m.start, now)).to_f32() / SLIDE_NS.to_f32(), 1.0)
+    let k = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    s.live.at = .Some((m.from.0 + (m.to.0 - m.from.0) * k, m.from.1 + (m.to.1 - m.from.1) * k))
+    if t >= 1.0 { s.live.slide = .None; if m.home { s.live.at = .None } }
+    true
+}
+
+priv fn live_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    let x = e.rect.x + e.x
+    let y = e.rect.y + e.y
+    match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.DragLive(.Press { x, y })) } else { .Pass },
+        .Move => .Send(.DragLive(.Move { x, y })),
+        .Up { .. } => .Send(.DragLive(.Release)),
+        .Cancel => .Send(.DragLive(.Cancel)),
+        _ => .Pass,
+    }
+}
+
+priv fn live_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        if icon.len() == 0 { v.rect("line", ui.Box { w: .Fixed(16.0), h: .Fixed(1.6), style: v.style(ui.Style { bg: ink(TEXT) }) }) } else { icon_in(s, mut v, "icon", icon, 16.0, 1.0) }
+    }
+}
+
+pub fn draw_live(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.viewer is .Some(_) || !(s.modal is .None) { return }
+    let .Some(d) = live_desk(s) else { return }
+    let .Some(does) = primary_of(d) else { return }
+    let (x, y) = live_place(s)
+    let w = live_width(s)
+    let docked = files_shown(s) && s.live.at is .None
+    let look = ui.Style { overlay: true, bg: ink(BG), radius: 18.0, border_w: 1.0, border: if docked { ink(BG) } else { veil(0.08) } }
+    if !docked { look = ui.Style { shadow_blur: 22.0, shadow_dy: 6.0, shadow_alpha: 0.22, ..look } }
+    v.col("floating", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("panel", ui.Box { w: .Fixed(w), h: .Fixed(live_height(s)), pad: ui.Insets { left: 6.0, top: 0.0, right: 8.0, bottom: 0.0 }, style: v.style(look) }) { mut v =>
+            v.row("bar", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+                v.row("handle", ui.Box { h: .Fill, gap: 8.0, align: .Center, pad: ui.Insets { left: 4.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    dot_in(mut v, "dot", SUCCESS, 7.0)
+                    line_in(mut v, "name", d.name, 13.0, SANS, MUTED)
+                }
+                v.on_input { move e => live_input(e) }
+                live_button(s, mut v, "small", if s.live.small { "plus" } else { "" }, if s.live.small { "Restore preview" } else { "Minimize preview" }, .ShrinkLive)
+                live_button(s, mut v, "open", "expand", "Open interactive desktop", does.1.clone())
+                live_button(s, mut v, "dismiss", "close", "Dismiss preview", .DismissLive)
+            }
+            if !s.live.small {
+                let shot = ui.Size { w: w - 14.0, h: (w - 14.0) * 9.0 / 16.0 }
+                v.row("shot", ui.Box { w: .Fixed(shot.w), h: .Fixed(shot.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(CARD), radius: 11.0, clip_children: true }) }) { mut v =>
+                    if s.shots.lookup(d.name) is .Some(p) {
+                        let scale = std.num.min(shot.w / p.w, shot.h / p.h)
+                        v.image("picture", ui.Size { w: p.w * scale, h: p.h * scale }, p.id)
+                    } else { icon_in(s, mut v, "icon", "monitor", 20.0, 0.6) }
+                }
+                v.on_input { move e => live_input(e) }
+            }
+        }
+    }
+}

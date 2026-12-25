@@ -1,0 +1,127 @@
+/// Goes on with Portal turns that a restart cut off, here or in the TypeScript. The records have the TypeScript's shape and key.
+namespace nako_server
+
+@derive(sql.Row)
+priv struct LastWords { id: i64, role: str, sender_type: Option<str>, sender_id: Option<str> }
+
+/// Saves who a stopped turn was for. A teammate's work keeps where it answers, so their access is checked again first. A command isn't run again.
+priv fn keep_portal_turn(session: str, live: Live) needs { sql.Db } fails { sql.Error } {
+    if live.turn.options.command is .Some(_) { return }
+    let row = nako_agent.db.get_session(session)? ?? return
+    let names: Vec<str> = ["accountId", "platform", "chatId", "userId"]
+    let values: Vec<std.json.Value> = [nako_gateway.json_str(row.account_id), nako_gateway.json_str(row.source), nako_gateway.json_opt(row.chat_id), nako_gateway.json_str(row.user_id ?? "owner")]
+    if live.member is .Some(m) && m.route != "" { names.push("continuation"); values.push(nako_gateway.json_str(m.route)) }
+    nako_agent.db.set_kv("${nako_gateway.RESUME}$session", nako_gateway.json_object(names, values).encode())?
+}
+
+/// Keeps an ended command of the owner's for their own chat, shown there as it is while the server runs.
+priv fn keep_owner_note(row: nako_agent.db.Session, note: nako_agent.tools.JobNotice) needs { sql.Db, std.sys.Clock } fails { sql.Error, nako_gateway.Refused } {
+    if (row.user_id ?? "") == "member" || row.hidden != 0 || row.ended_at.is_some() || row.source != "portal" || row.source != note.platform || (row.chat_id ?? "") != note.chat_id { fail nako_gateway.Refused { why: "Chat unavailable" } }
+    let told = nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(note.text.clone()), sender: .Some(nako_agent.db.Sender { kind: "process", id: .Some(note.job.clone()) }) }
+    nako_gateway.save_waiting(row, .Some(told), row.user_id ?? "owner", .None, .None, "")?
+}
+
+/// Keeps a member's brief, findings or ended command, hidden, in the chat it runs in.
+priv fn keep_member_work(w: MemberWork) needs { sql.Db, std.sys.Clock } fails { sql.Error, nako_gateway.Refused } {
+    let row = nako_gateway.work_place(w.route, if w.private { w.session.clone() } else { "" }, w.job)?.row.clone()
+    let told = nako_agent.db.NewMessage { session_id: row.id.clone(), role: "user", content: .Some(w.text.clone()), display_kind: .Some(nako_agent.turn.HANDOFF_HIDDEN), sender: .Some(w.sender.clone()) }
+    nako_gateway.save_waiting(row, .Some(told), row.user_id ?? "", .None, .None, w.route)?
+}
+
+/// Saves everything that waited in Portal chats, after the running turns and before the commands are stopped.
+priv fn keep_portal_work(desk: std.sync.Shared<std.sync.Mutex<Desk>>) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    let notes = desk.with_mutex { mut d => std.mem.take(mut d.held_notes) }
+    notes.append_move(nako_agent.tools.take_notices())
+    for note in notes {
+        // Slack and Discord saved theirs when they closed.
+        if note.platform == "slack" || note.platform == "discord" { continue }
+        try {
+            let row = nako_agent.db.live_session(note.session)? ?? continue
+            if row.account_id != "default" { tell_member(desk, row, note)? } else { keep_owner_note(row, note)? }
+        } catch { _ => std.sys.Stdio.eprintln("agent: the news that ${note.job} ended couldn't be saved for after the restart") }
+    }
+    for w in desk.with_mutex({ mut d => std.mem.take(mut d.work) }) {
+        try { keep_member_work(w)? } catch {
+            nako_gateway.Refused { why } => std.sys.Stdio.eprintln("workers: a member's waiting work was dropped: $why")
+            _ => std.sys.Stdio.eprintln("workers: a member's waiting work was dropped because the database failed")
+        }
+    }
+}
+
+/// Fails when a record no longer fits its chat.
+priv fn check_saved(row: nako_agent.db.Session, saved: std.json.Value) fails { nako_gateway.Refused } {
+    let gone = nako_gateway.Refused { why: "Chat unavailable" }
+    if row.ended_at.is_some() || (row.chat_id ?? "") == "" || row.source != (nako_gateway.json_text(saved, "platform") ?? "") { fail gone }
+    match nako_gateway.json_text(saved, "accountId") {
+        .Some(account) => if account != row.account_id || nako_gateway.json_text(saved, "chatId") != row.chat_id { fail gone },
+        .None => if row.account_id != "default" { fail gone },
+    }
+    if (nako_gateway.json_text(saved, "userId") ?? "owner") != (row.user_id ?? "owner") { fail gone }
+    if (row.account_id != "default") != (row.source == "portal" && (row.user_id ?? "") == "member") { fail gone }
+}
+
+/// The member's own message behind a turn that has no route. 0, which refuses the turn, when their access changed and no newer message of theirs is waiting.
+priv fn message_behind(row: nako_agent.db.Session) -> i64 needs { sql.Db } fails { sql.Error, nako_gateway.Refused } {
+    let last = sql"SELECT id, role, sender_type, sender_id FROM messages WHERE session_id = ${row.id} AND active = 1 ORDER BY id DESC LIMIT 1".query_opt<LastWords>()?
+    if last is .Some(m) && m.role == "user" && (m.sender_type ?? "") == "user" && (m.sender_id ?? "") == "member" { return m.id }
+    if nako_gateway.scope_changed(row)? { return 0 }
+    sql"SELECT id FROM messages WHERE session_id = ${row.id} AND active = 1 AND role = 'user' AND sender_type = 'user' AND sender_id = 'member' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()? ?? 0
+}
+
+/// Goes on in a member's chat, or in their private worker, under what they may do now.
+priv fn resume_member(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup, row: nako_agent.db.Session, route: Option<str>)
+    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, nako_gateway.Refused, std.sys.IoError }
+{
+    let gone = nako_gateway.Refused { why: "Chat unavailable" }
+    let sender = nako_agent.db.Sender { kind: "agent", id: .None }
+    let private = row.hidden != 0
+    let work: Option<MemberWork> = .None
+    let message: i64 = 0
+    if route is .Some(to) {
+        let o = nako_gateway.read_request_origin(to)?
+        if o.source != row.source || o.account != row.account_id || o.user != (row.user_id ?? "") { fail gone }
+        if nako_gateway.work_place(to, if private { row.id.clone() } else { "" }, "")?.row.id != row.id { fail gone }
+        work = .Some(MemberWork { session: row.id.clone(), route: to.clone(), private, text: "", sender: sender.clone() })
+    } else {
+        if private || (nako_gateway.is_google_chat(row.chat_id ?? "") && !nako_gateway.google_chat_open(row)?) { fail gone }
+        message = message_behind(row)?
+    }
+    let claim = claim_chat(setup, row)?
+    defer let_go(desk, claim)
+    nako_gateway.note_restart(row.id, work.is_some())?
+    run_member(desk, jobs, setup, row, "", SavedUploads { body: "" }, work, claim, .None, message, sender, true)?
+}
+
+/// Goes on with what the last server left, found once per run. A record waits while its chat is busy, and is removed right before its turn
+/// starts, so a turn that crashes Nako isn't resumed at every start. Only for the server that does the background work.
+priv fn resume_portal(desk: std.sync.Shared<std.sync.Mutex<Desk>>, jobs: std.sync.Channel<nako_agent.turn.Job>, setup: AgentSetup)
+    needs { nako_agent.model.AgyDesk, sql.Db, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, nako_agent.tools.ToolState }
+{
+    if !desk.with_mutex({ mut d => d.looked }) {
+        let found = nako_agent.db.kv_with_prefix(nako_gateway.RESUME) ?? return
+        desk.with_mutex { mut d => d.looked = true; d.cut_off = [r.key[nako_gateway.RESUME.len()..].clone() for r in found if r.key.starts_with(nako_gateway.RESUME)] }
+    }
+    for session in desk.with_mutex({ mut d => std.mem.take(mut d.cut_off) }) {
+        try {
+            let key = "${nako_gateway.RESUME}$session"
+            let saved = nako_gateway.parse_json(nako_agent.db.get_kv(key)? ?? continue)?
+            // Slack and Discord go on with their own.
+            let platform = nako_gateway.json_text(saved, "platform") ?? ""
+            if platform == "slack" || platform == "discord" { continue }
+            let found = nako_agent.db.get_session(session)?
+            if found is .Some(row) && (desk.with_mutex({ mut d => d.turns.contains(session) }) || (setup.server != "" && nako_agent.db.claim_holder(row, setup.server)?.is_some())) {
+                desk.with_mutex { mut d => d.cut_off.push(session.clone()) }
+                continue
+            }
+            nako_agent.db.delete_kv(key)?
+            let row = found ?? fail nako_gateway.Refused { why: "Chat unavailable" }
+            check_saved(row, saved)?
+            if row.account_id != "default" { resume_member(desk, jobs, setup, row, nako_gateway.json_text(saved, "continuation"))?; continue }
+            nako_gateway.note_restart(row.id, false)?
+            start_saved(desk, jobs, setup, row.id, true)?
+        } catch {
+            nako_gateway.Refused { why } => std.sys.Stdio.eprintln("portal: a turn from before the restart couldn't go on: $why")
+            _ => std.sys.Stdio.eprintln("portal: a turn from before the restart couldn't go on because the database or a file failed")
+        }
+    }
+}

@@ -1,0 +1,163 @@
+/// Discord's Gateway connection. It runs in its own task and hands events to the database thread.
+namespace nako_gateway
+
+pub enum DiscordNews {
+    /// Discord accepted the bot, whose user id is `bot`.
+    Ready { bot: str },
+    Event { event: std.json.Value, edit: bool },
+    /// A reaction or a deleted message, under Discord's own name for it.
+    Change { kind: str, event: std.json.Value },
+    Down { why: str },
+    /// Discord refused the bot's token or permissions. Trying again can't help.
+    Refused { code: u16 },
+    /// Nothing more comes. Always the last one.
+    Ended,
+}
+
+/// What survives a reconnect, so Discord replays what it sent in between.
+pub struct DiscordSession { pub id: str = "", pub url: str = "", pub seq: Option<i64> = .None, pub bot: str = "" }
+
+/// What to do after one frame.
+pub enum DiscordHeard {
+    Nothing,
+    Send { frame: str },
+    /// Discord's greeting: answer with `frame`, then send a heartbeat every `every` milliseconds.
+    Greet { frame: str, every: u64 },
+    Acked,
+    Welcome,
+    Tell { event: std.json.Value, edit: bool },
+    TellChange { kind: str, event: std.json.Value },
+    Leave { why: str },
+}
+
+/// Servers, their messages and reactions, direct messages and their reactions, and message text.
+priv const DISCORD_INTENTS: i64 = 46593
+
+priv fn discord_frame(op: i64, d: std.json.Value) -> str { json_object(["op", "d"], [std.json.Value.from_i64(op), d.clone()]).encode() }
+
+priv fn seq_value(s: DiscordSession) -> std.json.Value { match s.seq { .Some(n) => std.json.Value.from_i64(n), .None => .Null } }
+
+pub fn heartbeat_frame(s: DiscordSession) -> str { discord_frame(1, seq_value(s)) }
+
+priv fn hello_frame(s: DiscordSession, token: str) -> str {
+    if s.id.len() > 0 { return discord_frame(6, json_object(["token", "session_id", "seq"], [json_str(token), json_str(s.id), seq_value(s)])) }
+    let about = json_object(["os", "browser", "device"], [json_str("linux"), json_str("nako-bun"), json_str("nako-bun")])
+    discord_frame(2, json_object(["token", "intents", "properties"], [json_str(token), std.json.Value.from_i64(DISCORD_INTENTS), about]))
+}
+
+priv fn forget_session(mut s: DiscordSession) { s.id = ""; s.url = ""; s.seq = .None }
+
+pub fn read_discord_frame(mut s: DiscordSession, token: str, raw: str) -> DiscordHeard {
+    let v = std.json.Value.parse(raw) ?? return .Nothing
+    let op = json_get(v, "op").as_i64() ?? return .Nothing
+    let d = json_get(v, "d")
+    if json_get(v, "s").as_i64() is .Some(n) { s.seq = .Some(n) }
+    match op {
+        10 => {
+            let every = json_get(d, "heartbeat_interval").as_i64() ?? return .Leave { why: "Discord gave no heartbeat interval" }
+            if every <= 0 { return .Leave { why: "Discord gave no heartbeat interval" } }
+            .Greet { frame: hello_frame(s, token), every: every.to_u64() }
+        }
+        11 => .Acked,
+        1 => .Send { frame: heartbeat_frame(s) },
+        7 => .Leave { why: "Discord asked for a new connection" },
+        9 => {
+            if d.as_bool() != Option<bool>.Some(true) { forget_session(mut s) }
+            .Leave { why: "Discord ended the session" }
+        }
+        0 => {
+            let kind = json_text(v, "t") ?? ""
+            if kind == "READY" {
+                let id = json_text(d, "session_id") ?? ""
+                let bot = json_text(json_get(d, "user"), "id") ?? ""
+                if id.len() == 0 || bot.len() == 0 { return .Leave { why: "Discord didn't say which bot this is" } }
+                s.id = id; s.url = json_text(d, "resume_gateway_url") ?? ""; s.bot = bot
+                return .Welcome
+            }
+            if kind == "RESUMED" { return .Welcome }
+            if s.bot.len() > 0 && (kind == "MESSAGE_CREATE" || kind == "MESSAGE_UPDATE") { return .Tell { event: d, edit: kind == "MESSAGE_UPDATE" } }
+            if s.bot.len() > 0 && (kind == "MESSAGE_DELETE" || kind == "MESSAGE_REACTION_ADD" || kind == "MESSAGE_REACTION_REMOVE") { return .TellChange { kind, event: d } }
+            .Nothing
+        }
+        _ => .Nothing,
+    }
+}
+
+pub const DISCORD_GATEWAY: str = "wss://gateway.discord.gg/?v=10&encoding=json"
+
+/// Where to connect. A proxied session resumes through the usual proxy, since Discord's own resume address isn't on this machine.
+pub fn discord_address(secure: nako_agent.model.Secure, gateway: str, s: DiscordSession) -> str {
+    if s.id.len() > 0 && (is_local_socket(s.url) || (!is_local_socket(gateway) && may_open_socket(secure, s.url, "discord.gg"))) { "${s.url}/?v=10&encoding=json" } else { gateway.clone() }
+}
+
+priv struct DiscordEnd { ready: bool, why: str, code: u16 }
+
+priv fn read_discord_socket(url: str, token: str, mut s: DiscordSession, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken) -> DiscordEnd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks } fails { nako_tls.Refused }
+{
+    let ready = false
+    let why: str = "Discord closed the connection"
+    let code: u16 = 0
+    let conn = nako_tls.Link.open(url)?
+    // Code 1000 would end the session, so nothing could be resumed.
+    let bye = http.WsClose.try_new(4000, "reconnecting") ?? http.WsClose.normal()
+    defer nako_tls.Link.leave(move conn, bye)
+    let every: u64 = 0
+    let next: u64 = 0
+    let acked = true
+    while !stop.is_cancelled() {
+        let now = std.sys.Clock.now()
+        if every > 0 && now >= next {
+            if !acked { why = "Discord missed a heartbeat"; break }
+            acked = false
+            next = now + every * 1_000_000
+            conn.say(heartbeat_frame(s), 5000)?
+        }
+        let raw: str = ""
+        match conn.hear(LISTEN_NS)? {
+            .Quiet | .Other => continue,
+            .Over { code: given } => { code = given; break }
+            .Text { text } => raw = text.clone(),
+        }
+        match read_discord_frame(mut s, token, raw) {
+            .Nothing => {}
+            .Acked => acked = true,
+            .Send { frame } => conn.say(frame, 5000)?,
+            .Greet { frame, every: gap } => {
+                every = gap
+                acked = true
+                next = std.sys.Clock.now() + gap * 1_000_000
+                conn.say(frame, 5000)?
+            }
+            .Welcome => { ready = true; let _ = news.send(DiscordNews.Ready { bot: s.bot.clone() }) }
+            .Tell { event, edit } => { let _ = news.send(DiscordNews.Event { event: event.clone(), edit }) }
+            .TellChange { kind, event } => { let _ = news.send(DiscordNews.Change { kind: kind.clone(), event: event.clone() }) }
+            .Leave { why: reason } => { why = reason.clone(); break }
+        }
+    }
+    DiscordEnd { ready, why, code }
+}
+
+/// 4004 is a bad token and 4010 to 4014 are bad settings.
+pub fn is_final_close(code: u16) -> bool { code == 4004 || (code >= 4010 && code <= 4014) }
+
+/// Goes on from session `from` and returns the one it ends with. Keeps a connection open until `stop`, waiting longer after each failure, up to a minute.
+pub fn run_discord_socket(secure: nako_agent.model.Secure, gateway: str, token: str, news: std.sync.Channel<DiscordNews>, stop: std.tasks.CancelToken, from: DiscordSession = DiscordSession {}) -> DiscordSession
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup, std.tasks.Tasks }
+{
+    if !may_open_socket(secure, gateway, "discord.gg") { let _ = news.send(DiscordNews.Down { why: "Discord's socket must go over https or through a proxy on this machine" }); return DiscordSession {} }
+    let s = from.clone()
+    let wait: u64 = 1
+    while !stop.is_cancelled() {
+        // The error can hold the connection's details, so it isn't reported.
+        let end = try { read_discord_socket(discord_address(secure, gateway, s), token, mut s, news, stop)? } catch { _ => DiscordEnd { ready: false, why: "The Discord connection failed", code: 0 } }
+        if stop.is_cancelled() { break }
+        if is_final_close(end.code) { let _ = news.send(DiscordNews.Refused { code: end.code }); return DiscordSession {} }
+        if end.code == 4007 || end.code == 4009 { forget_session(mut s) }
+        if end.ready { wait = 1 }
+        let _ = news.send(DiscordNews.Down { why: end.why.clone() })
+        if stop.wait_timeout(wait * 1_000_000_000) { break }
+        wait = std.num.min<u64>(wait * 2, 60)
+    }
+    s
+}

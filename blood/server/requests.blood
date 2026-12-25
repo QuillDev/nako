@@ -1,0 +1,182 @@
+/// Help requests waiting for the owner, and the owner's answers to them.
+namespace nako_server
+
+@derive(sql.Row)
+priv struct RequestRow {
+    id: str, requester: str, place: str, ask: str, created: f64, expires: Option<f64>, decision: Option<str>, response: Option<str>,
+    answered: Option<f64>, delivery: Option<str>, origin: str,
+}
+
+@derive(std.Json)
+priv struct OwnerRequest {
+    id: str, requester: str, place: str, ask: str, @std.Json(omit_empty: true) nako_ask: Option<str>, link: Option<str>, created: f64,
+    expires: Option<f64>, decision: Option<str>, response: Option<str>, answered: Option<f64>, expired: bool, delivery: Option<str>,
+}
+
+@derive(std.Json)
+priv struct RequestInbox { pending: u64, items: Vec<OwnerRequest>, @std.Json(omit_empty: true) reply_session: Option<str> }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct AnswerBody { decision: str, text: str, private_reply: Option<bool>, instruction: Option<bool> }
+
+@derive(std.Json)
+priv struct RequestCount { pending: i64 }
+
+@derive(std.Json)
+priv struct RequestLines { lines: Vec<str> }
+
+@derive(sql.Row)
+priv struct RequestSource { origin: str, session_id: str, expires: Option<f64> }
+
+@derive(sql.Row)
+priv struct SpokenRow { role: str, content: Option<str> }
+
+pub struct RequestRules {
+    priv slack: regex.PcreMatcher, priv discord: regex.PcreMatcher, priv stamp: regex.PcreMatcher, priv snowflake: regex.PcreMatcher,
+    priv private: regex.PcreMatcher, priv uploaded: regex.PcreMatcher,
+}
+
+pub fn RequestRules.compile() -> RequestRules fails { regex.Refused } {
+    RequestRules {
+        slack: regex.compile_pcre(r#"^[DCG][A-Z0-9]+(?::\d{1,12}(?:\.\d{1,6})?)?:(?:guest|[a-f0-9]{32})(?::p[a-f0-9]{32})?:(?:dm|team):[UW][A-Z0-9]+\z"#)?,
+        discord: regex.compile_pcre(r#"^\d{1,20}:[a-f0-9]{32}:(?:dm|team):\d{1,20}\z"#)?,
+        stamp: regex.compile_pcre(r#"^\d{1,12}(?:\.\d{1,6})?\z"#)?,
+        snowflake: regex.compile_pcre(r#"^\d{1,20}\z"#)?,
+        private: regex.compile_pcre(r#"(?i)SECRET:|MEDIA:|\[attached:|\[Image attached at:"#)?,
+        uploaded: regex.compile_pcre(r#"(?m)^\[uploaded: /inputs/[^\n]+\]$"#)?,
+    }
+}
+
+priv fn read_origin(raw: str) -> std.json.Value { std.json.decode<std.json.Value>(raw) ?? std.json.Value.Null }
+
+/// Where the request was asked, for Slack and Discord.
+priv fn request_link(rules: RequestRules, origin: std.json.Value) -> Option<str> {
+    let source = text_field(origin, "source")
+    let chat = text_field(origin, "chat")
+    let external = json_at(origin, "external")
+    let channel = chat.split(":")[0].clone()
+    let id = text_field(external, "id")
+    if source == "slack" && rules.slack.is_match(chat) {
+        let at = if external.is_null() { text_field(origin, "thread") } else { id }
+        if !rules.stamp.is_match(at) { return .None }
+        let parts = at.split(".")
+        let fraction = if parts.len() > 1 { parts[1].clone() } else { "" }
+        return .Some("https://slack.com/archives/$channel/p${parts[0]}$fraction${std.text.repeat("0", 6 - fraction.len())}")
+    }
+    if source == "discord" && rules.discord.is_match(chat) && rules.snowflake.is_match(id) {
+        let workspace = json_at(external, "workspace")
+        let server = if workspace.is_null() { "@me" } else { workspace.as_str() ?? "" }
+        if server == "@me" && !workspace.is_null() || server != "@me" && !rules.snowflake.is_match(server) { return .None }
+        return .Some("https://discord.com/channels/$server/$channel/$id")
+    }
+    .None
+}
+
+/// Control and invisible formatting characters, except the line break.
+priv fn is_invisible(c: u32) -> bool {
+    if c < 0x20 { return c != 0x0a }
+    (c >= 0x7f && c <= 0x9f) || c == 0xad || (c >= 0x600 && c <= 0x605) || c == 0x61c || c == 0x6dd || c == 0x70f || c == 0x890 || c == 0x891 || c == 0x8e2
+        || c == 0x180e || (c >= 0x200b && c <= 0x200f) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2060 && c <= 0x2064) || (c >= 0x2066 && c <= 0x206f)
+        || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || c == 0x110bd || c == 0x110cd || (c >= 0x13430 && c <= 0x1343f) || (c >= 0x1bca0 && c <= 0x1bca3)
+        || (c >= 0x1d173 && c <= 0x1d17a) || c == 0xe0001 || (c >= 0xe0020 && c <= 0xe007f)
+}
+
+/// What a member said, or "" when it names a file or a secret.
+priv fn spoken_text(rules: RequestRules, raw: str) -> str {
+    let text = replaced(rules.uploaded, raw, false)
+    if rules.private.is_match(text) { return "" }
+    let clean = ""
+    for c in text.chars() { if is_invisible(c) { clean.push(" ") } else { clean.push_scalar(c) } }
+    let plain = nako_agent.text.trim(clean)
+    if nako_agent.text.units(plain) > 4000 { "${nako_agent.text.head(plain, 4000)}…" } else { plain }
+}
+
+/// The member's Portal conversation behind a request. Empty when the chat or their access has changed since.
+priv fn request_lines(rules: RequestRules, id: str) -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let row = sql"SELECT origin, session_id, expires FROM owner_requests WHERE id = $id".query_opt<RequestSource>()? ?? fail Refused { status: 404, message: "No request with that id" }
+    let origin = read_origin(row.origin)
+    let account = text_field(origin, "account")
+    let user = text_field(origin, "user")
+    let chat = text_field(origin, "chat")
+    if row.expires.is_some() || text_field(origin, "source") != "portal" || account == "" || user == "" || chat == "" { return [] }
+    let s = nako_agent.db.get_session(row.session_id)? ?? return []
+    let ended = s.ended_at.is_some() && (s.end_reason.clone() ?? "") != "handoff"
+    if s.hidden != 0 || ended || s.source != "portal" || s.account_id != account || s.chat_id != .Some(chat) || s.user_id != .Some(user.clone()) { return [] }
+    let role = nako_agent.db.get_kv("portal:role:$account")? ?? ""
+    if role != "user" && role != "admin" { return [] }
+    if nako_agent.db.get_kv("portal:credential-generation:$account")? != json_at(origin, "generation").as_str() { return [] }
+    let message = json_at(origin, "message").as_i64() ?? return []
+    // A request can be limited to its own message, so the rest of the chat stays private.
+    let only = json_at(origin, "currentOnly").as_bool() ?? false
+    let from = if only { message } else { 0 }
+    let rows = sql"SELECT role, content FROM messages WHERE session_id = ${row.session_id} AND id <= $message AND id >= $from AND tool_calls IS NULL AND (display_kind IS NULL OR display_kind IN ('', 'steer')) AND (finish_reason IS NULL OR finish_reason NOT IN ('error', 'failure', 'tool_calls')) AND (role = 'assistant' OR (role = 'user' AND sender_type = 'user' AND sender_id = $user)) ORDER BY id DESC LIMIT 40".query_as<SpokenRow>()?
+    rows.reverse()
+    let out: Vec<str> = []
+    for m in rows {
+        let line = spoken_text(rules, m.content.clone() ?? "")
+        if line != "" { out.push("${if m.role == "assistant" { "Assistant" } else { "Requester" }}: $line") }
+    }
+    out
+}
+
+priv fn request_inbox(rules: RequestRules, now: f64) -> RequestInbox needs { sql.Db } fails { sql.Error } {
+    let items: Vec<OwnerRequest> = []
+    let pending: u64 = 0
+    for r in sql"SELECT id, requester, place, ask, created, expires, decision, response, answered, delivery, origin FROM owner_requests ORDER BY created DESC".query_as<RequestRow>()? {
+        let origin = read_origin(r.origin)
+        let expired = match r.expires { .Some(at) => at <= now, .None => false }
+        if r.decision is .None && !expired { pending += 1 }
+        items.push(OwnerRequest {
+            id: r.id.clone(), requester: r.requester.clone(), place: r.place.clone(), ask: r.ask.clone(), nako_ask: json_at(origin, "nakoAsk").as_str(),
+            link: request_link(rules, origin), created: r.created, expires: r.expires, decision: r.decision.clone(), response: r.response.clone(),
+            answered: r.answered, expired, delivery: r.delivery.clone(),
+        })
+    }
+    RequestInbox { pending, items, reply_session: .None }
+}
+
+priv fn send_answer(id: str, answer: nako_gateway.OwnerAnswer, files: Vec<nako_gateway.AnswerFile>, model: Option<std.json.Value>) -> Option<str>
+    needs { sql.Db, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach } fails { sql.Error, Refused }
+{
+    try {
+        if nako_gateway.unreachable_answer(id, answer.decision, answer.instruction)? is .Some(why) { fail Refused { status: 501, message: why.clone() } }
+        nako_gateway.OwnerRequests.answer(id, answer, files, model)?
+    } catch {
+        nako_gateway.Refused { why } => fail refuse(why),
+        err => fail err,
+    }
+}
+
+priv fn read_answer(req: http.Request) -> nako_gateway.OwnerAnswer fails { Refused } {
+    let wrong = "Invalid request body"
+    let body = read_body<AnswerBody>(req, wrong)?
+    refuse_null(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse(wrong), ["private_reply", "instruction"], wrong)?
+    let known = body.decision == "accept" || body.decision == "decline" || body.decision == "reply"
+    if !known || body.private_reply == .Some(false) || body.instruction == .Some(false) { fail refuse(wrong) }
+    nako_gateway.OwnerAnswer { decision: body.decision.clone(), text: body.text.clone(), private_reply: body.private_reply ?? false, instruction: body.instruction ?? false }
+}
+
+/// A private instruction, sent as a message form.
+priv fn instruct(req: http.Request) -> Option<str> needs { sql.Db, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach } fails { sql.Error, Refused } {
+    let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+    let model: Option<std.json.Value> = if initial_model(form.model)?.is_some() { .Some(std.json.decode<std.json.Value>(form.model ?? "null") ?? std.json.Value.Null) } else { .None }
+    let files = [nako_gateway.AnswerFile { filename: f.filename.clone(), content_type: f.content_type.clone(), data: f.data.clone() } for f in form.files]
+    send_answer(path_param(req), nako_gateway.OwnerAnswer { decision: "reply", text: form.text.clone(), instruction: true }, files, model)?
+}
+
+pub fn answer_requests(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { sql.Db, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock } fails { sql.Error, Refused } {
+    if !Gateway.online() { fail offline() }
+    let now = nako_agent.db.now()
+    match route {
+        .RequestCount => json_reply(RequestCount { pending: sql"SELECT count(*) FROM owner_requests WHERE decision IS NULL AND (expires IS NULL OR expires > $now)".scalar_opt<i64>()? ?? 0 }),
+        .RequestLines => json_reply(RequestLines { lines: request_lines(site.request_rules, path_param(req))? }),
+        .Requests => json_reply(request_inbox(site.request_rules, now)?),
+        _ => {
+            let chat = if route is .InstructRequest { instruct(req)? } else { send_answer(path_param(req), read_answer(req)?, [], .None)? }
+            // The chat is already running, and the person may open it before the next tick says so.
+            if chat is .Some(opened) { realm.with_mutex { mut r => r.hub.accepted(opened) } }
+            json_reply(RequestInbox { reply_session: chat, ..request_inbox(site.request_rules, now)? })
+        }
+    }
+}

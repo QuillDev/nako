@@ -1,0 +1,161 @@
+/// Turns a web page into markdown, pass by pass in the TypeScript's order. Later passes also see what earlier ones wrote.
+namespace nako_agent.tools
+
+pub struct PageText { pub title: str, pub markdown: str }
+
+priv fn page_pattern(pattern: str) -> regex.Matcher fails { regex.Refused } { regex.Matcher.compile("(?i)$pattern", regex.CompileOptions { budget: .Runtime })? }
+
+/// `body` with every match replaced by what `with` makes of it.
+priv fn swap(body: str, pattern: str, with: str -> str) -> str fails { regex.Refused } {
+    let hits: buf<regex.Span> = std.buf.new()
+    page_pattern(pattern)?.find_all_bytes_into(std.bytes.of_str(body), mut hits)
+    let out = ""
+    let at: u64 = 0
+    for i in 0..hits.len() {
+        let hit = hits.get(i)
+        let before: view str = body[at..hit.lo]
+        out.push(before)
+        let found = body[hit.lo..hit.hi].clone()
+        out.push(with(found))
+        at = hit.hi
+    }
+    out.push(body[at..])
+    out
+}
+
+/// What the first match holds, or none.
+priv fn first(body: str, pattern: str) -> Option<str> fails { regex.Refused } {
+    let hit = page_pattern(pattern)?.find_bytes_at(std.bytes.of_str(body), 0) ?? return .None
+    .Some(body[hit.lo..hit.hi].clone())
+}
+
+/// What is between an element's opening and closing tags.
+priv fn inside(element: str) -> str { element[(element.find(">") ?? 0) + 1..element.rfind("<") ?? element.len()].clone() }
+
+priv fn named_character(name: str) -> Option<u32> {
+    match std.text.ascii_lower_str(name) { "amp" => .Some(38), "lt" => .Some(60), "gt" => .Some(62), "quot" => .Some(34), "apos" => .Some(39), "nbsp" => .Some(32), _ => .None }
+}
+
+/// The character a reference such as `amp`, `#39` or `#x27` names.
+priv fn reference(code: str) -> Option<u32> {
+    if !code.starts_with("#") { return named_character(code) }
+    let hex = code.starts_with("#x") || code.starts_with("#X")
+    let digits = code[if hex { 2 } else { 1 }..]
+    if digits == "" { return .None }
+    let n: u32 = 0
+    for c in digits.chars() {
+        let d: u32 = if c >= 48 && c <= 57 { c - 48 } else if hex && c >= 97 && c <= 102 { c - 87 } else if hex && c >= 65 && c <= 70 { c - 55 } else { return .None }
+        n = n * (if hex { 16 } else { 10 }) + d
+        if n > 0x10_ffff { return .None }
+    }
+    .Some(n)
+}
+
+pub fn decode_entities(body: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    // The first half of a character written as two references.
+    let half: u32 = 0
+    while (try body.find_from("&", at)).ok() is .Some(from) {
+        let end = (try body.find_from(";", from)).ok() ?? break
+        let found = reference(body[from + 1..end])
+        if half != 0 && (from > at || found is .None) { out.push_scalar(0xfffd); half = 0 }
+        out.push(body[at..from])
+        at = end + 1
+        let .Some(c) = found else { out.push("&"); at = from + 1; continue }
+        if half != 0 {
+            if c >= 0xdc00 && c < 0xe000 { out.push_scalar(0x1_0000 + (half - 0xd800) * 0x400 + (c - 0xdc00)); half = 0; continue }
+            out.push_scalar(0xfffd)
+            half = 0
+        }
+        if c >= 0xd800 && c < 0xdc00 { half = c } else { out.push_scalar(if c >= 0xdc00 && c < 0xe000 { 0xfffd } else { c }) }
+    }
+    if half != 0 { out.push_scalar(0xfffd) }
+    out.push(body[at..])
+    out
+}
+
+/// Drops every `<[^>]+>`. Done by hand because a page can need it for each of thousands of links.
+priv fn no_tags(html: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while (try html.find_from("<", from)).ok() is .Some(open) {
+        if open + 1 < html.len() && html.byte(open + 1) == '>' { from = open + 1; continue }
+        let shut = (try html.find_from(">", open)).ok() ?? break
+        out.push(html[at..open])
+        at = shut + 1
+        from = at
+    }
+    out.push(html[at..])
+    out
+}
+
+pub fn strip_tags(html: str) -> str { nako_agent.text.squash(decode_entities(no_tags(html))) }
+
+/// Finds the first quoted value of an attribute whose name ends in `name`.
+priv fn attribute_pattern(name: str) -> regex.Matcher fails { regex.Refused } { page_pattern("$name\\s*=\\s*[\"'][^\"']*[\"']")? }
+
+priv fn attribute(tag: str, m: regex.Matcher) -> str {
+    let hit = m.find_bytes_at(std.bytes.of_str(tag), 0) ?? return ""
+    let whole = tag[hit.lo..hit.hi].clone()
+    let eq = whole.find("=") ?? 0
+    let value = nako_agent.text.trim(whole[eq + 1..])
+    decode_entities(value[1..value.len() - 1])
+}
+
+priv fn link_text(element: str, base: Option<std.url.Url>, hrefs: regex.Matcher) -> str {
+    let label = strip_tags(inside(element))
+    if label == "" { return "" }
+    let href = attribute(element[..(element.find(">") ?? 0)], hrefs)
+    if href == "" || href.starts_with("#") || href.starts_with("javascript:") { return label }
+    let full = if base is .Some(b) && (try b.resolve(href)).ok() is .Some(u) { u.href() } else { href }
+    "[$label]($full)"
+}
+
+priv fn either(names: [str], rest: str) -> str {
+    let out: Vec<str> = []
+    // One of these per name, because a pattern can't ask for the closing tag of whichever name it found.
+    for n in names { out.push("<$n$rest</$n>") }
+    std.text.join(out, "|")
+}
+
+priv const DROPPED: [str; 11] = ["script", "style", "noscript", "svg", "nav", "footer", "header", "aside", "form", "iframe", "template"]
+
+priv fn convert(html: str, base: Option<std.url.Url>) -> PageText fails { regex.Refused } {
+    let alts = attribute_pattern("alt")?
+    let hrefs = attribute_pattern("href")?
+    let title = strip_tags(inside(first(html, "<title[^>]*>[\\s\\S]*?</title>")? ?? "><"))
+    let body = first(html, "<main[\\s\\S]*?</main>")? ?? first(html, "<article[\\s\\S]*?</article>")? ?? first(html, "<body[\\s\\S]*</body>")? ?? html.clone()
+    body = swap(body, "<!--[\\s\\S]*?-->", { _ => "" })?
+    body = swap(body, either(DROPPED, "\\b[\\s\\S]*?"), { _ => "" })?
+    body = swap(body, "<pre[^>]*>[\\s\\S]*?</pre>", { m => "\n\n```\n${decode_entities(no_tags(inside(m)))}\n```\n\n" })?
+    body = swap(body, either(["h1", "h2", "h3", "h4", "h5", "h6"], "[^>]*>[\\s\\S]*?"), { m => "\n\n${"######"[..(m.byte(2) - 48).to_u64()]} ${strip_tags(inside(m))}\n\n" })?
+    body = swap(body, "<img\\b[^>]*>", { m => let alt = attribute(m, alts); if alt == "" { "" } else { "[IMAGE: $alt]" } })?
+    body = swap(body, "<a\\b[^>]*>[\\s\\S]*?</a>", { m => link_text(m, base, hrefs) })?
+    body = swap(body, either(["strong", "b"], "\\b[^>]*>[\\s\\S]*?"), { m => "**${strip_tags(inside(m))}**" })?
+    body = swap(body, either(["em", "i"], "\\b[^>]*>[\\s\\S]*?"), { m => "*${strip_tags(inside(m))}*" })?
+    body = swap(body, "<code\\b[^>]*>[\\s\\S]*?</code>", { m => "`${strip_tags(inside(m))}`" })?
+    body = swap(body, "<li\\b[^>]*>", { _ => "\n- " })?
+    body = swap(body, "<br\\s*/?>", { _ => "\n" })?
+    body = swap(body, "</(p|div|section|ul|ol|table|tr|blockquote)>", { _ => "\n\n" })?
+    body = swap(body, "</t[dh]>", { _ => " | " })?
+    let lines: Vec<str> = []
+    for l in swap(decode_entities(no_tags(body)), "[ \t]+", { _ => " " })?.split("\n") { lines.push(nako_agent.text.trim_end(l)) }
+    PageText { title, markdown: nako_agent.text.trim(few_gaps(lines)) }
+}
+
+/// Joins the lines. Two or more blank ones in a row become one.
+priv fn few_gaps(lines: Vec<str>) -> str {
+    let out = ""
+    let blank: u64 = 0
+    for l in lines {
+        if l == "" { blank += 1; continue }
+        out.push(if blank == 0 { "\n" } else { "\n\n" })
+        out.push(l)
+        blank = 0
+    }
+    out
+}
+
+pub fn page_text(html: str, base: str) -> PageText { convert(html, (try std.url.parse(base)).ok()) ?? PageText { title: "", markdown: html.clone() } }

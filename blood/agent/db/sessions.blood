@@ -1,0 +1,306 @@
+/// Chat sessions: create, hand off, find, list and settle their state.
+namespace nako_agent.db
+
+@derive(sql.Row, std.Json)
+pub struct Session {
+    pub id: str,
+    pub source: str,
+    pub user_id: Option<str>,
+    pub chat_id: Option<str>,
+    pub chat_type: Option<str>,
+    pub thread_id: Option<str>,
+    pub display_name: Option<str>,
+    pub model: Option<str>,
+    pub provider: Option<str>,
+    pub system_prompt: Option<str>,
+    pub parent_session_id: Option<str>,
+    pub started_at: f64,
+    pub ended_at: Option<f64>,
+    pub end_reason: Option<str>,
+    pub message_count: i64,
+    pub tool_call_count: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cache_read_tokens: i64,
+    pub cache_write_tokens: i64,
+    pub reasoning_tokens: i64,
+    pub cwd: Option<str>,
+    pub title: Option<str>,
+    pub last_activity_at: Option<f64>,
+    pub last_activity_description: Option<str>,
+    pub git_branch: Option<str>,
+    pub account_id: str,
+    pub archived: i64,
+    pub auto_archived: i64,
+    pub pinned: i64,
+    pub hidden: i64,
+    pub temporary: i64,
+    pub snoozed_until: Option<f64>,
+    pub woke_at: Option<f64>,
+}
+
+pub struct NewSession {
+    pub id: Option<str> = .None,
+    pub source: str,
+    pub chat_id: Option<str> = .None,
+    pub chat_type: str = "dm",
+    pub user_id: Option<str> = .None,
+    pub display_name: Option<str> = .None,
+    pub title: Option<str> = .None,
+    pub model: Option<str> = .None,
+    pub provider: Option<str> = .None,
+    pub cwd: Option<str> = .None,
+    pub account_id: str = "default",
+    pub archived: bool = false,
+    pub hidden: bool = false,
+    pub temporary: bool = false,
+    pub parent_session_id: Option<str> = .None,
+}
+
+pub struct NoSession { pub id: str }
+
+/// What a chat with no name and no first message is called.
+pub const UNTITLED: str = "Untitled"
+
+/// `20261223_091500_1a2b3c4d`, in UTC.
+pub fn generate_session_id() -> str needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno } {
+    let stamp = std.time.format_civil(std.time.at_offset(std.sys.Clock.wall(), 0), "%Y%m%d_%H%M%S")
+    let random = std.sys.Random.bytes(4)?
+    "${stamp}_${std.text.to_hex(random)}"
+}
+
+/// A Portal chat needs both the account and its durable member marker.
+pub fn in_account(account: str) -> sql.Query {
+    if account == "" { return sql.frag("0") }
+    if account == "default" {
+        return sql.frag("account_id = 'default' AND (source <> 'portal' OR coalesce(user_id, '') <> 'member')")
+    }
+    sql"account_id = $account AND source = 'portal' AND user_id = 'member'"
+}
+
+// Dive guides stay addressable from the viewer, but are not user-facing threads.
+priv const LISTED: str = "hidden = 0 AND (source <> 'portal' OR coalesce(chat_id, '') NOT LIKE 'skydive-%')"
+
+priv fn flag(on: bool) -> i64 { if on { 1 } else { 0 } }
+
+pub fn get_session(id: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM sessions WHERE id = $id".query_opt<Session>()?
+}
+
+pub fn create_session(new: NewSession) -> Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, NoSession } {
+    let id = match new.id { .Some(given) => given.clone(), .None => generate_session_id()? }
+    let at = now()
+    let _ = sql"INSERT INTO sessions(id, source, user_id, chat_id, chat_type, display_name, model, provider, parent_session_id, started_at, cwd, title, last_activity_at, account_id, profile_name, archived, hidden, temporary) VALUES($id, ${new.source}, ${new.user_id}, ${new.chat_id}, ${new.chat_type}, ${new.display_name}, ${new.model}, ${new.provider}, ${new.parent_session_id}, $at, ${new.cwd}, ${new.title}, $at, ${new.account_id}, ${new.account_id}, ${flag(new.archived)}, ${flag(new.hidden)}, ${flag(new.temporary)})".exec()?
+    get_session(id)? ?? fail NoSession { id }
+}
+
+/// Settings saved per thread as `<key>:<session id>` that a handoff carries over.
+priv const CARRIED: [str; 3] = ["session_effort", "session_speed", "session_preset"]
+priv const CARRIED_SCOPE: [str; 3] = ["task_origin", "portal:work-scope", "team-drive-reference"]
+
+/// How a handoff treats the work scope: keep the old thread's, or start with this one.
+pub enum HandoffScope { Keep, Set { scope: Option<str> } }
+
+/// Ends a chat's session and opens the one that continues it. None when it had already ended, so a
+/// thread is never continued twice.
+pub fn hand_off(from_id: str, scope: HandoffScope) -> Option<Session>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, NoSession }
+{
+    let from = get_session(from_id)? ?? fail NoSession { id: from_id.clone() }
+    let next = sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { continue_session(from, scope)? }
+    }?
+    match next { .Some(id) => get_session(id)?, .None => .None }
+}
+
+priv fn continue_session(from: Session, scope: HandoffScope) -> Option<str>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, NoSession }
+{
+    let at = now()
+    let ended = sql"UPDATE sessions SET ended_at = $at, end_reason = 'handoff' WHERE id = ${from.id} AND ended_at IS NULL".exec()?
+    if ended == 0 { return .None }
+    let created = create_session(NewSession {
+        source: from.source.clone(), chat_id: from.chat_id.clone(), chat_type: from.chat_type.clone() ?? "dm", user_id: from.user_id.clone(),
+        display_name: from.display_name.clone(), title: from.title.clone(), model: from.model.clone(), provider: from.provider.clone(),
+        cwd: from.cwd.clone(), account_id: from.account_id.clone(), parent_session_id: .Some(from.id.clone()),
+        archived: from.archived != 0, hidden: from.hidden != 0, temporary: from.temporary != 0,
+    })?
+    let _ = sql"UPDATE sessions SET pinned = ${from.pinned}, snoozed_until = ${from.snoozed_until}, woke_at = ${from.woke_at} WHERE id = ${created.id}".exec()?
+    for key in CARRIED { carry_setting(key, from.id, created.id)? }
+    match scope {
+        .Keep => for key in CARRIED_SCOPE { carry_setting(key, from.id, created.id)? },
+        .Set { scope: .Some(value) } if value != "" => set_kv("portal:work-scope:${created.id}", value)?,
+        .Set { .. } => {}
+    }
+    .Some(created.id.clone())
+}
+
+priv fn carry_setting(key: str, from: str, to: str) needs { sql.Db } fails { sql.Error } {
+    if get_kv("$key:$from")? is .Some(value) {
+        let target = "$key:$to"
+        let _ = sql"INSERT INTO kv(key, value) VALUES($target, $value) ON CONFLICT(key) DO NOTHING".exec()?
+    }
+}
+
+/// The live session of a chat.
+pub fn find_by_chat(source: str, chat: str, account: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    let scope = in_account(account)
+    sql"SELECT * FROM sessions WHERE source = $source AND chat_id = $chat AND $scope AND ended_at IS NULL ORDER BY started_at DESC LIMIT 1".query_opt<Session>()?
+}
+
+priv fn is_member(user: Option<str>) -> bool { user is .Some(name) && name == "member" }
+
+/// Follows a handed-off session to the live one continuing its chat.
+pub fn live_session(id: str) -> Option<Session> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = get_session(id)? else { return .None }
+    if row.ended_at is .None || (row.end_reason ?? "") != "handoff" { return .Some(row) }
+    let chat = row.chat_id.clone() ?? ""
+    if chat == "" || (row.source == "portal" && is_member(row.user_id) != (row.account_id != "default")) { return .Some(row) }
+    match find_by_chat(row.source, chat, row.account_id)? { .Some(live) => .Some(live), .None => .Some(row) }
+}
+
+@derive(sql.Row)
+priv struct ChatRef { id: str, chat_id: Option<str>, ended_at: Option<f64>, end_reason: Option<str> }
+
+/// SQLite caps bound parameters, so long lists run in parts of this size.
+priv const PART: u64 = 500
+
+priv fn unique(refs: [str]) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for r in refs { if r != "" && seen.insert(r.clone()) { out.push(r.clone()) } }
+    out
+}
+
+priv fn in_parts(all: Vec<str>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let start: u64 = 0
+    while start < all.len() {
+        let end = std.num.min(all.len(), start + PART)
+        out.push(all.slice(start, end))
+        start = end
+    }
+    out
+}
+
+priv fn from_source(source: str) -> sql.Query { if source == "" { sql.frag("1") } else { sql"source = $source" } }
+
+/// Session id to chat id, for sessions in this account. An empty source means any.
+pub fn chats_of(refs: [str], source: str, account: str) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    let all = unique(refs)
+    for ids in in_parts(all) {
+        let part = sql.list(ids)
+        for row in sql"SELECT id, chat_id, ended_at, end_reason FROM sessions WHERE id IN $part AND chat_id IS NOT NULL AND ${from_source(source)} AND ${in_account(account)}".query_as<ChatRef>()? {
+            if row.chat_id is .Some(chat) && chat != "" { out.insert(row.id.clone(), chat.clone()) }
+        }
+    }
+    out
+}
+
+priv fn live_by_chat(chats: Vec<str>, source: str, account: str) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, str> = Map.new()
+    for ids in in_parts(chats) {
+        let part = sql.list(ids)
+        for row in sql"SELECT id, chat_id, ended_at, end_reason FROM sessions WHERE chat_id IN $part AND ended_at IS NULL AND ${from_source(source)} AND ${in_account(account)} ORDER BY started_at DESC".query_as<ChatRef>()? {
+            if row.chat_id is .Some(chat) && !out.contains(chat) { out.insert(chat.clone(), row.id.clone()) }
+        }
+    }
+    out
+}
+
+/// Chat id, or a session id from before chats had one, to the chat's live session id.
+pub fn live_sessions_of(refs: [str], source: str, account: str) -> Map<str, str> needs { sql.Db } fails { sql.Error } {
+    let all = unique(refs)
+    let out = live_by_chat(all, source, account)?
+    let missing: Vec<str> = []
+    for r in all { if !out.contains(r) { missing.push(r.clone()) } }
+    let handed: Vec<(str, str)> = []
+    for ids in in_parts(missing) {
+        let part = sql.list(ids)
+        for row in sql"SELECT id, chat_id, ended_at, end_reason FROM sessions WHERE id IN $part AND ${from_source(source)} AND ${in_account(account)}".query_as<ChatRef>()? {
+            if row.ended_at is .None { out.insert(row.id.clone(), row.id.clone()) }
+            else if (row.end_reason ?? "") == "handoff" && (row.chat_id ?? "") != "" { handed.push((row.id.clone(), row.chat_id.clone() ?? "")) }
+        }
+    }
+    let chats: Vec<str> = []
+    for h in handed { chats.push(h.1.clone()) }
+    let live = live_by_chat(unique(chats), source, account)?
+    for h in handed { if live.lookup(h.1) is .Some(id) { out.insert(h.0.clone(), id) } }
+    out
+}
+
+pub struct SessionFilter {
+    pub source: str = "",
+    pub archived: bool = false,
+    pub include_archived: bool = false,
+    pub snoozed: bool = false,
+    pub include_snoozed: bool = false,
+    pub account_id: str = "default",
+    pub limit: i64 = 200,
+}
+
+pub fn list_sessions(f: SessionFilter) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    let archived = if f.archived { sql.frag("archived = 1") } else if f.include_archived { sql.frag("1") } else { sql.frag("archived = 0") }
+    let snoozed = if f.snoozed { sql.frag("snoozed_until IS NOT NULL") }
+        else if f.include_snoozed || f.archived { sql.frag("1") } else { sql.frag("snoozed_until IS NULL") }
+    let order = if f.snoozed { sql.frag("snoozed_until ASC, started_at DESC") } else { sql.frag("pinned DESC, last_activity_at DESC, started_at DESC") }
+    sql"SELECT * FROM sessions WHERE ended_at IS NULL AND ${sql.frag(LISTED)} AND ${from_source(f.source)} AND ${in_account(f.account_id)} AND $archived AND $snoozed ORDER BY $order LIMIT ${f.limit}".query_as<Session>()?
+}
+
+pub fn set_title(id: str, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET title = $title WHERE id = $id".exec()?
+}
+
+/// Names an unnamed chat on every thread it has run through, so a handoff meanwhile keeps the name.
+pub fn name_chat(session: Session, title: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET title = $title WHERE source = ${session.source} AND chat_id = ${session.chat_id} AND ${in_account(session.account_id)} AND coalesce(title, '') = ''".exec()?
+}
+
+pub fn set_archived(id: str, archived: bool) needs { sql.Db } fails { sql.Error } {
+    let set = if archived { sql.frag("archived = 1, snoozed_until = NULL") } else { sql.frag("archived = 0") }
+    let _ = sql"UPDATE sessions SET $set WHERE id = $id".exec()?
+}
+
+pub fn set_pinned(id: str, pinned: bool) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET pinned = ${flag(pinned)} WHERE id = $id".exec()?
+}
+
+pub fn set_snoozed_until(id: str, until: Option<f64>) needs { sql.Db } fails { sql.Error } {
+    let unarchive = if until.is_some() { sql.frag(", archived = 0") } else { sql.frag("") }
+    let _ = sql"UPDATE sessions SET snoozed_until = $until $unarchive WHERE id = $id".exec()?
+}
+
+pub fn set_session_model(id: str, model: Option<str>, provider: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"UPDATE sessions SET model = $model, provider = $provider WHERE id = $id".exec()?
+}
+
+priv const SNOOZING: str = "source = 'portal' AND ended_at IS NULL AND hidden = 0 AND archived = 0 AND snoozed_until IS NOT NULL"
+
+pub fn next_snooze_at(account: str) -> Option<f64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT min(snoozed_until) FROM sessions WHERE ${sql.frag(SNOOZING)} AND ${in_account(account)}".scalar_opt<f64>()?
+}
+
+/// Wakes the chats whose snooze ended and returns them as they were, soonest first. Another server on this home may look
+/// for the same ones, so only those this call woke are returned.
+pub fn wake_due_snoozes(at: f64, account: str) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    let due = sql"SELECT * FROM sessions WHERE ${sql.frag(SNOOZING)} AND snoozed_until <= $at AND ${in_account(account)} ORDER BY snoozed_until ASC".query_as<Session>()?
+    let woken: Vec<Session> = []
+    for row in due {
+        let mine = sql"UPDATE sessions SET snoozed_until = NULL, last_activity_at = $at, woke_at = $at WHERE id = ${row.id} AND ${sql.frag(SNOOZING)} AND snoozed_until <= $at AND ${in_account(account)}".exec()? == 1
+        if mine { woken.push(row.clone()) }
+    }
+    woken
+}
+
+/// Every thread of a chat, including the ones handoffs ended.
+pub fn threads_of_chat(session: Session) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let chat = session.chat_id.clone() ?? ""
+    if chat == "" { return [session.id.clone()] }
+    sql.column<str>(sql"SELECT id FROM sessions WHERE source = ${session.source} AND chat_id = $chat AND ${in_account(session.account_id)}")?
+}
+
+/// Temporary chats idle since `cutoff`. Pinned and snoozed ones are kept.
+pub fn idle_temporary_chats(cutoff: f64) -> Vec<Session> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM sessions WHERE temporary = 1 AND ended_at IS NULL AND pinned = 0 AND snoozed_until IS NULL AND last_activity_at < $cutoff".query_as<Session>()?
+}

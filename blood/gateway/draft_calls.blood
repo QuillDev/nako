@@ -1,0 +1,86 @@
+/// Takes `request_code_change` from a turn to its worker and back. The database thread decides, and the worker asks it again at every step.
+namespace nako_gateway
+
+pub layer DraftGate.Desk(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tools.ToolContext, key: str): DraftGate needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    fn allowed() -> bool { !nako_agent.tools.call_over(ctx) && ask_yes(calls, .MayDraft { ctx: ctx.clone() }) }
+    fn confirmed() -> bool {
+        let until = std.sys.Clock.now() + ERP_CHANGE_NS
+        let next = ask_host(calls, .ConfirmDraft { ctx: ctx.clone() })
+        while next is .Some(.Wait { platform, id }) {
+            if nako_agent.tools.call_over(ctx) || std.sys.Clock.now() >= until { let _ = ask_host(calls, .Drop { platform: platform.clone(), id: id.clone() }); return false }
+            std.sys.Clock.sleep(std.time.millis(25))
+            next = ask_host(calls, .Result { platform: platform.clone(), id: id.clone() })
+        }
+        (match next { .Some(.Done { value }) => value.as_bool() ?? false, _ => false }) && !nako_agent.tools.call_over(ctx) && ask_yes(calls, .MayDraft { ctx: ctx.clone() })
+    }
+    fn claim(value: str) -> bool { ask_yes(calls, .ClaimDraft { ctx: ctx.clone(), key: key.clone(), value: value.clone() }) }
+    fn finish(value: str) { let _ = ask_yes(calls, .SaveDraft { key: key.clone(), value: value.clone() }) }
+}
+
+/// The live turn behind a call, while it may ask for a draft and its sender's own message started it.
+priv fn drafting_turn(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, key: str) -> Option<TurnPlan> {
+    turns.with_mutex { mut t =>
+        let found: Option<TurnPlan> = .None
+        for l in t.live.values_view() { if l.turn.options.key == key && l.plan.drafts && !l.plan.owner && !l.plan.ask.continues { found = .Some(l.plan.clone()) } }
+        found
+    }
+}
+
+priv fn may_draft(ctx: nako_agent.tools.ToolContext, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool needs { sql.Db } {
+    if ctx.platform != "slack" { return false }
+    let p = drafting_turn(turns, ctx.turn) ?? return false
+    try { may_go_on(p) && draft_target(get_config()?, p.ask.session.chat_id ?? "", p.ask.event) is .Some(_) } catch { _ => false }
+}
+
+/// Starts a draft, or answers at once: with this thread's earlier one, or because nobody's current message asks for it.
+priv fn start_draft(ctx: nako_agent.tools.ToolContext, up: HostUp, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let p = drafting_turn(turns, ctx.turn) ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
+    if !may_draft(ctx, turns) { return .Done { value: tool_error(DRAFT_FAILED) } }
+    let c = get_config()?
+    let target = draft_target(c, p.ask.session.chat_id ?? "", p.ask.event) ?? return .Done { value: tool_error(DRAFT_FAILED) }
+    let e = p.ask.event ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
+    let d = e.draft ?? return .Done { value: tool_error(DRAFT_NO_MESSAGE) }
+    let (thread, busy, done) = turns.with_mutex { mut t =>
+        let found: (str, bool, Option<std.json.Value>) = ("", false, .None)
+        for l in t.live.values_view() { if l.turn.options.key == ctx.turn { found = ((l.sent.thread ?? l.sent.id).clone(), l.drafting, l.drafted.clone()) } }
+        found
+    }
+    if thread == "" { return .Done { value: tool_error(DRAFT_FAILED) } }
+    let key = "slack-draft:${e.team}:${d.channel}:$thread"
+    if earlier_draft(target, nako_agent.db.get_kv(key)?) is .Some(said) { return .Done { value: said.clone() } }
+    // Asked twice in one turn, both get the one result.
+    if busy { return match done { .Some(said) => .Done { value: said.clone() }, .None => .Wait { platform: "draft", id: ctx.turn.clone() } } }
+    let model = team_model(c, up.reach, "slack", json_text(target, "preset"), false)?
+    turns.with_mutex { mut t => for id in t.live.keys() { let _ = t.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.drafting = true } } } }
+    .Draft { job: DraftJob { rules: c.prompt("draft.author"), key, target, task: d.text.clone(), root: d.root.clone(), clarification: d.clarification.clone(), retry: p.retry.clone(), actor: p.actor.clone(), session: ctx.session.clone(), routes: model.routes.clone(), effort: model.effort.clone() } }
+}
+
+priv fn take_draft(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, turn: str) -> HostAnswer {
+    turns.with_mutex { mut t =>
+        for l in t.live.values_view() { if l.turn.options.key == turn { return match l.drafted { .Some(said) => HostAnswer.Done { value: said.clone() }, .None => HostAnswer.Wait { platform: "draft", id: turn.clone() } } } }
+        HostAnswer.Done { value: tool_error(DRAFT_FAILED) }
+    }
+}
+
+priv fn answer_draft_ask(ask: HostAsk, turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer needs { sql.Db } {
+    let yes = try {
+        match ask {
+            .MayDraft { ctx } => may_draft(ctx, turns),
+            .ConfirmDraft { ctx } => {
+                if may_draft(ctx, turns) { if ask_write(turns, ctx.turn) is .Some(id) { return .Wait { platform: "write", id } } }
+                false
+            }
+            // One insert decides it, whichever server asks.
+            .ClaimDraft { ctx, key, value } => may_draft(ctx, turns) && sql"INSERT INTO kv(key, value) VALUES($key, $value) ON CONFLICT(key) DO NOTHING".exec()? == 1,
+            .SaveDraft { key, value } => { nako_agent.db.set_kv(key, value)?; true }
+            .EndDraft { ctx, result } => {
+                turns.with_mutex { mut t => for id in t.live.keys() { let _ = t.live.modify(id) { mut l => if l.turn.options.key == ctx.turn { l.drafted = .Some(result.value.clone()); l.no_proposal = result.no_proposal } } } }
+                true
+            }
+            _ => false,
+        }
+    } catch { _ => false }
+    .Done { value: .Bool { value: yes } }
+}

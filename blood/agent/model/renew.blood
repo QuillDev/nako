@@ -1,0 +1,165 @@
+/// Renews the ChatGPT login in a home's auth.json, as `#refreshCodex` in agent/src/providers/auth.ts does.
+/// Each renewal token works once, so a renewal must never be sent twice or lost. The TypeScript takes the same locks only with `NAKO_SHARED_HOME=1`.
+/// Blood servers take turns with `auth.json.renew`, held while the login service answers. `auth.json.lock` is held only to change the file.
+/// A refused renewal looks whether the other Nako already saved a newer login.
+namespace nako_agent.model
+
+priv const CODEX_CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+/// Renewed this long before it expires, so it can't run out during a request.
+priv const RENEW_EARLY_MS: i64 = 300_000
+priv const RENEW_MS: u64 = 10_000
+priv const RENEW_WAIT_NS: u64 = 15_000_000_000
+priv const CHANGE_WAIT_NS: u64 = 5_000_000_000
+priv const OTHER_SAVES_NS: u64 = 2_000_000_000
+priv const LOGIN_MOVED: str = "The ChatGPT login changed while it was renewed. Try again."
+
+/// Takes the bytes SQLite locks for `BEGIN EXCLUSIVE`, which is how the TypeScript holds these files. A plain flock wouldn't see it.
+priv fn lock_as_sqlite(lock: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lock(lock, .RangeExclusive { start: 0x40000000u64, len: 512u64 })?
+}
+
+/// Changes auth.json without another Blood task or server changing it in between. Short, so any thread may wait for it.
+priv fn change_logins<R>(home: str, change: || -> R fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, E } {
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/auth.json.lock"), .ReadWriteCreate, 0o600)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let late = std.sys.Clock.now() + CHANGE_WAIT_NS
+    while true {
+        try { lock_as_sqlite(lock)?; break } catch {
+            std.sys.IoError { kind, path } => if !(kind is .WouldBlock) || std.sys.Clock.now() >= late { fail std.sys.IoError { kind, path } },
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    change()?
+}
+
+priv fn renew_error(why: str) -> ModelError { ModelError { kind: .Other, message: why.clone() } }
+
+/// Whether this server may renew this login.
+priv fn can_renew(reach: Reach, login: Login) -> bool { reach.renews && login.refresh != "" && login.home != "" }
+
+priv fn is_stale(login: Login) -> bool needs { std.sys.Clock } { login.expires_ms > 0 && login.expires_ms - RENEW_EARLY_MS <= now_ms() }
+
+/// Why this login can't be used at all, or "".
+priv fn login_problem(reach: Reach, login: Login) -> str needs { std.sys.Clock } {
+    if login.expires_ms <= 0 || login.expires_ms > now_ms() || can_renew(reach, login) { "" } else if login.refresh == "" { "The ChatGPT login expired. Sign in again" } else { "The ChatGPT login expired, and this server can't renew it" }
+}
+
+/// The home's ChatGPT login, renewed first when it is about to expire. Blocks for as long as that takes.
+priv fn ready_codex(reach: Reach, home: str) -> Login
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    ready_login(reach, codex_login(home) ?? fail renew_error("Sign in with your ChatGPT account"))?
+}
+
+/// This login, renewed first when it is about to expire.
+priv fn ready_login(reach: Reach, login: Login) -> Login
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    if is_stale(login) && can_renew(reach, login) { return renew_codex(reach, login)? }
+    let problem = login_problem(reach, login)
+    if problem != "" { fail renew_error(problem) }
+    login.clone()
+}
+
+/// Replaces `spent`, or answers with the login someone else already replaced it with. A stopped turn doesn't stop this: the answer holds the only new login.
+priv fn renew_codex(reach: Reach, spent: Login) -> Login
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    if !can_renew(reach, spent) { fail renew_error("The ChatGPT login was refused. Sign in again") }
+    let home = spent.home.clone()
+    let lock = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$home/auth.json.renew"), .ReadWriteCreate, 0o600) ?? fail renew_error("The ChatGPT login can't be changed here")
+    defer std.sys.Fs.close_quiet(move lock)
+    let late = std.sys.Clock.now() + RENEW_WAIT_NS
+    while (try lock_as_sqlite(lock)).is_err() {
+        if std.sys.Clock.now() >= late { fail renew_error("The ChatGPT login is still being renewed. Try again.") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let now = saved_codex(home, spent.id) ?? fail renew_error(LOGIN_MOVED)
+    if now.key != spent.key && !is_stale(now) { return now }
+    if now.refresh == "" { fail renew_error("The ChatGPT login expired. Sign in again") }
+    let fresh = try { ask_renewal(reach, now.refresh)? } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => {
+            // The other Nako may have used the token first, and still be saving what it got.
+            let until = std.sys.Clock.now() + if status >= 400 && status < 500 { OTHER_SAVES_NS } else { 0 }
+            while true {
+                if saved_codex(home, spent.id) is .Some(newer) && newer.key != now.key && !is_stale(newer) { return newer }
+                if std.sys.Clock.now() >= until { break }
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+            fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+        }
+    }
+    try { change_logins(home) { keep_renewed(home, now, fresh)? }? } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => fail ModelError { kind, message, status, body, retry_after, limit_bytes },
+        std.sys.IoError { .. } => fail renew_error("The renewed ChatGPT login couldn't be saved. Sign in again"),
+    }
+}
+
+priv struct Renewed { key: str, refresh: str }
+
+/// Never puts a good answer in an error, since it holds the new login.
+priv fn ask_renewal(reach: Reach, refresh: str) -> Renewed
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    let base = if reach.proxy != "" { "${reach.proxy}/openai-auth" } else { "https://auth.openai.com" }
+    if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail renew_error("This server needs the provider proxy to renew the ChatGPT login") }
+    let form = "grant_type=refresh_token&refresh_token=${url_part(refresh)}&client_id=$CODEX_CLIENT"
+    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
+        try {
+            let q = http.ClientRequest.post("$base/oauth/token").with_text_body(form).with_header("content-type", "application/x-www-form-urlencoded")?.with_header("accept", "application/json")?.with_header("user-agent", "nako-bun")?
+            q = q.with_timeout(http.ClientTimeout { connect_ms: RENEW_MS, headers_ms: RENEW_MS, total_ms: RENEW_MS, idle_ms: RENEW_MS })
+            let s = http.HttpStream.open(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(1_000_000) })?
+            defer http.HttpStream.close(move s)
+            let raw = std.text.from_utf8_lossy(s.read_all_bytes()?)
+            if !s.is_ok() { fail http_error("openai-codex token refresh", s.status().to_i64(), if s.status() >= 500 { "" } else { raw }, .None) }
+            let said = std.json.Value.parse(raw) ?? std.json.Value.Null
+            let key = nako_agent.text.trim(text_at(said, "access_token"))
+            if key == "" { fail renew_error("openai-codex token refresh returned no access_token") }
+            let next = nako_agent.text.trim(text_at(said, "refresh_token"))
+            Renewed { key, refresh: if next == "" { refresh.clone() } else { next } }
+        } catch {
+            ModelError { kind, message, status, body, retry_after, limit_bytes } => fail ModelError { kind, message, status, body, retry_after, limit_bytes },
+            _ => fail ModelError { kind: .Connection, message: "The ChatGPT login couldn't be renewed: the connection failed" },
+        }
+    }
+}
+
+/// Saves the new login over the spent one, wherever auth.json holds it. A login signed in or removed meanwhile is left as it is.
+priv fn keep_renewed(home: str, spent: Login, fresh: Renewed) -> Login needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ModelError } {
+    let path = "$home/auth.json"
+    for _ in 0..20 {
+        let before = std.sys.Fs.read_text(path) ?? fail renew_error(LOGIN_MOVED)
+        let auth = std.json.Value.parse(before) ?? fail renew_error(LOGIN_MOVED)
+        let selected = codex_at(auth, home, spent.id) ?? fail renew_error(LOGIN_MOVED)
+        let same = selected.refresh == spent.refresh || selected.key == spent.key
+        let next = "${std.json.format_pretty(with_renewed(auth, spent, fresh, "${(iso_moment(now_ms().to_f64()) ?? "").split(".")[0]}Z").encode()) ?? fail renew_error(LOGIN_MOVED)}\n"
+        // Without `NAKO_SHARED_HOME=1` the TypeScript takes no lock, so it may have saved the file since it was read.
+        if (std.sys.Fs.read_text(path) ?? "") != before { continue }
+        replace_private(path, next) ?? fail renew_error("The renewed ChatGPT login couldn't be saved. Sign in again")
+        return if same { codex_at(std.json.Value.parse(next) ?? std.json.Value.Null, home, spent.id) ?? fail renew_error(LOGIN_MOVED) } else { selected }
+    }
+    fail renew_error(LOGIN_MOVED)
+}
+
+priv fn is_spent(row: std.json.Value, spent: Login) -> bool { row.is_object() && (text_at(row, "refresh_token") == spent.refresh || text_at(row, "access_token") == spent.key) }
+
+/// `auth` with the new pair in place of every copy of the spent one.
+pub fn with_renewed(auth: std.json.Value, spent: Login, fresh: Renewed, at: str) -> std.json.Value {
+    let out = auth.clone()
+    let providers = section(auth, "providers")
+    let entry = section(providers, "openai-codex")
+    if is_spent(section(entry, "tokens"), spent) {
+        let tokens = with_text(with_text(section(entry, "tokens"), "access_token", fresh.key), "refresh_token", fresh.refresh)
+        let next = with_text(nako_agent.mcp.put(entry, "tokens", .Some(tokens)), "last_refresh", at)
+        out = nako_agent.mcp.put(out, "providers", .Some(nako_agent.mcp.put(providers, "openai-codex", .Some(next))))
+    }
+    let pools = section(auth, "credential_pool")
+    let pool = section(pools, "openai-codex")
+    if !pool.is_array() { return out }
+    let rows: Vec<std.json.Value> = []
+    for i in 0..pool.len() {
+        let row = pool.at(i) ?? std.json.Value.Null
+        rows.push(if is_spent(row, spent) { with_text(with_text(with_text(row, "access_token", fresh.key), "refresh_token", fresh.refresh), "last_refresh", at) } else { row })
+    }
+    nako_agent.mcp.put(out, "credential_pool", .Some(nako_agent.mcp.put(pools, "openai-codex", .Some(json_list(rows)))))
+}

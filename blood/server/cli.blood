@@ -1,0 +1,185 @@
+/// The `nako` command. Ported from portal/server/gateway/cli. So far it has the commands for the vault, scheduled jobs and Slack.
+namespace nako_server
+
+priv struct UsageError { why: str }
+
+/// Old units and scripts pass --profile default. What follows -- belongs to another program and stays as it is.
+pub fn command_args(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < argv.len() {
+        if argv[i] == "--" { out.append_cloned(argv.slice(i, argv.len())); return out }
+        if argv[i] == "--profile" && i + 1 < argv.len() && argv[i + 1] == "default" { i += 2; continue }
+        if argv[i] != "--profile=default" { out.push(argv[i].clone()) }
+        i += 1
+    }
+    out
+}
+
+pub fn is_command(args: Vec<str>) -> bool { args.len() > 0 && (args[0] == "secret" || (args[0] == "slack" && args.len() > 1 && (args[1] == "post" || args[1] == "edit" || args[1] == "delete" || args[1] == "download")) || (args[0] == "cron" && (args.len() == 1 || args[1] == "list" || args[1] == "pause" || args[1] == "resume"))) }
+
+priv fn cli_home() -> str needs { std.sys.Env } {
+    let set = std.sys.Env.var("NAKO_BUN_HOME") ?? ""
+    if set != "" { set } else { "${std.sys.Env.var("HOME") ?? ""}/.nako-bun" }
+}
+
+priv fn say_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))? }
+
+/// Everything piped in, without its last newline.
+priv fn piped_value() -> str needs { std.sys.Stdio } fails { std.sys.IoError, UsageError } {
+    let all = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut all)? > 0 {}
+    let text = all.to_str() ?? fail UsageError { why: "The secret isn't text" }
+    if text.ends_with("\r\n") { return text[..text.len() - 2].clone() }
+    if text.ends_with("\n") { text[..text.len() - 1].clone() } else { text }
+}
+
+priv fn padded(s: str, width: u64) -> str { let out = s.clone(); while nako_agent.text.units(out) < width { out.push(" ") }; out }
+
+priv fn table_lines(rows: Vec<Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows {
+        let cells: Vec<str> = []
+        for i in 0..row.len() {
+            let width: u64 = 0
+            for r in rows { width = std.num.max(width, nako_agent.text.units(r[i])) }
+            cells.push(if i + 1 == row.len() { row[i].clone() } else { padded(row[i], width) })
+        }
+        out.push(std.text.join(cells, "  "))
+    }
+    out
+}
+
+priv fn secret_command(args: Vec<str>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.ProcSys }
+    fails { UsageError, Refused, bsqlite.Error, std.sys.IoError, std.os.Errno, std.Malformed, nako_agent.vault.BadToken }
+{
+    let home = cli_home()
+    let split = args.find_index({ a => a == "--" }) ?? args.len()
+    let words: Vec<str> = []
+    let note: Option<str> = .None
+    let i: u64 = 1
+    while i < split {
+        if args[i] == "--note" && i + 1 < split { note = .Some(args[i + 1].clone()); i += 2; continue }
+        if args[i].starts_with("--note=") { note = .Some(args[i][7..].clone()); i += 1; continue }
+        if args[i].starts_with("-") { fail UsageError { why: "Unknown option ${args[i]}" } }
+        words.push(args[i].clone())
+        i += 1
+    }
+    let sub = if words.len() > 0 { words[0].clone() } else { "list" }
+    if sub == "list" {
+        let rows: Vec<Vec<str>> = [["NAME", "ORIGIN", "UPDATED", "NOTE"]]
+        for s in nako_agent.vault.list_secrets(home)? {
+            let at = nako_gateway.iso_time((s.updated_at * 1000.0).to_i64())
+            let day: str = at[..16].clone()
+            rows.push([s.name.clone(), s.origin.clone(), day.replace("T", " "), s.note.clone()])
+        }
+        for line in table_lines(rows) { say_line(line)? }
+        return
+    }
+    if sub != "set" && sub != "get" && sub != "remove" && sub != "run" { fail UsageError { why: "Unknown secret command \"$sub\"" } }
+    if words.len() < 2 { fail UsageError { why: "secret $sub <name>" } }
+    let name = secret_name(words[1])?
+    if sub == "set" {
+        let value = piped_value()?
+        if value == "" { fail UsageError { why: "The secret is empty" } }
+        if value.len() > 65_536 { fail UsageError { why: "Secrets must be under 64 KiB" } }
+        let why = keep_typed(home, name, value, note ?? "")
+        if why != "" { fail UsageError { why } }
+        say_line("stored $name")?
+        return
+    }
+    if sub == "remove" {
+        if !remove_secret(home, name)? { fail UsageError { why: "No secret $name" } }
+        touch_vault(home)?
+        say_line("removed $name")?
+        return
+    }
+    let value = nako_agent.vault.read_secret(home, name)? ?? fail UsageError { why: "No secret $name" }
+    if sub == "get" { say_line(value)?; return }
+    if split + 1 >= args.len() { fail UsageError { why: "secret run <name> -- <command...>" } }
+    let command = args.slice(split + 1, args.len())
+    let program = std.sys.which(command[0], .AllowScripts) ?? fail UsageError { why: "Can't find ${command[0]}" }
+    // This process becomes the command, so its signals, exit code and terminal are the command's own.
+    std.sys.exec_replace(program, command, std.sys.EnvMap.set(std.sys.Env.snapshot(), name, value)?)?
+}
+
+priv fn cron_command(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { UsageError, nako_gateway.Refused, std.sys.IoError } {
+    let home = cli_home()
+    let sub = if args.len() > 1 { args[1].clone() } else { "list" }
+    if sub == "list" {
+        for job in nako_gateway.list_jobs(home)? {
+            let state = nako_gateway.json_text(job, "state") ?? "on"
+            if nako_gateway.json_get(job, "enabled").as_bool() == .Some(false) || state == "paused" { state = "paused" }
+            let when = nako_gateway.json_get(job, "schedule")
+            let kind = nako_gateway.json_text(when, "kind") ?? ""
+            let sched = if kind == "cron" { nako_gateway.json_text(when, "expr") ?? "" } else if kind == "interval" { "every ${nako_gateway.json_get(when, "minutes").encode()}m" } else { nako_gateway.json_text(when, "run_at") ?? "" }
+            say_line("${nako_gateway.job_id(job)}  ${padded(state, 9)} ${padded(sched, 22)} ${nako_gateway.json_text(job, "name") ?? ""}")?
+        }
+        return
+    }
+    if args.len() < 3 { fail UsageError { why: "cron $sub <id-or-name>" } }
+    nako_gateway.set_job_enabled(home, args[2], sub == "resume")?
+    let job = nako_gateway.find_job(home, args[2])? ?? fail UsageError { why: "No cron job \"${args[2]}\"" }
+    say_line("${nako_gateway.job_id(job)} (${nako_gateway.json_text(job, "name") ?? ""}) -> ${nako_gateway.json_text(job, "state") ?? ""}")?
+}
+
+priv fn slack_cli(args: Vec<str>) needs { nako_sqlite.C, nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
+    fails { UsageError, nako_gateway.Refused, sql.Error, std.sys.IoError }
+{
+    let a = nako_gateway.SlackErrand { action: args[1].clone(), target: "", dir: "." }
+    let cwd = std.sys.Fs.read_link("/proc/self/cwd") ?? "/"
+    let words: Vec<str> = []
+    let files: Vec<str> = []
+    let i: u64 = 2
+    while i < args.len() {
+        let name = args[i].clone()
+        i += 1
+        if name == "--no-previews" { a.previews = false; continue }
+        if name != "--file" && name != "--blocks" && name != "--dir" {
+            if name.starts_with("-") { fail UsageError { why: "Unknown option $name" } }
+            words.push(name)
+            continue
+        }
+        if i >= args.len() { fail UsageError { why: "$name needs a value" } }
+        let value = args[i].clone()
+        i += 1
+        if name == "--dir" { a.dir = value; continue }
+        let path = nako_agent.tools.expand_path(value, cwd)
+        if name == "--file" { files.push("MEDIA:$path"); continue }
+        let given = std.json.Value.parse(std.sys.Fs.read_text(path) ?? fail UsageError { why: "Can't read $value" }) ?? fail UsageError { why: "$value isn't JSON" }
+        if !given.is_array() { fail UsageError { why: "$value must hold a list of blocks" } }
+        for j in 0..given.len() { a.blocks.push(given.at(j) ?? std.json.Value.Null) }
+    }
+    let changes = a.action == "edit" || a.action == "delete"
+    if words.len() < (if changes { 2u64 } else { 1u64 }) { fail UsageError { why: "slack ${a.action} ${if a.action == "download" { "<file id or url> [--dir <dir>]" } else if changes { "<channel> <ts>" } else { "<channel>[:<thread_ts>] < message" }}" } }
+    a.target = words[0].clone()
+    if changes { a.ts = words[1].clone() }
+    a.dir = nako_agent.tools.expand_path(a.dir, cwd)
+    if a.action == "post" || a.action == "edit" {
+        let lines: Vec<str> = []
+        let said = piped_value()?
+        if said != "" { lines.push(said) }
+        lines.append_move(files)
+        a.text = std.text.join(lines, "\n")
+        if nako_agent.text.trim(a.text) == "" && a.blocks.len() == 0 { fail UsageError { why: "Nothing to post: pipe the message on stdin" } }
+    }
+    let home = cli_home()
+    let at = nako_gateway.ConnectorProxies { slack: std.sys.Env.var("NAKO_BLOOD_SLACK_API") ?? "", slack_files: std.sys.Env.var("NAKO_BLOOD_SLACK_FILES") ?? "", secure: nako_agent.model.Secure { on: true } }
+    provide { nako_sqlite.OpenAs(std.sys.Env.var("NAKO_BLOOD_DB") ?? "$home/state.db", false) } { say_line(nako_gateway.run_slack_errand(home, at, a)?.encode())? }
+}
+
+/// Runs one command and returns the exit code. `secret run` only returns when it couldn't start.
+pub fn run_cli(args: Vec<str>) -> u8 needs { nako_sqlite.C, nako_tls.C, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.ProcSys, nako_agent.tools.ToolState } {
+    let why: str = try { if args[0] == "cron" { cron_command(args)? } else if args[0] == "slack" { slack_cli(args)? } else { secret_command(args)? }; return 0 } catch {
+        nako_gateway.Refused { why } => why
+        UsageError { why } => why
+        Refused { message, .. } => message
+        nako_agent.vault.BadToken { why } => why
+        std.sys.IoError { kind, path } => "${kind.message()}: $path"
+        std.os.Errno { code } => "Couldn't start the command: system error $code"
+        _ => if args[0] == "slack" { "The database couldn't be read or changed. Check Slack before sending again." } else { "The vault couldn't be read or changed" }
+    }
+    std.sys.Stdio.eprintln(why)
+    1
+}

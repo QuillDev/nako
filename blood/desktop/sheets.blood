@@ -1,0 +1,126 @@
+/// Reading one sheet of an Excel workbook.
+namespace nako_desktop
+
+/// The most a workbook may unpack to.
+priv const MOST_UNPACKED: u64 = 67_108_864
+
+@derive(Copy)
+priv enum CellPart { None, Value, Words }
+
+priv fn scan_of(bytes: Vec<u8>) -> xml.Scanner {
+    let s = xml.Scanner.with_options(xml.Options { max_token_bytes: MOST_UNPACKED })
+    s.push(bytes)
+    s.finish()
+    s
+}
+
+/// The column a cell's place names, from 0. "C7" is 2.
+priv fn column_in(place: str) -> Option<u64> {
+    let n: u64 = 0
+    for i in 0..place.len() {
+        let c = place.byte(i)
+        if c < 'A' || c > 'Z' { break }
+        n = n * 26 + (c - 'A').to_u64() + 1
+        if n > 16384 { return .None }
+    }
+    if n == 0 { .None } else { .Some(n - 1) }
+}
+
+priv fn shared_words(book: zip.Archive, opts: zip.Options) -> Vec<str> fails { zip.Error, xml.Error } {
+    let out: Vec<str> = []
+    if book.find("xl/sharedStrings.xml") is .None { return out }
+    let s = scan_of(book.bytes("xl/sharedStrings.xml", opts)?)
+    let now: str = ""
+    let on = false
+    // How a word is read aloud comes beside it, and isn't shown.
+    let aloud = false
+    while s.next()? is .Token { token } {
+        let buf = s.buffer()
+        match token.kind {
+            .StartTag => if token.named(buf, "t") { on = !aloud } else if token.named(buf, "rPh") { aloud = true },
+            .EndTag => if token.named(buf, "t") { on = false } else if token.named(buf, "rPh") { aloud = false } else if token.named(buf, "si") { out.push(std.mem.replace(mut now, "")) },
+            .EmptyTag => if token.named(buf, "si") { out.push("") },
+            .Text => if on { now.push(xml.decode(token.content(buf))) },
+            .Cdata => if on { now.push(std.text.from_utf8_lossy(token.content(buf))) },
+            _ => (),
+        }
+    }
+    out
+}
+
+/// The sheet at `at`: its name, where its cells are, and how many sheets there are.
+priv fn find_sheet(book: zip.Archive, opts: zip.Options, at: u64) -> Option<(str, str, u64)> fails { zip.Error, xml.Error } {
+    let names: Vec<(str, str)> = []
+    let s = scan_of(book.bytes("xl/workbook.xml", opts)?)
+    while s.next()? is .Token { token } {
+        let buf = s.buffer()
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) || !token.named(buf, "sheet") { continue }
+        if token.attr(buf, "name") is .Some(name) && token.attr(buf, "id") is .Some(id) { names.push((name.value(buf), id.value(buf))) }
+    }
+    if at >= names.len() { return .None }
+    let r = scan_of(book.bytes("xl/_rels/workbook.xml.rels", opts)?)
+    while r.next()? is .Token { token } {
+        let buf = r.buffer()
+        if !(token.kind is .StartTag || token.kind is .EmptyTag) || !token.named(buf, "Relationship") { continue }
+        if token.attr(buf, "Id") is .Some(id) && token.attr(buf, "Target") is .Some(target) && id.value(buf) == names[at].1 {
+            let to = target.value(buf)
+            return .Some((names[at].0.clone(), if to.starts_with("/") { cut(to, 1, to.len()) } else { "xl/$to" }, names.len()))
+        }
+    }
+    .None
+}
+
+priv fn read_sheet(bytes: Vec<u8>, at: u64) -> Option<PreviewPage> fails { zip.Error, xml.Error } {
+    let opts = zip.Options { max_inflated_bytes: MOST_UNPACKED }
+    let book = zip.Archive.from_bytes_with(bytes, opts)?
+    let .Some(found) = find_sheet(book, opts, at)? else { return .None }
+    let shared = shared_words(book, opts)?
+    let page = PreviewPage { table: true, sheet: found.0.clone(), sheets: found.2 }
+    let s = scan_of(book.bytes(found.1, opts)?)
+    let row: u64 = 0
+    let next_row: u64 = 0
+    let column: u64 = 0
+    let next_column: u64 = 0
+    let kind: str = ""
+    let cell: str = ""
+    let part = CellPart.None
+    while s.next()? is .Token { token } {
+        let buf = s.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => if token.named(buf, "row") {
+                let said: Option<u64> = if token.attr(buf, "r") is .Some(r) { (try std.num.parse_u64(r.value(buf))).ok() } else { .None }
+                row = if said is .Some(n) && n > 0 { n - 1 } else { next_row }
+                next_row = row + 1
+                next_column = 0
+            } else if token.named(buf, "c") {
+                column = if token.attr(buf, "r") is .Some(r) { column_in(r.value(buf)) ?? next_column } else { next_column }
+                next_column = column + 1
+                kind = if token.attr(buf, "t") is .Some(t) { t.value(buf) } else { "" }
+                cell = ""
+            } else if token.kind is .StartTag && token.named(buf, "v") { part = .Value } else if token.kind is .StartTag && kind == "inlineStr" && token.named(buf, "t") { part = .Words },
+            .Text => if !(part is .None) { cell.push(xml.decode(token.content(buf))) },
+            .EndTag => {
+                if token.named(buf, "v") || token.named(buf, "t") { part = .None }
+                if !token.named(buf, "c") || cell.len() == 0 { continue }
+                if row >= MOST_ROWS { page.cut = true; break }
+                if column >= MOST_COLUMNS { page.cut = true; continue }
+                if kind == "s" { cell = if (try std.num.parse_u64(cell)).ok() is .Some(n) && n < shared.len() { shared[n].clone() } else { "" } }
+                if kind == "b" { cell = if cell == "1" { "true" } else { "false" } }
+                while page.rows.len() <= row { page.rows.push([]) }
+                while page.rows[row].len() <= column { page.rows[row].push("") }
+                page.rows[row][column] = cut(cell, 0, cell.floor_char_boundary(std.num.min(cell.len(), MOST_CELL)))
+            },
+            _ => (),
+        }
+    }
+    .Some(page)
+}
+
+/// The start of the sheet at `at`, or nothing when the workbook can't be read.
+pub fn sheet_of(bytes: Vec<u8>, at: u64) -> Option<PreviewPage> { (try read_sheet(bytes, at)).ok() ?? .None }
+
+/// The first rows of a workbook for its tile, with a tab between cells.
+pub fn rows_of(bytes: Vec<u8>) -> str {
+    let .Some(page) = sheet_of(bytes, 0) else { return "" }
+    std.text.join([std.text.join([c.replace("\t", " ").replace("\n", " ") for c in page.rows[i]], "\t") for i in 0..std.num.min(page.rows.len(), 8)], "\n")
+}

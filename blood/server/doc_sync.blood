@@ -1,0 +1,416 @@
+/// Keeps the document store in step with Google Drive. Ported from docs/sync-drive.ts and docs/sync.ts.
+/// Its place in Drive's changes is its own, in the store's index. Drive comments keep theirs elsewhere.
+namespace nako_server
+
+priv const SYNC_LOG_BYTES: u64 = 2_097_152
+priv const ALERT_AFTER: i64 = 3
+priv const ALERT_AGAIN_S: f64 = 1800.0
+
+/// One account's sync. `failed` and `dirty` are the files to try again, by id.
+pub struct DriveSync {
+    login: str, account: str, rules: ChunkRules, scope: DocScope, failed: Map<str, std.json.Value>, dirty: Map<str, std.json.Value>,
+    mode: str = "incremental", seen: i64 = 0, pulled: i64 = 0, moved: i64 = 0, removed: i64 = 0, skipped: i64 = 0, left_alone: Vec<std.json.Value> = [], errors: Vec<std.json.Value> = [], token: str = "",
+}
+
+priv fn load_queue(key: str) -> Map<str, std.json.Value> needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, std.json.Value> = Map.new()
+    if (std.json.Value.parse(sync_state(key)?) ?? std.json.Value.Null) is .Object { keys, values } { for i in 0..keys.len() { out.insert(keys[i].clone(), values[i].clone()) } }
+    out
+}
+
+priv fn save_queue(key: str, queue: Map<str, std.json.Value>) needs { sql.Db } fails { sql.Error } {
+    let ids = queue.keys()
+    ids.sort()
+    set_sync_state(key, js_object([(id.clone(), queue.lookup(id) ?? std.json.Value.Null) for id in ids]).encode())?
+}
+
+priv fn DriveSync.settled(mut y: DriveSync, file: str) { let _ = y.failed.remove(file); let _ = y.dirty.remove(file) }
+
+priv fn DriveSync.note_dirty(mut y: DriveSync, file: str, d: DirtyDoc) needs { std.sys.Clock } {
+    let row: Vec<(str, std.json.Value)> = [("doc_id", js_text(d.id)), ("rel_dir", js_text(d.dir)), ("dirty_files", nako_gateway.json_strings(d.files)), ("flagged_at", js_text(now_iso()))]
+    y.dirty.insert(file.clone(), js_object(row))
+    let shown: Vec<(str, std.json.Value)> = [("file_id", js_text(file))]
+    for (k, v) in row { shown.push((k.clone(), v.clone())) }
+    y.left_alone.push(js_object(shown))
+}
+
+priv fn DriveSync.note_failed(mut y: DriveSync, file: str, name: str, why: str, retry: bool) needs { std.sys.Clock } {
+    let before = y.failed.lookup(file) ?? std.json.Value.Null
+    let called = first_filled([name.clone(), nako_gateway.json_text(before, "name") ?? ""])
+    let tries = (nako_gateway.json_get(before, "attempts").as_i64() ?? 0) + 1
+    y.failed.insert(file.clone(), js_object([("name", js_text(called)), ("error", js_text(why)), ("failed_at", js_text(now_iso())), ("attempts", std.json.Value.from_i64(tries))]))
+    let shown: Vec<(str, std.json.Value)> = [("file_id", js_text(file)), ("name", js_text(called)), ("error", js_text(why))]
+    if retry { shown.push(("retry", js_flag(true))) }
+    y.errors.push(js_object(shown))
+}
+
+/// Takes a document out of the store, unless someone changed its files.
+priv fn DriveSync.drop_doc(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, file: str, reason: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
+{
+    let id = drive_doc_id(y.account, file)
+    let there = match stored_doc(id)? { .Some(d) => d.trashed == 0, .None => false }
+    if !there { y.skipped += 1; y.settled(file); return }
+    try { s.trash(id, reason)? } catch {
+        DirtyDoc { id: doc, dir, files } => { y.note_dirty(file, DirtyDoc { id: doc, dir, files }); return }
+        StoreFault { why } => fail StoreFault { why },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        err => fail err,
+    }
+    y.removed += 1
+    y.settled(file)
+}
+
+/// Reads a file into the store. A failure is noted, to be tried again next time.
+priv fn DriveSync.take_file(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, file: str, given: Option<std.json.Value>, reason: str, retry: bool)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError, sql.Error }
+{
+    let name = match given { .Some(m) => nako_gateway.json_text(m, "name") ?? "", .None => "" }
+    let why = try {
+        let meta = match given { .Some(m) => m.clone(), .None => file_meta(y.login, file)? }
+        if nako_gateway.json_flag(meta, "trashed") { y.drop_doc(s, realm, file, "Trashed in Drive")?; return }
+        if nako_gateway.json_text(meta, "mimeType") == .Some(FOLDER_MIME.clone()) { keep_folder(y.account, file, nako_gateway.json_text(meta, "name") ?? file, file_parents(meta), false)? }
+        else { s.pull(realm, y.login, y.account, meta, reason, y.rules)? }
+        ""
+    } catch {
+        DirtyDoc { id, dir, files } => { y.note_dirty(file, DirtyDoc { id, dir, files }); return }
+        GoogleFault { why: said, .. } => said,
+        StoreFault { why: said } => said,
+        std.sys.IoError { kind, .. } => "The document couldn't be saved: ${kind.message()}",
+        _ => "The document index couldn't be written",
+    }
+    if why != "" { y.note_failed(file, name, why, retry); return }
+    y.pulled += 1
+    y.settled(file)
+}
+
+priv fn DriveSync.stopping(y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>) fails { StoreFault } { if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } } }
+
+/// Everything under a folder.
+priv fn DriveSync.walk(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, top: str)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, StoreFault, std.sys.IoError, sql.Error }
+{
+    let about = file_meta(y.login, top)?
+    let gone = nako_gateway.json_flag(about, "trashed")
+    keep_folder(y.account, top, nako_gateway.json_text(about, "name") ?? top, file_parents(about), gone)?
+    if gone { return }
+    let queue: Vec<str> = [top.clone()]
+    let next: u64 = 0
+    while next < queue.len() {
+        let folder = queue[next].clone()
+        next += 1
+        for child in folder_children(y.login, folder)? {
+            y.stopping(s, realm)?
+            let id = nako_gateway.json_text(child, "id") ?? continue
+            if nako_gateway.json_text(child, "mimeType") != .Some(FOLDER_MIME.clone()) { y.take_file(s, realm, id, .Some(child.clone()), "Bootstrap", false)?; continue }
+            let above = file_parents(child)
+            keep_folder(y.account, id, nako_gateway.json_text(child, "name") ?? id, if above.len() > 0 { above } else { [folder.clone()] }, false)?
+            if !queue.contains(id) { queue.push(id) }
+        }
+    }
+}
+
+/// Moves or drops what is under a folder that changed, then reads it again.
+priv fn DriveSync.folder_changed(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, StoreFault, std.sys.IoError, sql.Error }
+{
+    let gone = match stored_folder(y.account, id)? { .Some(f) => f.trashed != 0, .None => true }
+    for d in stored_drive_docs(y.account)? {
+        y.stopping(s, realm)?
+        let parents = json_words(d.parents_json)
+        if !y.scope.files.contains(d.remote_id) && (!is_in_folders(y.account, y.scope, parents)? || (gone && parents.contains(id))) { y.drop_doc(s, realm, d.remote_id, "Parent folder moved out of scope or trashed")?; continue }
+        y.place_doc(s, realm, d.remote_id, d.doc_id, parents)?
+    }
+    if !gone && is_in_folders(y.account, y.scope, [id.clone()])? { y.walk(s, realm, id)? }
+}
+
+/// Moves a document to where its folders are now. False when it was there.
+priv fn DriveSync.place_doc(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, file: str, doc: str, parents: Vec<str>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error } {
+    let went = try { s.move_doc(y.account, doc, folder_path(y.account, parents)?, parents)? } catch {
+        DirtyDoc { id, dir, files } => { y.note_dirty(file, DirtyDoc { id, dir, files }); return true }
+        StoreFault { why } => fail StoreFault { why },
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+        err => fail err,
+    }
+    if went { y.moved += 1 }
+    went
+}
+
+/// `meta` is what Drive says of the file now.
+priv fn DriveSync.file_changed(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, file: str, meta: std.json.Value, removed: bool, reason: str, retry: bool)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError, sql.Error }
+{
+    if removed || nako_gateway.json_flag(meta, "trashed") { y.drop_doc(s, realm, file, "Removed/trashed in Drive")?; return }
+    let parents = file_parents(meta)
+    let _ = learn_folders(y.login, y.account, parents)?
+    if !y.scope.files.contains(file) && !is_in_folders(y.account, y.scope, parents)? { y.drop_doc(s, realm, file, "Moved out of scope")?; return }
+    let id = drive_doc_id(y.account, file)
+    if !y.failed.contains(file) && !y.dirty.contains(file) && stored_doc(id)? is .Some(d) {
+        let sum = nako_gateway.json_text(meta, "md5Checksum") ?? ""
+        let same = d.trashed == 0 && d.modified_time == (nako_gateway.json_text(meta, "modifiedTime") ?? "") && d.version == cell_text(nako_gateway.json_get(meta, "version")) && (sum == "" || d.md5_checksum == sum)
+        let name = nako_gateway.json_text(meta, "name") ?? ""
+        let kept = same && (name == "" || d.name == name)
+        if kept { if !y.place_doc(s, realm, file, id, parents)? { y.skipped += 1 }; return }
+    }
+    y.take_file(s, realm, file, .Some(meta.clone()), reason, retry)?
+}
+
+priv fn DriveSync.first_read(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, StoreFault, std.sys.IoError, sql.Error }
+{
+    y.mode = "bootstrap"
+    // Asked for first, so what changes during the read is seen next time.
+    let token = start_token(y.login, "")?
+    let folders = y.scope.folders.clone()
+    folders.sort()
+    for id in folders { y.walk(s, realm, id)? }
+    let files = y.scope.files.clone()
+    files.sort()
+    for id in files { y.stopping(s, realm)?; y.take_file(s, realm, id, .None, "Bootstrap", false)? }
+    y.token = token
+}
+
+priv fn DriveSync.follow(mut y: DriveSync, s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, from: str)
+    needs { GoogleWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, StoreFault, std.sys.IoError, sql.Error }
+{
+    let changes: Vec<std.json.Value> = []
+    let page = from.clone()
+    y.token = from.clone()
+    while page != "" {
+        let said = list_changes(y.login, page, "")?
+        changes.append_move(json_items(nako_gateway.json_get(said, "changes")))
+        y.token = first_filled([nako_gateway.json_text(said, "newStartPageToken") ?? "", y.token])
+        page = nako_gateway.json_text(said, "nextPageToken") ?? ""
+    }
+    y.seen = changes.len().to_i64()
+    let handled: Vec<str> = []
+    // Folders first, so files are judged by where those are now.
+    for folders in [true, false] {
+        for c in changes {
+            let meta = nako_gateway.json_get(c, "file")
+            if (nako_gateway.json_text(meta, "mimeType") == .Some(FOLDER_MIME.clone())) != folders { continue }
+            let id = first_filled([nako_gateway.json_text(c, "fileId") ?? "", nako_gateway.json_text(meta, "id") ?? ""])
+            if id == "" { continue }
+            y.stopping(s, realm)?
+            let removed = nako_gateway.json_flag(c, "removed")
+            if !folders { handled.push(id.clone()); y.file_changed(s, realm, id, meta, removed, "Sync", false)?; continue }
+            keep_folder(y.account, id, nako_gateway.json_text(meta, "name") ?? id, file_parents(meta), removed || nako_gateway.json_flag(meta, "trashed"))?
+            y.folder_changed(s, realm, id)?
+        }
+    }
+    let again = y.failed.keys()
+    for id in y.dirty.keys() { if !again.contains(id) { again.push(id.clone()) } }
+    again.sort()
+    for id in again {
+        if handled.contains(id) { continue }
+        y.stopping(s, realm)?
+        let meta = try { file_meta(y.login, id)? } catch { GoogleFault { why, .. } => { y.note_failed(id, "", why, true); continue } }
+        y.file_changed(s, realm, id, meta, false, "Sync-retry", true)?
+    }
+}
+
+priv fn DriveSync.report(y: DriveSync, ms: i64) -> std.json.Value {
+    js_object([
+        ("account", js_text(y.account)), ("mode", js_text(y.mode)), ("changes_seen", std.json.Value.from_i64(y.seen)), ("pulled", std.json.Value.from_i64(y.pulled)), ("moved", std.json.Value.from_i64(y.moved)), ("removed", std.json.Value.from_i64(y.removed)), ("skipped", std.json.Value.from_i64(y.skipped)),
+        ("dirty_skipped", nako_gateway.json_list(y.left_alone)), ("pending_retries", std.json.Value.from_i64(y.failed.len().to_i64())), ("errors", nako_gateway.json_list(y.errors)), ("duration_ms", std.json.Value.from_i64(ms)), ("start_page_token", js_text(y.token)),
+    ])
+}
+
+/// Syncs one account. Its place in the changes moves on only when the whole pass got through.
+pub fn sync_drive_account(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, account: str, rules: ChunkRules) -> DriveSync
+    needs { nako_sqlite.C, GoogleWeb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { GoogleFault, StoreFault, std.sys.IoError, sql.Error }
+{
+    provide { nako_sqlite.OpenAs("${s.root}/index.sqlite", false) } {
+        let (place, failed, dirty) = ("drive_start_page_token:$account", "failed_pulls:$account", "dirty_docs:$account")
+        let y = DriveSync { login: account.clone(), account: account.clone(), rules: rules.clone(), scope: s.scope(account)?, failed: load_queue(failed)?, dirty: load_queue(dirty)? }
+        let from = sync_state(place)?
+        if from == "" { y.first_read(s, realm)? } else { y.follow(s, realm, from)? }
+        set_sync_state(place, y.token)?
+        save_queue(failed, y.failed)?
+        save_queue(dirty, y.dirty)?
+        y
+    }
+}
+
+// Health
+
+/// `label` names the source to the owner. Counts failures in a row, and answers what to tell the owner: after the third, then every half hour, and once it works again.
+priv fn sync_health(label: str, before: std.json.Value, errors: Vec<str>, at: str, now_s: f64) -> (std.json.Value, str) {
+    let failures = nako_gateway.json_get(before, "consecutive_failures").as_i64() ?? 0
+    let told = nako_gateway.json_get(before, "last_alert_ts").as_f64() ?? 0.0
+    let alerting = nako_gateway.json_flag(before, "alerting")
+    let good = nako_gateway.json_text(before, "last_success_at") ?? ""
+    let last = ""
+    let alert = ""
+    if errors.len() > 0 {
+        failures += 1
+        last = nako_agent.text.head(std.text.join(errors, "; "), 400)
+        if failures >= ALERT_AFTER && now_s - told >= ALERT_AGAIN_S { told = now_s; alerting = true; alert = "$label doc sync failed $failures times in a row: $last" }
+    } else {
+        if alerting { alert = "$label doc sync recovered and is healthy again." }
+        failures = 0
+        alerting = false
+        good = at.clone()
+    }
+    let out: Vec<(str, std.json.Value)> = [("consecutive_failures", std.json.Value.from_i64(failures)), ("last_alert_ts", json_float(told)), ("alerting", js_flag(alerting)), ("last_error", js_text(last)), ("last_sync_at", js_text(at))]
+    if good != "" { out.push(("last_success_at", js_text(good))) }
+    (js_object(out), alert)
+}
+
+/// The whole health file. The other source's part stays as it is, and the top sums up both for the document list.
+priv fn all_health(file: std.json.Value, source: str, mine: std.json.Value) -> std.json.Value {
+    let old = nako_gateway.json_get(file, "providers")
+    let parts = if old is .Object { .. } { nako_gateway.json_with(old, source, mine) } else { js_object([(source.clone(), mine.clone())]) }
+    let failures: i64 = 0
+    let told = 0.0
+    let alerting = false
+    let errors: Vec<str> = []
+    let (synced, good) = ("", "")
+    if parts is .Object { values, .. } {
+        for i in 0..values.len() {
+            let p = values[i].clone()
+            failures = std.num.max<i64>(failures, nako_gateway.json_get(p, "consecutive_failures").as_i64() ?? 0)
+            let t = nako_gateway.json_get(p, "last_alert_ts").as_f64() ?? 0.0
+            if t > told { told = t }
+            alerting = alerting || nako_gateway.json_flag(p, "alerting")
+            let why = nako_gateway.json_text(p, "last_error") ?? ""
+            if why != "" { errors.push(why) }
+            let (a, b) = (nako_gateway.json_text(p, "last_sync_at") ?? "", nako_gateway.json_text(p, "last_success_at") ?? "")
+            if a > synced { synced = a }
+            if b > good { good = b }
+        }
+    }
+    let out: Vec<(str, std.json.Value)> = [("providers", parts), ("consecutive_failures", std.json.Value.from_i64(failures)), ("alerting", js_flag(alerting)), ("last_alert_ts", json_float(told)), ("last_error", js_text(std.text.join(errors, "; ")))]
+    if synced != "" { out.push(("last_sync_at", js_text(synced))) }
+    if good != "" { out.push(("last_success_at", js_text(good))) }
+    js_object(out)
+}
+
+/// Syncs every account in the store's settings, and notes how it went. Answers what to tell the owner, or "".
+/// `has_login` says whether an account is signed in.
+pub fn sync_documents(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, rules: ChunkRules, has_login: |str| -> str) -> str
+    needs { nako_sqlite.C, GoogleWeb, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { StoreFault, std.sys.IoError }
+{
+    let lock = s.lock(realm)?
+    defer { let _ = (try std.sys.Fs.remove(lock)).ok() }
+    let (results, warnings, errors): (Vec<std.json.Value>, Vec<str>, Vec<str>) = ([], [], [])
+    try {
+        s.prepare()?
+        let accounts = nako_gateway.json_get(s.config()?, "accounts")
+        if accounts is .Object { keys, .. } { for i in 0..keys.len() {
+            let account = keys[i].clone()
+            let missing = has_login(account)
+            if missing != "" { warnings.push("$account: $missing"); continue }
+            let began = std.sys.Clock.now()
+            let why = try {
+                let y = sync_drive_account(s, realm, account, rules)?
+                results.push(y.report(((std.sys.Clock.now() - began) / 1_000_000).to_i64()))
+                if y.left_alone.len() > 0 { warnings.push("$account: ${y.left_alone.len()} dirty doc(s) skipped") }
+                if y.errors.len() > 0 { "${y.errors.len()} file error(s), first=${nako_agent.text.head(nako_gateway.json_text(y.errors[0], "error") ?? "", 120)}" } else { "" }
+            } catch {
+                GoogleFault { why: said, .. } => said,
+                StoreFault { why: said } => said,
+                std.sys.IoError { kind, .. } => "The document store couldn't be used: ${kind.message()}",
+                _ => "The document index couldn't be used",
+            }
+            // Stopping isn't a failure.
+            if is_closing(realm) { return "" }
+            if why != "" { errors.push("$account: $why") }
+        } }
+    } catch {
+        StoreFault { why } => errors.push("gdrive: $why"),
+        std.sys.IoError { kind, .. } => errors.push("gdrive: ${kind.message()}"),
+        _ => errors.push("gdrive: The document index couldn't be opened"),
+    }
+    s.note_pass("gdrive", "Google Drive", nako_gateway.json_list(results), warnings, errors)?
+}
+
+/// Logs a pass and counts it in the source's health. Answers what to tell the owner, or "".
+pub fn DocStore.note_pass(s: DocStore, source: str, label: str, result: std.json.Value, warnings: Vec<str>, errors: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let at = now_iso()
+    let _: Option<()> = try log_sync(s.root, js_object([("ts", js_text(at)), ("source", js_text(source)), ("result", result.clone()), ("warnings", nako_gateway.json_strings(warnings)), ("errors", nako_gateway.json_strings(errors))]))
+    let file = read_json("${s.root}/sync_health.json")
+    let (mine, alert) = sync_health(label, nako_gateway.json_get(nako_gateway.json_get(file, "providers"), source), errors, at, nako_agent.db.now())
+    let temp = "${s.root}/sync_health.json.tmp.${std.sys.Process.pid()}"
+    std.sys.write_text(temp, pretty(all_health(file, source, mine)))?
+    std.sys.Fs.rename(temp, "${s.root}/sync_health.json")?
+    alert
+}
+
+priv fn log_sync(root: str, line: std.json.Value) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/sync.log"
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) { if st.len > SYNC_LOG_BYTES { std.sys.Fs.rename(path, "$path.1")? } }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 0o644)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, "${line.encode()}\n")?
+}
+
+// The timer
+
+/// `module` is the one whose documents it syncs.
+pub struct DocTimer { pub module: str = "drive_sync", look: u64 = 0, due: u64 = 0, settings: str = "" }
+
+/// `values` are the module's own settings, and `config` everything saved.
+priv struct DocSettings { seconds: u64, target: str, values: std.json.Value, config: std.json.Value }
+
+/// How often to sync and where alerts go. None while the module is off or its settings don't work.
+priv fn document_settings(site: Site, module: str) -> Option<DocSettings> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let config = module_config(site, module) ?? return .None
+    let one = listed_modules(site.home).find({ l => l.spec.name == module }) ?? return .None
+    if settings_problem(one, config, vault_names(site.home) ?? [], site.home).is_some() { return .None }
+    let s = read_settings(one.spec, nako_gateway.json_get(saved_module(config, module), "settings")) ?? return .None
+    let to = nako_agent.text.trim(nako_gateway.json_text(s, "alert_target") ?? "")
+    .Some(DocSettings { seconds: std.num.max<u64>((nako_gateway.json_get(s, "interval_seconds").as_f64() ?? 120.0).to_u64(), 15), target: if to == "" { "portal:inbox" } else { to }, values: s, config })
+}
+
+/// Whether a sync should start now. It takes a spare thread for it, and waits for the next look without one.
+/// The first comes a whole interval after the start, as in the TypeScript.
+pub fn DocTimer.is_due(mut t: DocTimer, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> bool needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let now = std.sys.Clock.now()
+    if !site.background || now < t.look { return false }
+    t.look = now + 5 * SECOND
+    let .Some(set) = document_settings(site, t.module) else { t.settings = ""; return false }
+    if t.module == "erp" && !nako_gateway.json_flag(set.values, "sync_enabled") { t.settings = ""; return false }
+    let seconds = set.seconds
+    let wanted = "$seconds ${set.target}"
+    if wanted != t.settings { t.settings = wanted; t.due = now + seconds * SECOND }
+    if now < t.due || realm.with_mutex({ mut r => r.nakopass.syncing }) || !nako_agent.tools.ToolState.take_thread() { return false }
+    t.due = now + seconds * SECOND
+    realm.with_mutex { mut r => r.nakopass.syncing = true }
+    true
+}
+
+/// Whether there is anything to sync with: the store's settings, or a Google login.
+priv fn has_drive(site: Site) -> bool needs { std.sys.Fs } {
+    is_there("${site.doc_store}/config.json") || is_there("${site.home}/google_token.json")
+        || (std.sys.Fs.list("${site.home}/google_tokens") ?? []).any({ e => e.name.ends_with(".json") && !e.name.ends_with(".client.json") && !e.name.ends_with(".pending.json") })
+}
+
+/// One sync on the thread `is_due` took.
+pub fn run_documents(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, calls: std.sync.Channel<nako_gateway.HostCall>)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    defer { nako_agent.tools.ToolState.give_thread(); realm.with_mutex { mut r => r.nakopass.syncing = false } }
+    if !has_drive(site) { return }
+    let target = match document_settings(site, "drive_sync") { .Some(set) => set.target.clone(), .None => return }
+    let s = DocStore { root: site.doc_store.clone(), env: nako_agent.tools.ToolState.env() }
+    let alert = try {
+        let rules = ChunkRules.compile()?
+        provide { GoogleWeb.Https(site) } {
+            sync_documents(s, realm, rules, { account =>
+                let files = login_files(site, account) ?? ("", "")
+                if files.0 != "" && is_there(files.0) { "" } else { "missing token file at ${files.0}" }
+            })?
+        }
+    } catch {
+        StoreFault { why } => { std.sys.Stdio.eprintln("document sync: $why"); return }
+        _ => { std.sys.Stdio.eprintln("document sync: the document store couldn't be used"); return }
+    }
+    tell_sync(calls, target, alert)
+}
+
+priv fn tell_sync(calls: std.sync.Channel<nako_gateway.HostCall>, target: str, alert: str) needs { std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    if alert == "" { return }
+    let why = nako_gateway.notify_owner(calls, target, alert, HELPERS_OVER)
+    if why != "" { std.sys.Stdio.eprintln("document sync: an alert couldn't be sent: $why") }
+}

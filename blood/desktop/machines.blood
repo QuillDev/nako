@@ -1,0 +1,179 @@
+/// Personal computers shared with Nako, above the hosted desktops.
+namespace nako_desktop
+
+/// `state` is available, online or offline.
+@derive(std.Json)
+pub struct Machine { pub id: str, pub name: str, pub platform: str, pub state: str, pub terminal: bool = false }
+
+pub struct Machines {
+    pub rows: Option<Vec<Machine>> = .None,
+    pub loading: bool = false,
+    /// When to load again.
+    pub due: u64 = 0,
+    /// The computer being stopped or removed.
+    pub busy: str = "",
+    /// Why the list didn't load, and why the last change failed.
+    pub offline: str = "",
+    pub error: str = "",
+}
+
+pub enum MachineOp { Open(str), Stop(str), Remove(str) }
+
+priv const SECOND_NS: u64 = 1_000_000_000
+
+priv fn machine_of(s: State, id: str) -> Option<Machine> {
+    for m in s.machines.rows ?? [] { if m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+priv fn machines_online(s: State) -> bool { s.linked && s.machines.offline.len() == 0 }
+
+pub fn act_machine(mut s: State, move op: MachineOp) {
+    match move op {
+        .Open(id) => {
+            let .Some(m) = machine_of(s, id) else { return }
+            if !machines_online(s) || s.machines.busy.len() > 0 || m.state != "available" { return }
+            open_viewer(mut s, m.name, id, id)
+        },
+        .Stop(id) => change_machine(mut s, id, "stop"),
+        .Remove(id) => if machine_of(s, id) is .Some(_) { s.modal = .RemoveMachine { id } },
+    }
+}
+
+pub fn change_machine(mut s: State, id: str, verb: str) {
+    if s.machines.busy.len() > 0 || machine_of(s, id) is .None { return }
+    s.machines.busy = id.clone()
+    s.desk_asks.push(.DoMachine { id: id.clone(), verb: verb.clone() })
+}
+
+pub fn poll_machines(mut s: State) needs { std.sys.Clock } {
+    if s.tab != "desktops" || !s.linked || s.machines.loading || std.sys.Clock.now() < s.machines.due { return }
+    s.machines.loading = true
+    s.machines.due = std.num.max(s.machines.due, 1)
+    s.desk_asks.push(.LoadMachines)
+}
+
+pub fn machines_read(mut s: State, rows: Option<Vec<Machine>>, error: str) needs { std.sys.Clock } {
+    s.machines.loading = false
+    // A change since the request may have made this list wrong.
+    if s.machines.due == 0 { return }
+    if rows is .Some(_) { s.machines.rows = rows.clone() }
+    s.machines.offline = error.clone()
+    s.machines.due = std.sys.Clock.now() + if error.len() > 0 { 30 * SECOND_NS } else { 5 * SECOND_NS }
+}
+
+pub fn machine_changed(mut s: State, id: str, verb: str, error: str) {
+    s.machines.busy = ""
+    s.machines.error = error.clone()
+    s.machines.due = 0
+    if error.len() > 0 { return }
+    let left: Vec<Machine> = []
+    for m in s.machines.rows ?? [] {
+        if m.id != id { left.push(m.clone()) } else if verb == "stop" { left.push(Machine { state: "online", terminal: false, ..m.clone() }) }
+    }
+    s.machines.rows = .Some(left)
+}
+
+priv fn draw_machine(s: State, mut v: ui.View<Msg>, m: Machine, narrow: bool) needs { Theme } {
+    let shared = m.state == "available"
+    let online = machines_online(s)
+    let free = s.machines.busy.len() == 0
+    let platform: str = if m.platform == "macos" { "macOS" } else { "Windows" }
+    let (rgb, status): (u32, str) = if !online { (MUTED, "$platform · Status unavailable") }
+        else if shared { (SUCCESS, "${if m.terminal { "Screen control and terminal" } else { "Screen control" }} · Only you") }
+        else if m.state == "offline" { (MUTED, "$platform · Offline") }
+        else { (WARNING, "$platform · Online · Not shared") }
+    v.col("machine-${m.id}", ui.Box { gap: 8.0, pad: ui.Insets.xy(0.0, 8.0) }) { mut v =>
+        v.row("line", ui.Box { h: .Fixed(35.0), gap: 10.0, align: .Center }) { mut v =>
+            v.row("info", ui.Box { gap: 12.0, align: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: if shared && online && free { veil(0.06) } else { .None } }) }) { mut v =>
+                if shared && online && free { v.on_click(.Machine(.Open(m.id.clone()))) }
+                icon_in(s, mut v, "icon", "monitor", 20.0, 0.6)
+                v.col("words", ui.Box { gap: 3.0 }) { mut v =>
+                    v.row("title", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        dot_in(mut v, "dot", rgb, 7.0)
+                        line_in(mut v, "name", m.name, 13.0, SANS_MEDIUM, TEXT)
+                    }
+                    words_in(mut v, "status", status, 11.0, SANS, MUTED)
+                }
+            }
+            if shared && !narrow { draw_machine_buttons(mut v, m, online && free, free) }
+            v.row("remove", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, hover_bg: if free { veil(0.06) } else { .None } }) }) { mut v =>
+                if free { v.on_click(.Machine(.Remove(m.id.clone()))) }
+                v.describe(0, "Remove ${m.name}")
+                icon_in(s, mut v, "icon", "trash", 16.0, if free { 1.0 } else { 0.5 })
+            }
+        }
+        if shared && narrow { v.row("below", ui.Box { gap: 10.0, align: .Center }) { mut v => draw_machine_buttons(mut v, m, online && free, free) } }
+    }
+}
+
+priv fn draw_machine_buttons(mut v: ui.View<Msg>, m: Machine, opens: bool, free: bool) needs { Theme } {
+    pill_button(mut v, "open", "Open", false, opens, .Machine(.Open(m.id.clone())))
+    v.row("stop", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, border_w: 1.0, border: veil(0.08), hover_bg: if free { veil(0.06) } else { .None }, pad: ui.Insets.xy(14.0, 0.0), opacity: if free { 1.0 } else { 0.5 } }) }) { mut v =>
+        if free { v.on_click(.Machine(.Stop(m.id.clone()))) }
+        words_in(mut v, "text", "Stop sharing", 13.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+pub fn draw_machines(s: State, mut v: ui.View<Msg>, width: f32) needs { Theme } {
+    let m = s.machines
+    v.col("machines", ui.Box {}) { mut v =>
+        v.col("rows", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 7.0 } }) { mut v =>
+            let wrong = if m.error.len() > 0 { m.error.clone() } else { m.offline.clone() }
+            if wrong.len() > 0 { problem(s, mut v, wrong) }
+            let .Some(rows) = m.rows else {
+                if m.offline.len() == 0 {
+                    grey_bar(mut v, "first", 160.0, 12.0, 6.0)
+                    grey_bar(mut v, "second", 96.0, 12.0, 6.0)
+                }
+                return
+            }
+            if rows.len() == 0 && m.offline.len() == 0 { v.text_box("none", "Sign in to Nako on a Mac or Windows PC to add a computer.", .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(MUTED), font: ui.Font.sized(13.0, SANS) })) }
+            for one in rows { draw_machine(s, mut v, one, width < 620.0) }
+        }
+        rule(mut v, "line")
+    }
+}
+
+pub fn draw_remove_machine(s: State, mut v: ui.View<Msg>, id: str) needs { Theme } {
+    let known = machine_of(s, id)
+    let name: str = if known is .Some(m) { m.name.clone() } else { "computer" }
+    // Two lines, broken where the Rust app breaks them.
+    draw_warning(s, mut v, 420.0, "Remove $name?", ["Sharing will stop. To add this computer again, pair it", "from the desktop app on that computer."], "Remove", known is .Some(_) && s.machines.busy.len() == 0)
+}
+
+/// Asks before something is gone for good.
+pub fn draw_warning(s: State, mut v: ui.View<Msg>, w: f32, title: str, lines: [str], label: str, enabled: bool) needs { Theme } {
+    overlay_card(mut v, w) { mut v =>
+        v.row("head", ui.Box { gap: 12.0, pad: ui.Insets { left: 20.0, top: 20.0, right: 18.0, bottom: 16.0 } }) { mut v =>
+            v.col("words", ui.Box { gap: 4.0 }) { mut v =>
+                v.text_box("title", title, .Fill, .Fixed(20.0), v.style(ui.Style { color: ink(TEXT), font: ui.Font.sized(15.0, SANS_MEDIUM) }))
+                v.col("note", ui.Box {}) { mut v =>
+                    for line in lines { v.text_box(line, line, .Fill, .Fixed(18.0), v.style(ui.Style { color: ink(MUTED), font: ui.Font.sized(13.0, SANS) })) }
+                }
+            }
+            icon_button(s, mut v, "close", "close", "Close", .CloseModal)
+        }
+        v.row("foot", ui.Box { gap: 8.0, justify: .End, pad: ui.Insets { left: 20.0, top: 14.0, right: 20.0, bottom: 20.0 } }) { mut v =>
+            bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
+            big_button(mut v, "confirm", label, 0xdc2626, enabled, .Confirm)
+        }
+    }
+}
+
+/// A dialog card in the middle of the window.
+@inline
+priv fn overlay_card(mut v: ui.View<Msg>, w: f32, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.stack("modal", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: scrim(0.5) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.rect("behind", ui.Box { h: .Fill, style: v.style(ui.Style { tab_stop: .Skip, bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.CloseModal)
+        v.decorative()
+        v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(w), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .CloseModal)
+                body(mut v)
+            }
+        }
+    }
+}

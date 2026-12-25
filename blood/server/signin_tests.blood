@@ -1,0 +1,39 @@
+/// Sign-in outcomes. The passkey answer below was signed by Node's crypto with a throwaway key.
+namespace nako_server
+
+priv const COSE: str = "pQECAyYgASFYIESBZqglLym8Is6LXOPLCngObr6tU2Bqp6DiBrDCFj68Ilgg_mp29TDHrVvMnEMl6e9RJ-LiY_Mgjil9UTsVYqDuV4I"
+priv const CLIENT: str = "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3Y0hCd2NIQndjSEJ3YyIsIm9yaWdpbiI6Imh0dHBzOi8vcG9ydGFsLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9"
+priv const AUTH: str = "k1_S7zcrpHIgW6ZFzpPM5hL895QbeCBsbe4d4sdGLZsFAAAACQ"
+priv const SIGNATURE: str = "MEQCIGTwNKpwDOGMo0RwxbAycdqdJcA9xKKYD9hlWqPZbULxAiAnD6nCesI-kWuNwkUNsOd3A6z36lJbYjCxr0RTSRp9AA"
+
+priv fn sign_in(origin: str, fill: u8, signature: str, stored: i64) -> str {
+    let given = Assertion { client_data: unb64url(CLIENT) ?? [], auth_data: unb64url(AUTH) ?? [], signature: unb64url(signature) ?? [] }
+    let challenge: Vec<u8> = [fill for _ in 0..32]
+    try { "count ${verify_assertion(given, Expected { challenge, origin: origin.clone(), host: "portal.test" }, unb64url(COSE)?, stored)?}" } catch { Refused { message, .. } => message }
+}
+
+test "a passkey signs in only for this site, this attempt, its own signature and a rising count" {
+    assert sign_in("https://portal.test", 7, SIGNATURE, 8) == "count 9"
+    assert sign_in("https://other.test", 7, SIGNATURE, 8) == "origin mismatch"
+    assert sign_in("https://portal.test", 8, SIGNATURE, 8) == "challenge mismatch"
+    assert sign_in("https://portal.test", 7, "MAYCAQECAQE", 8) == "bad signature"
+    assert sign_in("https://portal.test", 7, SIGNATURE, 9) == "signature counter went backwards"
+}
+
+test "a setup link adds one passkey, and removing the passkey ends its sign-ins" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        create_portal_tables()?
+        let _ = sql.exec("INSERT INTO setup_links VALUES ('link', 100.0)", [])?
+        provide { PortalStore.Sqlite(false) } {
+            let new = NewPasskey { account: "default", key: Registered { id: [1], cose_key: [2], sign_count: 0 }, label: "laptop" }
+            assert PortalStore.add_passkey(new, Permit.Setup("link"), "late", 101.0)? == Added.Refused
+            assert !PortalStore.has_credentials()?
+            assert PortalStore.add_passkey(new, Permit.Setup("link"), "a", 50.0)? == Added.Yes
+            let again = NewPasskey { account: "default", key: Registered { id: [3], cose_key: [2], sign_count: 0 }, label: "phone" }
+            assert PortalStore.add_passkey(again, Permit.Setup("link"), "b", 50.0)? == Added.Refused
+            assert PortalStore.login("a", 60.0)? == .Some([1]) && PortalStore.login("b", 60.0)? is .None
+            assert PortalStore.remove_passkey([1], "default")?
+            assert PortalStore.login("a", 60.0)? is .None
+        }
+    }
+}

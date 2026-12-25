@@ -1,0 +1,78 @@
+/// Settings > Models: the owner's default model, and the presets that judge Slack messages and document comments.
+namespace nako_server
+
+@derive(std.Json)
+priv struct Judge {
+    @std.Json(rename: "presetId", omit_empty: true) preset: Option<str>,
+    @std.Json(omit_empty: true) names: Option<Vec<str>>,
+    provider: str = "", model: str = "", providers: Vec<nako_agent.model.ModelProvider>,
+}
+
+priv fn default_now(site: Site) -> nako_agent.model.ModelView needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let config = model_config()?
+    try { nako_agent.model.default_model(site.reach, config)? } catch { nako_agent.vault.BadToken { why } => fail refuse(why), err => fail err }
+}
+
+/// The write lock is taken before the settings are read, so another server's edit isn't lost.
+priv fn save_default(site: Site, change: nako_agent.model.ModelChange) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let config = model_config()?
+            let (next, preset) = try { nako_agent.model.with_default_model(site.reach, config, change)? } catch {
+                nako_agent.model.NoChoice { why } => fail refuse(why),
+                nako_agent.vault.BadToken { why } => fail refuse(why),
+                err => fail err,
+            }
+            try { nako_gateway.put_config(next)? } catch { nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"), err => fail err }
+            nako_agent.db.set_kv("profile_preset:default", preset)?
+        }
+    }?
+}
+
+priv fn judge_now(slack: bool, site: Site) -> Judge needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let config = model_config()?
+    let providers = try { nako_agent.model.connected_models(site.reach, config)? } catch { nako_agent.vault.BadToken { why } => fail refuse(why), err => fail err }
+    let preset = nako_agent.db.get_kv(judge_key(slack))? ?? ""
+    let names: Option<Vec<str>> = if slack { .Some(try { nako_gateway.slack_names()? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }) } else { .None }
+    Judge { preset: if preset == "" { .None } else { .Some(preset) }, names, providers }
+}
+
+priv fn judge_key(slack: bool) -> str { if slack { "slack_judge_preset:default" } else { "comment_judge_preset:default" } }
+
+/// The names in a Slack judge change, or none when it changes the preset.
+priv fn given_names(raw: std.json.Value) -> Option<Vec<str>> {
+    let list = raw.get("names") ?? return .None
+    if !list.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..list.len() { out.push((list.at(i) ?? std.json.Value.Null).as_str() ?? return .None) }
+    .Some(out)
+}
+
+priv fn save_judge(slack: bool, raw: std.json.Value) needs { sql.Db } fails { sql.Error, Refused } {
+    if slack && given_names(raw) is .Some(names) {
+        try { nako_gateway.set_slack_names(names)? } catch { nako_gateway.Refused { why } => fail refuse(why), err => fail err }
+        return
+    }
+    let change = read_model_change(raw, "Invalid request body")?
+    if change.speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail refuse("Unknown speed") }
+    let reset = change.reset ?? false
+    let preset = change.preset ?? ""
+    if !reset && preset == "" { fail refuse("Pick a preset for the judge") }
+    if preset != "" && !nako_agent.model.read_presets()?.any({ p => p.id == preset }) { fail refuse("No preset with that ID") }
+    nako_agent.db.set_kv(judge_key(slack), if reset { "" } else { preset })?
+}
+
+pub fn answer_default_model(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    if !Gateway.online() { fail offline() }
+    let slack = route is .SlackJudge | .SetSlackJudge
+    if route is .SetDefaultModel | .SetSlackJudge | .SetCommentJudge {
+        let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+        if route is .SetDefaultModel {
+            save_default(site, read_model_change(raw, "Invalid request body")?)?
+            realm.with_mutex { mut r => r.hub.broadcast(Frame.ProvidersChanged) }
+        } else { save_judge(slack, raw)? }
+    }
+    if route is .DefaultModel | .SetDefaultModel { json_reply(default_now(site)?) } else { json_reply(judge_now(slack, site)?) }
+}

@@ -1,0 +1,60 @@
+/// The owner's default model: what new chats start on, and every model the connected providers offer.
+namespace nako_agent.model
+
+/// The providers the owner is connected to and their models, from the saved lists. Nothing is fetched here.
+pub fn connected_models(reach: Reach, config: std.json.Value) -> Vec<ModelProvider>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return [ModelProvider { provider: only.provider.clone(), label: only.provider.clone(), icon: .None, models: [only.model.clone()], catalog: [named_model(only.provider, only.model)] }] }
+    let out: Vec<ModelProvider> = []
+    for p in all_providers() {
+        if login_identity(reach.home, config, p.id) != "" { out.push(provider_row(p.id, p.label, .None, offered_models(reach.home, config, p.id)?)) }
+    }
+    for p in custom_providers(config) { out.push(provider_row(p.slug, p.label, .Some(p.icon.clone()), offered_models(reach.home, config, p.slug)?)) }
+    out.retain { p => p.catalog.len() > 0 }
+    out
+}
+
+priv fn provider_row(id: str, label: str, icon: Option<str>, catalog: Vec<CatalogModel>) -> ModelProvider {
+    ModelProvider { provider: id.clone(), label: label.clone(), icon: icon.clone(), models: [m.id.clone() for m in catalog], catalog: catalog.clone() }
+}
+
+pub fn default_model(reach: Reach, config: std.json.Value) -> ModelView
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, nako_agent.vault.BadToken }
+{
+    let now = default_choice(reach, config)?
+    let o = model_options(reach.home, config, now.provider, now.model)?
+    ModelView {
+        provider: now.provider.clone(), model: now.model.clone(), preset: unless_blank(nako_agent.db.get_kv("profile_preset:default")? ?? ""),
+        effort: unless_blank(text_at(section(config, "model"), "reasoning_effort")), speed: default_speed(config),
+        efforts: o.efforts.clone(), speeds: o.speeds.clone(), context_window: o.context_window, cache_rates: nako_agent.db.portal_cache_rates("default")?,
+        overridden: .None, providers: .Some(connected_models(reach, config)?),
+    }
+}
+
+priv fn need_speed(speed: Option<str>) fails { NoChoice } {
+    if speed is .Some(s) && !["", "normal", "fast", "ultrafast"].any({ k => k == s }) { fail NoChoice { why: "Unknown speed" } }
+}
+
+/// The settings with `change` as the default model, and the preset it came from.
+pub fn with_default_model(reach: Reach, config: std.json.Value, change: ModelChange) -> (std.json.Value, str)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, NoChoice, nako_agent.vault.BadToken }
+{
+    if reach.fixed.is_some() { fail NoChoice { why: "This server is set to run one model" } }
+    need_speed(change.speed)?
+    let c = change.clone()
+    let preset = c.preset.clone() ?? ""
+    if preset != "" {
+        let p = read_presets()?.find({ p => p.id == preset }) ?? fail NoChoice { why: "No preset with that ID" }
+        c = ModelChange { preset: .Some(preset.clone()), provider: .Some(p.provider.clone()), model: .Some(p.model.clone()), effort: .Some(p.effort.clone()), speed: .Some(p.speed.clone()), reset: .None }
+        need_speed(c.speed)?
+    }
+    let now = default_choice(reach, config)?
+    let provider = canonical_provider(c.provider.clone() ?? now.provider.clone())
+    let model = c.model.clone() ?? now.model.clone()
+    if provider == "" || model == "" { fail NoChoice { why: "Pick a provider and model" } }
+    let next = nako_agent.mcp.put(nako_agent.mcp.put(section(config, "model"), "provider", .Some(nako_agent.tools.text(provider))), "default", .Some(nako_agent.tools.text(model)))
+    if c.effort is .Some(e) { next = nako_agent.mcp.put(next, "reasoning_effort", if e == "" { .None } else { .Some(nako_agent.tools.text(e)) }) }
+    if c.speed is .Some(s) { next = nako_agent.mcp.put(next, "service_tier", if s == "" { .None } else { .Some(nako_agent.tools.text(if s == "fast" { "priority" } else { s.clone() })) }) }
+    (nako_agent.mcp.put(config, "model", .Some(next)), preset)
+}

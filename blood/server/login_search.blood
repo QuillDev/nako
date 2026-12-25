@@ -1,0 +1,124 @@
+/// `browser_list_logins`: the owner's saved logins and passkeys by site, account or name, never their secrets. Ported from gateway/auth/providers.ts and tools.ts.
+namespace nako_server
+
+priv const PASSKEYS_ID: str = "nako"
+priv const LOGINS_ID: str = "nakopass"
+priv const MOST_LOGINS: u64 = 50
+priv const OWNER_ONLY: str = "Browser sign-in tools are only available in owner chats."
+priv const NAKOPASS_ONLY: str = "Desktop sign-in uses Nakopass only. Call browser_list_logins without a provider filter to see available logins and passkeys."
+
+pub const LIST_LOGINS_ABOUT: str = "List saved Nakopass logins and passkeys without returning secrets or private keys."
+pub const LIST_LOGINS_SCHEMA: str = r#"{"type":"object","properties":{"query":{"description":"Site URL, domain, account email, or item name (e.g. google.com, youtube.com, acme.okta.com).","type":"string","maxLength":200},"provider":{"description":"Omit to search both Nakopass passwords and saved passkeys.","type":"string","pattern":"^[a-z0-9][a-z0-9_-]{0,31}$"}},"additionalProperties":false}"#
+
+/// What may be told about a login. It has no field for a secret.
+@derive(std.Json)
+priv struct LoginSummary { provider: str, id: str, name: str, username: Option<str>, uris: Vec<str>, methods: Vec<str>, @std.Json(omit_empty: true) passkey_rp_ids: Option<Vec<str>> = .None }
+
+@derive(std.Json)
+priv struct LoginProvider { id: str, title: str }
+
+@derive(std.Json)
+priv struct ProviderProblem { provider: str, message: str }
+
+@derive(std.Json)
+priv struct FoundLogins { providers: Vec<LoginProvider>, logins: Vec<LoginSummary>, total: u64, cached: bool, synced_at: Option<i64>, @std.Json(omit_empty: true) errors: Option<Vec<ProviderProblem>> = .None }
+
+@derive(std.Json)
+priv struct NoProvider { error: str, providers: Vec<LoginProvider> }
+
+priv fn passkey_summary(e: PasskeyEntry) -> LoginSummary {
+    let k = e.key.clone()
+    LoginSummary { provider: PASSKEYS_ID.clone(), id: e.name.clone(), name: "${k.rp_id} (${k.label})", username: if k.account.is_some() { k.account } else { k.user_name }, uris: [k.origin], methods: ["passkey"], passkey_rp_ids: .Some([k.rp_id]) }
+}
+
+/// The logins that can sign in, newest first.
+priv fn login_summaries(home: str) -> Vec<LoginSummary> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out: Vec<LoginSummary> = []
+    for e in read_logins(home, "")? {
+        let methods: Vec<str> = []
+        if (e.login.password.clone() ?? "") != "" { methods.push("password") }
+        if (e.login.totp_secret.clone() ?? "") != "" { methods.push("totp") }
+        if methods.len() > 0 { out.push(LoginSummary { provider: LOGINS_ID.clone(), id: e.id.clone(), name: e.login.label.clone(), username: e.login.username.clone(), uris: e.login.uris.clone(), methods }) }
+    }
+    out
+}
+
+// Ranking
+
+priv fn host_in(raw: str) -> str {
+    let text = std.text.lower(nako_agent.text.trim(raw))
+    if text == "" { return "" }
+    match (try std.url.parse(if text.contains("://") { text } else { "https://$text" })).ok() { .Some(u) => u.host.clone(), .None => "" }
+}
+
+/// The domain a host belongs to, knowing only the common two-part endings such as co.uk.
+priv fn base_domain(host: str) -> str {
+    let clean = if host.starts_with("www.") { host[4..].clone() } else { host.clone() }
+    let parts = [p.clone() for p in clean.split(".") if p != ""]
+    if parts.len() <= 2 { return clean }
+    let two = std.text.join(parts.slice(parts.len() - 2, parts.len()), ".")
+    if nako_gateway.text_matches("(?:co|com|org|net|gov|edu)\\.[a-z]{2}", two) { return std.text.join(parts.slice(parts.len() - 3, parts.len()), ".") }
+    two
+}
+
+priv fn is_google_property(host: str) -> bool {
+    ["gmail.com", "google.com", "youtu.be", "youtube.com"].any({ h => h == host }) || host.ends_with(".google.com") || host.ends_with(".youtube.com")
+}
+
+/// How well a login fits `query`, already trimmed and in lower case. 0 leaves it out.
+priv fn login_score(l: LoginSummary, query: str) -> u64 {
+    let asked = host_in(query)
+    let hosts = [host_in(u) for u in l.uris]
+    hosts.retain { h => h != "" }
+    hosts.append_cloned(l.passkey_rp_ids.clone() ?? [])
+    if asked != "" {
+        let bare = if asked.starts_with("www.") { asked[4..].clone() } else { asked.clone() }
+        if hosts.any({ h => h == asked || h == bare }) { return 100 }
+        let domain = base_domain(asked)
+        if hosts.any({ h => base_domain(h) == domain }) { return 80 }
+        if is_google_property(asked) && hosts.any({ h => h == "google.com" || h == "accounts.google.com" || h == "www.google.com" }) { return 70 }
+    }
+    let name = std.text.lower(l.name)
+    let user = std.text.lower(l.username ?? "")
+    if user == query || name == query { return 90 }
+    if user.contains(query) || name.contains(query) || l.uris.any({ u => std.text.lower(u).contains(query) }) { return 50 }
+    0
+}
+
+/// The best fits and how many there were.
+priv fn rank_logins(all: Vec<LoginSummary>, raw: str) -> (Vec<LoginSummary>, u64) {
+    let query = std.text.lower(nako_agent.text.trim(raw))
+    let found: Vec<(u64, LoginSummary)> = []
+    for l in all { let score = if query == "" { 1 } else { login_score(l, query) }; if score > 0 { found.push((score, l.clone())) } }
+    if query != "" { found.sort_by { a, b => if a.0 == b.0 { compare_labels(a.1.name, b.1.name) } else { b.0.cmp(a.0) } } }
+    let total = found.len()
+    ([f.1.clone() for f in found.slice(0, std.num.min(total, MOST_LOGINS))], total)
+}
+
+priv fn login_providers(home: str) -> Vec<LoginProvider> needs { std.sys.Fs } {
+    let out = [LoginProvider { id: PASSKEYS_ID.clone(), title: "Nako Passkeys" }]
+    if is_there("${login_dir(home)}/vault.db") && is_there("${login_dir(home)}/vault.key") { out.push(LoginProvider { id: LOGINS_ID.clone(), title: "Nakopass" }) }
+    out
+}
+
+priv fn list_saved_logins(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if !nako_gateway.is_owner_turn(calls, ctx) { return nako_agent.tools.error(OWNER_ONLY) }
+    let providers = login_providers(site.home)
+    let query = nako_agent.tools.arg_text(args, "query")
+    let only = nako_agent.tools.arg_text(args, "provider")
+    if only != "" && !providers.any({ p => p.id == only }) { return as_json(NoProvider { error: NAKOPASS_ONLY.clone(), providers }) }
+    let all: Vec<LoginSummary> = []
+    let problems: Vec<ProviderProblem> = []
+    for p in providers {
+        if only != "" && p.id != only { continue }
+        try {
+            let part = if p.id == PASSKEYS_ID { [passkey_summary(e) for e in read_passkeys(site.home, "")?] } else { login_summaries(site.home)? }
+            all.append_cloned(rank_logins(part, query).0)
+        } catch { _ => problems.push(ProviderProblem { provider: p.id.clone(), message: "These saved logins can't be read" }) }
+    }
+    let (logins, total) = rank_logins(all, query)
+    let read = problems.len() < (if only != "" { 1 } else { providers.len() })
+    as_json(FoundLogins { providers, logins, total, cached: true, synced_at: if read { .Some(now_ms().to_i64()) } else { .None }, errors: if problems.len() > 0 { .Some(problems) } else { .None } })
+}
+
+priv fn as_json<T: std.Json>(value: T) -> std.json.Value { std.json.Value.parse(std.json.encode(value)) ?? .Null }

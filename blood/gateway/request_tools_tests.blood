@@ -1,0 +1,81 @@
+namespace nako_gateway
+
+/// A private owner chat working on request `r1`, saved with this decision and delivery state.
+priv fn request_chat(kind: str, decision: str, delivery: str) -> nako_agent.db.Session needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+    let response: Option<str> = if decision == "reply" { .Some("tell her yes") } else { .None }
+    let _ = saved_request(Quoted { decision: decision.clone(), delivery: delivery.clone(), response })?
+    let chat = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("work"), user_id: .Some("owner") })?
+    write_task_origin(chat.id, TaskOrigin { reply_to: "$kind:r1", rules: .None })?
+    chat
+}
+
+/// What the tool answers, as text.
+priv fn hand_in(session: str, name: str, message: str) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    match call_request_tool("/srv/nako", session, name, json_object(["message"], [json_str(message)]))? { .Some(v) => v.encode(), .None => "not ours" }
+}
+
+test "a result is handed back once, and closes the chat's work" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_outbox()?
+        let chat = request_chat("request", "accept", "private")?
+        let turn = request_turn(chat)? ?? fail Refused { why: "no rules" }
+        assert !turn.talk_only && turn.tools.len() == 1 && turn.tools[0].name == "return_result" && turn.disabled.contains("send_message")
+        assert request_check(chat.id)?.len() > 0
+        assert hand_in(chat.id, "return_result", "print approved")?.contains("Returned to the original chat")
+        assert delivery_of("r1")? == "compose"
+        assert hand_in(chat.id, "return_result", "again")?.contains("Do not return again")
+        let after = request_turn(chat)? ?? fail Refused { why: "no rules" }
+        assert after.talk_only && after.tools.len() == 0 && request_check(chat.id)? == ""
+    }
+}
+
+test "a result handed in before the notice went out waits for it" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_outbox()?
+        let chat = request_chat("request", "accept", "notice")?
+        assert hand_in(chat.id, "return_result", "done")?.contains("Returned")
+        assert delivery_of("r1")? == "notice"
+        assert hand_in(chat.id, "return_result", "something else")?.contains("Do not return again")
+        assert sql"SELECT handback FROM owner_requests".scalar_opt<str>()? == Option<str>.Some("{\"message\":\"done\"}")
+    }
+}
+
+test "an instruction chat sends one message, and only its own tool works" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_outbox()?
+        let chat = request_chat("instruction", "reply", "private")?
+        let turn = request_turn(chat)? ?? fail Refused { why: "no rules" }
+        assert turn.tools.len() == 1 && turn.tools[0].name == "send_to_requester" && turn.context == "Original destination: slack shared channel. Delivery: none."
+        assert hand_in(chat.id, "return_result", "yes")?.contains("Request unavailable")
+        assert hand_in(chat.id, "send_to_requester", "yes, go ahead")? == r#"{"delivery":"queued","retry":false}"#
+        assert delivery_of("r1")? == "direct"
+        assert hand_in(chat.id, "send_to_requester", "and again")?.contains("Do not send again")
+    }
+}
+
+test "no other chat can use these tools" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_outbox()?
+        let chat = request_chat("request", "accept", "private")?
+        let other = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("plain"), user_id: .Some("owner") })?
+        let member = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("theirs"), user_id: .Some("member"), account_id: "ann" })?
+        write_task_origin(member.id, TaskOrigin { reply_to: "request:r1", rules: .None })?
+        assert request_turn(other)? is .None
+        let foreign = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("foreign"), user_id: .Some("owner"), account_id: "ann" })?
+        write_task_origin(foreign.id, TaskOrigin { reply_to: "request:r1", rules: .None })?
+        for id in [other.id, member.id, foreign.id] { assert hand_in(id, "return_result", "x")?.contains("Request unavailable") }
+        assert delivery_of("r1")? == "private" && hand_in(chat.id, "terminal", "x")? == "not ours"
+    }
+}
+
+test "paths, attachment tags and files are refused, and leave the request open" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_outbox()?
+        let chat = request_chat("request", "accept", "private")?
+        for bad in ["see /home/x/a.txt", "MEDIA:/a.png", "SECRET:KEY", "in /srv/nako now", "NO_REPLY", "  ", "x".repeat(12_001)] { assert hand_in(chat.id, "return_result", bad)?.contains("Only public plain text") }
+        let file = json_object(["message", "files"], [json_str("ok"), json_list([json_object(["name", "data"], [json_str("a.txt"), json_str("hi")])])])
+        let said = call_request_tool("/srv/nako", chat.id, "return_result", file)? ?? fail Refused { why: "not ours" }
+        assert said.encode().contains("shareable links") && delivery_of("r1")? == "private"
+        assert hand_in(chat.id, "return_result", "see https://example.test/home/x")?.contains("Returned")
+    }
+}

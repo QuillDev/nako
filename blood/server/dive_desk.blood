@@ -1,0 +1,335 @@
+/// Dive on a hosted desktop. Freefall runs on that desktop's own display, sees and drives it by itself, and writes a trace of what it did.
+/// The call lives as long as a viewer holds the desktop. A viewer whose client left keeps it while Dive or Nako is still working.
+namespace nako_server
+
+priv const NO_DISPLAY: str = "Check Freefall and the desktop display."
+priv const DESK_TAKEN: str = "Nako is signing in on this desktop. Start Dive again when that's done."
+priv const CHECK_NS: u64 = 1_000_000_000
+
+pub fn working_dives(mut d: DiveDesk, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in mut d.sessions { if s.is_working(now) { out.push(s.lease.id.clone()) } }
+    out
+}
+
+/// Why a call may not go on at its desktop, or "".
+priv fn desk_trouble(r: Realm, lease: str) -> str {
+    for v in r.viewers { if v.dive == lease && v.is_open() { return if v.paused { DESK_TAKEN.clone() } else { "" } } }
+    "The viewer closed"
+}
+
+/// Calls in which Nako has the desktop. Their viewers outlast a sign-in, also when their client leaves.
+pub fn driven_dives(d: DiveDesk) -> Vec<str> { [s.lease.id.clone() for s in d.sessions if s.is_live() && s.is_paused()] }
+
+/// The calls on this very desktop.
+priv fn calls_on(d: DiveDesk, r: DesktopRoot, desk: HostedDesktop) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.sessions.len() { if d.sessions[i].lease.desk is .Some(at) && at.root.root == r.root && at.desk.name == desk.name && at.desk.instance == desk.instance { out.push(i) } }
+    out
+}
+
+/// Ends the calls whose desktop went private, and forgets those whose viewer is gone. One Nako is done with goes on once someone watches it.
+pub fn tie_hosted(mut r: Realm, now: u64) needs { std.sys.Random } {
+    for lease in [s.lease.id.clone() for s in r.dives.sessions if s.lease.desk.is_some()] {
+        let why = desk_trouble(r, lease)
+        if why == DESK_TAKEN { if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.end(why) } } else if why != "" { r.dives.stop(lease, why) }
+        else if r.dives.at(lease) is .Some(i) {
+            let watched = r.viewers.any({ v => v.dive == lease && v.is_open() && !v.parked })
+            r.dives.sessions[i].set_away(!watched)
+            if watched && r.dives.sessions[i].may_go_back() { r.dives.go_back(i, now) }
+        }
+    }
+}
+
+/// The desktop behind a call, as its viewer knows it.
+priv fn dive_facts(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<ViewFacts> {
+    realm.with_mutex { mut r =>
+        for v in r.viewers { if v.dive == lease && v.is_open() && !v.paused { return .Some(ViewFacts { root: v.root.clone(), desk_id: v.desk_id.clone(), folder: v.folder, generation: v.generation.clone() }) } }
+        .None
+    }
+}
+
+// The viewer
+
+/// Carries out a command from a desktop's viewer and answers how Dive is doing, or none while the module is off.
+priv fn desk_dive(t: DesktopTicket, name: str, ticket: str, current: bool, kind: str, words: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let shown = tell_desk_dive(t, name, ticket, current, kind, words, pcm, realm) ?? return .None
+    .Some(realm.with_mutex({ mut r => add_dive_chat(mut r, t, name, ticket, shown) }))
+}
+
+/// Names the desktop's chat with Dive, also while none runs. Only for the open viewer this ticket belongs to, and only the chat of the very
+/// desktop it was opened for.
+priv fn add_dive_chat(mut r: Realm, t: DesktopTicket, name: str, ticket: str, shown: std.json.Value) -> std.json.Value {
+    let i = r.viewers.find_index({ v => v.ticket == ticket && v.is_open() && v.is_at(t.root.root, name) }) ?? return shown.clone()
+    let out = shown.clone()
+    if !nako_gateway.json_has(out, "session") && t.dive_session != "" && t.dive_chat == dive_desk_chat(t.root.root, name, r.viewers[i].instance) { out = nako_gateway.json_with(out, "session", js_text(t.dive_session)) }
+    if nako_gateway.json_get(out, "chatSeq").as_i64() is .Some(n) { r.viewers[i].dive_seq = .Some(n) } else if r.viewers[i].dive_seq is .Some(n) { out = nako_gateway.json_with(out, "chatSeq", std.json.Value.from_i64(n)) }
+    out
+}
+
+/// `current` is false for a request from before a pause, which may only stop.
+priv fn tell_desk_dive(t: DesktopTicket, name: str, ticket: str, current: bool, kind: str, words: Option<str>, pcm: Option<str>, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    if !t.dive { return .None }
+    let asked = if current || kind == "stop" { kind.clone() } else { "" }
+    let starts = ["direct", "nako", "call", "guided_call"].any({ k => k == asked })
+    let desk: Option<HostedDesktop> = if starts { read_desktop(t.root, name) } else { .None }
+    let quoted = starts && dive_program("freefall-text", t.root.user_home, t.root.env).is_some()
+    let fresh = new_uuid() ?? ""
+    let started_at = nako_gateway.iso_time(std.sys.Clock.wall().ns / 1_000_000).replace("+00:00", "Z")
+    let text: Option<str> = match words { .Some(w) => .Some(nako_agent.text.trim(w)), .None => .None }
+    let now = std.sys.Clock.now()
+    realm.with_mutex { mut r =>
+        let i = r.viewers.find_index({ v => v.ticket == ticket && v.is_open() }) ?? return .Some(dive_off(""))
+        let lease = r.viewers[i].dive.clone()
+        let live = match r.dives.at(lease) { .Some(at) => r.dives.sessions[at].is_live(), .None => false }
+        if starts && !live {
+            let .Some(d) = desk else { return .Some(dive_off(DESK_CHANGED)) }
+            if r.viewers[i].paused || fresh == "" { return .Some(dive_off(DESK_TAKEN)) }
+            lease = fresh.clone()
+            r.viewers[i].dive = fresh.clone()
+            let seat = DiveDeskSeat { root: t.root.clone(), desk: d.clone(), instance: r.viewers[i].instance.clone(), quoted }
+            return .Some(r.dives.command(DiveLease { id: lease, account: "default", machine: name.clone(), display: DiveDisplay { macos: false, width: 1280, height: 720 }, desk: .Some(seat) }, asked, text, .None, false, started_at, now))
+        }
+        let at = r.dives.at(lease) ?? return .Some(dive_off(""))
+        // Stopping one that ended by itself clears why.
+        if asked == "stop" && !live { r.viewers[i].dive_seq = .Some(r.dives.sessions[at].seq.to_i64()); r.dives.stop(lease, "Stop command from the app"); return .Some(dive_off("")) }
+        if live && (starts || asked == "stop" || asked == "cancel_task" || asked == "audio") {
+            let shown = r.dives.command(r.dives.sessions[at].lease.clone(), asked, text, pcm, false, started_at, now)
+            if r.dives.at(lease) is .Some(j) { r.dives.sessions[j].played = .None }
+            return .Some(shown)
+        }
+        .Some(r.dives.sessions[at].status(now))
+    }
+}
+
+/// The desktop as it looks now, for Nako.
+priv fn look_at_desktop(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, at: DiveDeskSeat) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    try {
+        let f = dive_facts(realm, lease) ?? fail refuse("Dive stopped.")
+        let png = grab_screen(at.root, viewed_desk(f, at.desk.name)?, realm)?
+        let _ = viewed_desk(dive_facts(realm, lease) ?? fail refuse("Dive stopped."), at.desk.name)?
+        js_object([("content", nako_gateway.json_list([js_object([("type", js_text("image")), ("mimeType", js_text("image/jpeg")), ("base64", js_text(screen_jpeg(png)?))])]))])
+    } catch { Refused { message, .. } => nako_agent.tools.error(message) }
+}
+
+// The program
+
+priv fn is_socket(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() { .Some(st) => st.kind is .Other, .None => false }
+}
+
+/// The variables that name the desktop's own display and compositor. It fails rather than fall back to the person's own screen.
+pub fn desk_display(r: DesktopRoot, d: HostedDesktop) -> Vec<str> needs { std.sys.Fs } fails { DiveTrouble, std.sys.IoError } {
+    let wrong = DiveTrouble { why: NO_DISPLAY.clone() }
+    let base = r.runtime_dir.clone()
+    if base == "" { fail DiveTrouble { why: "No runtime for this desktop." } }
+    let socket = nako_agent.text.trim(std.sys.Fs.read_text("$base/${r.prefix}-${d.name}.wl") ?? "")
+    if !nako_gateway.text_matches("[a-zA-Z0-9_-]+", socket) { fail wrong }
+    let path = std.sys.Fs.resolve("$base/$socket")?
+    if !is_socket(path) { fail DiveTrouble { why: NO_DISPLAY.clone() } }
+    let folder = std.path.parent(path) ?? ""
+    let shown = path[folder.len() + 1..].clone()
+    let dir = base.clone()
+    if d.kind == "hypr" { if path != "$base/$socket" { fail DiveTrouble { why: NO_DISPLAY.clone() } } } else {
+        dir = "$base/w${d.stream_port}"
+        if d.stream_port == 0 || folder != "$base/nako-waydesk-${d.name}" || std.sys.Fs.resolve(dir)? != folder { fail DiveTrouble { why: NO_DISPLAY.clone() } }
+    }
+    let found: Vec<str> = []
+    for e in std.sys.Fs.list("$dir/hypr")? {
+        let lock = (std.sys.Fs.read_text("$dir/hypr/${e.name}/hyprland.lock") ?? "").split("\n")
+        if is_socket("$dir/hypr/${e.name}/.socket.sock") && lock.len() > 1 && lock[1] == shown { found.push(e.name.clone()) }
+    }
+    if found.len() != 1 { fail DiveTrouble { why: "Cannot identify the desktop compositor" } }
+    ["XDG_RUNTIME_DIR=$dir", "WAYLAND_DISPLAY=$shown", "HYPRLAND_INSTANCE_SIGNATURE=${found[0]}"]
+}
+
+/// The size Freefall works in: 720 high, and as wide as the monitor's shape. None when that can't be told.
+pub fn dive_screen(raw: str) -> Option<(u64, u64)> {
+    let all = list_items(std.json.Value.parse(raw) ?? return .None)
+    if all.len() == 0 { return .None }
+    let m = all.find({ one => nako_gateway.json_flag(one, "focused") }) ?? all[0].clone()
+    let scale = nako_gateway.json_get(m, "scale").as_f64() ?? 1.0
+    if !(scale > 0.0) { scale = 1.0 }
+    let w = js_round((nako_gateway.json_get(m, "width").as_f64() ?? return .None) / scale)
+    let h = js_round((nako_gateway.json_get(m, "height").as_f64() ?? return .None) / scale)
+    if w < 1.0 || h < 1.0 { return .None }
+    if (nako_gateway.json_get(m, "transform").as_i64() ?? 0) % 2 == 1 { let was = w; w = h; h = was }
+    let wide = js_round(w * 720.0 / h)
+    if wide < 2.0 || wide > 8192.0 { return .None }
+    let n = wide.to_u64()
+    .Some((n + n % 2, 720))
+}
+
+/// The number of the program to run now, once the one before it is gone. None when it isn't wanted anymore.
+priv fn next_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { std.sys.Clock } {
+    while true {
+        // 0 while the last one is still closing.
+        let run: Option<u64> = realm.with_mutex { mut r =>
+            let i = r.dives.at(lease) ?? return .None
+            let run = r.dives.sessions[i].run
+            if !r.dives.sessions[i].is_live() || r.dives.sessions[i].call.is_closed() || r.dives.sessions[i].carried == run { return .None }
+            if r.dives.sessions[i].carrying { return .Some(0) }
+            r.dives.sessions[i].carrying = true
+            r.dives.sessions[i].carried = run
+            .Some(run)
+        }
+        if run != .Some(0) || is_closing(realm) { return if run == .Some(0) { .None } else { run } }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+/// The same for a call with sound, which keeps its threads while Nako drives. None once the call is over.
+priv fn await_run(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str) -> Option<u64> needs { std.sys.Clock } {
+    while !is_closing(realm) {
+        if next_run(realm, lease) is .Some(run) { return .Some(run) }
+        if !realm.with_mutex({ mut r => match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].is_live(), .None => false } }) { return .None }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+/// Runs Freefall until the call is over. Its folder holds the few programs it may use, and is gone afterwards.
+priv fn carry_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, at: DiveDeskSeat, user_home: str, env: Vec<str>)
+    needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { DiveTrouble, Refused, std.sys.IoError }
+{
+    let gone = refuse("Desktop changed or closed")
+    let program = dive_program(if at.quoted { "freefall-text" } else { "freefall" }, user_home, env) ?? fail DiveTrouble { why: "Install Freefall on the desktop host first." }
+    let d = viewed_desk(dive_facts(realm, lease) ?? fail gone, at.desk.name)?
+    let seat = desk_display(at.root, d)?
+    let base = env_in(env, "TMPDIR")
+    let folder = "${if base == "" { "/tmp" } else { base }}/skydive-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(folder)).ok() }
+    let hyprctl = ""
+    for name in ["grim", "hyprctl", "wtype"] {
+        let path = dive_program(name, user_home, env) ?? fail DiveTrouble { why: "Install $name on the desktop host first." }
+        if name == "hyprctl" { hyprctl = path.clone() }
+        std.sys.Fs.symlink(path, "$folder/$name")?
+    }
+    let around_it = [e.clone() for e in env if !seat.any({ s => s.split("=")[0] == e.split("=")[0] })]
+    for s in seat { around_it.push(s.clone()) }
+    let seen: Option<Ran> = try run_program([hyprctl, "monitors", "-j"], around_it, "", 1, 1_048_576, realm)
+    if seen is .Some(ran) && ran.code == "0" && dive_screen(std.text.from_utf8_lossy(ran.out.view_of())) is .Some((w, h)) {
+        realm.with_mutex { mut r => if r.dives.at(lease) is .Some(i) { r.dives.sessions[i].call.drawing.width = w; r.dives.sessions[i].call.drawing.height = h } }
+    }
+    let own = seat.clone()
+    own.append_move(dive_login_env(folder, user_home, env)?)
+    let trace = "$folder/trace.jsonl"
+    let (voiced, prompts) = realm.with_mutex { mut r => (match r.dives.at(lease) { .Some(i) => r.dives.sessions[i].voice.is_some(), .None => false }, r.dives.prompts.clone()) }
+    if voiced { make_mic(folder, realm)? }
+    let words: Vec<str> = [program, "--mode", "linux", "--interactive"]
+    if at.quoted { words.push("--interactive-json") }
+    words.append_move(["--trace", trace.clone(), "--context", dive_context(prompts, false), if voiced { "--mic" } else { "--no-mic" }, "--no-planner", "--no-hyprland-bindings", "--timeout", "1800"])
+    let generation = shared_generation(at.root, d)?
+    if generation != "" {
+        // Runs under the seat's own helper, which ends it when the desktop goes private.
+        let around: Vec<str> = ["$user_home/.local/share/nako-waydesk/capture", d.name.clone(), d.instance.clone(), generation, "--", "/usr/bin/env", "-i"]
+        around.append_move(own)
+        around.append_move(words)
+        words = around
+        own = helper_env(at.root)
+    }
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i].clone()) }
+    cmd.cwd = folder.clone()
+    cmd.env = .Some(own)
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    defer std.sys.IoChild.abort(move child)
+    let why = drive_hosted(realm, lease, run, at.desk.name, trace, if voiced { "$folder/mic" } else { "" }, mut child)
+    if why != "" { fail DiveTrouble { why } }
+    // Asked to stop, it lets go of the mouse and keyboard. Going private it is killed at once.
+    if realm.with_mutex({ mut r => desk_trouble(r, lease) != DESK_TAKEN }) {
+        child.close_stdin()
+        let _ = (try std.sys.Process.kill(child.pid().to_u64(), 2)).ok()
+        let _ = (try child.wait_within(2_000_000_000)).ok()
+    }
+}
+
+/// Passes words both ways until the call closes, or answers why it can't go on.
+priv fn drive_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, name: str, path: str, mic: str, mut child: std.sys.IoChild) -> str needs { std.os.Libc, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let pipe: Vec<std.os.Fd> = Vec.new_linear()
+    defer close_mic(move pipe)
+    let mic_at = std.sys.Clock.now()
+    let trace = DiveTrace {}
+    let read: u64 = 0
+    let traced = std.bytes.Bytes.new()
+    let heard = std.bytes.Bytes.new()
+    let unsent = std.bytes.Bytes.new()
+    let ready = false
+    let ended = false
+    let check_at = std.sys.Clock.now() + CHECK_NS
+    while true {
+        if unsent.len() > 0 { let n = try { child.write_some(unsent.view_of())? } catch { std.sys.IoError { kind, .. } => { if !(kind is .WouldBlock) { ended = true }; 0 } }; unsent.consume(n) }
+        let now = std.sys.Clock.now()
+        if !feed_mic(realm, lease, mic, mut pipe, mut mic_at) { return MIC_LOST.clone() }
+        if now >= check_at {
+            check_at = now + CHECK_NS
+            if dive_facts(realm, lease) is .Some(f) { if (try viewed_desk(f, name)).is_err() { return DESK_CHANGED.clone() } }
+        }
+        read += read_more_of(path, read, mut traced)
+        let done = take_lines(mut traced)
+        let said = take_lines(mut heard)
+        if traced.len() > MAX_QUEUED || heard.len() > MAX_LINE { return MEDIA_FAILED.clone() }
+        let confirm = false
+        let open = realm.with_mutex { mut r =>
+            let trouble = desk_trouble(r, lease)
+            let i = r.dives.at(lease) ?? return false
+            if r.dives.sessions[i].run != run { return false }
+            if trouble != "" { r.dives.sessions[i].call.end(trouble) }
+            if r.dives.sessions[i].call.is_closed() { return false }
+            let news: Vec<DiveNews> = []
+            for line in done { news.append_move(trace.read(line, mut r.dives.sessions[i].call.actions, mut r.dives.sessions[i].call.drawing, now)) }
+            for line in said {
+                if line.starts_with("[READY]") { ready = true; news.push(DiveNews.Ready) }
+                else if line.starts_with("[SKYDIVE TEXT] ") { news.push(DiveNews.Reply { text: line[15..].clone() }) }
+                else if line.starts_with("[CONFIRM]") { confirm = true }
+            }
+            r.dives.sessions[i].call.news.append_move(news)
+            unsent.push_bytes(r.dives.sessions[i].call.out.view_of())
+            r.dives.sessions[i].call.out.clear()
+            true
+        }
+        if !open { return "" }
+        if confirm { return "Dive needs confirmation. Take over manually." }
+        if ended { return if ready { "Dive disconnected." } else { NO_CONNECTION.clone() } }
+        // Once more round after its last words, so they are heard.
+        ended = try { child.read_stdout_within(mut heard, if mic == "" { 20_000_000 } else { 5_000_000 })? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .TimedOut) }
+    }
+    ""
+}
+
+/// The whole lines in `raw`, which keeps the rest.
+priv fn take_lines(mut raw: std.bytes.Bytes) -> Vec<str> {
+    let out: Vec<str> = []
+    while true {
+        let end = std.bytes.find_byte(raw.view_of(), 0, raw.len(), '\n')
+        if end == raw.len() { return out }
+        out.push(std.text.from_utf8_lossy(raw.view_of()[..end]))
+        raw.consume(end + 1)
+    }
+    out
+}
+
+/// Adds what a file has gained since `from`, up to 256 KB, and answers how much. 0 before the file exists.
+priv fn read_more_of(path: str, from: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_at(fd, from, 262_144, mut into)?
+    } catch { _ => 0 }
+}
+
+/// The program is gone, which ends the call when there is a `why`. It stays listed, saying that, until its viewer closes or starts another.
+priv fn end_hosted(realm: std.sync.Shared<std.sync.Mutex<Realm>>, lease: str, run: u64, why: str) needs { std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    realm.with_mutex { mut r =>
+        let i = r.dives.at(lease) ?? return
+        r.dives.sessions[i].carrying = false
+        if why != "" && r.dives.sessions[i].run == run { r.dives.sessions[i].call.end(why) }
+        r.dives.hear_one(i, now)
+    }
+}

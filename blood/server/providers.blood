@@ -1,0 +1,183 @@
+/// Settings > Providers: what is connected, API keys, and removing accounts.
+namespace nako_server
+
+/// The rows of one request, waiting for a worker to ask Antigravity's command who is signed in.
+pub struct ProviderPage { priv rows: Vec<nako_agent.model.ProviderStatus>, priv agy: str, priv env: Vec<str> }
+
+@derive(std.Json)
+priv struct ProviderKey { value: str }
+
+/// Other failures could name a path or a login, so they all read the same.
+priv const NOT_CHANGED: str = "Couldn't update this provider. Try again."
+priv const NO_KEY: str = "API key cannot be empty"
+
+/// Reads everything that needs the database or this server's environment, before the request leaves for a worker.
+pub fn admit_providers(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, site: Site)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let page = if account == "default" { owner_page(site)? } else {
+        let home = member_home(site.home, account)?
+        ProviderPage { rows: nako_agent.model.member_providers(home) ?? fail refuse(NOT_CHANGED), agy: "", env: [] }
+    }
+    realm.with_mutex { mut r => r.providers.insert(request, page.clone()) }
+}
+
+priv fn owner_page(site: Site) -> ProviderPage needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let broken = Refused { status: 500, message: "The saved sign-ins couldn't be read" }
+    let rows = nako_agent.model.owner_providers(site.home, model_config()?) ?? fail broken
+    let voice = (vault_names(site.home) ?? fail broken).contains(VOICE_KEY)
+    rows.push(nako_agent.model.ProviderStatus {
+        slug: "elevenlabs", label: "ElevenLabs", kind: "key", connected: voice, description: .Some("ElevenLabs text to speech, for reading replies aloud"), command: .Some(""),
+        source: .Some(if voice { VOICE_KEY.clone() } else { "" }), env_var: .Some(VOICE_KEY.clone()), env_vars: .Some([VOICE_KEY.clone()]), signup_url: .Some("https://elevenlabs.io/app/settings/api-keys"),
+    })
+    let env = nako_agent.tools.ToolState.env()
+    env.push("AGY_CLI_DISABLE_AUTO_UPDATE=true")
+    ProviderPage { rows, agy: nako_agent.tools.which("agy"), env }
+}
+
+/// Runs on a worker, since the command may take three seconds.
+pub fn providers_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Refused } {
+    let page = realm.with_mutex({ mut r => r.providers.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let rows = page.rows.clone()
+    if page.agy != "" && (try run_command([page.agy.clone(), "login", "--status"], page.env, 3, realm)).ok() is .Some(said) {
+        for r in mut rows { if r.slug == "antigravity" {
+            r.connected = true
+            r.accounts = .Some([nako_agent.model.ProviderAccount { id: "antigravity", label: "Antigravity", email: nako_agent.model.agy_email(said), plan: "", signed_in: true, removable: .Some(false) }])
+        } }
+    }
+    json_reply(rows)
+}
+
+/// `message` without the key someone just typed.
+priv fn hide_key(message: str, key: str) -> str {
+    let quoted = std.json.encode(key)
+    let needles: Vec<str> = [key.clone(), quoted[1..quoted.len() - 1].clone(), nako_agent.text.trim(key)]
+    needles.retain { n => n != "" }
+    needles.sort_by { a, b => b.len().cmp(a.len()) }
+    let out = ""
+    let at: u64 = 0
+    while at < message.len() {
+        let rest = message[at..]
+        if needles.find({ n => rest.starts_with(n) }) is .Some(n) { out.push("[redacted]"); at += n.len(); continue }
+        let d = std.text.decode_char(message, at)
+        out.push_scalar(d.c)
+        at += d.len
+    }
+    out
+}
+
+/// Saves a key in a vault, or removes it. Another process may be writing there, so this tries for 2 seconds.
+priv fn change_key(home: str, name: str, value: Option<str>, note: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if value is .Some(v) && v.len() > 65_536 { fail refuse("Secrets must be under 64 KiB") }
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        try {
+            let changed = if value is .Some(v) { save_secret(home, name, SecretWrite { value: v.clone(), note: note.clone() }, "you", false)? } else { remove_secret(home, name)? }
+            if changed { touch_vault(home)? }
+            return
+        } catch {
+            bsqlite.Error.Busy => std.sys.Clock.sleep(std.time.millis(10)),
+            _ => break,
+        }
+    }
+    fail refuse("The vault couldn't be read or changed")
+}
+
+priv fn is_custom_slug(slug: str) -> bool {
+    if slug.len() != 27 || !slug.starts_with("custom-") { return false }
+    for c in slug[7..].chars() { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false } }
+    true
+}
+
+/// The write lock is taken before the settings are read, so another server's edit isn't lost.
+priv fn forget_custom(home: str, slug: str) needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let key = sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } {
+            let (next, key) = nako_agent.model.without_custom(model_config()?, slug) ?? fail refuse("Provider not found")
+            try { nako_gateway.put_config(next)? } catch { nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"), err => fail err }
+            key
+        }
+    }?
+    if key != "" { change_key(home, key, .None, .None)? }
+}
+
+priv fn set_owner_key(site: Site, slug: str, value: Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let id = nako_agent.model.canonical_provider(slug)
+    if slug == "elevenlabs" {
+        if value is .Some(v) && v == "" { fail refuse(NO_KEY) }
+        return change_key(site.home, VOICE_KEY, value, .Some("ElevenLabs key for reading replies aloud"))?
+    }
+    if nako_agent.model.key_setting(id) is .None { fail refuse("Provider \"$slug\" does not ${if value.is_some() { "take" } else { "store" }} an API key") }
+    if value is .Some(v) && v == "" { fail refuse(NO_KEY) }
+    nako_agent.model.save_owner_key(site.home, id, value) ?? fail refuse("The key couldn't be saved in .env")
+}
+
+/// Makes a folder and those above it that are missing, for its owner only.
+priv fn make_private_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    make_private_dirs((try std.path.parent(path)).ok() ?? return)?
+    std.sys.Fs.create_dir_mode(path, 0o700)?
+}
+
+priv fn set_member_key(home: str, slug: str, value: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let name = nako_agent.model.key_setting(slug) ?? fail refuse("Unknown API provider")
+    let wrong = refuse("Check the API key")
+    if value == "" || value.len() > 8192 { fail wrong }
+    for c in value.chars() { if c < 0x21 || c > 0x7e { fail wrong } }
+    make_private_dirs(home) ?? fail refuse(NOT_CHANGED)
+    change_key(home, name, .Some(value.clone()), .None) ?? fail refuse(NOT_CHANGED)
+}
+
+priv fn remove_member_key(home: str, slug: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refused } {
+    let custom = nako_agent.model.remove_member_custom(home, slug) ?? fail refuse(NOT_CHANGED)
+    let name = custom ?? nako_agent.model.key_setting(slug) ?? fail refuse("Unknown API provider")
+    if name != "" { change_key(home, name, .None, .None) ?? fail refuse(NOT_CHANGED) }
+}
+
+/// Not while a program here or on another server uses the login, since it can write there until it ends.
+priv fn remove_account(home: str, slug: str, id: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Random, nako_agent.model.ClaudePool } fails { Refused } {
+    let folder = if slug == "claude-subscription" { "$home/claude-logins/$id" } else { "$home/$slug" }
+    let busy = "${if slug == "antigravity" { "Antigravity" } else { "Claude" }} is using this login. Try again when it finishes."
+    if !nako_agent.model.ClaudePool.hold_alone(folder) { fail refuse(busy) }
+    defer nako_agent.model.ClaudePool.let_go(folder)
+    try { nako_agent.model.remove_member_account(home, slug, id, nako_agent.model.ClaudePool.shared_logins())? } catch {
+        nako_agent.model.LoginInUse {} => fail refuse(busy),
+        _ => fail refuse(NOT_CHANGED),
+    }
+    // Another login could take this folder's place.
+    nako_agent.model.ClaudePool.forget("$folder/.credentials.json")
+}
+
+/// Members change only what is in their own folder, and other windows aren't told.
+priv fn answer_member_provider(route: Route, req: http.Request, account: str, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.model.ClaudePool } fails { sql.Error, Refused }
+{
+    let slug = param_at(req, 0)
+    let key = if route is .SetProviderKey { (read_body<ProviderKey>(req, "") ?? fail refuse("Invalid provider details")).value } else { "" }
+    if !Gateway.online() { fail offline() }
+    let home = member_home(site.home, account)?
+    match route {
+        .SetProviderKey => try { set_member_key(home, slug, nako_agent.text.trim(key))? } catch { Refused { status, message } => fail Refused { status, message: hide_key(message, key) } },
+        .RemoveProvider => remove_member_key(home, slug)?,
+        _ => remove_account(home, slug, param_at(req, 1))?,
+    }
+    ok_reply()
+}
+
+pub fn answer_provider(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.model.ClaudePool } fails { sql.Error, Refused }
+{
+    if account != "default" { return answer_member_provider(route, req, account, site)? }
+    if !Gateway.online() { fail offline() }
+    let slug = param_at(req, 0)
+    if route is .RemoveAccount { fail refuse("Removing accounts isn't available here") }
+    if route is .SetProviderKey {
+        let key = read_body<ProviderKey>(req, NO_KEY)?.value
+        try { set_owner_key(site, slug, .Some(nako_agent.text.trim(key)))? } catch { Refused { status, message } => fail Refused { status, message: hide_key(message, key) } }
+    } else if is_custom_slug(slug) { forget_custom(site.home, slug)? } else { set_owner_key(site, slug, .None)? }
+    realm.with_mutex { mut r =>
+        if slug == "elevenlabs" { r.hub.broadcast(Frame.SecretsChanged) }
+        r.hub.broadcast(Frame.ProvidersChanged)
+    }
+    ok_reply()
+}

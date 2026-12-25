@@ -1,0 +1,111 @@
+/// Markdown for messages: parsed into parts, then laid out word by word so bold, code and links can share a line.
+namespace nako_desktop
+
+/// A stretch of text in one look. `chip` is code inside a sentence, which gets a background. `link` is where it goes when clicked. `tag` makes it a pill: "chat", or "group" and a color.
+pub struct Run { pub text: str, pub bold: bool = false, pub slant: bool = false, pub code: bool = false, pub chip: bool = false, pub faded: bool = false, pub ink: u32 = 0, pub link: str = "", pub tag: str = "" }
+
+pub enum Part {
+    /// `fresh` starts a new list.
+    Para { runs: Vec<Run>, indent: u64, marker: str, quote: bool, fresh: bool },
+    Heading { level: u64, runs: Vec<Run> },
+    Code { lang: str, text: str },
+    Rule,
+    Table { rows: Vec<Vec<Vec<Run>>> },
+}
+
+priv fn text_of(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+priv fn push_run(mut runs: Vec<Run>, move text: str, bold: bool, code: bool, faded: bool, link: str, slant: bool = false) {
+    if text.len() > 0 { runs.push(Run { text, bold, slant, code, chip: code, faded, link: link.clone() }) }
+}
+
+priv struct Look { bold: u64 = 0, slant: u64 = 0, faded: u64 = 0, link: str = "" }
+
+priv fn add_inline(mut runs: Vec<Run>, mut look: Look, ev: md.Inline) {
+    match ev {
+        .Text { text } => push_run(mut runs, text_of(text), look.bold > 0, false, look.faded > 0, look.link, look.slant > 0),
+        .Html { text } => push_run(mut runs, text_of(text), look.bold > 0, false, look.faded > 0, look.link, look.slant > 0),
+        .Code { text } => push_run(mut runs, text_of(text), false, true, false, look.link),
+        .Autolink { text, .. } => push_run(mut runs, text_of(text), false, false, false, text_of(text)),
+        .Open { tag } => match tag { .Strong => look.bold += 1, .Del => look.faded += 1, .Em => look.slant += 1 },
+        .Close { tag } => match tag { .Strong => look.bold -= 1, .Del => look.faded -= 1, .Em => look.slant -= 1 },
+        .Link { dest, .. } => look.link = text_of(dest),
+        .EndLink => look.link = "",
+        .Image { .. } => (),
+        .EndImage => (),
+        .Break { kind } => push_run(mut runs, if kind is .Hard { "\n" } else { " " }, false, false, false, ""),
+    }
+}
+
+priv fn list_start(kind: md.ListKind) -> u64 {
+    match kind { .Ordered { start } => start, .Bullet => 0 }
+}
+
+pub fn parse_markdown(source: str) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let depth: u64 = 0
+    let quotes: u64 = 0
+    let marker: str = ""
+    let fresh = false
+    let counts: Vec<u64> = []
+    md.parse_events(source, .Gfm) { batch, inlines =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote { count } => quotes += count,
+                .EndQuote { count } => quotes -= count,
+                .Item { kind, position, task } => {
+                    if position is .First { .. } { fresh = depth == 0; depth += 1; counts.push(list_start(kind)) } else { counts[counts.len() - 1] += 1 }
+                    marker = match task {
+                        .Checked => "☑",
+                        .Unchecked => "☐",
+                        _ => if kind is .Ordered { .. } { "${counts[counts.len() - 1]}." } else { "•" },
+                    }
+                },
+                .EndItem => (),
+                .EndList { count, .. } => { depth -= count; counts.truncate(counts.len() - count) },
+                .Heading { level, text } => {
+                    let runs: Vec<Run> = []
+                    let look = Look {}
+                    inlines.parse(text.slice(batch.text)) { ev => add_inline(mut runs, mut look, ev) }
+                    parts.push(.Heading { level, runs })
+                },
+                .Para { text, .. } => {
+                    let runs: Vec<Run> = []
+                    let look = Look {}
+                    inlines.parse(text.slice(batch.text)) { ev => add_inline(mut runs, mut look, ev) }
+                    parts.push(.Para { runs, indent: depth, marker: std.mem.replace(mut marker, ""), quote: quotes > 0, fresh: std.mem.replace(mut fresh, false) })
+                },
+                .Rule => parts.push(.Rule),
+                .Code { info, text } => {
+                    let body = text_of(text.slice(batch.text))
+                    if body.ends_with("\n") { body = cut(body, 0, body.len() - 1) }
+                    parts.push(.Code { lang: text_of(info.slice(batch.text)).trim(), text: move body })
+                },
+                .Raw { text } => parts.push(.Para {
+                    runs: [Run { text: text_of(text.slice(batch.text)) }], indent: depth, marker: "", quote: quotes > 0, fresh: false,
+                }),
+                .Table { text, .. } => {
+                    let rows: Vec<Vec<Vec<Run>>> = []
+                    let line_no: u64 = 0
+                    for line in text_of(text.slice(batch.text)).lines() {
+                        line_no += 1
+                        // The second line only says how columns align.
+                        if line_no == 2 { continue }
+                        let cells: Vec<md.Span> = []
+                        md.split_table_row(line, mut cells)
+                        let row: Vec<Vec<Run>> = []
+                        for cell in cells {
+                            let runs: Vec<Run> = []
+                            let look = Look {}
+                            inlines.parse_cell(cell.slice(line)) { ev => add_inline(mut runs, mut look, ev) }
+                            row.push(move runs)
+                        }
+                        rows.push(move row)
+                    }
+                    parts.push(.Table { rows })
+                },
+            }
+        }
+    }
+    parts
+}

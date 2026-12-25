@@ -1,0 +1,80 @@
+/// Saving keys, removing sign-ins, and changing the default model.
+namespace nako_agent.model
+
+test "a key replaces its own line in .env and leaves the others" {
+    assert env_with("# mine\nexport OPENAI_API_KEY=old\nXOPENAI_API_KEY=1\nOTHER=2\n", "OPENAI_API_KEY", .Some("new")) == "# mine\nXOPENAI_API_KEY=1\nOTHER=2\n\nOPENAI_API_KEY=new\n"
+    assert env_with("A=1\nOPENAI_API_KEY=old\n", "OPENAI_API_KEY", .None) == "A=1\n"
+    assert read_env_file(env_with("", "OPENAI_API_KEY", .Some("a # b")))[0].1 == "a # b"
+}
+
+test "the owner's key file is private, and a member's sign-in is removed only from their own folder" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("nako-accounts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        save_owner_key(root, "openai", .Some("k"))?
+        assert std.sys.Fs.stat("$root/.env")?.mode & 0o777 == 0o600
+
+        // The owner's login, and a member whose folder links to it.
+        std.sys.Fs.make_dir_all("$root/claude-logins/one")?
+        std.sys.Fs.make_dir_all("$root/ann/claude-logins/hers")?
+        std.sys.Fs.make_dir_all("$root/bob")?
+        std.sys.Fs.symlink("$root/claude-logins/one", "$root/ann/claude-logins/one")?
+        std.sys.Fs.symlink("$root/claude-logins", "$root/bob/claude-logins")?
+        for id in ["one", "..", "../../claude-logins/one", ""] { assert (try remove_member_account("$root/ann", "claude-subscription", id)).ok() is .None }
+        assert (try remove_member_account("$root/bob", "claude-subscription", "one")).ok() is .None
+        assert std.sys.Fs.exists("$root/claude-logins/one")?
+        remove_member_account("$root/ann", "claude-subscription", "hers")?
+        assert !std.sys.Fs.exists("$root/ann/claude-logins/hers")?
+    }
+}
+
+test "removing the ChatGPT account in use moves to the next one and keeps the rest of the file" {
+    provide { std.sys.Random.Live, std.sys.Clock.Live, std.sys.Fs = std.sys.SystemFs, std.sys.Env = std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("nako-accounts")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        std.sys.Fs.write("$root/auth.json", std.bytes.of_str("{\"kept\":1,\"providers\":{\"openai-codex\":{\"tokens\":{\"access_token\":\"a\"}}},\"credential_pool\":{\"openai-codex\":[{\"id\":\"p1\",\"access_token\":\"a\"},{\"id\":\"p2\",\"access_token\":\"b\"}]}}"))?
+        remove_member_account(root, "openai-codex", "p1")?
+        let now = std.sys.Fs.read_text("$root/auth.json")?
+        assert (codex_login(root) ?? fail std.NotFound {}).key == "b" && now.contains("\"kept\"") && !now.contains("\"p1\"")
+        remove_member_account(root, "openai-codex", "p2")?
+        assert codex_login(root) is .None
+    }
+}
+
+test "each ChatGPT login keeps its own ID, with the one in use first and its newest tokens" {
+    let auth = std.json.Value.parse("{\"providers\":{\"openai-codex\":{\"tokens\":{\"access_token\":\"b\",\"refresh_token\":\"rb\"}}},\"credential_pool\":{\"openai-codex\":[{\"id\":\"p1\",\"access_token\":\"a\",\"refresh_token\":\"ra\"},{\"id\":\"p2\",\"access_token\":\"b\",\"refresh_token\":\"old\"}]}}")?
+    let all = all_codex_in(auth, "/h")?
+    assert all.len() == 2 && all[0].id == "p2" && all[0].refresh == "rb" && all[1].id == "p1"
+    // Renewing one never touches the other.
+    let next = with_renewed(auth, all[1], Renewed { key: "a2", refresh: "ra2" }, "now")
+    let after = all_codex_in(next, "/h")?
+    assert after[0].key == "b" && after[0].refresh == "rb" && after[1].key == "a2" && after[1].refresh == "ra2"
+}
+
+test "removing a custom provider takes the default model with it only when that model was its own" {
+    let config = std.json.Value.parse("{\"zz\":1,\"model\":{\"provider\":\"custom-a\",\"default\":\"m\",\"keep\":1},\"custom_providers\":[{\"slug\":\"custom-a\",\"key_id\":\"k\"},{\"slug\":\"custom-b\"}]}")?
+    let (a, key) = without_custom(config, "custom-a") ?? fail std.NotFound {}
+    assert a.encode() == "{\"zz\":1,\"model\":{\"keep\":1},\"custom_providers\":[{\"slug\":\"custom-b\"}]}" && key.starts_with("PROVIDER_")
+    let (b, none) = without_custom(config, "custom-b") ?? fail std.NotFound {}
+    assert text_at(section(b, "model"), "provider") == "custom-a" && none == ""
+    assert without_custom(config, "custom-c") is .None
+}
+
+test "a new default model keeps the other settings, and a preset brings its own effort and speed" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live, std.sys.Fs = std.sys.SystemFs, nako_agent.tools.ToolState.Memory([]) } {
+        nako_agent.db.migrate()?
+        nako_agent.db.set_kv("portal:model_presets", "[{\"id\":\"p\",\"name\":\"P\",\"pick\":{\"provider\":\"codex\",\"model\":\"m2\",\"effort\":\"high\",\"speed\":\"fast\"}}]")?
+        let reach = Reach { home: "/nowhere" }
+        let config = std.json.Value.parse("{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m1\",\"extra\":2}}")?
+        let blank = ModelChange { preset: .None, provider: .None, model: .None, effort: .None, speed: .None, reset: .None }
+        let (one, _) = with_default_model(reach, config, ModelChange { model: .Some("m3"), ..blank.clone() })?
+        assert one.encode() == "{\"zz\":1,\"model\":{\"provider\":\"openai\",\"default\":\"m3\",\"extra\":2}}"
+        let (two, preset) = with_default_model(reach, config, ModelChange { preset: .Some("p"), ..blank.clone() })?
+        let m = section(two, "model")
+        assert preset == "p" && text_at(m, "provider") == "openai-codex" && text_at(m, "default") == "m2" && text_at(m, "reasoning_effort") == "high" && text_at(m, "service_tier") == "priority"
+        assert (try with_default_model(reach, config, ModelChange { preset: .Some("gone"), ..blank.clone() })).ok() is .None
+        assert (try with_default_model(reach, config, ModelChange { speed: .Some("warp"), ..blank })).ok() is .None
+    }
+}

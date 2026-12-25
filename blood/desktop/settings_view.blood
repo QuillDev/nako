@@ -1,0 +1,946 @@
+/// Draws the settings pages.
+namespace nako_desktop
+
+priv struct TabInfo { id: str, icon: str, label: str }
+
+priv fn tab_groups(s: State) -> Vec<(str, Vec<TabInfo>)> {
+    let nako: Vec<TabInfo> = [
+        TabInfo { id: "models", icon: "sparkles", label: "Models" }, TabInfo { id: "errors", icon: "circle_alert", label: "Errors" }
+        TabInfo { id: "performance", icon: "gauge", label: "Performance" }, TabInfo { id: "usage", icon: "chart_line", label: "Usage" }, TabInfo { id: "context", icon: "library", label: "Context" }
+        TabInfo { id: "providers", icon: "plug", label: "Providers" }, TabInfo { id: "secrets", icon: "key_round", label: "Secrets" }
+        TabInfo { id: "mcp", icon: "blocks", label: "MCP servers" }, TabInfo { id: "modules", icon: "puzzle", label: "Modules" }
+    ]
+    let out: Vec<(str, Vec<TabInfo>)> = []
+    let app: Vec<TabInfo> = [TabInfo { id: "general", icon: "sliders_horizontal", label: "General" }, TabInfo { id: "appearance", icon: "palette", label: "Appearance" }, TabInfo { id: "notifications", icon: "bell", label: "Notifications" }, TabInfo { id: "account", icon: "user", label: "Account" }]
+    if has_connections(s) { app.push(TabInfo { id: "connections", icon: "message_square", label: "Connected accounts" }) }
+    if s.me.role == "owner" { app.push(TabInfo { id: "users", icon: "users", label: "Users" }) }
+    if has_connections(s) {
+        // The rest is the owner's.
+        app.retain { t => t.id != "notifications" }
+        nako.retain { t => t.id == "models" || t.id == "usage" || t.id == "providers" }
+    }
+    out.push(("App", app))
+    out.push(("Nako", nako))
+    if s.me.environments && !has_connections(s) { out.push(("Machines", [TabInfo { id: "environments", icon: "boxes", label: "Environments" }])) }
+    out
+}
+
+priv fn tab_label(s: State) -> str {
+    for group in tab_groups(s) { for tab in group.1 { if tab.id == s.tab { return tab.label.clone() } } }
+    ""
+}
+
+priv fn quiet(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { words_in(mut v, key, text, 13.0, SANS, MUTED) }
+
+/// Says a list is empty, `top` points down.
+priv fn draw_none(mut v: ui.View<Msg>, text: str, top: f32) needs { Theme } { v.row("none", ui.Box { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v => quiet(mut v, "text", text) } }
+
+priv fn heading(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(28.0), pad: ui.Insets { left: 0.0, top: 14.0, right: 0.0, bottom: 2.0 }, align: .Center }) { mut v => words_in(mut v, "text", text, 11.0, SANS, MUTED) }
+}
+
+/// The dark pill that opens a list of choices.
+priv fn draw_pill(s: State, mut v: ui.View<Msg>, key: str, icon: str, text: str, label: str, move msg: Msg) needs { Theme } {
+    let st = v.style(ui.Style { bg: ink(CARD), hover_bg: edge_on(CARD, 0.06), radius: 15.0, border_w: 1.0, border: edge_on(CARD, 0.08), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), gap: 6.0, align: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        preset_icon(s, mut v, icon)
+        words_in(mut v, "text", text, 13.0, SANS, TEXT)
+        icon_in(s, mut v, "arrow", "chevron_down", 12.0, 0.6)
+    }
+}
+
+/// A name over a smaller line, packed as tightly as the rows that hold them.
+priv fn name_and_note(mut v: ui.View<Msg>, name: str, face: u8, size: f32, h: f32, note: str) needs { Theme } {
+    v.col("words", ui.Box {}) { mut v =>
+        v.text_box("name", name, .Fill, .Fixed(h), v.style(ui.Style { color: ink(TEXT), font: ui.Font.sized(size, face) }))
+        if note.len() > 0 { v.text_box("note", note, .Fill, .Fixed(13.0), v.style(ui.Style { color: ink(MUTED), font: ui.Font.sized(11.0, SANS) })) }
+    }
+}
+
+/// A small word in a tinted box. `rgb` tints it, and MUTED leaves it grey.
+priv fn badge(mut v: ui.View<Msg>, key: str, text: str, rgb: u32) needs { Theme } {
+    let plain = rgb == MUTED
+    let st = v.style(ui.Style { bg: if plain { ink(RAISED) } else { tint(rgb, 0.14) }, radius: 4.0, border_w: if plain { 0.0 } else { 1.0 }, border: tint(rgb, 0.24), pad: ui.Insets.xy(4.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, style: st }) { mut v => words_in(mut v, "text", text, 11.0, SANS_MEDIUM, rgb) }
+}
+
+/// A small pink button.
+priv fn submit_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
+    let look = ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), font: ui.Font.aligned(11.0, SANS_MEDIUM, .Center), color: button_ink(0xffffff, BG, enabled), bg: button_ink(PRIMARY, BG, enabled), hover_bg: if enabled { lit_button(PRIMARY) } else { .None }, pressed_bg: if enabled { held_button(PRIMARY) } else { .None } }
+    if enabled { v.button_box(key, label, .Hug, .Fixed(24.0), v.style(look), move msg) } else { still_button(mut v, key, label, 24.0, look) }
+}
+
+/// A small button with no fill until the pointer is on it.
+priv fn ghost_button(mut v: ui.View<Msg>, key: str, label: str, enabled: bool, move msg: Msg) needs { Theme } {
+    let st = v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), hover_bg: if enabled { veil(0.06) } else { .None }, opacity: if enabled { 1.0 } else { 0.45 } })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), align: .Center, style: st }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str) needs { Theme } { v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: veil(0.08) }) }) }
+
+/// A setting's name, which keeps its whole width and pushes the control to the right.
+priv fn label_in(mut v: ui.View<Msg>, text: str, rgb: u32) needs { Theme } {
+    let least = v.measure_text(text, ui.Font.sized(13.0, SANS)) + 1.0
+    v.row("name", ui.Box { min_w: least }) { mut v => line_in(mut v, "label", text, 13.0, SANS, rgb) }
+}
+
+/// A label on the left with its control on the right.
+@inline
+priv fn setting_row(mut v: ui.View<Msg>, key: str, label: str, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row(key, ui.Box { min_h: 36.0, gap: 16.0, align: .Center }) { mut v =>
+        label_in(mut v, label, TEXT)
+        body(mut v)
+    }
+}
+
+pub fn switch_in(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg, enabled: bool = true) needs { Theme } {
+    let (top, bottom): (u32, u32) = if on { (0xdb2878, 0xdf3c84) } else if Theme.light() { (0xdadade, 0xe1e1e4) } else { (0x29292c, 0x515153) }
+    let track = v.style(ui.Style { focus_look: .Button, gradient: .Some(ui.Gradient { from: ui.Color.from_rgb(top, 1.0), to: ui.Color.from_rgb(bottom, 1.0), vertical: true }), radius: 8.0, pad: ui.Insets.all(1.0), opacity: if enabled { 1.0 } else { dim(0.5) } })
+    v.row(key, ui.Box { w: .Fixed(36.0), h: .Fixed(16.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        if enabled { v.on_click(move msg) }
+        v.describe(if on { ui.CHECKED } else { 0 }, label)
+        v.rect("knob", ui.Box { w: .Fixed(21.0), h: .Fixed(14.0), style: v.style(ui.Style { bg: ink(0xffffff), radius: 7.0 }) })
+    }
+}
+
+priv fn typed_field(s: State, mut v: ui.View<Msg>, key: str, label: str) needs { Theme } {
+    field_in(mut v, key, label, typed_in(s, key)) { move text => Msg.TypeIn { key: key.clone(), text } }
+}
+
+priv fn json_id(name: str, value: str) -> str { "{\"$name\":${std.json.encode<str>(value)}}" }
+
+/// Shows the picked choice. Pressing it opens a menu, drawn by `draw_model_menu`.
+priv fn chooser(s: State, mut v: ui.View<Msg>, key: str, label: str, icon: str, shown: str) needs { Theme } {
+    setting_row(mut v, key, label) { mut v => draw_pill(s, mut v, "trigger", icon, shown, "Choose ${lower(label)}", .Unfold(key.clone())) }
+}
+
+/// Whether `key` names a menu of the Models page.
+pub fn is_model_menu(key: str) -> bool { match key { "default" | "judge" | "voice" | "speed" | "speech-model" => true, _ => false } }
+
+/// Keeps the open menu under its button. Returns whether it moved.
+pub fn place_menu(mut s: State, scene: ui.Scene<Msg>) -> bool {
+    if s.tab != "models" || !is_model_menu(s.set.unfolded) { return false }
+    let id = ui.Id.root().child("all").child("root").child("settings").child("body").child("page-models").child("content").child(s.set.unfolded).child("trigger")
+    let .Some(r) = scene.rect_of(id) else { return false }
+    if s.set.menu_x == r.x + r.w && s.set.menu_y == r.y + r.h { return false }
+    s.set.menu_x = r.x + r.w
+    s.set.menu_y = r.y + r.h
+    true
+}
+
+priv fn menu_row(s: State, mut v: ui.View<Msg>, key: str, text: str, on: bool, fill: u32, move msg: Msg) needs { Theme } {
+    let lit = edge_on(fill, if on { 0.10 } else { 0.06 })
+    v.row(key, ui.Box { h: .Fixed(31.5), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { lit } else { .None }, hover_bg: lit }) }) { mut v =>
+        v.on_click(move msg)
+        line_in(mut v, "text", text, 13.0, SANS, TEXT)
+        if on { icon_in(s, mut v, "check", "check", 13.0, 1.0) }
+    }
+}
+
+/// The open menu of the Models page.
+pub fn draw_model_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let key = s.set.unfolded.clone()
+    if s.tab != "models" || !is_model_menu(key) || s.set.menu_x <= 0.0 { return }
+    if key == "default" || key == "judge" { draw_preset_menu(s, mut v, key == "judge"); return }
+    if key == "speech-model" { draw_speech_menu(s, mut v); return }
+    let .Some(voice) = s.set.voice else { return }
+    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - 240.0, s.set.menu_y + 6.0, 240.0, .Unfold("")) { mut v =>
+        v.col("rows", ui.Box { gap: 2.0, pad: ui.Insets.all(4.0) }) { mut v =>
+            if key == "speed" {
+                for o in SPEEDS { menu_row(s, mut v, o.0, o.1, o.0 == speed_id(voice), FLOAT, .Post { path: "/api/voice/speed", body: "{\"speed\":${o.0}}" }) }
+                return
+            }
+            let active = voice.active ?? ""
+            menu_row(s, mut v, "off", "Off", active.len() == 0, FLOAT, .Post { path: "/api/voice/active", body: "{\"active\":null}" })
+            for p in voice.providers { menu_row(s, mut v, "voice-${p.id}", voice_name(p), p.id == active, FLOAT, .Post { path: "/api/voice/active", body: json_id("active", p.id) }) }
+        }
+    }
+}
+
+priv fn draw_preset_menu(s: State, mut v: ui.View<Msg>, judge: bool) needs { Theme } {
+    let path: str = if judge { "/api/slack-judge" } else { "/api/model" }
+    let now: str = if (if judge { s.set.judge } else { s.set.model }) is .Some(c) { c.preset.clone() } else { "" }
+    let rows = matching_presets(s.set.presets, typed_in(s, "menu-filter"))
+    let (starred, rest) = member_models(s, typed_in(s, "menu-filter"))
+    let many = rows.len() + starred.len() + rest.len()
+    let tall = if many == 0 { 38.0 } else { std.num.min(many.to_f32() * 36.0 - 2.0, 224.0) }
+    overlay(mut v, "choices", FLOAT, 0.0, s.set.menu_x - 320.0, s.set.menu_y + 6.0, 320.0, .Unfold("")) { mut v =>
+        v.row("filter-row", ui.Box { h: .Fixed(36.0), gap: 0.0, align: .Center, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 } }) { mut v =>
+            icon_in(s, mut v, "icon", "search", 13.0, 0.4)
+            let typed = typed_in(s, "menu-filter")
+            v.field("filter", picks_hint(s), typed, ui.FieldSpec { h: .Fixed(28.0), style: v.style(ui.Style { bg: ink(FLOAT), color: ink(if typed.len() == 0 { FAINT } else { TEXT }), font: ui.Font.sized(12.0, SANS) }) }) { move text => Msg.TypeIn { key: "menu-filter", text } }
+            if judge && now.len() > 0 {
+                v.row("reset", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: v.style(ui.Style { radius: 5.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: edge_on(FLOAT, 0.06) }) }) { mut v =>
+                    v.on_click(.Post { path: path.clone(), body: std.json.encode(ModelSelection { reset: .Some(true) }) })
+                    v.describe(0, "Use chat's model")
+                    words_in(mut v, "text", "use default", 11.0, SANS, MUTED)
+                }
+            }
+        }
+        v.rect("line", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(FLOAT, 0.08) }) })
+        v.col("menu", ui.Box { pad: ui.Insets { left: 5.0, top: 4.0, right: 5.0, bottom: 5.0 } }) { mut v =>
+            if many == 0 {
+                v.row("none", ui.Box { h: .Fixed(38.0), align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", no_picks(s, s.set.presets.len()), 12.0, SANS, MUTED) }
+                return
+            }
+            v.scroll("presets", ui.Box { h: .Fixed(tall), gap: 2.0 }) { mut v =>
+                for r in starred { draw_route(s, mut v, r, s.set.model, .Post { path: path.clone(), body: std.json.encode(ModelSelection { provider: .Some(r.provider.clone()), model: .Some(r.model.clone()) }) }) }
+                for p in rows {
+                    let ok = is_available(s.default_model, p)
+                    let on = p.id == now
+                    let lit = edge_on(FLOAT, if on { 0.10 } else { 0.06 })
+                    v.row("preset-${p.id}", ui.Box { h: .Fixed(34.0), gap: 7.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), bg: if on { lit } else { .None }, hover_bg: if ok { lit } else { .None } }) }) { mut v =>
+                        if ok { v.on_click(.Post { path: path.clone(), body: std.json.encode(selection_of(p)) }) }
+                        preset_icon(s, mut v, p.icon)
+                        line_in(mut v, "name", p.name, 13.0, SANS_MEDIUM, if ok { TEXT } else { FAINT })
+                        words_in(mut v, "details", if ok { preset_details(p) } else { "Unavailable" }, 11.0, SANS, if ok && on { MUTED } else { FAINT })
+                        v.row("mark", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), align: .Center, justify: .Center }) { mut v => if on { icon_in(s, mut v, "check", "check", 13.0, 1.0) } }
+                    }
+                }
+                for r in rest { draw_route(s, mut v, r, s.set.model, .Post { path: path.clone(), body: std.json.encode(ModelSelection { provider: .Some(r.provider.clone()), model: .Some(r.model.clone()) }) }) }
+            }
+        }
+    }
+}
+
+priv fn draw_speech_menu(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(d) = s.set.dictation else { return }
+    let models = d.models ?? []
+    let query = lower(typed_in(s, "menu-filter").trim())
+    let shown = [m.clone() for m in models if (lower(speech_label(m)).contains(query) || lower(m.id).contains(query))]
+    let tall = std.num.clamp(shown.len().to_f32() * 34.5 - 3.0, 0.0, 240.0)
+    overlay(mut v, "choices", CARD, 0.0, s.set.menu_x - 300.0, s.set.menu_y + 4.0, 300.0, .Unfold("")) { mut v =>
+        v.col("menu", ui.Box { gap: 8.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            typed_field(s, mut v, "menu-filter", "Filter dictation models...")
+            if models.len() == 0 { menu_row(s, mut v, "now", d.model, true, CARD, .Unfold("")); return }
+            v.scroll("rows", ui.Box { h: .Fixed(tall), gap: 3.0 }) { mut v =>
+                for m in shown { menu_row(s, mut v, "model-${m.id}", speech_label(m), m.id == d.model, CARD, .Post { path: "/api/dictation", body: json_id("model", m.id) }) }
+            }
+        }
+    }
+}
+
+priv fn is_release(text: str) -> bool {
+    let parts = text.split(".")
+    parts.len() == 3 && parts.all({ p => p.len() > 0 && all_of(p, "0123456789") })
+}
+
+pub fn all_of(text: str, allowed: str) -> bool {
+    for i in 0..text.len() { if !allowed.contains(cut(text, i, i + 1)) { return false } }
+    true
+}
+
+/// The commit a build's version ends with, or empty for a release.
+priv fn build_commit(version: str) -> str {
+    let at = version.len()
+    while at > 0 && version.byte(at - 1) != '.' && version.byte(at - 1) != '+' { at -= 1 }
+    if at == 0 { return "" }
+    let hex = cut(version, at, version.len())
+    if hex.ends_with("-dirty") { hex = cut(hex, 0, hex.len() - 6) }
+    if hex.len() < 7 || hex.len() > 40 || !all_of(lower(hex), "0123456789abcdef") { return "" }
+    let stamped = (hex.len() == 7 || hex.len() == 40) && (version.contains("-nightly.") || version.contains("+"))
+    if stamped || !all_of(hex, "0123456789") { hex } else { "" }
+}
+
+priv fn draw_build(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let version = if s.agent is .Some(agent) { agent.version.clone() } else { "" }
+    let release = if version.starts_with("v") || version.starts_with("V") { cut(version, 1, version.len()) } else { version.clone() }
+    let sha = build_commit(version)
+    let label: str = if sha.len() > 0 { "${if lower(version).contains("nightly") { "Nightly" } else { "Local" }} ${cut(sha, 0, 7)}" } else if is_release(release) { "v$release" } else { "" }
+    v.row("build-row", ui.Box { min_h: 36.0, gap: 16.0, align: .Center }) { mut v =>
+        line_in(mut v, "label", "Nako build", 13.0, SANS, MUTED)
+        if label.len() == 0 { words_in(mut v, "value", if version.len() == 0 { "disconnected" } else { version }, 12.0, ui.FACE_MONO, TEXT); return }
+        let value = if sha.len() > 0 { sha.clone() } else { release.clone() }
+        v.row("copy", ui.Box { w: .Hug, h: .Fixed(28.0), gap: 6.0, align: .Center, style: v.style(ui.Style { radius: 8.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+            v.on_click(.Copy(value.clone()))
+            v.describe(0, "Copy build")
+            words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+            icon_in(s, mut v, "icon", if s.copied == value { "check_green" } else { "copy" }, 14.0, if s.copied == value { 1.0 } else { 0.6 })
+        }
+        icon_button(s, mut v, "open", "external", "Open build on GitHub", .OpenLink(if sha.len() > 0 { "https://github.com/QuillDev/nako/commit/$sha" } else { "https://github.com/QuillDev/nako/releases/tag/v$release" }))
+    }
+}
+
+/// A small button that shows a check where its label was.
+pub fn done_button(s: State, mut v: ui.View<Msg>, key: str, label: str) needs { Theme } {
+    let wide = v.measure_text(label, ui.Font.sized(11.0, SANS_MEDIUM)) + 22.0
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(24.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 12.0, bg: button_ink(BUTTON, BG, false) }) }) { mut v => icon_in(s, mut v, "icon", "check_green", 16.0, 0.5) }
+}
+
+priv fn draw_general(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    setting_row(mut v, "name-row", "Your name") { mut v =>
+        v.row("edit", ui.Box { w: .Hug, gap: 6.0, align: .Center }) { mut v =>
+            v.row("field", ui.Box { w: .Fixed(180.0) }) { mut v =>
+                typed_field(s, mut v, "name", "for the greeting")
+                if !s.set.busy { v.on_key(.Enter, ui.Mods {}, .PostTyped { path: "/api/me/name", name: "name", key: "name" }) }
+            }
+            if s.set.done == "name" { done_button(s, mut v, "saved", "Save") } else { small_button(mut v, "save", "Save", !s.set.busy, .PostTyped { path: "/api/me/name", name: "name", key: "name" }) }
+        }
+    }
+    if s.set.wrong_at == "name" { problem(s, mut v, s.set.error) }
+    heading(mut v, "server", "Server & client")
+    v.row("server-row", ui.Box { min_h: 36.0, gap: 16.0, align: .Center }) { mut v =>
+        if s.set.unfolded == "server" { quiet(mut v, "label", "Portal server") } else { v.row("name", ui.Box { w: .Fixed(v.measure_text("Portal server", ui.Font.sized(13.0, SANS)) + 1.0) }) { mut v => line_in(mut v, "label", "Portal server", 13.0, SANS, MUTED) } }
+        if s.set.unfolded == "server" {
+            v.row("editing", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                v.row("field", ui.Box {}) { mut v => typed_field(s, mut v, "server", "Portal server URL"); v.on_key(.Enter, ui.Mods {}, .SaveServer) }
+                icon_button(s, mut v, "cancel", "close", "Cancel server edit", .Unfold("server"))
+                icon_button(s, mut v, "save", "check", "Change server", .SaveServer)
+            }
+        } else {
+            v.row("shown", ui.Box { gap: 6.0, align: .Center, justify: .End }) { mut v =>
+                v.text_box("value", s.origin, .Fill, .Fixed(18.0), v.style(ui.Style { color: ink(TEXT), font: ui.Font.aligned(12.0, ui.FACE_MONO, .Right) }))
+                if !s.in_tab { icon_button(s, mut v, "edit", "pencil", "Edit portal server", .EditServer) }
+            }
+        }
+    }
+    if s.me.role == "owner" { draw_build(s, mut v) }
+}
+
+priv fn draw_alerts(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    setting_row(mut v, "alerts", "Desktop alerts") { mut v => switch_in(mut v, "switch", "Desktop alerts", s.prefs.alerts, .ToggleAlerts) }
+    words_in(mut v, "about", "Show OS alerts when a turn finishes or needs approval while unfocused.", 11.0, SANS, MUTED)
+    v.row("test", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => if s.set.done == "alert" { done_button(s, mut v, "sent", "Send test notification") } else { small_button(mut v, "button", "Send test notification", true, .TestAlert) } }
+    if s.set.wrong_at == "alert" { problem(s, mut v, s.set.error) }
+}
+
+priv fn draw_account(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.row("session", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v => words_in(mut v, "text", "Session", 11.0, SANS, MUTED) }
+    if s.me.role.len() > 0 {
+        v.row("role", ui.Box { min_h: 32.0, gap: 12.0, align: .Center }) { mut v =>
+            line_in(mut v, "label", "Role", 13.0, SANS, MUTED)
+            words_in(mut v, "value", role_name(s.me.role), 12.0, ui.FACE_MONO, TEXT)
+        }
+    }
+    setting_row(mut v, "sign-out", "Sign out of this device") { mut v => small_button(mut v, "button", "Sign out", true, .SignOut) }
+    heading(mut v, "passkeys", "Passkeys")
+    v.row("add", ui.Box { justify: .End }) { mut v => small_button(mut v, "button", "Add passkey", true, .AddPasskey) }
+    let .Some(keys) = s.set.passkeys else {
+        draw_loading(s, mut v, 2, false, 0.0)
+        draw_master(s, mut v)
+        return
+    }
+    if keys.len() == 0 { quiet(mut v, "none", "No passkeys registered.") }
+    for k in keys {
+        v.row("key-${k.id}", ui.Box { min_h: 36.0, gap: 8.0, align: .Center }) { mut v =>
+            icon_in(s, mut v, "icon", "key_round", 14.0, 0.6)
+            words_in(mut v, "label", k.label, 13.0, SANS, TEXT)
+            if k.current { badge(mut v, "current", "this device", MUTED) } else {
+                v.spacer("space", .Fill, .Fixed(1.0))
+                ghost_button(mut v, "remove", "Remove", !s.set.busy, .Post { path: "/api/passkeys/${segment(k.id)}/remove", body: "{}" })
+            }
+        }
+    }
+    draw_master(s, mut v)
+}
+
+priv fn preset_name(s: State, choice: Option<ModelChoice>, fallback: str) -> str {
+    let .Some(c) = choice else { return "" }
+    for p in s.set.presets { if p.id == c.preset { return p.name.clone() } }
+    if fallback.len() > 0 { fallback.clone() } else if c.model.len() == 0 { "automatic" } else { c.model.clone() }
+}
+
+priv fn icon_of_preset(s: State, id: str) -> str {
+    for p in s.set.presets { if p.id == id { return p.icon.trim() } }
+    ""
+}
+
+priv const SPEEDS: [(str, str); 4] = [("0.9", "0.9x"), ("1", "1.0x"), ("1.15", "1.15x"), ("1.25", "1.25x")]
+
+/// Which of `SPEEDS` a voice reads at, or empty for another speed.
+priv fn speed_id(v: Voice) -> str { match "${(v.speed * 100.0 + 0.5).to_u64()}" { "90" => "0.9", "100" => "1", "115" => "1.15", "125" => "1.25", _ => "" } }
+
+priv fn voice_name(p: VoiceProvider) -> str { "${p.kind} · ${if p.voice_name.len() > 0 { p.voice_name } else { p.voice }}" }
+
+priv fn draw_missing(s: State, mut v: ui.View<Msg>, label: str, path: str) needs { Theme } {
+    if s.set.failed.lookup(path) is .Some(why) { setting_row(mut v, "missing-$path", label) { mut v => quiet(mut v, "why", why) } }
+}
+
+priv fn draw_models(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if needs_provider(s) { setting_row(mut v, "default", "Default model") { mut v => connect_button(s, mut v) }; return }
+    if s.set.model is .Some(m) { chooser(s, mut v, "default", "Default model", icon_of_preset(s, m.preset), preset_name(s, s.set.model, "")) }
+    draw_missing(s, mut v, "Default model", "/api/model")
+    let owner = is_owner(s)
+    if owner && s.set.judge is .Some(j) { chooser(s, mut v, "judge", "Slack triage judge", icon_of_preset(s, j.preset), preset_name(s, s.set.judge, "Chat's model")) }
+    if owner { draw_missing(s, mut v, "Slack triage judge", "/api/slack-judge") }
+    if s.set.failed.lookup("/api/model-picks") is .Some(_) { draw_missing(s, mut v, "Presets", "/api/model-picks") } else { setting_row(mut v, "presets", "Presets") { mut v => small_button(mut v, "manage", "Manage", true, .Preset(.Manage)) } }
+    if !owner { return }
+    if s.set.voice is .Some(voice) {
+        heading(mut v, "replies", "Replies")
+        let active = voice.active ?? ""
+        let shown: str = "Off"
+        for p in voice.providers { if p.id == active { shown = voice_name(p) } }
+        chooser(s, mut v, "voice", "Voice", "", shown)
+        if active.len() > 0 {
+            let hundredths = (voice.speed * 100.0 + 0.5).to_u64()
+            let speed = "${hundredths / 100}.${cut("${hundredths % 100 + 100}", 1, 3)}x"
+            for o in SPEEDS { if o.0 == speed_id(voice) { speed = o.1.clone() } }
+            chooser(s, mut v, "speed", "Voice speed", "", speed)
+        }
+    }
+    draw_missing(s, mut v, "Replies", "/api/voice")
+    draw_missing(s, mut v, "Dictation", "/api/dictation")
+    if s.set.dictation is .Some(d) {
+        if !d.available { return }
+        heading(mut v, "dictation-head", "Dictation")
+        setting_row(mut v, "dictation", "Dictation") { mut v => switch_in(mut v, "switch", "Dictation", d.enabled, .Post { path: "/api/dictation", body: "{\"enabled\":${!d.enabled}}" }) }
+        if d.enabled { draw_speech_model(s, mut v, d) }
+    }
+}
+
+priv fn speech_label(m: SpeechModel) -> str {
+    if m.installed || m.bytes < 1_000_000 { return m.name.clone() }
+    let tenths = (m.bytes + 50_000_000) / 100_000_000
+    if m.bytes >= 1_000_000_000 { "${m.name} (${tenths / 10}.${tenths % 10} GB)" } else { "${m.name} (${(m.bytes + 500_000) / 1_000_000} MB)" }
+}
+
+priv fn speech_status(d: Dictation) -> str {
+    match d.status {
+        "downloading" => if d.progress is .Some(p) { "Downloading ${(std.num.clamp(p, 0.0, 1.0) * 100.0 + 0.5).to_u64()}%" } else { "Downloading…" },
+        "verifying" => "Verifying…",
+        "loading" => "Loading…",
+        _ => "",
+    }
+}
+
+priv fn draw_speech_model(s: State, mut v: ui.View<Msg>, d: Dictation) needs { Theme } {
+    let models = d.models ?? []
+    let shown = d.model.clone()
+    for m in models { if m.id == d.model { shown = speech_label(m) } }
+    v.row("speech-model", ui.Box { min_h: 36.0, gap: 8.0, align: .Center }) { mut v =>
+        line_in(mut v, "label", "Dictation model", 13.0, SANS, TEXT)
+        let status = speech_status(d)
+        if status.len() > 0 {
+            v.row("status", ui.Box { w: .Hug, gap: 5.0, align: .Center }) { mut v =>
+                icon_in(s, mut v, "icon", "loader", 12.0, 0.6)
+                words_in(mut v, "text", status, 11.0, SANS, MUTED)
+            }
+        }
+        if d.status == "error" {
+            if d.error is .Some(why) { words_in(mut v, "failed", if why.len() > 80 { "${cut(why, 0, why.floor_char_boundary(80))}…" } else { why }, 11.0, SANS, DANGER) }
+            small_button(mut v, "retry", "Retry", !s.set.busy, .Post { path: "/api/dictation", body: "{\"prepare\":true}" })
+        }
+        draw_pill(s, mut v, "trigger", "", shown, "Choose dictation model", .Unfold("speech-model"))
+    }
+}
+
+/// A bin that asks once before it removes anything.
+priv fn draw_remove(s: State, mut v: ui.View<Msg>, key: str, path: str) needs { Theme } {
+    if s.set.unfolded != "remove $key" { icon_button(s, mut v, "bin", "trash", "Remove", .Unfold("remove $key")); return }
+    pill_button(mut v, "keep", "Cancel", false, true, .Unfold(""))
+    pill_button(mut v, "remove", "Remove", true, !s.set.busy, .Post { path: path.clone(), body: "{}" })
+}
+
+priv fn draw_errors(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 4.0 }) { mut v =>
+        v.row("shell", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            line_in(mut v, "about", "Recent tool and turn failures.", 11.0, SANS, MUTED)
+            words_in(mut v, "label", "Include shell exits", 11.0, SANS, MUTED)
+            switch_in(mut v, "switch", "Include shell exits", s.set.shell, .ShowShell(!s.set.shell))
+        }
+        let .Some(page) = s.set.errors else {
+            draw_loading(s, mut v, 5, true, 0.0)
+            return
+        }
+        if page.errors.len() == 0 { quiet(mut v, "none", "No errors recorded.") }
+        for e in page.errors {
+            v.col("error-${e.id}", ui.Box { gap: 4.0, pad: ui.Insets { left: 0.0, top: 10.0, right: 0.0, bottom: 10.0 } }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(24.0), gap: 6.0, align: .Center }) { mut v =>
+                    badge(mut v, "kind", e.kind, DANGER)
+                    words_in(mut v, "tool", e.tool ?? e.source, 12.0, ui.FACE_MONO, TEXT)
+                    words_in(mut v, "when", e.when, 11.0, SANS, FAINT)
+                    v.spacer("space", .Fill, .Fixed(1.0))
+                    let title = e.title ?? ""
+                    ghost_button(mut v, "chat", if title.len() > 0 { title } else { e.session }, true, .Pick(e.session.clone()))
+                }
+                words_in(mut v, "detail", e.detail, 12.0, ui.FACE_MONO, MUTED)
+            }
+            rule(mut v, "rule-${e.id}")
+        }
+        if page.before is .Some(before) { v.row("more", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => small_button(mut v, "older", "Load older", true, .Read { part: "errors", path: older_path(errors_path(s), "$before") }) } }
+    }
+}
+
+/// "1.2s", "34s" or "2m 5s".
+priv fn duration(ms: f64) -> str {
+    let tenths = (ms / 100.0 + 0.5).to_u64()
+    if ms < 10_000.0 { return "${tenths / 10}.${tenths % 10}s" }
+    let secs = (ms / 1000.0 + 0.5).to_u64()
+    if secs < 60 { "${secs}s" } else { "${secs / 60}m ${secs % 60}s" }
+}
+
+/// A bar filled to `part` of `w`, with a tick at `pace` when it isn't below zero.
+priv fn bar(mut v: ui.View<Msg>, key: str, w: f32, part: f64, rgb: u32, pace: f64) needs { Theme } {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(14.0) }) { mut v =>
+        v.col("track", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            v.row("back", ui.Box { h: .Fixed(5.0), style: v.style(ui.Style { bg: ink(RAISED), radius: 2.5 }) }) { mut v =>
+                v.rect("fill", ui.Box { w: .Fixed(w * std.num.clamp(part, 0.0, 1.0).to_f32()), h: .Fixed(5.0), style: v.style(ui.Style { bg: ink(rgb), radius: 2.5 }) })
+            }
+        }
+        if pace >= 0.0 {
+            v.row("pace", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("before", .Fixed(w * pace.to_f32()), .Fixed(1.0))
+                v.rect("tick", ui.Box { w: .Fixed(2.0), h: .Fill, style: v.style(ui.Style { bg: ink(TEXT), radius: 1.0 }) })
+            }
+        }
+    }
+}
+
+priv fn draw_performance(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let room = page_room(s, v.width())
+    v.col("page", ui.Box { gap: 14.0 }) { mut v =>
+        if s.set.timeline is .Some(t) {
+            v.col("turn", ui.Box { gap: 10.0 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                    line_in(mut v, "title", "Turn #${t.id} · ${duration(t.ms)} (${t.model ?? "unknown"})", 13.0, SANS_MEDIUM, TEXT)
+                    ghost_button(mut v, "close", "Close", true, .CloseTurn)
+                }
+                v.col("steps", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+                    for i in 0..t.steps.len() {
+                        let step = t.steps[i].clone()
+                        v.col_ix(i, ui.Box { h: .Fixed(28.5) }) { mut v =>
+                            v.row("words", ui.Box { h: .Fixed(19.0), align: .Center }) { mut v =>
+                                line_in(mut v, "label", "r${step.round} · ${step.phase}${if step.tool.len() > 0 { " · ${step.tool}" } else { "" }}", 13.0, SANS, TEXT)
+                                words_in(mut v, "time", duration(step.ms), 13.0, SANS, MUTED)
+                            }
+                            bar(mut v, "bar", room, if t.ms > 0.0 { std.num.max(step.ms / t.ms, 0.02) } else { 0.02 }, PRIMARY, -1.0)
+                        }
+                    }
+                }
+                rule(mut v, "rule")
+            }
+        }
+        if s.open.len() > 0 { draw_segments(s, mut v, "from", 162.0, [("This chat", ""), ("All chats", "")], if s.set.all_turns { 1 } else { 0 }) { i => Msg.AllTurns(i == 1) } }
+        let .Some(page) = s.set.turns else {
+            draw_loading(s, mut v, 6, false, 0.0)
+            return
+        }
+        v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+            if page.turns.len() == 0 { quiet(mut v, "none", "No turn timings recorded yet.") }
+            for t in page.turns {
+                v.row("turn-${t.id}", ui.Box { h: .Fixed(36.0), gap: 8.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                    v.on_click(.Read { part: "timeline", path: "/api/timings/${t.id}" })
+                    let title = t.title ?? ""
+                    line_in(mut v, "title", if title.len() > 0 { title } else { t.session }, 13.0, SANS, TEXT)
+                    words_in(mut v, "model", t.model ?? "", 11.0, SANS, MUTED)
+                    words_in(mut v, "rounds", "${t.rounds}r", 11.0, SANS, FAINT)
+                    words_in(mut v, "time", duration(t.ms), 12.0, ui.FACE_MONO, TEXT)
+                }
+            }
+            if page.before is .Some(before) { v.row("more", ui.Box { pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v => small_button(mut v, "older", "Load older", true, .Read { part: "turns", path: older_path(turns_path(s), "$before") }) } }
+        }
+    }
+}
+
+/// How wide a settings page's content is in a window `w` points wide.
+priv fn page_room(s: State, w: f32) -> f32 { std.num.min(w - side_width(s, w) - 209.0, 576.0) - 48.0 }
+
+priv fn window_label(raw: str) -> str {
+    let low = lower(raw)
+    if low.contains("week") || low.contains("7d") || low.contains("7-d") { "Weekly" } else if low.contains("session") || low.contains("5h") || low.contains("5-h") { "5-hour" } else if low.contains("month") { "Monthly" } else { raw.clone() }
+}
+
+priv fn draw_window(mut v: ui.View<Msg>, key: str, label: str, w: UsageWindow, extra: bool, label_w: f32, room: f32, bare: bool) needs { Theme } {
+    let used = std.num.clamp(w.used_percent, 0.0, 100.0)
+    v.row(key, ui.Box { h: .Fixed(20.0), gap: 12.0, align: .Center }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(label_w) }) { mut v => line_in(mut v, "label", label, 13.0, SANS, if extra { MUTED } else { TEXT }) }
+        bar(mut v, "bar", std.num.max(room - label_w - 96.0, 40.0), used / 100.0, if extra { 0xa855f7 } else { PRIMARY }, w.pace)
+        v.row("used", ui.Box { w: .Fixed(72.0), justify: .End }) { mut v => words_in(mut v, "text", "${(used + 0.5).to_u64()}%${if bare { "" } else { " used" }}", 13.0, SANS, if used >= 100.0 { DANGER } else { TEXT }) }
+    }
+}
+
+/// The icon for a provider, or a plug for one without its own.
+priv fn provider_mark(slug: str) -> str {
+    match slug {
+        "anthropic" | "claude-subscription" | "claude-subscription-directsdk-experimental" => "mark_claude",
+        "openai" | "openai-codex" => "mark_openai",
+        "openrouter" => "mark_openrouter",
+        "elevenlabs" => "mark_elevenlabs",
+        "google" | "antigravity" | "antigravity-oauth" => "mark_antigravity",
+        _ => "plug",
+    }
+}
+
+/// "12,346".
+priv fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let rest = "${n % 1000 + 1000}"
+    "${grouped(n / 1000)},${cut(rest, 1, 4)}"
+}
+
+/// Grey bars where a page's rows will be, until they load or fail to.
+priv fn draw_loading(s: State, mut v: ui.View<Msg>, rows: u64, detail: bool, top: f32) needs { Theme } {
+    if s.set.error.len() > 0 { return }
+    v.col("loading", ui.Box { pad: ui.Insets { left: 0.0, top, right: 0.0, bottom: 0.0 } }) { mut v => draw_waiting(mut v, rows, detail, page_room(s, v.width())) }
+}
+
+/// Grey bars where one provider's limits will be.
+priv fn account_loading(mut v: ui.View<Msg>, room: f32) needs { Theme } {
+    grey_bar(mut v, "account", 148.0, 13.0, 6.0)
+    for w in 0..2 {
+        v.col("window-$w", ui.Box { gap: 6.0 }) { mut v =>
+            v.row("row", ui.Box { h: .Fixed(12.0), gap: 12.0, align: .Center }) { mut v =>
+                grey_bar(mut v, "label", 52.0, 12.0, 6.0)
+                grey_bar(mut v, "bar", std.num.max(room - 140.0, 40.0), 6.0, 3.0)
+                grey_bar(mut v, "used", 64.0, 12.0, 6.0)
+            }
+            grey_bar(mut v, "reset", 170.0, 10.0, 5.0)
+        }
+    }
+}
+
+/// Whether the server has no route for the open page, so nothing will ever load.
+priv fn page_missing(s: State) -> bool {
+    if s.set.error != MISSING { return false }
+    match s.tab { "providers" => s.set.providers is .None, "secrets" => s.set.secrets is .None, "mcp" => s.set.mcp is .None, "modules" => s.set.modules is .None, _ => false }
+}
+
+priv fn draw_usage_loading(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    if s.set.error.len() > 0 { quiet(mut v, "none", if s.set.error == MISSING { "Unavailable on this portal." } else { s.set.error }); return }
+    let room = page_room(s, v.width())
+    v.col("loading", ui.Box { gap: 18.0 }) { mut v =>
+        for p in 0..2 {
+            v.col_ix(p, ui.Box { gap: 12.0 }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                    grey_bar(mut v, "mark", 20.0, 20.0, 5.0)
+                    grey_bar(mut v, "name", if p == 0 { 76.0 } else { 132.0 }, 16.0, 6.0)
+                }
+                account_loading(mut v, room)
+            }
+            if p == 0 { rule(mut v, "rule") }
+        }
+    }
+}
+
+priv fn draw_usage(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(usage) = s.set.usage else {
+        draw_usage_loading(s, mut v)
+        return
+    }
+    if usage.providers.len() == 0 { quiet(mut v, "none", "No usage limits reported.") }
+    let room = page_room(s, v.width())
+    for p in 0..usage.providers.len() {
+        let provider = usage.providers[p].clone()
+        v.col_at("provider", p, ui.Box { gap: 12.0, pad: ui.Insets { left: 0.0, top: if p == 0 { 0.0 } else { 11.0 }, right: 0.0, bottom: 12.0 } }) { mut v =>
+            v.row("head", ui.Box { h: .Fixed(21.0), gap: 8.0, align: .Center }) { mut v =>
+                let mark = provider_mark(provider.provider)
+                if mark != "plug" { icon_in(s, mut v, "mark", mark, 20.0, 1.0) }
+                words_in(mut v, "name", provider.label, 14.0, SANS_MEDIUM, TEXT)
+                if s.default_model is .Some(m) && provider_key(m.provider) == provider_key(provider.provider) { words_in(mut v, "default", "Default", 11.0, SANS, MUTED) }
+            }
+            if provider.accounts.len() == 0 { account_loading(mut v, room) }
+            for a in 0..provider.accounts.len() {
+                let account = provider.accounts[a].clone()
+                v.col_ix(a, ui.Box { gap: 10.0 }) { mut v =>
+                    if account.label.len() > 0 { v.row("label", ui.Box { h: .Fixed(20.0), align: .Center }) { mut v => words_in(mut v, "text", account.label, 13.0, SANS_MEDIUM, TEXT) } }
+                    if account.note is .Some(note) { quiet(mut v, "note", note) }
+                    for i in 0..account.windows.len() {
+                        let w = account.windows[i].clone()
+                        let agy = provider.provider == "antigravity"
+                        let label_w: f32 = if agy { 104.0 } else { 56.0 }
+                        let label = if agy { w.label.clone() } else { window_label(w.label) }
+                        let scoped = [x.clone() for x in account.windows if x.scope.len() > 0]
+                        if w.scope.len() > 0 { continue }
+                        let twin = label == "Weekly" && scoped.len() > 0
+                        v.col("window-$i", ui.Box { gap: 4.0 }) { mut v =>
+                            draw_window(mut v, "row", label, w, false, label_w, room, twin)
+                            if twin { for j in 0..scoped.len() { draw_window(mut v, "scope-$j", scoped[j].scope, scoped[j], true, label_w, room, true) } }
+                            if w.reset.len() > 0 && (agy || label == "Weekly") { v.row("reset", ui.Box { h: .Fixed(12.0), align: .Center }) { mut v => words_in(mut v, "text", "Resets ${w.reset}", 11.0, SANS, MUTED) } }
+                        }
+                    }
+                    if account.credits is .Some(c) { v.row("credits", ui.Box { h: .Fixed(20.0), gap: 12.0, align: .Center }) { mut v =>
+                        v.row("name", ui.Box { w: .Fixed(56.0) }) { mut v => words_in(mut v, "text", "Credits", 13.0, SANS, TEXT) }
+                        line_in(mut v, "state", if c.in_use { "In use" } else { "Standby" }, 13.0, SANS, MUTED)
+                        words_in(mut v, "left", "${grouped((std.num.max(c.balance, 0.0) + 0.5).to_u64())} left", 13.0, SANS, TEXT)
+                    } }
+                    if account.resets is .Some(r) { if r.usable || s.set.done == reset_key(provider.provider, r) { draw_resets(s, mut v, provider.provider, r) } }
+                }
+            }
+        }
+        if p + 1 < usage.providers.len() { rule(mut v, "rule-$p") }
+    }
+}
+
+priv fn reset_key(provider: str, r: UsageResets) -> str { "reset $provider ${r.account}" }
+
+priv fn draw_resets(s: State, mut v: ui.View<Msg>, provider: str, r: UsageResets) needs { Theme } {
+    // The button is the confirmation, even with allowance left.
+    let base = "{\"force\":true,\"provider\":${std.json.encode<str>(provider)},\"account\":${std.json.encode<str>(r.account)}"
+    let key = reset_key(provider, r)
+    v.row("resets", ui.Box { min_h: 26.0, gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        line_in(mut v, "count", if r.available <= 0 { "No resets available" } else if r.available == 1 { "1 reset available" } else { "${r.available} resets available" }, 11.0, SANS, MUTED)
+        if s.set.done == key { icon_in(s, mut v, "done", "check_green", 16.0, 1.0); return }
+        if r.options.len() == 0 { small_button(mut v, "use", "Use reset", !s.set.busy, .ResetUsage { key: key.clone(), body: "$base}" }) }
+        for o in r.options {
+            if o.usable { small_button(mut v, "use-${o.id}", "Use ${lower(o.label)}", !s.set.busy, .ResetUsage { key: key.clone(), body: "$base,\"grant\":${std.json.encode<str>(o.id)}}" }) }
+        }
+    }
+    if s.set.wrong_at == key { problem(s, mut v, s.set.error) }
+}
+
+priv fn draw_mcp(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let picked = typed_in(s, "mcp-tab")
+    v.row("tabs", ui.Box { h: .Fixed(28.0), align: .Center, style: v.style(ui.Style { bg: ink(CARD), radius: 14.0 }) }) { mut v =>
+        for (id, label) in [("", "Installed"), ("catalog", "Catalog"), ("custom", "Add custom")] {
+            let on = id == picked
+            v.row("tab-$label", ui.Box { w: .Fixed(99.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 14.0, bg: if on { ink(BG) } else { .None }, border_w: if on { 1.0 } else { 0.0 }, border: edge_on(BG, 0.07), hover_bg: if on { ink(BG) } else { edge_on(CARD, 0.06) } }) }) { mut v =>
+                v.on_click(.TypeIn { key: "mcp-tab", text: id.clone() })
+                words_in(mut v, "text", label, 13.0, SANS, if on { TEXT } else { MUTED })
+            }
+        }
+    }
+    match picked { "catalog" => draw_mcp_catalog(s, mut v), "custom" => draw_mcp_custom(s, mut v), _ => draw_mcp_installed(s, mut v) }
+}
+
+priv fn draw_mcp_installed(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 0.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let .Some(list) = s.set.mcp else {
+            draw_loading(s, mut v, 4, true, 0.0)
+            return
+        }
+        if list.servers.len() == 0 { quiet(mut v, "none", "No MCP servers installed.") }
+        for m in list.servers { draw_mcp_server(s, mut v, m); rule(mut v, "rule-${m.name}") }
+    }
+}
+
+priv fn draw_mcp_custom(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 8.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        typed_field(s, mut v, "mcp-name", "Server name")
+        typed_field(s, mut v, "mcp-url", "https://... (for HTTP MCP)")
+        typed_field(s, mut v, "mcp-command", "Command + args (for stdio MCP)")
+        typed_field(s, mut v, "mcp-token", "Optional bearer token")
+        v.row("send", ui.Box { justify: .End, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "add", "Add server", !s.set.busy, .AddMcp) }
+        words_in(mut v, "note", "Provide either an HTTP URL or a stdio command.", 11.0, SANS, MUTED)
+    }
+}
+
+priv fn draw_mcp_catalog(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 6.0, pad: ui.Insets { left: 0.0, top: 6.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        typed_field(s, mut v, "mcp-filter", "Filter catalog...")
+        let query = lower(typed_in(s, "mcp-filter").trim())
+        for e in s.set.catalog {
+            if !lower(e.name).contains(query) && !lower(e.description).contains(query) { continue }
+            v.col("item-${e.name}", ui.Box {}) { mut v =>
+                v.row("entry", ui.Box { min_h: 53.0, gap: 8.0, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                        line_in(mut v, "name", e.name, 13.0, SANS_MEDIUM, TEXT)
+                        words_in(mut v, "about", e.description, 11.0, SANS, MUTED)
+                    }
+                    if e.installed { badge(mut v, "installed", "installed", MUTED) } else { submit_button(mut v, "install", "Install", !s.set.busy, .Post { path: "/api/mcp/catalog/${segment(e.name)}/install", body: "{}" }) }
+                }
+                rule(mut v, "rule")
+            }
+        }
+    }
+}
+
+/// Why something failed, under the row it belongs to.
+priv fn note_under(s: State, mut v: ui.View<Msg>, key: str, text: str) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(31.0), align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 10.0 } }) { mut v => problem(s, mut v, text) }
+}
+
+priv fn draw_mcp_server(s: State, mut v: ui.View<Msg>, m: McpServer) needs { Theme } {
+    let base = "/api/mcp/servers/${segment(m.name)}"
+    let more = m.error.len() > 0 || s.set.tests.contains(m.name)
+    let changing = s.set.doing.starts_with(tool_key(m.name, ""))
+    v.row("server-${m.name}", ui.Box { h: .Fixed(if more { 56.0 } else { 60.0 }), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: if more { 4.0 } else { 0.0 }, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed(20.0), gap: 6.0, align: .Center }) { mut v =>
+                words_in(mut v, "name", m.name, 13.0, SANS_MEDIUM, TEXT)
+                badge(mut v, "status", m.status, if m.status == "connected" { SUCCESS } else { MUTED })
+            }
+            line_in(mut v, "where", if m.url.len() > 0 { m.url } else { m.command }, 12.0, ui.FACE_MONO, MUTED)
+        }
+        ghost_button(mut v, "test", if s.set.testing == m.name { "Testing..." } else { "Test" }, s.set.testing.len() == 0 && !changing, .TestMcp(m.name.clone()))
+        switch_in(mut v, "switch", "Enable ${m.name}", m.enabled, .Post { path: "$base/enabled", body: "{\"enabled\":${!m.enabled}}" })
+        draw_remove(s, mut v, "mcp ${m.name}", "$base/remove")
+    }
+    if m.error.len() > 0 { note_under(s, mut v, "error-${m.name}", m.error) }
+    let .Some(result) = s.set.tests.get_view(m.name) else { return }
+    if !result.ok { note_under(s, mut v, "failed-${m.name}", result.error); return }
+    v.row("ok-${m.name}", ui.Box { h: .Fixed(14.0), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => words_in(mut v, "text", "OK · ${result.tools.len()} tools available", 11.0, SANS, SUCCESS) }
+    let names = [t.name.clone() for t in result.tools]
+    for t in result.tools {
+        v.row("tool-${m.name}-${t.name}", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            line_in(mut v, "name", t.name, 12.0, ui.FACE_MONO, TEXT)
+            let on = [x.name.clone() for x in result.tools if (x.name == t.name) != x.on]
+            if s.set.done == tool_key(m.name, t.name) { icon_in(s, mut v, "done", "check_green", 16.0, 1.0) }
+            switch_in(mut v, "switch", t.name, t.on, .SetTools { server: m.name.clone(), body: "{\"tools\":${std.json.encode(names)},\"on\":${std.json.encode(on)}}", tool: t.name.clone() }, s.set.testing != m.name && !changing)
+        }
+        if s.set.wrong_at == tool_key(m.name, t.name) { v.row("wrong-${m.name}-${t.name}", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => problem(s, mut v, s.set.error) } }
+    }
+    v.spacer("end-${m.name}", .Fill, .Fixed(8.0))
+}
+
+priv fn draw_modules(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 2.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let .Some(all) = s.set.modules else {
+            draw_loading(s, mut v, 3, false, 0.0)
+            return
+        }
+        let custom = false
+        for m in all {
+            if m.custom && !custom { custom = true; v.row("custom", ui.Box { h: .Fixed(42.0), align: .Center, pad: ui.Insets { left: 6.0, top: 16.0, right: 0.0, bottom: 6.0 } }) { mut v => quiet(mut v, "text", "Custom. These run as you, so only turn on ones you trust.") } }
+            v.row("module-${m.name}", ui.Box { min_h: if m.error is .Some(_) { 58.0 } else { 40.0 }, gap: 12.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.Module(.Open(m.name.clone())))
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    line_in(mut v, "title", m.title, 13.0, SANS, if m.enabled { TEXT } else { MUTED })
+                    if m.error is .Some(e) { problem(s, mut v, e) }
+                }
+                switch_in(mut v, "switch", "Use ${m.title}", m.enabled, .Module(.Toggle { name: m.name.clone(), on: !m.enabled }))
+                icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+            }
+        }
+    }
+}
+
+priv fn draw_environments(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(data) = s.set.environments else {
+        draw_loading(s, mut v, 3, true, 4.0)
+        return
+    }
+    if data.environments.len() == 0 { draw_none(mut v, "No active environments.", 4.0); return }
+    let query = lower(typed_in(s, "filter").trim())
+    let found = [e.clone() for e in data.environments if lower(e.name).contains(query)]
+    if found.len() == 0 { draw_none(mut v, "No matching environments.", 4.0); return }
+    v.col("list", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        for e in found { if e.status != "stopped" { draw_environment(s, mut v, e, data.can_stop) } }
+        let stopped = [e.clone() for e in found if e.status == "stopped"]
+        if stopped.len() == 0 { return }
+        let open = query.len() > 0 || s.expanded.contains("stopped environments")
+        v.row("stopped", ui.Box { w: .Hug, h: .Fixed(44.0), gap: 9.0, align: .Center }) { mut v =>
+            if query.len() == 0 { v.on_click(.Toggle("stopped environments")); icon_in(s, mut v, "arrow", if open { "chevron_down" } else { "chevron_right" }, 14.0, 0.6) }
+            quiet(mut v, "text", "Stopped  ${stopped.len()}")
+        }
+        if open { for e in stopped { draw_environment(s, mut v, e, data.can_stop) } }
+    }
+}
+
+priv fn draw_environment(s: State, mut v: ui.View<Msg>, e: Environment, can_stop: bool) needs { Theme } {
+    let stopped = e.status == "stopped"
+    let waiting = e.status == "starting" || e.status == "partial"
+    let opens = e.links.len() > 0 || e.session.len() > 0
+    let key = "env ${e.name}"
+    let open = opens && s.set.unfolded == key
+    let detail: str = if e.detail.len() > 0 { e.detail.clone() } else if waiting { e.status.clone() } else { "" }
+    v.col("env-${e.name}", ui.Box { gap: 5.0, pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 7.0 } }) { mut v =>
+        v.row("line", ui.Box { min_h: if stopped { 28.0 } else { 44.0 }, gap: 18.0, align: .Center }) { mut v =>
+            v.row("summary", ui.Box { min_h: if stopped { 28.0 } else { 44.0 }, gap: 9.0, align: .Center, style: v.style(ui.Style { radius: 6.0, hover_bg: if opens { veil(0.06) } else { .None } }) }) { mut v =>
+                if opens { v.on_click(.Unfold(key.clone())); icon_in(s, mut v, "arrow", if open { "chevron_down" } else { "chevron_right" }, 14.0, 0.6) }
+                v.col("words", ui.Box { gap: 2.0 }) { mut v =>
+                    v.row("top", ui.Box { h: .Fixed(20.0), gap: 8.0, align: .Center }) { mut v =>
+                        dot_in(mut v, "dot", if e.status == "running" { SUCCESS } else if stopped { MUTED } else { WARNING }, 7.0)
+                        line_in(mut v, "name", e.name, 13.0, SANS_MEDIUM, TEXT)
+                    }
+                    if detail.len() > 0 { v.row("detail", ui.Box { pad: ui.Insets { left: 15.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => line_in(mut v, "text", detail, 13.0, SANS, if waiting { WARNING } else { MUTED }) } }
+                }
+            }
+            if stopped { return }
+            if e.memory > 0.0 {
+                let parts = (e.memory / 10_737_418.24 + 0.5).to_u64()
+                words_in(mut v, "memory", "${parts / 100}.${cut("${parts % 100 + 100}", 1, 3)} GiB", 11.0, SANS, MUTED)
+            }
+            if can_stop {
+                let st = v.style(ui.Style { focus_look: .Button, radius: 14.0, pad: ui.Insets.xy(14.0, 5.0), font: ui.Font.aligned(13.0, SANS_MEDIUM, .Center), color: ink(TEXT), border_w: 1.0, border: veil(0.08), hover_bg: veil(0.06), opacity: if s.set.busy { 0.45 } else { 1.0 } })
+                if s.set.busy { v.text_box("stop", "Stop", .Hug, .Fixed(28.0), st) } else { v.button_box("stop", "Stop", .Hug, .Fixed(28.0), st, .Post { path: "/api/environments/${segment(e.name)}/stop", body: "{}" }) }
+            }
+        }
+        if open {
+            v.row("links", ui.Box { h: .Fixed(24.0), align: .Center, pad: ui.Insets { left: 28.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                for link in e.links { ghost_with_icon(s, mut v, "link-${link.label}", "", link.label, "arrow_up_right", .OpenLink(link.url.clone())) }
+                v.spacer("space", .Fill, .Fixed(1.0))
+                if e.session.len() > 0 { ghost_with_icon(s, mut v, "chat", "message_square", "Chat", "", .Pick(e.session.clone())) }
+            }
+        }
+    }
+    rule(mut v, "rule-${e.name}")
+}
+
+/// A small unfilled button with an icon before or after its words.
+priv fn ghost_with_icon(s: State, mut v: ui.View<Msg>, key: str, before: str, label: str, after: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        if before.len() > 0 { icon_in(s, mut v, "before", before, 14.0, 0.6) }
+        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+        if after.len() > 0 { icon_in(s, mut v, "after", after, 12.0, 0.6) }
+    }
+}
+
+priv fn draw_appearance(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let names = ["system", "light", "dark"]
+    v.col("list", ui.Box { gap: 6.0 }) { mut v =>
+        setting_row(mut v, "theme", "Theme") { mut v => draw_segments(s, mut v, "picker", 204.0, [("system", ""), ("light", ""), ("dark", "")], if s.prefs.theme == "light" { 1 } else if s.prefs.theme == "dark" { 2 } else { 0 }) { i => Msg.SetTheme(names[i].clone()) } }
+        setting_row(mut v, "nest", "Nest spawned chats") { mut v => switch_in(mut v, "switch", "Nest spawned chats", s.prefs.nest_chats, .ToggleNest) }
+    }
+}
+
+priv fn draw_tab(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    match s.tab {
+        "general" => draw_general(s, mut v),
+        "appearance" => draw_appearance(s, mut v),
+        "notifications" => draw_alerts(s, mut v),
+        "account" => draw_account(s, mut v),
+        "connections" => draw_connections(s, mut v),
+        "users" => draw_users(s, mut v),
+        "context" => draw_context(s, mut v),
+        "models" => draw_models(s, mut v),
+        "errors" => draw_errors(s, mut v),
+        "performance" => draw_performance(s, mut v),
+        "usage" => draw_usage(s, mut v),
+        "providers" => draw_providers(s, mut v),
+        "secrets" => draw_secrets(s, mut v),
+        "mcp" => draw_mcp(s, mut v),
+        "modules" => draw_modules(s, mut v),
+        "environments" => draw_environments(s, mut v),
+        _ => (),
+    }
+}
+
+priv fn draw_tab_row(s: State, mut v: ui.View<Msg>, tab: TabInfo) needs { Theme } {
+    let picked = tab.id == s.tab
+    let st = v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: veil(0.06), bg: if picked { ink(RAISED) } else { .None } })
+    v.row("tab-${tab.id}", ui.Box { h: .Fixed(34.0), gap: 10.0, align: .Center, style: st }) { mut v =>
+        v.on_click(.Tab(tab.id.clone()))
+        icon_in(s, mut v, "icon", tab.icon, 15.0, if picked { 1.0 } else { 0.6 })
+        line_in(mut v, "label", tab.label, 13.0, SANS, if picked { TEXT } else { MUTED })
+    }
+}
+
+pub fn draw_settings(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("settings", ui.Box { h: .Fill }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(46.0), gap: 4.0, align: .Center, pad: ui.Insets { left: 16.0, top: 0.0, right: 10.0, bottom: 0.0 } }) { mut v =>
+            if !side_shown(s, v.width()) { icon_button(s, mut v, "chats", "panel_left", "Show chats", .ToggleSide, 1.0, false, .Last) }
+            line_in(mut v, "title", "Settings", 14.0, SANS_MEDIUM, TEXT)
+            icon_button(s, mut v, "reload", "refresh", "Refresh settings page", .ReloadTab)
+            draw_captions(s, mut v)
+        }
+        drags_window(s, mut v)
+        v.row("body", ui.Box { h: .Fill }) { mut v =>
+            v.scroll("tabs", ui.Box { w: .Fixed(207.0), h: .Fill, gap: 2.0, pad: ui.Insets { left: 8.0, top: 4.0, right: 7.0, bottom: 24.0 } }) { mut v =>
+                for group in tab_groups(s) {
+                    v.row("group-${group.0}", ui.Box { h: .Fixed(25.0), align: .Center, pad: ui.Insets { left: 8.0, top: 10.0, right: 0.0, bottom: 3.0 } }) { mut v => words_in(mut v, "text", group.0, 11.0, SANS, MUTED) }
+                    for tab in group.1 { draw_tab_row(s, mut v, tab) }
+                }
+            }
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: veil(0.08) }) })
+            v.scroll("page-${s.tab}", ui.Box { h: .Fill }) { mut v =>
+                v.col("content", ui.Box { max_w: if s.tab == "context" { 868.0 } else { 576.0 }, gap: 6.0, pad: ui.Insets { left: 24.0, top: if s.tab == "users" || s.tab == "environments" || s.set.doc.id.len() > 0 { 8.0 } else { 10.0 }, right: 24.0, bottom: 28.0 } }) { mut v =>
+                    if s.set.doc.id.len() == 0 && s.tab != "users" { if s.tab == "environments" {
+                        v.row("name", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+                            line_in(mut v, "text", "Environments", 14.0, SANS_MEDIUM, TEXT)
+                            v.row("find", ui.Box { w: .Fixed(178.0) }) { mut v => search_in(s, mut v, "filter", "Search all", typed_in(s, "filter")) { move text => Msg.TypeIn { key: "filter", text } } }
+                        }
+                    } else { v.row("name", ui.Box { pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 11.0 } }) { mut v => words_in(mut v, "text", tab_label(s), 14.0, SANS_MEDIUM, TEXT) } } }
+                    if page_missing(s) { quiet(mut v, "missing", "Unavailable on this portal."); return }
+                    if s.set.error.len() > 0 && s.set.wrong_at.len() == 0 && !(s.tab == "usage" && s.set.usage is .None) && !(s.modal is .Secret { .. }) && !(s.modal is .ModuleSecret { .. }) && !is_provider_dialog(s.modal) && !(s.modal is .Presets) && !(s.modal is .EditPreset) && s.tab != "users" && s.tab != "connections" { problem(s, mut v, s.set.error) }
+                    draw_tab(s, mut v)
+                }
+            }
+        }
+    }
+}

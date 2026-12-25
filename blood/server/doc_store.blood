@@ -1,0 +1,441 @@
+/// The synced documents on disk: a git repository with every document's files, and an index for search. Ported from docs/store.ts.
+/// The format is the TypeScript's own, so either server can go on with the other's store.
+namespace nako_server
+
+/// The user changed these files by hand, so a sync leaves the document alone.
+priv struct DirtyDoc { id: str, dir: str, files: Vec<str> }
+
+priv struct StoreFault { why: str }
+
+/// `env` is what git runs with.
+pub struct DocStore { pub root: str, pub env: Vec<str> }
+
+@derive(sql.Row)
+priv struct StoredDoc {
+    doc_id: str, remote_id: str, name: str, folder_path: str, parents_json: str, modified_time: str, version: str, md5_checksum: str, local_path: str, meta_json: str, trashed: i64,
+}
+
+priv struct DocSave {
+    id: str, account: str, remote: str, name: str, mime: str, folder: str, parents: Vec<str>, owners: Vec<str>, modifier: str, modified: str, version: str, head: str, md5: str,
+    size: Option<i64>, link: str, files: Vec<(str, str)>, chunks: Vec<DocChunk>, reason: str, extra: Vec<(str, std.json.Value)>,
+    /// Where it comes from: "gdrive" or "erp_context".
+    source: str = "gdrive",
+}
+
+priv const STORE_TABLES: str = r#"
+CREATE TABLE IF NOT EXISTS docs (
+  doc_id TEXT PRIMARY KEY, source TEXT NOT NULL, account TEXT NOT NULL DEFAULT '', remote_id TEXT NOT NULL, name TEXT NOT NULL,
+  mime_type TEXT NOT NULL DEFAULT '', doc_type TEXT NOT NULL DEFAULT 'other', folder_path TEXT NOT NULL DEFAULT '',
+  parents_json TEXT NOT NULL DEFAULT '[]', owners_json TEXT NOT NULL DEFAULT '[]', last_modifying_user TEXT NOT NULL DEFAULT '',
+  modified_time TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', head_revision_id TEXT NOT NULL DEFAULT '',
+  md5_checksum TEXT NOT NULL DEFAULT '', size_bytes INTEGER, web_view_link TEXT NOT NULL DEFAULT '', local_path TEXT NOT NULL DEFAULT '',
+  base_commit TEXT NOT NULL DEFAULT '', trashed INTEGER NOT NULL DEFAULT 0, last_synced_at TEXT NOT NULL DEFAULT '', meta_json TEXT NOT NULL DEFAULT '{}'
+);
+CREATE INDEX IF NOT EXISTS idx_docs_folder ON docs(folder_path);
+CREATE INDEX IF NOT EXISTS idx_docs_type ON docs(doc_type);
+CREATE INDEX IF NOT EXISTS idx_docs_source ON docs(source);
+CREATE INDEX IF NOT EXISTS idx_docs_modified ON docs(modified_time);
+CREATE INDEX IF NOT EXISTS idx_docs_remote ON docs(account, remote_id);
+CREATE TABLE IF NOT EXISTS chunks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, doc_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, location TEXT NOT NULL,
+  deep_link TEXT NOT NULL DEFAULT '', content TEXT NOT NULL, line_start INTEGER, line_end INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(title, folder_path, location, content, tokenize='porter unicode61');
+CREATE TABLE IF NOT EXISTS folder_tree (
+  account TEXT NOT NULL, folder_id TEXT NOT NULL, name TEXT NOT NULL, parents_json TEXT NOT NULL DEFAULT '[]', trashed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (account, folder_id)
+);
+CREATE TABLE IF NOT EXISTS sync_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS remote_refs (
+  doc_id TEXT NOT NULL, remote_name TEXT NOT NULL, remote_id TEXT NOT NULL, base_commit TEXT NOT NULL, base_rel_dir TEXT NOT NULL,
+  revision_id TEXT NOT NULL DEFAULT '', version TEXT NOT NULL DEFAULT '', modified_time TEXT NOT NULL DEFAULT '', PRIMARY KEY (doc_id, remote_name)
+);"#
+
+// Names
+
+/// A name as one folder or file name.
+pub fn path_segment(name: str, most: u64) -> str {
+    let out = ""
+    let bad = false
+    for c in nako_agent.text.trim(name).chars() {
+        let now = c == 0 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if !now { out.push_scalar(c) } else if !bad { out.push("_") }
+        bad = now
+    }
+    out = cut_ends(nako_agent.text.squash(out), " .", true)
+    if nako_agent.text.units(out) > most { out = cut_ends(nako_agent.text.head(out, most), " ._-", false) }
+    if out == "" { "untitled" } else { out }
+}
+
+/// `s` without any of `set` at its end, and at its start when `both`.
+priv fn cut_ends(s: str, set: str, both: bool) -> str {
+    let from: u64 = 0
+    let to = s.len()
+    while both && from < to && s.byte(from) < 128 && set.contains(s[from..from + 1]) { from += 1 }
+    while to > from && s.byte(to - 1) < 128 && set.contains(s[to - 1..to]) { to -= 1 }
+    s[from..to].clone()
+}
+
+/// A document id as a git ref or folder name.
+pub fn ref_key(id: str) -> str {
+    let out = ""
+    let odd = false
+    for c in id.chars() {
+        let plain = c == '.' || c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if plain { out.push_scalar(c) } else if !odd { out.push("_") }
+        odd = !plain
+    }
+    out
+}
+
+pub fn drive_doc_id(account: str, file: str) -> str { "gdrive:$account:$file" }
+
+priv fn drive_dir(account: str, folder: str, name: str, remote: str) -> str {
+    let parts: Vec<str> = ["drive", path_segment(account, 80)]
+    for part in folder.split("/") { if !nako_agent.text.is_blank(part) { parts.push(path_segment(part, 80)) } }
+    parts.push("${path_segment(name, 80)}__${path_segment(remote, 64)}")
+    std.text.join(parts, "/")
+}
+
+/// Where a document's files go. The ERP's all sit side by side.
+priv fn doc_dir(d: DocSave) -> str {
+    if d.source == "erp_context" { "erp/${path_segment(d.name, 80)}__${path_segment(d.remote, 64)}" } else { drive_dir(d.account, d.folder, d.name, d.remote) }
+}
+
+priv fn saved_kind(d: DocSave) -> str { if d.source == "erp_context" { d.source.clone() } else { doc_kind(d.mime, d.name) } }
+
+priv fn now_iso() -> str needs { std.sys.Clock } { nako_gateway.iso_time(work_now()).replace("+00:00", "Z") }
+
+priv fn pretty(v: std.json.Value) -> str { "${std.json.format_pretty(v.encode()) ?? v.encode()}\n" }
+
+priv fn json_words(raw: str) -> Vec<str> { nako_gateway.string_list(std.json.Value.parse(raw) ?? std.json.Value.Null) ?? [] }
+
+// Git
+
+priv struct GitRan { code: str, out: str, err: str }
+
+/// Runs to its end even while the server stops. A commit cut short would leave files that look changed by hand.
+pub fn DocStore.git(s: DocStore, args: Vec<str>) -> GitRan needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(if is_there("/usr/bin/git") { "/usr/bin/git" } else { "git" })
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, "${s.root}/repo")
+    for a in args { std.sys.arg(mut cmd, a.clone()) }
+    let env = [e.clone() for e in s.env if !e.starts_with("GIT_")]
+    env.push("GIT_TERMINAL_PROMPT=0")
+    cmd.env = .Some(env)
+    cmd.timeout_ns = 600_000_000_000
+    let ran = std.sys.Process.run_status(cmd)?
+    GitRan { code: match ran.status { .Code { code } => "$code", _ => "-1" }, out: ran.stdout.clone(), err: ran.stderr.clone() }
+}
+
+/// The same, where anything but success is an error.
+pub fn DocStore.git_must(s: DocStore, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError } {
+    let ran = s.git(args)?
+    let out = ran.out
+    if ran.code != "0" { let said = nako_agent.text.trim(ran.err); fail StoreFault { why: "git ${std.text.join(args, " ")} failed (exit ${ran.code}): ${if said == "" { nako_agent.text.trim(out) } else { said }}" } }
+    out
+}
+
+pub fn DocStore.head(s: DocStore) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let ran = s.git(["rev-parse", "HEAD"])?
+    if ran.code == "0" { nako_agent.text.trim(ran.out) } else { "" }
+}
+
+/// Commits what is staged, if anything is.
+pub fn DocStore.commit(s: DocStore, message: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError } {
+    if s.git(["diff", "--cached", "--quiet"])?.code != "0" { let _ = s.git_must(["commit", "-m", message.clone()])? }
+}
+
+/// Fails when someone changed the document's files since the last sync.
+pub fn DocStore.need_clean(s: DocStore, id: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DirtyDoc, std.sys.IoError } {
+    if dir == "" || !is_there("${s.root}/repo/$dir") { return }
+    let ran = s.git(["status", "--porcelain", "-z", "-uall", "--", dir.clone()])?
+    if ran.code != "0" { return }
+    let files: Vec<str> = []
+    let skip = false
+    for entry in ran.out.split("\u{0}") {
+        // A rename is followed by its old name.
+        if skip { skip = false; continue }
+        if entry.len() < 4 { continue }
+        files.push(entry[3..].clone())
+        skip = entry[..2].contains("R") || entry[..2].contains("C")
+    }
+    if files.len() > 0 { fail DirtyDoc { id: id.clone(), dir: dir.clone(), files } }
+}
+
+// Setup
+
+/// Makes the repository, the index and the first settings where they are missing.
+pub fn DocStore.prepare(s: DocStore) needs { nako_sqlite.C, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error } {
+    let repo = "${s.root}/repo"
+    std.sys.Fs.make_dir_all(repo)?
+    if !is_there("$repo/.git") {
+        let _ = s.git_must(["init", "-b", "main"])?
+        for (key, value) in [("user.name", "Nako Doc Sync"), ("user.email", "doc-sync@nako.invalid"), ("commit.gpgsign", "false")] { let _ = s.git_must(["config", key.clone(), value.clone()])? }
+        std.sys.write_text("$repo/README.md", "# Nako Local Document Store\n\nGit-backed local mirror of Google Drive and ERP context documents.\n")?
+        let _ = s.git_must(["add", "README.md"])?
+        let _ = s.git_must(["commit", "-m", "Initialize local document store"])?
+    }
+    provide { nako_sqlite.OpenAs("${s.root}/index.sqlite", false) } { sql.exec_script("PRAGMA journal_mode=WAL; $STORE_TABLES")? }
+    if !is_there("${s.root}/config.json") {
+        s.save_config(js_object([("accounts", js_object([("work", js_object([
+            ("folders", nako_gateway.json_list([js_object([("id", js_text("1OFzanD-HGP-1lnUY1w75iyAi4H61p7JG")), ("name", js_text("Finance x Nako"))])])),
+            ("tracked_file_ids", nako_gateway.json_list([])),
+        ]))]))]))?
+    }
+}
+
+pub fn DocStore.config(s: DocStore) -> std.json.Value needs { std.sys.Fs } fails { StoreFault, std.sys.IoError } {
+    let raw = std.text.from_utf8_lossy(std.sys.Fs.read("${s.root}/config.json")?)
+    std.json.Value.parse(raw) ?? fail StoreFault { why: "The document store's config.json can't be read" }
+}
+
+pub fn DocStore.save_config(s: DocStore, v: std.json.Value) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let temp = "${s.root}/config.json.tmp.${std.sys.Process.pid()}"
+    std.sys.write_text(temp, pretty(v))?
+    std.sys.Fs.rename(temp, "${s.root}/config.json")?
+}
+
+/// The folders an account syncs whole, and the single files it syncs besides.
+priv struct DocScope { folders: Vec<str>, files: Vec<str> }
+
+pub fn DocStore.scope(s: DocStore, account: str) -> DocScope needs { std.sys.Fs } fails { StoreFault, std.sys.IoError } {
+    let mine = nako_gateway.json_get(nako_gateway.json_get(s.config()?, "accounts"), account)
+    let folders = [text_field(f, "id") for f in json_items(nako_gateway.json_get(mine, "folders")) if text_field(f, "id") != ""]
+    let files = [f.as_str() ?? "" for f in json_items(nako_gateway.json_get(mine, "tracked_file_ids")) if (f.as_str() ?? "") != ""]
+    DocScope { folders, files }
+}
+
+// The index. Its database is open for the whole sync.
+
+priv fn sync_state(key: str) -> str needs { sql.Db } fails { sql.Error } { sql"SELECT value FROM sync_state WHERE key = $key".scalar_opt<str>()? ?? "" }
+
+priv fn set_sync_state(key: str, value: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sync_state(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value".exec()?
+}
+
+@derive(sql.Row)
+priv struct DocFolder { name: str, parents_json: str, trashed: i64 }
+
+priv fn stored_folder(account: str, id: str) -> Option<DocFolder> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT name, parents_json, trashed FROM folder_tree WHERE account = $account AND folder_id = $id".query_opt<DocFolder>()?
+}
+
+priv fn keep_folder(account: str, id: str, name: str, parents: Vec<str>, trashed: bool) needs { sql.Db } fails { sql.Error } {
+    let above = nako_gateway.json_strings(parents).encode()
+    let gone: i64 = if trashed { 1 } else { 0 }
+    let _ = sql"INSERT INTO folder_tree(account, folder_id, name, parents_json, trashed) VALUES($account, $id, $name, $above, $gone) ON CONFLICT(account, folder_id) DO UPDATE SET name = excluded.name, parents_json = excluded.parents_json, trashed = excluded.trashed".exec()?
+}
+
+priv fn folder_path(account: str, parents: Vec<str>) -> str needs { sql.Db } fails { sql.Error } {
+    let names: Vec<str> = []
+    let seen: Vec<str> = []
+    let at = if parents.len() > 0 { parents[0].clone() } else { "" }
+    while at != "" && !seen.contains(at) {
+        seen.push(at.clone())
+        let f = stored_folder(account, at)? ?? break
+        names.push(f.name.clone())
+        let above = json_words(f.parents_json)
+        at = if above.len() > 0 { above[0].clone() } else { "" }
+    }
+    names.reverse()
+    std.text.join(names, "/")
+}
+
+priv fn is_in_folders(account: str, scope: DocScope, parents: Vec<str>) -> bool needs { sql.Db } fails { sql.Error } {
+    let left = parents.clone()
+    let seen: Vec<str> = []
+    while left.len() > 0 {
+        let id = left[left.len() - 1].clone()
+        left.truncate(left.len() - 1)
+        if seen.contains(id) { continue }
+        seen.push(id.clone())
+        if scope.folders.contains(id) { return true }
+        if stored_folder(account, id)? is .Some(f) { if f.trashed == 0 { left.append_move(json_words(f.parents_json)) } }
+    }
+    false
+}
+
+priv fn stored_doc(id: str) -> Option<StoredDoc> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT doc_id, remote_id, name, folder_path, parents_json, modified_time, version, md5_checksum, local_path, meta_json, trashed FROM docs WHERE doc_id = $id".query_opt<StoredDoc>()?
+}
+
+priv fn stored_drive_docs(account: str) -> Vec<StoredDoc> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT doc_id, remote_id, name, folder_path, parents_json, modified_time, version, md5_checksum, local_path, meta_json, trashed FROM docs WHERE account = $account AND source = 'gdrive' AND trashed = 0".query_as<StoredDoc>()?
+}
+
+@derive(sql.Row)
+priv struct StoredChunk { id: i64, chunk_index: i64, location: str, deep_link: str, content: str, line_start: Option<i64>, line_end: Option<i64> }
+
+/// Rewrites only what changed. Search rows also hold the title and folder, so a rename or move rewrites them all.
+priv fn keep_chunks(d: DocSave, same_heading: bool) needs { sql.Db } fails { sql.Error } {
+    let old = sql"SELECT id, chunk_index, location, deep_link, content, line_start, line_end FROM chunks WHERE doc_id = ${d.id} ORDER BY chunk_index, id".query_as<StoredChunk>()?
+    for i in 0..d.chunks.len() {
+        let c = d.chunks[i].clone()
+        let n = i.to_i64()
+        if i >= old.len() {
+            let id = sql"INSERT INTO chunks(doc_id, chunk_index, location, deep_link, content, line_start, line_end) VALUES(${d.id}, $n, ${c.location}, ${c.link}, ${c.content}, ${c.line_start}, ${c.line_end}) RETURNING id".scalar_opt<i64>()? ?? 0
+            let _ = sql"INSERT INTO chunks_fts(rowid, title, folder_path, location, content) VALUES($id, ${d.name}, ${d.folder}, ${c.location}, ${c.content})".exec()?
+            continue
+        }
+        let o = old[i].clone()
+        let same = o.location == c.location && o.content == c.content
+        if !same || o.chunk_index != n || o.deep_link != c.link || o.line_start != c.line_start || o.line_end != c.line_end {
+            let _ = sql"UPDATE chunks SET chunk_index = $n, location = ${c.location}, deep_link = ${c.link}, content = ${c.content}, line_start = ${c.line_start}, line_end = ${c.line_end} WHERE id = ${o.id}".exec()?
+        }
+        if !same || !same_heading {
+            let _ = sql"DELETE FROM chunks_fts WHERE rowid = ${o.id}".exec()?
+            let _ = sql"INSERT INTO chunks_fts(rowid, title, folder_path, location, content) VALUES(${o.id}, ${d.name}, ${d.folder}, ${c.location}, ${c.content})".exec()?
+        }
+    }
+    for i in d.chunks.len()..std.num.max<u64>(old.len(), d.chunks.len()) {
+        let _ = sql"DELETE FROM chunks_fts WHERE rowid = ${old[i].id}".exec()?
+        let _ = sql"DELETE FROM chunks WHERE id = ${old[i].id}".exec()?
+    }
+}
+
+// Documents
+
+priv fn doc_meta(d: DocSave, old: Option<StoredDoc>) -> std.json.Value {
+    let before = match old { .Some(o) => std.json.Value.parse(o.meta_json) ?? std.json.Value.Null, .None => std.json.Value.Null }
+    let remote = js_object([
+        ("account", js_text(d.account)), ("id", js_text(d.remote)), ("revision_id", js_text(d.head)), ("version", js_text(d.version)), ("modified_time", js_text(d.modified)), ("web_view_link", js_text(d.link)),
+    ])
+    let kept = nako_gateway.json_get(before, "remotes")
+    let remotes = if kept is .Object { .. } { nako_gateway.json_with(kept, d.source, remote) } else { js_object([(d.source.clone(), remote)]) }
+    let fields: Vec<(str, std.json.Value)> = [
+        ("doc_id", js_text(d.id)), ("source", js_text(d.source)), ("account", js_text(d.account)), ("id", js_text(d.remote)), ("name", js_text(d.name)), ("mimeType", js_text(d.mime)), ("docType", js_text(saved_kind(d))),
+        ("parents", nako_gateway.json_strings(d.parents)), ("folderPath", js_text(d.folder)), ("owners", nako_gateway.json_strings(d.owners)), ("lastModifyingUser", js_text(d.modifier)), ("modifiedTime", js_text(d.modified)),
+        ("version", js_text(d.version)), ("headRevisionId", js_text(d.head)), ("md5Checksum", js_text(d.md5)), ("size", match d.size { .Some(n) => std.json.Value.from_i64(n), .None => std.json.Value.Null }),
+        ("webViewLink", js_text(d.link)), ("trashed", .Bool { value: false }), ("remotes", remotes),
+    ]
+    for (key, value) in d.extra { fields.push((key.clone(), value.clone())) }
+    js_object(fields)
+}
+
+/// Moves a document's folder. One that is already at the new place gives way.
+pub fn DocStore.move_dir(s: DocStore, from: str, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let (old, new) = ("${s.root}/repo/$from", "${s.root}/repo/$to")
+    if from == "" || from == to || !is_there(old) { return }
+    std.sys.Fs.make_dir_all(std.path.parent(new) ?? new)?
+    if is_there(new) { std.sys.Fs.remove_tree(new)? }
+    if s.git(["mv", from.clone(), to.clone()])?.code != "0" { std.sys.Fs.rename(old, new)? }
+    let _ = s.git(["add", "-A", "--", from.clone()])?
+}
+
+/// Removes every file under `dir` that isn't in `keep`.
+priv fn drop_others(dir: str, under: str, keep: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$dir$under")? {
+        let rel = "$under/${e.name}"
+        if e.kind is .Dir { drop_others(dir, rel, keep)? } else if e.kind is .File { if !keep.contains(rel[1..]) { std.sys.Fs.remove("$dir$rel")? } }
+    }
+}
+
+/// Saves a document's files, commits them and puts it in the index. Answers the commit.
+pub fn DocStore.save(s: DocStore, d: DocSave) -> str needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DirtyDoc, StoreFault, std.sys.IoError, sql.Error } {
+    let old = stored_doc(d.id)?
+    let was = match old { .Some(o) => o.local_path.clone(), .None => "" }
+    let dir = doc_dir(d)
+    s.need_clean(d.id, was)?
+    if was != dir { s.need_clean(d.id, dir)? }
+    let meta = doc_meta(d, old)
+    s.move_dir(was, dir)?
+    let full = "${s.root}/repo/$dir"
+    std.sys.Fs.make_dir_all(full)?
+    let keep: Vec<str> = ["meta.json", "erp_base.md"]
+    for (name, _) in d.files { keep.push(name.clone()) }
+    drop_others(full, "", keep)?
+    for (name, text) in d.files {
+        std.sys.Fs.make_dir_all(std.path.parent("$full/$name") ?? full)?
+        std.sys.write_text("$full/$name", text)?
+    }
+    std.sys.write_text("$full/meta.json", pretty(meta))?
+    let _ = s.git_must(["add", "-A", "--", dir.clone()])?
+    s.commit("${d.reason} ${d.id} (${d.name})\n\nDoc-Id: ${d.id}\nRemote: ${d.source}:${d.remote}\nUpstream-Revision: ${d.head}\nUpstream-Version: ${d.version}\nUpstream-Modified: ${d.modified}")?
+    let commit = s.head()?
+    if commit != "" { let _ = s.git(["update-ref", "refs/doc-remotes/${d.source}/${ref_key(d.id)}", commit.clone()])? }
+    let same_heading = match old { .Some(o) => o.name == d.name && o.folder_path == d.folder, .None => false }
+    let kind = saved_kind(d)
+    let parents = nako_gateway.json_strings(d.parents).encode()
+    let owners = nako_gateway.json_strings(d.owners).encode()
+    let at = now_iso()
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"INSERT INTO docs(doc_id, source, account, remote_id, name, mime_type, doc_type, folder_path, parents_json, owners_json, last_modifying_user, modified_time, version, head_revision_id, md5_checksum, size_bytes, web_view_link, local_path, base_commit, trashed, last_synced_at, meta_json) VALUES(${d.id}, ${d.source}, ${d.account}, ${d.remote}, ${d.name}, ${d.mime}, $kind, ${d.folder}, $parents, $owners, ${d.modifier}, ${d.modified}, ${d.version}, ${d.head}, ${d.md5}, ${d.size}, ${d.link}, $dir, $commit, 0, $at, ${meta.encode()}) ON CONFLICT(doc_id) DO UPDATE SET source = excluded.source, account = excluded.account, remote_id = excluded.remote_id, name = excluded.name, mime_type = excluded.mime_type, doc_type = excluded.doc_type, folder_path = excluded.folder_path, parents_json = excluded.parents_json, owners_json = excluded.owners_json, last_modifying_user = excluded.last_modifying_user, modified_time = excluded.modified_time, version = excluded.version, head_revision_id = excluded.head_revision_id, md5_checksum = excluded.md5_checksum, size_bytes = excluded.size_bytes, web_view_link = excluded.web_view_link, local_path = excluded.local_path, base_commit = excluded.base_commit, trashed = 0, last_synced_at = excluded.last_synced_at, meta_json = excluded.meta_json".exec()?
+        let _ = sql"INSERT INTO remote_refs(doc_id, remote_name, remote_id, base_commit, base_rel_dir, revision_id, version, modified_time) VALUES(${d.id}, ${d.source}, ${d.remote}, $commit, $dir, ${d.head}, ${d.version}, ${d.modified}) ON CONFLICT(doc_id, remote_name) DO UPDATE SET remote_id = excluded.remote_id, base_commit = excluded.base_commit, base_rel_dir = excluded.base_rel_dir, revision_id = excluded.revision_id, version = excluded.version, modified_time = excluded.modified_time".exec()?
+        keep_chunks(d, same_heading)?
+    } }?
+    commit
+}
+
+/// Takes a document out of the repository and search. Git still has its history.
+pub fn DocStore.trash(s: DocStore, id: str, reason: str) needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DirtyDoc, StoreFault, std.sys.IoError, sql.Error } {
+    let old = stored_doc(id)? ?? return
+    let dir = old.local_path.clone()
+    s.need_clean(id, dir)?
+    if dir != "" && is_there("${s.root}/repo/$dir") {
+        if s.git(["rm", "-rf", "--", dir.clone()])?.code != "0" {
+            std.sys.Fs.remove_tree("${s.root}/repo/$dir")?
+            let _ = s.git(["add", "-A", "--", dir.clone()])?
+        }
+        s.commit("$reason $id (${old.name})\n\nDoc-Id: $id\nTrashed: true")?
+    }
+    let at = now_iso()
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"DELETE FROM chunks_fts WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = $id)".exec()?
+        let _ = sql"DELETE FROM chunks WHERE doc_id = $id".exec()?
+        let _ = sql"UPDATE docs SET trashed = 1, last_synced_at = $at WHERE doc_id = $id".exec()?
+    } }?
+    let shown = "${s.root}/previews/${ref_key(id)}"
+    if is_there(shown) { std.sys.Fs.remove_tree(shown)? }
+}
+
+/// Moves a document whose folder changed and nothing else. False when it is there already.
+pub fn DocStore.move_doc(s: DocStore, account: str, id: str, folder: str, parents: Vec<str>) -> bool needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DirtyDoc, StoreFault, std.sys.IoError, sql.Error } {
+    let old = stored_doc(id)? ?? return false
+    if old.trashed != 0 || old.folder_path == folder { return false }
+    s.need_clean(id, old.local_path)?
+    let dir = drive_dir(account, folder, old.name, old.remote_id)
+    s.move_dir(old.local_path, dir)?
+    let full = "${s.root}/repo/$dir"
+    std.sys.Fs.make_dir_all(full)?
+    let meta = std.json.Value.parse(std.sys.Fs.read_text("$full/meta.json") ?? "{}") ?? js_object([])
+    meta = nako_gateway.json_with(nako_gateway.json_with(meta, "folderPath", js_text(folder)), "parents", nako_gateway.json_strings(parents))
+    std.sys.write_text("$full/meta.json", pretty(meta))?
+    let _ = s.git_must(["add", "-A", "--", dir.clone()])?
+    s.commit("Move $id to $folder\n\nDoc-Id: $id")?
+    let above = nako_gateway.json_strings(parents).encode()
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } {
+        let _ = sql"UPDATE docs SET folder_path = $folder, local_path = $dir, parents_json = $above, meta_json = ${meta.encode()} WHERE doc_id = $id".exec()?
+        let _ = sql"UPDATE chunks_fts SET folder_path = $folder WHERE rowid IN (SELECT id FROM chunks WHERE doc_id = $id)".exec()?
+    } }?
+    true
+}
+
+// The lock
+
+/// Whether a lock file was left by a process that is gone. One that can't be read counts after ten minutes.
+priv fn is_stale_lock(path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let raw = std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? return false)
+    let pid = nako_gateway.json_get(std.json.Value.parse(raw) ?? std.json.Value.Null, "pid").as_u64() ?? 0
+    if pid > 0 { return try { std.sys.Process.kill(pid, 0)?; false } catch { std.os.Errno { code } => code != std.os.EPERM } }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
+    std.sys.Clock.wall().ns - st.modified.ns > 600_000_000_000
+}
+
+/// Takes the lock the TypeScript also takes, waiting up to 30 seconds. The caller removes the file it names.
+pub fn DocStore.lock(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { StoreFault, std.sys.IoError } {
+    std.sys.Fs.make_dir_all(s.root)?
+    let lock = "${s.root}/sync.lock.active"
+    // Linked into place whole, so nobody reads it before it names this process.
+    let mine = "$lock.${nako_agent.tools.random_name()}"
+    write_private(mine, "${js_object([("pid", std.json.Value.from_i64(std.sys.Process.pid().to_i64())), ("acquiredAt", js_text(now_iso()))]).encode()}\n")?
+    defer { let _ = (try std.sys.Fs.remove(mine)).ok() }
+    let late = std.sys.Clock.now() + 30_000_000_000
+    loop {
+        if (try std.sys.Fs.link_os(std.path.OsPath.from_str(mine), std.path.OsPath.from_str(lock))).is_ok() { return lock }
+        if is_stale_lock(lock) { let _ = (try std.sys.Fs.remove(lock)).ok(); continue }
+        if std.sys.Clock.now() >= late || is_closing(realm) { fail StoreFault { why: "Timed out waiting for doc-store lock after 30.0s" } }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}

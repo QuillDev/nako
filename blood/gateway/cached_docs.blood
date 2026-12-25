@@ -1,0 +1,63 @@
+/// Reading one cached doc, and noting whether a search found the right one.
+namespace nako_gateway
+
+priv const DOC_FIELDS: str = "doc_id, name, source, account, remote_id, doc_type, folder_path, modified_time, version, head_revision_id, base_commit, web_view_link, local_path, trashed, last_synced_at"
+
+/// The doc with this id, or the only one its service calls that, and its first `limit` parts.
+priv fn read_cached_doc(store: str, id: str, limit: i64, erp: bool) -> std.json.Value needs { nako_sqlite.C, std.sys.Fs } fails { nako_sqlite.SqlFailed } {
+    if erp && id.starts_with("erp:") { return tool_error(ERP_ELSEWHERE) }
+    let index = "$store/index.sqlite"
+    if !(std.sys.Fs.exists(index) ?? false) { return tool_error("Local document cache index not initialized at $index. Run nako docs sync first.") }
+    let at = nako_sqlite.Scratch.open(SEARCH_MS)?
+    defer nako_sqlite.Scratch.close(move at)
+    at.attach(index, "docs")?
+    let found = at.ask("SELECT $DOC_FIELDS FROM docs.docs WHERE doc_id = ? OR remote_id = ? ORDER BY doc_id = ? DESC LIMIT 2", [sql.text(id), sql.text(id), sql.text(id)], 2)?.rows
+    if found.items.len() == 0 || (found.items.len() > 1 && found.items[0].vals[0] != sql.text(id)) { return tool_error("No cached document $id") }
+    let doc = std.json.object()
+    let real = found.items[0].vals[0].clone()
+    for i in 0..found.columns.len() {
+        let name = found.columns[i].clone()
+        let v = found.items[0].vals[i].clone()
+        if erp && name == "source" && v == sql.text("erp_context") { return tool_error(ERP_ELSEWHERE) }
+        doc.push(name, if name == "trashed" { std.json.Value.Bool { value: v != sql.int(0) && v != sql.null() } }
+            else if name == "local_path" { json_str(std.path.normalize("$store/repo/${match v { .Text(t) => t.clone(), _ => "" }}")) }
+            else { cell_json(v, std.u64.MAX) })
+    }
+    let total = real_of(at.ask("SELECT COUNT(*) FROM docs.chunks WHERE doc_id = ?", [real.clone()], 1)?.rows.items[0].vals[0]).to_i64()
+    let parts = at.ask("SELECT chunk_index, location, deep_link, content FROM docs.chunks WHERE doc_id = ? ORDER BY chunk_index LIMIT ?", [real, sql.int(limit)], std.u64.MAX)?.rows
+    let chunks: Vec<std.json.Value> = [json_object(parts.columns, [cell_json(v, std.u64.MAX) for v in row.vals]) for row in parts.items]
+    let more = chunks.len().to_i64() < total
+    json_object(["doc", "chunks", "total_chunks", "has_more"], [doc.finish(), json_list(chunks), std.json.Value.from_i64(total), .Bool { value: more }])
+}
+
+/// The commit a git folder is on, or "".
+priv fn head_commit(repo: str) -> str needs { std.sys.Fs } {
+    let head = nako_agent.text.trim(std.sys.Fs.read_text("$repo/.git/HEAD") ?? "")
+    if !head.starts_with("ref:") { return head }
+    let name = nako_agent.text.trim(head[4..])
+    if (try std.sys.Fs.read_text("$repo/.git/$name")).ok() is .Some(id) { return nako_agent.text.trim(id) }
+    for line in (std.sys.Fs.read_text("$repo/.git/packed-refs") ?? "").split("\n") {
+        let words = nako_agent.text.words(line)
+        if words.len() > 1 && words[1] == name { return words[0].clone() }
+    }
+    ""
+}
+
+priv fn log_doc_outcome(store: str, args: std.json.Value, outcome: str, id: str, erp: bool) -> std.json.Value
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused }
+{
+    if id == "" { return tool_error("doc_id is required with log_outcome") }
+    if erp && id.starts_with("erp:") { return tool_error(ERP_ELSEWHERE) }
+    let query = nako_agent.text.trim(json_text(args, "query") ?? "")
+    let commit = head_commit("$store/repo")
+    let at = iso_time(now_ms().to_i64()).replace("+00:00", "Z")
+    let row = try {
+        std.sys.Fs.make_dir_all(store)?
+        provide { nako_sqlite.Open("$store/search_log.sqlite") } {
+            sql.exec_script("CREATE TABLE IF NOT EXISTS search_events (search_id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, query TEXT NOT NULL, filters_json TEXT NOT NULL, retriever TEXT NOT NULL, index_commit TEXT NOT NULL, latency_ms REAL NOT NULL, results_json TEXT NOT NULL, caller TEXT NOT NULL DEFAULT 'native_tool'); CREATE TABLE IF NOT EXISTS search_judgments (id INTEGER PRIMARY KEY AUTOINCREMENT, search_id TEXT, timestamp TEXT NOT NULL, query TEXT NOT NULL, outcome TEXT NOT NULL, doc_id TEXT NOT NULL, chunk_location TEXT NOT NULL DEFAULT '', how_found TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', index_commit TEXT NOT NULL DEFAULT '')")?
+            if sql"SELECT count(*) FROM pragma_table_info('search_judgments') WHERE name = 'index_commit'".scalar_opt<i64>()? == .Some(0) { sql.exec_script("ALTER TABLE search_judgments ADD COLUMN index_commit TEXT NOT NULL DEFAULT ''")? }
+            sql"INSERT INTO search_judgments(timestamp, query, outcome, doc_id, how_found, notes, index_commit) VALUES($at, $query, $outcome, $id, ${json_text(args, "how_found") ?? ""}, ${json_text(args, "notes") ?? ""}, $commit) RETURNING id".scalar_opt<i64>()? ?? 0
+        }
+    } catch { _ => fail Refused { why: "The search log couldn't be written." } }
+    json_object(["recorded", "id", "query", "outcome", "doc_id", "index_commit"], [.Bool { value: true }, std.json.Value.from_i64(row), json_str(query), json_str(outcome), json_str(id), json_str(commit)])
+}

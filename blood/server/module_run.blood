@@ -1,0 +1,617 @@
+/// Runs the programs of the owner's own modules and carries tool calls to them. One task owns each program. Everyone else reaches it
+/// through the board in the realm. Only the server that does the home's background work runs them.
+namespace nako_server
+
+priv const OWN_LOOK: u64 = 1_000_000_000
+/// How long a program may take to greet Nako or to take its settings.
+priv const OWN_SETUP: u64 = 30_000_000_000
+/// How long a stopped call, or a program told to leave, has to say what happened.
+priv const OWN_GRACE: u64 = 2_000_000_000
+/// How long running calls keep a changed program from being replaced.
+priv const OWN_FINISH: u64 = 30_000_000_000
+priv const CRASH_WINDOW: u64 = 600_000_000_000
+priv const MOST_CRASHES: u64 = 5
+priv const MOST_HIDDEN: u64 = 500
+priv const OWN_NOT_SENT: str = "The module isn't running right now. Nothing was sent to it."
+priv const OWN_UNSURE: str = "The module stopped before it answered. This may have gone through, so check before trying again."
+priv const OWN_LATE: str = "The module didn't answer in time. This may have gone through, so check before trying again."
+
+/// A module that is on and has settings that work. `setup` is what the program is told, in JSON, and holds its secrets.
+/// `block` says why it may not run yet.
+priv struct OwnWant { m: Manifest, key: str, setup: str, secrets: Vec<nako_agent.vault.Secret>, block: str, agreed: bool }
+
+/// A module as the board has it. `stop` is when it must leave at the latest, and 0 while it may stay.
+priv struct OwnRow { m: Manifest, key: str, setup: str, block: str = "", running: bool = false, taken: bool = false, run: u64 = 0, hide: Vec<str> = [], choices: Map<str, Vec<PickedAccount>> = Map.new(), ask_choices: bool = false, offered: bool = false, stop: u64 = 0, problem: str = "", crashes: Vec<u64> = [], next: u64 = 0 }
+
+/// One tool call. It is written to the program at most once.
+priv struct OwnCall { id: u64, module: str, setup: str, method: str = "tools/call", params: str, code: i64 = 0, sent: bool = false, cancel: bool = false, told: bool = false, done: bool = false, result: str = "", error: str = "" }
+
+/// Work only the database thread may do.
+priv enum OwnJob { TurnOff { name: str, why: str }, Agree { name: str, asks: str } }
+
+pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0 }
+
+pub fn ModuleBoard.row(b: ModuleBoard, name: str) -> Option<u64> {
+    for i in 0..b.rows.len() { if b.rows[i].m.name == name { return .Some(i) } }
+    .None
+}
+
+priv fn ModuleBoard.next_id(mut b: ModuleBoard) -> u64 { b.count += 1; b.count }
+
+priv fn own_text(fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    nako_gateway.json_object([f.0.clone() for f in fields], [f.1.clone() for f in fields])
+}
+
+priv fn own_line(id: Option<u64>, method: str, params: std.json.Value) -> str {
+    let o = std.json.object()
+    o.push("jsonrpc", nako_agent.tools.text("2.0"))
+    if id is .Some(n) { o.push("id", nako_agent.tools.int(n.to_i64())) }
+    o.push("method", nako_agent.tools.text(method))
+    if !params.is_null() { o.push("params", params) }
+    "${o.finish().encode()}\n"
+}
+
+// What should run
+
+priv fn agreed_key(name: str) -> str { "module-agreed:$name" }
+/// Why Nako turned a module off by itself.
+priv fn stopped_key(name: str) -> str { "module-stopped:$name" }
+
+/// What turning a module on agrees to: what it may ask Nako for, and which secrets it wants.
+priv fn own_asks(m: Manifest) -> str {
+    let out = m.can.clone()
+    for f in m.fields { if f.kind == "secret" { out.push("secret ${f.label}") } }
+    if m.service.is_some() { out.push("teammates' own accounts") }
+    nako_gateway.json_strings(out).encode()
+}
+
+priv fn new_asks(m: Manifest, agreed: str) -> Vec<str> {
+    let had = nako_gateway.string_list(std.json.Value.parse(agreed) ?? std.json.Value.Null) ?? []
+    let now = nako_gateway.string_list(std.json.Value.parse(own_asks(m)) ?? std.json.Value.Null) ?? []
+    now.retain { a => !had.contains(a) }
+    now
+}
+
+/// Changes when the manifest or a file it runs does.
+priv fn own_key(home: str, m: Manifest) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    let files: Vec<str> = ["module.json"]
+    files.append_cloned(m.run)
+    for f in files {
+        let at = if f.starts_with("/") { f.clone() } else { "$home/modules/${m.name}/$f" }
+        if (try std.sys.Fs.stat(at)).ok() is .Some(s) { out.push("$f ${s.len} ${s.modified.ns} ${s.inode}\n") }
+    }
+    out
+}
+
+pub fn own_data(home: str, name: str) -> str { "$home/module-data/$name" }
+
+priv fn want_own(one: Listed, config: std.json.Value, names: Vec<str>, site: Site) -> Option<OwnWant> needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error } {
+    let m = one.own.clone() ?? return .None
+    if !nako_gateway.json_flag(saved_module(config, m.name), "enabled") || settings_problem(one, config, names, site.home).is_some() { return .None }
+    let all = read_settings(one.spec, nako_gateway.json_get(saved_module(config, m.name), "settings")) ?? return .None
+    let settings = std.json.object()
+    let secrets = std.json.object()
+    let given: Vec<nako_agent.vault.Secret> = []
+    let block: str = ""
+    for f in m.fields {
+        let value = nako_gateway.json_get(all, f.key)
+        if f.kind != "secret" { settings.push(f.key, value); continue }
+        let name = value.as_str() ?? ""
+        if name == "" { continue }
+        match (nako_agent.vault.read_secret(site.home, name) ?? Option<str>.None) {
+            .Some(s) if s != "" => { secrets.push(f.key, nako_agent.tools.text(s)); given.push(nako_agent.vault.Secret { name, value: s.clone() }) }
+            _ => block = "${f.label}: the vault secret can't be read",
+        }
+    }
+    let agreed = nako_agent.db.get_kv(agreed_key(m.name))?
+    if agreed is .Some(had) {
+        let more = new_asks(m, had)
+        if more.len() > 0 { block = "It now also asks for: ${std.text.join(more, ", ")}. Turn it off and on again to allow that" }
+    }
+    let reach = site.reach.clone()
+    let network = own_text([("https", nako_agent.tools.yes_no(reach.secure.on)), ("proxy", nako_agent.tools.text(reach.proxy)), ("test_ca", nako_agent.tools.text(reach.secure.test_ca))])
+    let setup = own_text([("settings", settings.finish()), ("secrets", secrets.finish()), ("data", nako_agent.tools.text(own_data(site.home, m.name))), ("network", network)]).encode()
+    .Some(OwnWant { key: own_key(site.home, m), m, setup, secrets: given, block, agreed: agreed.is_some() })
+}
+
+/// Every module that should run, or none when the settings can't be read now. `only` narrows it to one.
+priv fn wanted_own(site: Site, only: str) -> Option<Vec<OwnWant>> needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    let own = [l.clone() for l in listed_modules(site.home) if l.own.is_some() && (only == "" || l.spec.name == only)]
+    if own.len() == 0 { return .Some([]) }
+    let names = vault_names(site.home) ?? return .None
+    let out: Vec<OwnWant> = []
+    try {
+        provide { nako_sqlite.OpenAs(site.db, true) } {
+            let config = model_config()?
+            for one in own { if want_own(one, config, names, site)? is .Some(w) { out.push(w.clone()) } }
+        }
+    } catch { _ => return .None }
+    .Some(out)
+}
+
+/// How many are turned on. Each holds a thread while it runs.
+pub fn own_modules_on(home: str) -> u64 needs { sql.Db, std.sys.Fs } fails { sql.Error, nako_gateway.Refused } {
+    let config = nako_gateway.get_config()?.root
+    listed_modules(home).filter({ l => l.own.is_some() && nako_gateway.json_flag(saved_module(config, l.spec.name), "enabled") }).len()
+}
+
+/// Brings the board in line with what should run. Answers the modules to start.
+priv fn ModuleBoard.follow(mut b: ModuleBoard, wants: Vec<OwnWant>, now: u64) -> Vec<str> {
+    for i in 0..b.rows.len() {
+        if wants.any({ w => w.m.name == b.rows[i].m.name }) { continue }
+        b.rows[i].offered = false
+        if b.rows[i].running { b.rows[i].stop = now }
+    }
+    b.rows.retain { r => r.running || wants.any({ w => w.m.name == r.m.name }) }
+    let start: Vec<str> = []
+    for w in wants {
+        if !w.agreed { b.jobs.push(.Agree { name: w.m.name.clone(), asks: own_asks(w.m) }) }
+        let i = b.row(w.m.name) ?? { b.rows.push(OwnRow { m: w.m.clone(), key: w.key.clone(), setup: w.setup.clone() }); b.rows.len() - 1 }
+        b.rows[i].block = w.block.clone()
+        if b.rows[i].running {
+            if b.rows[i].stop == 0 && (b.rows[i].key != w.key || w.block != "") { b.rows[i].stop = now + OWN_FINISH }
+            if b.rows[i].stop == 0 { b.rows[i].setup = w.setup.clone() }
+            continue
+        }
+        if b.rows[i].key != w.key { b.rows[i] = OwnRow { m: w.m.clone(), key: w.key.clone(), setup: w.setup.clone(), block: w.block.clone() } }
+        b.rows[i].setup = w.setup.clone()
+        if w.block != "" { b.rows[i].offered = false; continue }
+        if now >= b.rows[i].next { start.push(w.m.name.clone()) }
+    }
+    start
+}
+
+/// How many modules to start now. A thread was taken for each, and `run_own` picks them up.
+pub fn plan_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> u64 needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } {
+    if !site.background { return 0 }
+    let now = std.sys.Clock.now()
+    if realm.with_mutex({ mut r => now < r.own.look }) { return 0 }
+    realm.with_mutex { mut r => r.own.look = now + OWN_LOOK }
+    let wants = wanted_own(site, "") ?? return 0
+    let start = realm.with_mutex { mut r => r.own.follow(wants, now) }
+    let out: u64 = 0
+    for name in start {
+        let got = nako_agent.tools.ToolState.take_thread()
+        realm.with_mutex { mut r =>
+            let i = r.own.row(name) ?? return
+            if got { r.own.rows[i].run = r.own.next_id(); r.own.rows[i].running = true; r.own.rows[i].taken = false; r.own.rows[i].stop = 0 }
+            else { r.own.rows[i].problem = "No threads left to run this module. Turn off another module or MCP server, or raise the machine's thread limit" }
+        }
+        if got { out += 1 }
+    }
+    out
+}
+
+// Talking to a program
+
+priv struct OwnPending { id: u64, setup: str, until: u64 }
+
+/// A timer while its program runs. `id` is the request it waits for, and 0 between runs.
+priv struct OwnBeat { name: str, every: u64, due: u64, id: u64 = 0 }
+
+/// How far the talk has come. `configured` is the setup the program answered last, and `refused` why it can't use it.
+priv struct OwnTalk { name: str, greeted: bool = false, configured: str = "", refused: str = "", pending: Option<OwnPending> = .None, why: str = "", beats: Vec<OwnBeat> = [], picks: Vec<(u64, str)> = [], notes: Vec<str> = [] }
+
+priv struct OwnStep { lines: Vec<str> = [], pending: Option<OwnPending> = .None, leave: bool = false }
+
+priv fn cancel_line(id: u64) -> str { own_line(.None, "notifications/cancelled", own_text([("requestId", nako_agent.tools.int(id.to_i64())), ("reason", nako_agent.tools.text("Stopped"))])) }
+
+/// The timers that are due and the lists Settings wants, as requests. A timer that still runs is left alone, and a missed run isn't made up.
+priv fn ModuleBoard.beat(mut b: ModuleBoard, mut t: OwnTalk, now: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = b.row(t.name) ?? return out
+    // Answers to an earlier start of the program went with it.
+    for one in b.replies { if one.module == t.name && one.run == b.rows[i].run { out.push(one.line.clone()) } }
+    b.replies.retain { one => one.module != t.name }
+    let ready = t.greeted && t.configured != "" && t.pending.is_none() && t.refused == "" && b.rows[i].stop == 0
+    for n in 0..t.beats.len() {
+        if now < t.beats[n].due { continue }
+        while t.beats[n].due <= now { t.beats[n].due += t.beats[n].every }
+        if !ready || t.beats[n].id != 0 { continue }
+        t.beats[n].id = b.next_id()
+        out.push(own_line(.Some(t.beats[n].id), "nako/timer", own_text([("name", nako_agent.tools.text(t.beats[n].name))])))
+    }
+    if ready && b.rows[i].ask_choices && t.picks.len() == 0 {
+        b.rows[i].ask_choices = false
+        for f in b.rows[i].m.fields.clone() {
+            if own_limit(f, "choices").as_str() != .Some("ask") { continue }
+            let id = b.next_id()
+            t.picks.push((id, f.key.clone()))
+            out.push(own_line(.Some(id), "nako/choices", own_text([("key", nako_agent.tools.text(f.key))])))
+        }
+    }
+    out
+}
+
+/// What to write next. A call goes out only under the setup it came with, and is marked as sent before it is written.
+priv fn ModuleBoard.step(mut b: ModuleBoard, t: OwnTalk, now: u64) -> OwnStep {
+    let out = OwnStep {}
+    let i = b.row(t.name) ?? { out.leave = true; return out }
+    let stopping = b.rows[i].stop > 0
+    if stopping && (now >= b.rows[i].stop || (!b.calls.any({ c => c.module == t.name && c.sent && !c.done }) && !t.beats.any({ e => e.id != 0 }))) { out.leave = true }
+    let want: str = ""
+    let ready = t.greeted && t.pending.is_none()
+    for c in mut b.calls {
+        if c.module != t.name || c.done { continue }
+        if c.sent { if c.cancel && !c.told { c.told = true; out.lines.push(cancel_line(c.id)) }; continue }
+        if c.cancel || stopping { c.done = true; c.error = OWN_NOT_SENT.clone(); continue }
+        if !ready || want != "" { continue }
+        if c.setup != t.configured { want = c.setup.clone(); continue }
+        if t.refused != "" { c.done = true; c.error = "${t.refused}. Nothing was sent."; continue }
+        c.sent = true
+        out.lines.push(own_line(.Some(c.id), c.method, std.json.Value.parse(c.params) ?? std.json.Value.Null))
+    }
+    if ready && want == "" && b.rows[i].setup != t.configured { want = b.rows[i].setup.clone() }
+    if want != "" && !stopping {
+        let id = b.next_id()
+        out.lines.push(own_line(.Some(id), "nako/configure", std.json.Value.parse(want) ?? std.json.Value.Null))
+        out.pending = .Some(OwnPending { id, setup: want, until: now + OWN_SETUP })
+    }
+    out
+}
+
+priv fn rpc_error(v: std.json.Value) -> str { let said = nako_gateway.json_text(nako_gateway.json_get(v, "error"), "message") ?? ""; if said == "" { "it answered with an error" } else { said } }
+
+/// Takes one line the program wrote.
+priv fn hear_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, mut t: OwnTalk, mut p: nako_agent.tools.Pipe, line: str) {
+    let v = std.json.Value.parse(line) ?? return
+    let raw = nako_gateway.json_get(v, "id")
+    if nako_gateway.json_text(v, "method") is .Some(method) {
+        if raw.is_null() { return }
+        let said = realm.with_mutex { mut r => r.own.take_ask(t.name, raw, method, nako_gateway.json_get(v, "params")) }
+        if said != "" { p.queue(said) }
+        return
+    }
+    let id = (raw.as_i64() ?? return).to_u64()
+    let bad = nako_gateway.json_has(v, "error")
+    let waiting = t.pending.clone()
+    if waiting is .Some(ask) && ask.id == id {
+        t.pending = .None
+        if !t.greeted {
+            t.why = if bad { rpc_error(v) } else { nako_agent.mcp.greeting_problem(nako_gateway.json_get(v, "result")) }
+            t.greeted = true
+            p.queue(own_line(.None, "notifications/initialized", .Null))
+            return
+        }
+        t.configured = ask.setup.clone()
+        t.refused = if bad { rpc_error(v) } else { "" }
+        realm.with_mutex { mut r =>
+            let i = r.own.row(t.name) ?? return
+            r.own.rows[i].offered = !bad && r.own.rows[i].stop == 0
+            r.own.rows[i].problem = t.refused.clone()
+            r.own.rows[i].ask_choices = true
+        }
+        return
+    }
+    for n in 0..t.beats.len() {
+        if t.beats[n].id != id { continue }
+        t.beats[n].id = 0
+        if bad { t.notes.push("the timer ${t.beats[n].name} failed: ${rpc_error(v)}") }
+        return
+    }
+    for n in 0..t.picks.len() {
+        if t.picks[n].0 != id { continue }
+        let key = t.picks[n].1.clone()
+        t.picks.retain { one => one.0 != id }
+        let all = if bad { [] } else { read_choices(nako_gateway.json_get(nako_gateway.json_get(v, "result"), "choices")) ?? [] }
+        realm.with_mutex { mut r => if r.own.row(t.name) is .Some(i) { r.own.rows[i].choices.insert(key, all.clone()) } }
+        return
+    }
+    realm.with_mutex { mut r =>
+        for c in mut r.own.calls {
+            if c.id != id || c.module != t.name || !c.sent || c.done { continue }
+            c.done = true
+            if bad { c.error = rpc_error(v); c.code = nako_gateway.json_get(nako_gateway.json_get(v, "error"), "code").as_i64() ?? 0 } else { c.result = nako_gateway.json_get(v, "result").encode() }
+        }
+    }
+}
+
+/// The end of what a program wrote to its error output, without secrets. Nothing when the vault can't be read to look for them.
+priv fn last_words(home: str, errors: std.bytes.Bytes, logins: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let secrets = nako_agent.vault.read_secrets(home) ?? return ""
+    for s in logins { secrets.push(nako_agent.vault.Secret { name: "login", value: s.clone() }) }
+    // Hidden before it is cut, so no part of a secret is left at the edge.
+    let said = nako_agent.text.trim(nako_agent.vault.redact(std.text.from_utf8_lossy(errors.view_of()), secrets))
+    if said == "" { "" } else { " (${nako_agent.text.tail(said, 500)})" }
+}
+
+/// Runs the program until it is told to leave or stops by itself. Answers why it stopped, or "" when it was told to.
+priv fn serve_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, m: Manifest) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { std.sys.IoError }
+{
+    let folder = "${site.home}/modules/${m.name}"
+    let data = own_data(site.home, m.name)
+    std.sys.Fs.make_dir_all(data)?
+    let cmd = std.sys.command(if m.run[0].contains("/") { std.path.normalize(if m.run[0].starts_with("/") { m.run[0].clone() } else { "$folder/${m.run[0]}" }) } else { m.run[0].clone() })
+    for a in m.run.slice(1, m.run.len()) { std.sys.arg(mut cmd, a) }
+    cmd.cwd = folder
+    let vars: Vec<str> = ["HOME=$data", "LANG=C.UTF-8", "TMPDIR=/tmp"]
+    for entry in nako_agent.tools.ToolState.env() { if entry.starts_with("PATH=") { vars.push(entry.clone()) } }
+    cmd.env = .Some(vars)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Capture
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options)?
+    let p = nako_agent.tools.Pipe.new()
+    let first = realm.with_mutex { mut r => r.own.next_id() }
+    let t = OwnTalk { name: m.name.clone(), pending: .Some(OwnPending { id: first, setup: "", until: std.sys.Clock.now() + OWN_SETUP }), beats: [OwnBeat { name: e.name.clone(), every: e.every_ms * 1_000_000, due: std.sys.Clock.now() + e.every_ms * 1_000_000 } for e in m.timers] }
+    p.queue(own_line(.Some(first), "initialize", nako_agent.mcp.hello()))
+    while true {
+        p.move_bytes(mut child, 10_000_000)
+        if p.errors.len() > 200_000 { let kept = p.errors.len() - 100_000; p.errors.consume(kept) }
+        while p.take_line() is .Some(line) { hear_own(realm, mut t, mut p, line) }
+        if t.why != "" { break }
+        if p.ended { t.why = "it stopped by itself"; break }
+        let now = std.sys.Clock.now()
+        if t.pending is .Some(ask) && now >= ask.until { t.why = "it didn't answer while Nako was setting it up"; break }
+        if is_closing(realm) { break }
+        for note in std.mem.replace(mut t.notes, []) { std.sys.Stdio.eprintln("modules: ${m.name}: ${hide_own(site.home, note, realm.with_mutex({ mut r => r.own.hidden(m.name) }))}") }
+        for line in realm.with_mutex({ mut r => r.own.beat(mut t, now) }) { p.queue(line) }
+        let step = realm.with_mutex { mut r => r.own.step(t, now) }
+        for line in step.lines { p.queue(line) }
+        if step.pending is .Some(ask) { t.pending = .Some(ask.clone()) }
+        if step.leave { break }
+    }
+    // Anything still running hears that it is over, and may say what happened.
+    for id in realm.with_mutex({ mut r => [c.id for c in r.own.calls if c.module == m.name && c.sent && !c.done && !c.told] }) { p.queue(cancel_line(id)) }
+    p.move_bytes(mut child, 0)
+    child.close_stdin()
+    let until = std.sys.Clock.now() + OWN_GRACE
+    while !p.ended && std.sys.Clock.now() < until {
+        p.move_bytes(mut child, 10_000_000)
+        while p.take_line() is .Some(line) { hear_own(realm, mut t, mut p, line) }
+    }
+    let now = std.sys.Clock.now()
+    let gone: Option<std.sys.Exit> = child.wait_within(if now < until { until - now } else { 0 }) ?? .None
+    if gone.is_none() {
+        let _ = (try std.sys.Process.kill(child.pid().to_u64(), 15)).ok()
+        let _ = (try child.wait_within(OWN_GRACE)).ok()
+    }
+    let _ = (try child.read_stderr_within(mut p.errors, 0)).ok()
+    std.sys.IoChild.abort(move child)
+    if t.why == "" { "" } else { "${t.why}${last_words(site.home, p.errors, realm.with_mutex({ mut r => r.own.hidden(m.name) }))}" }
+}
+
+priv fn hide_own(home: str, s: str, logins: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let secrets = nako_agent.vault.read_secrets(home) ?? return "it said something, but the vault can't be read to hide secrets in it"
+    for one in logins { secrets.push(nako_agent.vault.Secret { name: "login", value: one.clone() }) }
+    nako_agent.vault.redact(s, secrets)
+}
+
+/// Teammates' logins the program was given, so they can be hidden in what it says.
+pub fn ModuleBoard.hidden(b: ModuleBoard, name: str) -> Vec<str> { match b.row(name) { .Some(i) => b.rows[i].hide.clone(), .None => [] } }
+
+pub fn ModuleBoard.hide(mut b: ModuleBoard, name: str, logins: Vec<str>) {
+    let i = b.row(name) ?? return
+    let all = b.rows[i].hide.clone()
+    for one in logins { if one != "" && !all.contains(one) { all.push(one.clone()) } }
+    b.rows[i].hide = if all.len() > MOST_HIDDEN { all.slice(all.len() - MOST_HIDDEN, all.len()) } else { all }
+}
+
+priv fn start_again_ns(crashes: u64) -> u64 { if crashes <= 1 { 1_000_000_000 } else if crashes == 2 { 5_000_000_000 } else { 30_000_000_000 } }
+
+/// A program is over. Whoever still waits for it is told, and a crash decides when it runs again.
+priv fn ModuleBoard.ended(mut b: ModuleBoard, name: str, why: str, now: u64) {
+    for c in mut b.calls {
+        if c.module != name || c.done { continue }
+        c.done = true
+        c.error = if c.sent { OWN_UNSURE.clone() } else { OWN_NOT_SENT.clone() }
+    }
+    let i = b.row(name) ?? return
+    let asked = b.rows[i].stop > 0
+    b.rows[i].running = false
+    b.rows[i].stop = 0
+    if asked || why == "" { b.rows[i].problem = ""; return }
+    let lately = [at for at in b.rows[i].crashes if at + CRASH_WINDOW > now]
+    lately.push(now)
+    let many = lately.len()
+    b.rows[i].crashes = lately
+    b.rows[i].problem = "It stopped and will start again: $why"
+    b.rows[i].next = now + start_again_ns(many)
+    if many < MOST_CRASHES { return }
+    b.rows[i].offered = false
+    // Long enough for the switch to be turned off first. If that can't be saved, it is tried again.
+    b.rows[i].next = now + 60_000_000_000
+    b.jobs.push(.TurnOff { name: name.clone(), why: why.clone() })
+}
+
+/// One program's whole run, on the thread `plan_own` took.
+pub fn run_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState }
+{
+    defer nako_agent.tools.ToolState.give_thread()
+    // A task can't be handed a name, so it picks up a module that waits for one.
+    let found: Option<Manifest> = realm.with_mutex { mut r =>
+        for row in mut r.own.rows { if row.running && !row.taken { row.taken = true; return .Some(row.m.clone()) } }
+        .None
+    }
+    let m = found ?? return
+    let name = m.name.clone()
+    let why = try { serve_own(realm, site, m)? } catch { std.sys.IoError { kind, path } => "it couldn't be started: ${kind.message()} $path" }
+    if why != "" { std.sys.Stdio.eprintln("modules: $name: $why") }
+    realm.with_mutex { mut r => r.own.ended(name, why, std.sys.Clock.now()) }
+}
+
+// The database thread
+
+/// Answers programs, turns off a module that keeps stopping, and notes what the owner agreed to for one that was on before.
+pub fn tick_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, now_ms: u64) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    for job in realm.with_mutex({ mut r => std.mem.replace(mut r.own.jobs, []) }) {
+        let posted: Vec<nako_gateway.PortalPost> = []
+        let saved = try { sql.tx_write({ mut tx => provide { sql.InTx(tx.id()) } { do_own(job, mut posted)? } })?; true } catch { _ => { std.sys.Stdio.eprintln("modules: saving a module's state failed"); false } }
+        if !saved { continue }
+        if job is .TurnOff { name, .. } { realm.with_mutex { mut r => r.own.rows.retain { row => row.m.name != name || row.running } } }
+        for p in posted { let _ = try apply_event(realm, .Outgoing { chat: p.chat.clone(), id: new_id(), text: p.text.clone() }, now_ms) }
+        if posted.len() > 0 { changed(realm) }
+    }
+    if background { tick_asks(realm, now_ms) }
+}
+
+priv fn do_own(job: OwnJob, mut posted: Vec<nako_gateway.PortalPost>) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, nako_gateway.Refused } {
+    match job {
+        .Agree { name, asks } => if nako_agent.db.get_kv(agreed_key(name))?.is_none() { nako_agent.db.set_kv(agreed_key(name), asks)? },
+        .TurnOff { name, why } => {
+            let config = model_config()?
+            let now = saved_module(config, name)
+            if !nako_gateway.json_flag(now, "enabled") { return }
+            let next = nako_agent.mcp.put(now, "enabled", .Some(.Bool { value: false }))
+            nako_gateway.put_config(nako_agent.mcp.put(config, "modules", .Some(nako_agent.mcp.put(nako_gateway.json_get(config, "modules"), name, .Some(next)))))?
+            nako_agent.db.set_kv(stopped_key(name), why)?
+            posted.push(nako_gateway.post_portal("inbox", "I turned off the $name module, because it stopped $MOST_CRASHES times in 10 minutes. The last time: $why\n\nTurn it back on in Settings > Modules to try again.")?)
+        }
+    }
+}
+
+/// The owner turned a module on, which agrees to what its manifest asks for now.
+priv fn agree_own(m: Manifest) needs { sql.Db } fails { sql.Error } {
+    nako_agent.db.set_kv(agreed_key(m.name), own_asks(m))?
+    nako_agent.db.delete_kv(stopped_key(m.name))?
+}
+
+/// Forgets earlier crashes, and looks at once.
+pub fn ModuleBoard.saved(mut b: ModuleBoard, name: str, on: bool) {
+    b.look = 0
+    if !on { return }
+    if b.row(name) is .Some(i) { b.rows[i].crashes = []; b.rows[i].next = 0 }
+}
+
+/// The choices a program gave for a list setting. Asks for them again, so the next look has new ones.
+pub fn ModuleBoard.choices(mut b: ModuleBoard, name: str, key: str) -> Option<Vec<PickedAccount>> {
+    let i = b.row(name) ?? return .None
+    b.rows[i].ask_choices = true
+    b.rows[i].choices.lookup(key)
+}
+
+/// Why a module that is on isn't working, or none.
+pub fn ModuleBoard.problem(b: ModuleBoard, name: str) -> Option<str> {
+    let i = b.row(name) ?? return .None
+    let why = if b.rows[i].block != "" { b.rows[i].block.clone() } else { b.rows[i].problem.clone() }
+    if why == "" { .None } else { .Some(why) }
+}
+
+// Tool calls
+
+/// The tools of modules that run, for the owner's turns only.
+pub fn own_tool_specs(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<nako_agent.tools.ToolSpec> {
+    realm.with_mutex { mut r =>
+        let out: Vec<nako_agent.tools.ToolSpec> = []
+        for row in r.own.rows { if row.offered { for t in row.m.tools { out.push(nako_agent.tools.ToolSpec { name: t.name.clone(), description: t.description.clone(), schema: t.schema.clone(), deferred: true, owner_only: true }) } } }
+        out
+    }
+}
+
+/// The module whose tool this is, or "".
+priv fn own_module_of(realm: std.sync.Shared<std.sync.Mutex<Realm>>, tool: str) -> str {
+    realm.with_mutex { mut r =>
+        for row in r.own.rows { if row.offered && row.m.tools.any({ t => t.name == tool }) { return row.m.name.clone() } }
+        ""
+    }
+}
+
+/// Puts a call on the board. None when its program isn't running as it is on disk now.
+pub fn ModuleBoard.ask(mut b: ModuleBoard, w: OwnWant, params: str, method: str = "tools/call") -> Option<u64> {
+    let i = b.row(w.m.name) ?? return .None
+    if !b.rows[i].running || b.rows[i].stop > 0 || b.rows[i].key != w.key { return .None }
+    let id = b.next_id()
+    b.calls.push(OwnCall { id, module: w.m.name.clone(), setup: w.setup.clone(), method: method.clone(), params: params.clone() })
+    .Some(id)
+}
+
+/// Takes a finished call off the board. `give_up` takes it as it is.
+priv fn ModuleBoard.take_call(mut b: ModuleBoard, id: u64, give_up: bool) -> Option<OwnCall> {
+    for i in 0..b.calls.len() {
+        if b.calls[i].id != id { continue }
+        if !b.calls[i].done && !give_up { return .None }
+        let c = b.calls[i].clone()
+        b.calls.retain { o => o.id != id }
+        return .Some(c)
+    }
+    .None
+}
+
+/// Waits for the answer. A stopped turn or a passed time limit cancels the call, which may then still say what happened.
+priv fn wait_own(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: u64, until: u64, ctx: nako_agent.tools.ToolContext) -> OwnCall needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    let give_up: u64 = 0
+    while true {
+        let now = std.sys.Clock.now()
+        if realm.with_mutex({ mut r => r.own.take_call(id, give_up > 0 && now >= give_up) }) is .Some(c) {
+            if c.done { return c.clone() }
+            return OwnCall { done: true, error: if c.sent { OWN_LATE.clone() } else { OWN_NOT_SENT.clone() }, ..c.clone() }
+        }
+        if give_up == 0 && (now >= until || nako_agent.tools.call_over(ctx)) {
+            give_up = now + OWN_GRACE
+            realm.with_mutex { mut r => for c in mut r.own.calls { if c.id == id { c.cancel = true } } }
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    OwnCall { id, module: "", setup: "", params: "" }
+}
+
+priv fn with_words(v: std.json.Value, key: str, s: str) -> std.json.Value { nako_gateway.json_with(v, key, nako_agent.tools.text(s)) }
+
+/// Moves the file a tool made to where it belongs. `kept` is set when its folder must stay.
+priv fn hand_over(home: str, out: str, file: ToolFile, args: std.json.Value, cwd: str, said: std.json.Value, mut kept: bool) -> std.json.Value needs { std.sys.Fs, std.sys.Random } {
+    let given = nako_gateway.json_text(said, file.answer) ?? return said.clone()
+    let root = std.sys.Fs.resolve(out) ?? out.clone()
+    let from = "$root/$given"
+    // Links and .. would lead out of the folder, so the way to it must be plain.
+    let plain = given != "" && std.path.normalize(from) == from && (std.sys.Fs.resolve(from) ?? "") == from
+    let is_file = match (try std.sys.Fs.lstat(from)).ok() { .Some(s) => s.kind == .File, .None => false }
+    if !plain || !is_file { return with_words(nako_gateway.json_without(said, [file.answer.clone()]), "note", "The module named a file that isn't in the folder it was given, so no file was saved.") }
+    let to = nako_agent.text.trim(nako_gateway.json_text(args, file.to) ?? "")
+    if to == "" {
+        let parts = given.split("/")
+        let name: str = parts[parts.len() - 1].clone()
+        to = "$home/images/$name"
+        if std.sys.Fs.exists(to) ?? true { to = "$home/images/${nako_agent.tools.random_name()}-$name" }
+    } else { to = std.path.normalize(if to.starts_with("/") { to } else { "$cwd/$to" }) }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+        let _ = std.sys.Fs.copy_file(from, to)?
+        with_words(said, file.answer, to)
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            kept = true
+            with_words(with_words(said, file.answer, from), "note", "The file was made but couldn't be saved to $to: ${kind.message()}. It was kept at $from.")
+        }
+    }
+}
+
+/// What the model reads: the object the tool answered, or its text.
+priv fn read_own(c: OwnCall, secrets: Vec<nako_agent.vault.Secret>) -> std.json.Value {
+    if c.error != "" { return nako_agent.tools.error(nako_agent.vault.redact(c.error, secrets)) }
+    let said = nako_agent.mcp.read_result(std.json.Value.parse(c.result) ?? std.json.Value.Null)
+    let failed = nako_gateway.json_text(said, "error")
+    let raw = failed ?? (said.as_str() ?? return said)
+    let text = nako_agent.vault.redact(raw, secrets)
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    if v.is_object() && (failed is .None || nako_gateway.json_has(v, "error")) { return v }
+    if failed.is_some() { nako_agent.tools.error(text) } else { nako_agent.tools.text(text) }
+}
+
+pub fn use_own(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, name: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState }
+{
+    if !nako_agent.tools.is_owner_turn(ctx) { return nako_agent.tools.error("Unknown tool \"$name\"") }
+    let module = own_module_of(realm, name)
+    // Read now, so a setting changed a moment ago already counts.
+    let found = (wanted_own(site, module) ?? return nako_agent.tools.error("The module's settings can't be read. Nothing was sent to it.")).find({ w => w.m.name == module })
+    let .Some(w) = found else { return nako_agent.tools.error("This module is off, or its settings need fixing in Settings > Modules. Nothing was sent to it.") }
+    if w.block != "" { return nako_agent.tools.error("${w.block}. Nothing was sent to the module.") }
+    let .Some(tool) = w.m.tools.find({ t => t.name == name }) else { return nako_agent.tools.error(OWN_NOT_SENT) }
+    let out = try {
+        let dir = "${nako_agent.tools.scratch_dir(ctx.root_home)?}/module-${nako_agent.tools.random_name()}"
+        std.sys.Fs.create_dir_mode(dir, 0o700)?
+        dir
+    } catch { std.sys.IoError { kind, .. } => return nako_agent.tools.error("A folder for the module's files can't be made: ${kind.message()}. Nothing was sent to it.") }
+    let kept = false
+    defer if !kept { let _ = (try std.sys.Fs.remove_tree(out)).ok() }
+    let meta = own_text([("nako/session", nako_agent.tools.text(ctx.session)), ("nako/cwd", nako_agent.tools.text(ctx.cwd)), ("nako/out", nako_agent.tools.text(out))])
+    let params = own_text([("name", nako_agent.tools.text(name)), ("arguments", args.clone()), ("_meta", meta)]).encode()
+    let until = std.sys.Clock.now() + tool.timeout_ms * 1_000_000
+    let id = realm.with_mutex({ mut r => r.own.ask(w, params) }) ?? return nako_agent.tools.error(OWN_NOT_SENT)
+    let said = read_own(wait_own(realm, id, until, ctx), w.secrets)
+    match tool.file { .Some(file) if !nako_gateway.json_has(said, "error") => hand_over(ctx.root_home, out, file, args, ctx.cwd, said, mut kept), _ => said }
+}

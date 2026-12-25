@@ -1,0 +1,47 @@
+namespace nako_server
+
+/// The events of one command, or "bad" when it is refused.
+priv fn said_step(d: DiveDisplay, command: str, mut held: DiveHeld) -> str {
+    try {
+        let s = dive_step(d, std.json.Value.parse(command) ?? std.json.Value.Null, mut held)?
+        nako_gateway.json_list([event_json(e) for e in s.events]).encode()
+    } catch { BadStep { .. } => "bad" }
+}
+
+test "dive's commands become input inside the screen, and anything else is refused" {
+    let d = DiveDisplay { macos: true, width: 200, height: 100 }
+    let held = DiveHeld.new(d)
+    assert said_step(d, r#"{"type":"computer.move","x":10,"y":20}"#, mut held) == r#"[{"kind":"motion","x":3293,"y":13239}]"#
+    assert said_step(d, r#"{"type":"computer.move","x":{"relative":5},"y":{"absolute":99}}"#, mut held) == r#"[{"kind":"motion","x":4940,"y":65535}]"#
+    for bad in [r#"{"type":"computer.move","x":200,"y":1}"#, r#"{"type":"computer.move","x":1,"y":1,"z":1}"#, r#"{"type":"computer.text","text":""}"#, r#"{"type":"computer.confirm"}"#, r#"{"type":"terminal","command":"id"}"#, "5"] {
+        assert said_step(d, bad, mut held) == "bad"
+    }
+}
+
+test "a key already held by dive isn't pressed again, and release lets go of everything" {
+    let d = DiveDisplay { macos: false, width: 200, height: 100 }
+    let held = DiveHeld.new(d)
+    assert said_step(d, r#"{"type":"computer.hold","key":"shift"}"#, mut held) == r#"[{"kind":"key","code":42,"down":true}]"#
+    assert said_step(d, r#"{"type":"computer.press","character":"A"}"#, mut held) == r#"[{"kind":"key","code":30,"down":true},{"kind":"key","code":30,"down":false}]"#
+    assert said_step(d, r#"{"type":"computer.release"}"#, mut held) == r#"[{"kind":"release"}]"# && held.keys.len() == 0
+}
+
+test "erasing the middle of a stroke leaves both ends, and private lines are never drawn" {
+    let d = DiveDrawing.new(1280, 720)
+    let line = r#"{"type":"pen","points":["0,0","+100,+0","+100,+0","+100,+0"]}"#
+    assert d.draw(std.json.Value.parse(line)?) && d.marks.len() == 1
+    assert d.draw(std.json.Value.parse(r#"{"type":"text1","text":"NAKO_TASK do it","x":1,"y":1}"#)?) && d.marks.len() == 1
+    assert d.draw(std.json.Value.parse(r#"{"type":"eraser","points":[[150,-20],[150,20]]}"#)?) && d.marks.len() == 2
+    assert !d.draw(std.json.Value.parse(r#"{"type":"pen","points":[]}"#)?)
+}
+
+test "dive's activity shows names only: running, queued, then done for six seconds" {
+    let a = DiveActions.new()
+    let typed = std.json.Value.parse(r#"{"type":"computer.text","text":"my secret"}"#)?
+    let click = std.json.Value.parse(r#"{"type":"computer.click"}"#)?
+    a.begin([DiveUpdate { op: "begin", id: "0", command: click.clone() }, DiveUpdate { op: "ready", id: "1", command: typed }, DiveUpdate { op: "ready", id: "2", command: click }], 0)
+    assert a.rows(1) == [("Type text", "running"), ("Click", "queued")]
+    a.complete(2, 10)
+    assert a.rows(11) == [("Click", "recent"), ("Type text", "recent")]
+    assert a.rows(10 + RECENT_NS).len() == 0
+}

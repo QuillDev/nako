@@ -1,0 +1,292 @@
+/// read_file, write_file, patch and search_files.
+namespace nako_agent.tools
+
+priv const READ_BUDGET: u64 = 100_000
+priv const MAX_LINE: u64 = 2_000
+
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok()
+}
+
+priv fn mark_read(session: str, path: str) needs { std.sys.Fs, ToolState } {
+    if stat_of(path) is .Some(st) { ToolState.mark(session, path, st.modified.ns) }
+}
+
+/// Why a session may not overwrite a file, or none when it may.
+priv fn write_refusal(session: str, path: str) -> Option<str> needs { std.sys.Fs, ToolState } {
+    let .Some(st) = stat_of(path) else { return .None }
+    match ToolState.seen(session, path) {
+        .None => .Some("$path exists and has not been read in this session. read_file it first, then write."),
+        .Some(at) => if at == st.modified.ns { .None } else { .Some("$path changed on disk since it was last read. read_file it again, then write.") },
+    }
+}
+
+priv fn stem(name: str) -> str { match (try name.rfind(".")).ok() { .Some(at) if at + 1 < name.len() => name[..at].clone(), _ => name.clone() } }
+
+priv fn similar_files(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let dir = std.path.parent(path) ?? return out
+    let name = path[dir.len()..].clone()
+    let want = stem(std.text.lower(name.replace("/", "")))
+    let entries = std.sys.Fs.list(dir) ?? return out
+    for entry in entries {
+        if out.len() == 5 { break }
+        let other = std.text.lower(entry.name)
+        if other.contains(want) || want.contains(stem(other)) { out.push("$dir/${entry.name}") }
+    }
+    out
+}
+
+priv fn cell_json(value: bsqlite.OwnedVal) -> std.json.Value {
+    match value {
+        .Null => .Null,
+        .Int(n) => int(n),
+        .Real(n) => if n == n.to_i64().to_f64() && n > -1e15 && n < 1e15 { int(n.to_i64()) } else { std.json.Value.from_f64(n) },
+        .Text(bytes) => text(std.text.from_utf8_lossy(bytes)),
+        .Blob(bytes) => text("<blob ${bytes.len()} bytes>"),
+    }
+}
+
+priv fn cell_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    match rows.cell(row, column) { .Some(v) => cell_json(v).as_str() ?? "", .None => "" }
+}
+
+/// The schema, row counts and first rows of a database.
+priv fn describe_sqlite(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let objects = db.query("SELECT type, name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name")?
+    let out: Vec<str> = ["SQLite database $path", ""]
+    for i in 0..objects.len() {
+        let kind = cell_text(objects, i, 0)
+        let name = cell_text(objects, i, 1)
+        let made = cell_text(objects, i, 2)
+        out.push(if made == "" { "$kind $name;" } else { "$made;" })
+        if kind != "table" { continue }
+        let quoted = "\"${name.replace("\"", "\"\"")}\""
+        try {
+            let count = db.query("SELECT count(*) FROM $quoted")?
+            let total = match count.cell(0, 0) { .Some(v) => cell_json(v).encode(), .None => "0" }
+            out.push("-- $total rows")
+            let first = db.query("SELECT * FROM $quoted LIMIT 5")?
+            for row in 0..first.len() {
+                let o = std.json.object()
+                for c in 0..first.columns.len() { if first.cell(row, c) is .Some(v) { o.push(first.columns[c].name, cell_json(v)) } }
+                out.push("-- ${o.finish().encode()}")
+            }
+        } catch { err => out.push("-- unreadable: ${std.text.show(err)}") }
+        out.push("")
+    }
+    std.text.join(out, "\n")
+}
+
+priv fn is_image(path: str) -> bool {
+    let name = std.text.ascii_lower_str(path)
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff"] { if name.ends_with(ext) { return true } }
+    false
+}
+
+/// A file's text, or Err with why there is none.
+priv fn extract_text(path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process } {
+    let bytes = std.sys.Fs.read(path) ?? return .Err("Couldn't read $path")
+    if bytes.view_of().starts_with(b"SQLite format 3\x00") {
+        return try { .Ok(describe_sqlite(path)?) } catch { err => .Err("Couldn't read this SQLite database: ${std.text.show(err)}") }
+    }
+    if bytes.view_of().starts_with(b"%PDF-") {
+        return pdf_text(path) ?? .Err("This is a PDF and pdftotext (poppler-utils) is not installed.")
+    }
+    if is_image(path) { return .Err("This is an image. Use vision_analyze to look at it.") }
+    for i in 0..std.num.min(bytes.len(), 8000) { if bytes[i] == 0 { return .Err("$path is a binary file (${bytes.len()} bytes).") } }
+    .Ok(std.text.from_utf8_lossy(bytes))
+}
+
+priv fn cut_line(line: str) -> str {
+    if line.len() > MAX_LINE && nako_agent.text.units(line) > MAX_LINE { "${nako_agent.text.head(line, MAX_LINE)}… [line truncated]" } else { line.clone() }
+}
+
+priv fn read_file(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, ToolState } {
+    let path = expand_path(arg_text(args, "path"), ctx.cwd)
+    let .Some(st) = stat_of(path) else {
+        let o = std.json.object()
+        o.push("error", text("File not found: $path"))
+        let similar = similar_files(path)
+        if similar.len() > 0 { o.push("similar", text_list(similar)) }
+        return o.finish()
+    }
+    if st.kind is .Dir { return error("$path is a directory. Use search_files to list it.") }
+    let body = match extract_text(path) {
+        .Ok(found) => found.clone(),
+        .Err(why) => {
+            let o = std.json.object()
+            o.push("error", text(why))
+            o.push("path", text(path))
+            return o.finish()
+        }
+    }
+    mark_read(ctx.session, path)
+    let lines = body.split("\n")
+    if lines.len() > 1 && lines[lines.len() - 1] == "" { lines.truncate(lines.len() - 1) }
+    let offset = arg_int(args, "offset").to_u64()
+    let end = std.num.min(lines.len(), offset - 1 + arg_int(args, "limit").to_u64())
+    let next: Option<u64> = if end < lines.len() { .Some(end + 1) } else { .None }
+    let out: Vec<str> = []
+    let used: u64 = 0
+    for i in offset - 1..std.num.max(end, offset - 1) {
+        let shown = "${i + 1}|${cut_line(lines[i])}"
+        let size = nako_agent.text.units(shown) + 1
+        if used + size > READ_BUDGET && out.len() > 0 { next = .Some(i + 1); break }
+        used += size
+        out.push(move shown)
+    }
+    let o = std.json.object()
+    o.push("path", text(path))
+    o.push("content", text(std.text.join(out, "\n")))
+    o.push("total_lines", int(lines.len().to_i64()))
+    if next is .Some(line) { o.push("next_offset", int(line.to_i64())) }
+    o.push("truncated", yes_no(next.is_some()))
+    o.finish()
+}
+
+priv fn write_file(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, ToolState } fails { std.sys.IoError } {
+    let path = expand_path(arg_text(args, "path"), ctx.cwd)
+    if write_refusal(ctx.session, path) is .Some(why) { return error(why) }
+    let body = arg_text(args, "content")
+    let dir = std.path.parent(path) ?? "/"
+    let created = !std.sys.Fs.exists(dir)?
+    if created { std.sys.Fs.make_dir_all(dir)? }
+    save_text(path, body)?
+    mark_read(ctx.session, path)
+    let o = std.json.object()
+    o.push("path", text(path))
+    o.push("bytes_written", int(body.len().to_i64()))
+    o.push("dirs_created", yes_no(created))
+    o.finish()
+}
+
+/// Where the lines of `needle` appear, ignoring whitespace differences.
+priv fn loose_find(body: str, needle: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let want: Vec<str> = []
+    for line in needle.split("\n") { want.push(nako_agent.text.squash(line)) }
+    while want.len() > 1 && want[want.len() - 1] == "" { want.truncate(want.len() - 1) }
+    if !want.any({ line => line != "" }) { return out }
+    let lines = body.split("\n")
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    for line in lines { starts.push(at); at += line.len() + 1 }
+    let i: u64 = 0
+    while i + want.len() <= lines.len() {
+        let same = true
+        for j in 0..want.len() { if nako_agent.text.squash(lines[i + j]) != want[j] { same = false; break } }
+        if same {
+            let last = i + want.len() - 1
+            out.push((starts[i], starts[last] + lines[last].len()))
+            i = last
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn patch(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, ToolState } fails { std.sys.IoError } {
+    let old = arg_text(args, "old_string")
+    let new = arg_text(args, "new_string")
+    if old == new { return error("new_string must differ from old_string") }
+    let path = expand_path(arg_text(args, "path"), ctx.cwd)
+    if stat_of(path).is_none() { return error("File not found: $path") }
+    let before = std.sys.Fs.read_text(path) ?? return error("$path isn't UTF-8 text")
+    let spans: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while (try before.find_from(old, from)).ok() is .Some(at) { spans.push((at, at + old.len())); from = at + old.len() }
+    let strategy = "exact"
+    if spans.len() == 0 {
+        spans = loose_find(before, old)
+        strategy = "whitespace-tolerant"
+        if new.ends_with("\n") { new = new[..new.len() - 1].clone() }
+    }
+    if spans.len() == 0 { return error("old_string not found in $path") }
+    if spans.len() > 1 && !arg_bool(args, "replace_all") {
+        return error("old_string matches ${spans.len()} places in $path; add context to make it unique or pass replace_all")
+    }
+    let after = ""
+    let done: u64 = 0
+    for s in spans { after.push(before[done..s.0]); after.push(new); done = s.1 }
+    after.push(before[done..])
+    save_text(path, after)?
+    mark_read(ctx.session, path)
+    let o = std.json.object()
+    o.push("path", text(path))
+    o.push("replacements", int(spans.len().to_i64()))
+    o.push("strategy", text(strategy))
+    o.push("diff", text(unified_diff(path, before, after)))
+    o.finish()
+}
+
+/// Ripgrep, or grep and find when it isn't installed.
+priv fn search_command(args: std.json.Value, root: str) -> Vec<str> needs { std.sys.Fs, ToolState } {
+    let pattern = arg_text(args, "pattern")
+    let files = arg_text(args, "target") == "files"
+    let mode = arg_text(args, "output_mode")
+    let context = arg_int(args, "context")
+    let glob = arg_text(args, "file_glob")
+    if installed("rg") {
+        let argv: Vec<str> = ["rg", "--color", "never"]
+        if files { for a in ["--files", "--glob", pattern, root.clone()] { argv.push(a.clone()) }; return argv }
+        if mode == "files_only" { argv.push("--files-with-matches") }
+        else if mode == "count" { argv.push("--count") }
+        else {
+            for a in ["--line-number", "--no-heading", "--with-filename"] { argv.push(a.clone()) }
+            if context > 0 { argv.push("--context"); argv.push("$context") }
+        }
+        if glob != "" { argv.push("--glob"); argv.push(glob) }
+        for a in ["--regexp", pattern, root.clone()] { argv.push(a.clone()) }
+        return argv
+    }
+    if files { return ["find", root.clone(), "(", "-name", ".git", "-o", "-name", "node_modules", ")", "-prune", "-o", "-type", "f", "-name", pattern, "-print"] }
+    let argv: Vec<str> = ["grep", "-r", "-E", "-I", "--exclude-dir=.git", "--exclude-dir=node_modules"]
+    if mode == "files_only" { argv.push("-l") } else if mode == "count" { argv.push("-c") }
+    else { argv.push("-n"); argv.push("-H"); if context > 0 { argv.push("-C"); argv.push("$context") } }
+    if glob != "" { argv.push("--include=$glob") }
+    for a in ["-e", pattern, root.clone()] { argv.push(a.clone()) }
+    argv
+}
+
+priv fn search_files(args: std.json.Value, ctx: ToolContext) -> std.json.Value needs { std.sys.Fs, std.sys.Process, ToolState } fails { std.sys.IoError } {
+    let root = expand_path(arg_text(args, "path"), ctx.cwd)
+    if stat_of(root).is_none() { return error("Path not found: $root") }
+    let argv = search_command(args, root)
+    let program = argv[0].clone()
+    let cmd = std.sys.argv_command(argv)
+    // argv_command drops stdout unless told otherwise.
+    cmd.stdout = .Capture
+    cmd.cwd = ctx.cwd.clone()
+    cmd.timeout_ns = 60_000_000_000
+    let ran = std.sys.Process.run_status(cmd)?
+    let code: i64 = match ran.status { .Code { code } => code.to_i64(), _ => 137 }
+    if code > 1 {
+        let why = nako_agent.text.trim(ran.stderr)
+        return error(if why == "" { "$program exited $code" } else { why })
+    }
+    let lines: Vec<str> = []
+    for line in ran.stdout.split("\n") { if line != "" { lines.push(line.clone()) } }
+    if arg_text(args, "target") == "files" { lines.sort() }
+    let cut = arg_text(args, "target") == "content" && arg_text(args, "output_mode") == "content"
+    let offset = arg_int(args, "offset").to_u64()
+    let page: Vec<str> = []
+    let size: u64 = 0
+    let i = offset
+    while i < std.num.min(lines.len(), offset + arg_int(args, "limit").to_u64()) {
+        let found = if cut { cut_line(lines[i]) } else { lines[i].clone() }
+        let wide = nako_agent.text.units(found)
+        if page.len() > 0 && size + wide > READ_BUDGET { break }
+        size += wide + 1
+        page.push(move found)
+        i += 1
+    }
+    let next = offset + page.len()
+    let o = std.json.object()
+    o.push("matches", text_list(page))
+    o.push("total", int(lines.len().to_i64()))
+    if next < lines.len() { o.push("next_offset", int(next.to_i64())) }
+    o.finish()
+}

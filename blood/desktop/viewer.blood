@@ -1,0 +1,606 @@
+/// One desktop or personal computer, live: its screen, the mouse and keyboard sent to it, and private sign-ins.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct AccountChoice { pub id: str, pub accounts: Vec<str> }
+
+@derive(std.Json)
+priv struct ViewReply {
+    ticket: str,
+    revision: Option<i64>,
+    @std.Json(rename: "signingIn") signing_in: str = "",
+    choice: Option<AccountChoice>,
+    skydive: Option<DiveStatus>,
+    @std.Json(rename: "localDive") local_dive: bool = false,
+    hash: Option<str>,
+    jpeg: Option<str>,
+    /// Whether the desktop can be watched as video.
+    stream: bool = false,
+}
+
+pub struct Viewer {
+    pub name: str,
+    /// Whether it is a personal computer.
+    pub machine: bool = false,
+    pub error: str = "",
+    pub full: bool = false,
+    /// How far a pinch has zoomed the screen, and where that moved it.
+    pub zoom: LookAt = LookAt {},
+    /// The site being signed in to, and the accounts to pick from.
+    pub signing_in: str = "",
+    pub choice: Option<AccountChoice> = .None,
+    /// The account under the pointer, whether one was picked, and since when the list has been up.
+    pub over: Option<u64> = .None,
+    pub picked: bool = false,
+    pub asked_at: u64 = 0,
+    pub dive: Dive = Dive {},
+}
+
+/// What the server last said about the desktop on show.
+pub struct Seen { pub signing_in: str, pub choice: Option<AccountChoice>, pub status: Option<DiveStatus>, pub local: bool, pub said: u64, pub call: Option<CallState>, pub error: str }
+
+pub enum ViewAsk {
+    /// `machine` is a personal computer's id, or empty for a hosted desktop.
+    Open { name: str, instance: str, machine: str },
+    /// Input events as JSON objects joined by commas.
+    Input(str),
+    /// The account under the pointer, or the one picked, as JSON.
+    Point(str),
+    /// A Dive command as JSON. `n` counts them, so the answer to this one can be told apart.
+    Say { n: u64, command: str },
+    Call,
+    Mute,
+    /// Whether the window went out of sight or came back.
+    Hide(bool),
+    Close,
+}
+
+/// The picture key for the viewer's screen. Desktop names can't hold a space.
+pub const SCREEN: str = "the screen"
+/// How long the account list ignores clicks meant for what was there before it.
+priv const SETTLE_NS: u64 = 400_000_000
+
+priv const MOTION: str = "{\"kind\":\"motion\""
+priv const MAX_TRIES: u64 = 6
+priv const MAX_SCREEN: u64 = 33_554_432
+priv const STOP: str = "{\"kind\":\"stop\"}"
+priv const CANCEL: str = "{\"kind\":\"cancel_task\"}"
+priv const CALL_WAIT_NS: u64 = 45_000_000_000
+/// The most sound one request carries: 350 ms.
+priv const MOST_SOUND: u64 = 33_600
+
+pub struct Watching {
+    pub name: str = "", pub machine: str = "", instance: str = "", pub ticket: str = "", hash: str = "", revision: Option<i64> = .None, events: Vec<str> = [], pub tries: u64 = 0, wait_ns: u64 = 0,
+    signing_in: str = "", pointer: str = "", command: str = "", n: u64 = 0, live: bool = false, frame_at: u64 = 0, has_dive: bool = false, sound: Option<str> = .None, trouble: str = "", last: str = "",
+    /// Whether a call is on, how it stands, which one it is, and what the microphone picked up since the last request.
+    calling: bool = false, call: CallState = CallState {}, calls: u64 = 0, deadline: u64 = 0, mic: Vec<u8> = [],
+    hidden: bool = false,
+    /// Whether this app can play a hosted desktop's video and a personal computer's, whether video shows this one, and whether it just stopped.
+    pub plays: bool = false, pub plays_own: bool = false, pub video: bool = false, pub lost: bool = false,
+}
+
+priv fn view_call(server: Server, w: Watching, body: str) -> (ViewReply, str)
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    let said = call(server, http.ClientRequest.post("${server.url}/api/${if w.machine.len() > 0 { "machines/${segment(w.machine)}" } else { "desktops/${segment(w.name)}" }}/view").with_json_body(body).with_max_response_bytes(MAX_SCREEN))?
+    let reply = try { std.json.decode<ViewReply>(said)? } catch { std.json.Bad { .. } => fail Refused { message: "The server sent a bad reply" } }
+    (reply, said)
+}
+
+priv fn hang_up(mut w: Watching, calls: std.sync.Channel<CallAsk>) {
+    if w.calling { let _ = calls.send(CallAsk.End) }
+    w.calling = false
+    w.call = CallState {}
+    w.mic = []
+}
+
+/// Ends the call and Dive, and says why in the panel.
+priv fn call_failed(mut w: Watching, calls: std.sync.Channel<CallAsk>, why: str) {
+    hang_up(mut w, calls)
+    w.command = STOP
+    w.trouble = why.clone()
+    w.last = ""
+}
+
+priv fn stop_watching(server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>) needs { Wire, std.sys.Clock } {
+    hang_up(mut w, calls)
+    let stop = if w.machine.len() == 0 && w.command == STOP { ",\"stop\":true" } else { "" }
+    if w.ticket.len() > 0 { let _ = try view_call(server, w, "{\"action\":\"close\",\"ticket\":${std.json.encode<str>(w.ticket)}$stop}") }
+    w = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own }
+}
+
+/// What the viewer opens again after, as when the server restarts or someone else had the desktop.
+priv fn passes(why: Refused) -> bool {
+    let known: [str; 6] = ["Desktop video disconnected", "Desktop viewer expired", "Desktop viewer closed", "Desktop is in use", "Desktop control unavailable", "Private handoff in progress"]
+    why.status == 0 || known.any({ k => k == why.message })
+}
+
+priv fn only_motion(events: str) -> bool { events.starts_with(MOTION) && !events.contains("},{") }
+
+priv fn take_ask(server: Server, mut w: Watching, ask: ViewAsk, calls: std.sync.Channel<CallAsk>) needs { Wire, std.sys.Clock } {
+    match ask {
+        .Open { name, instance, machine } => { stop_watching(server, mut w, calls); w.machine = machine.clone(); w.name = name.clone(); w.instance = instance.clone() },
+        .Close => stop_watching(server, mut w, calls),
+        .Input(events) => {
+            // Only the last of several pointer moves matters.
+            let n = w.events.len()
+            if n > 0 && only_motion(events) && only_motion(w.events[n - 1]) { w.events[n - 1] = events.clone() } else { w.events.push(events.clone()) }
+        },
+        .Point(pointer) => w.pointer = pointer.clone(),
+        .Say { n, command } => {
+            w.n = n
+            w.command = command.clone()
+            w.trouble = ""
+            if command == STOP { hang_up(mut w, calls) }
+        },
+        .Call => if !w.calling {
+            w.calls += 1
+            w.trouble = ""
+            w.last = ""
+            w.calling = true
+            w.deadline = std.sys.Clock.now() + CALL_WAIT_NS
+            let _ = calls.send(CallAsk.Start { id: w.calls })
+        },
+        .Hide(hidden) => {
+            w.hidden = hidden
+            if !hidden || w.name.len() == 0 { return }
+            w.events = ["{\"kind\":\"release\"}"]
+            w.pointer = ""
+            if !w.calling { return }
+            // A call stays on without the microphone. One still starting ends.
+            if w.call.started { w.call.muted = true; w.mic = [] } else { hang_up(mut w, calls) }
+            w.last = ""
+        },
+        .Mute => if w.calling { w.mic = []; w.call.muted = !w.call.muted; w.last = "" },
+    }
+}
+
+/// Collects what the microphone heard, and ends a call that lost its devices.
+priv fn listen(mut w: Watching, calls: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>) {
+    while heard.try_recv() is .Ok(item) {
+        match item {
+            .Sound { id, pcm } => if w.calling && w.calls == id && !w.call.muted { w.mic.append_move(pcm.clone()) },
+            .Lost { id, error } => if w.calling && w.calls == id { call_failed(mut w, calls, error) },
+        }
+    }
+}
+
+/// The Dive command to send now, or none. During a call every request carries sound.
+priv fn next_command(mut w: Watching, calls: std.sync.Channel<CallAsk>) -> str needs { std.sys.Clock } {
+    if !w.calling || w.command == STOP || w.command == CANCEL { return std.mem.replace(mut w.command, "") }
+    if !w.has_dive { return "" }
+    if !w.call.ready && std.sys.Clock.now() >= w.deadline { call_failed(mut w, calls, "Call timed out. Check your microphone and connection."); return std.mem.replace(mut w.command, "") }
+    let sound = std.mem.replace(mut w.sound, Option<str>.None)
+    let bytes: Option<Vec<u8>> = if sound is .Some(b) && b.len() > 0 { (try std.enc.base64_decode_vec(b, .Standard)).ok() } else { .Some([]) }
+    let .Some(pcm) = bytes else { call_failed(mut w, calls, "Invalid Dive audio."); return std.mem.replace(mut w.command, "") }
+    if sound is .Some(_) {
+        if !w.call.ready { w.call.ready = true; w.last = "" }
+        if pcm.len() > 0 { let _ = calls.send(CallAsk.Play(pcm)) }
+    }
+    if !w.call.started {
+        // The microphone may still be waiting for permission, so don't share the screen yet.
+        if w.mic.len() == 0 { return "" }
+        w.mic = []
+        w.call.started = true
+        w.last = ""
+        return "{\"kind\":\"call\"}"
+    }
+    let heard = std.mem.replace(mut w.mic, [])
+    let from = if heard.len() > MOST_SOUND { heard.len() - MOST_SOUND } else { 0 }
+    let mic = if w.call.muted { "" } else if w.call.ready { ",\"pcm\":\"${std.enc.base64_str(heard[from..heard.len()], .Standard)}\"" } else { ",\"pcm\":\"\"" }
+    // A typed message goes along with the sound.
+    let typed = std.mem.replace(mut w.command, "")
+    let words = if typed.starts_with("{\"kind\":\"direct\"") { ",${cut(typed, "{\"kind\":\"direct\",".len(), typed.len() - 1)}" } else { "" }
+    "{\"kind\":\"audio\"$mic$words}"
+}
+
+/// Keeps what a status reply said, and tells the window when it changed.
+priv fn take_status(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, mut w: Watching, reply: ViewReply, said: str, calls: std.sync.Channel<CallAsk>, news: std.sync.Channel<News>) {
+    // Clicks and words from before a sign-in must not reach what comes after it.
+    if reply.revision != w.revision || reply.signing_in != w.signing_in {
+        w.events = []
+        w.pointer = ""
+        if w.command != STOP { w.command = "" }
+        w.mic = []
+    }
+    w.revision = reply.revision
+    w.signing_in = reply.signing_in.clone()
+    w.has_dive = reply.skydive is .Some(_)
+    w.live = reply.skydive is .Some(d) && d.active
+    w.sound = if reply.skydive is .Some(d) { d.audio.clone() } else { .None }
+    if !w.live && w.calling && w.call.started { hang_up(mut w, calls); w.command = ""; w.last = "" }
+    let mark = "${w.n} $said"
+    if mark == w.last { return }
+    w.last = mark
+    let call: Option<CallState> = if w.calling { .Some(w.call) } else { .None }
+    // A command still waiting has not been answered yet.
+    let answered = if w.command.len() > 0 && w.n > 0 { w.n - 1 } else { w.n }
+    tell(line, server, news, News.Viewed { name: w.name.clone(), seen: Seen { signing_in: reply.signing_in.clone(), choice: reply.choice.clone(), status: reply.skydive.clone(), local: reply.local_dive, said: answered, call, error: w.trouble.clone() } })
+}
+
+/// One round: open if needed, send what the user did, then fetch the screen if it changed.
+priv fn watch_once(line: std.sync.Shared<std.sync.Mutex<Server>>, server: Server, mut w: Watching, calls: std.sync.Channel<CallAsk>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock } fails { Refused }
+{
+    if std.mem.replace(mut w.lost, false) && w.video { fail Refused { message: "Desktop video disconnected" } }
+    if w.ticket.len() == 0 {
+        w.events = []
+        w.pointer = ""
+        let (reply, said) = view_call(server, w, "{\"action\":\"open\",\"instance\":${std.json.encode<str>(w.instance)}}")?
+        w.ticket = reply.ticket.clone()
+        w.video = reply.stream && if w.machine.len() > 0 { w.plays_own } else { w.plays }
+        w.hash = ""
+        w.last = ""
+        take_status(line, server, mut w, reply, said, calls, news)
+    }
+    let ticket = std.json.encode<str>(w.ticket)
+    // A picture asked for during a sign-in ends the viewer, so look for one first.
+    let events = std.text.join(std.mem.replace(mut w.events, []), ",")
+    let body = "{\"action\":\"input\",\"ticket\":$ticket,\"events\":[$events]"
+    if w.revision is .Some(r) { body.push(",\"revision\":$r") }
+    if w.pointer.len() > 0 { body.push(",\"pointer\":${std.mem.replace(mut w.pointer, "")}") }
+    let command = next_command(mut w, calls)
+    if command.len() > 0 { body.push(",\"skydive\":$command") }
+    if w.hidden { body.push(",\"hidden\":true") }
+    body.push("}")
+    let (reply, said) = view_call(server, w, body)?
+    take_status(line, server, mut w, reply, said, calls, news)
+    w.wait_ns = if w.hidden { 2_000_000_000 } else { 60_000_000 }
+    // The server ends a viewer that asks for a picture while its video is open.
+    if w.video { if !w.hidden && !w.calling { w.wait_ns = 250_000_000 }; return }
+    let now = std.sys.Clock.now()
+    if w.hidden || w.signing_in.len() > 0 || (w.calling && now < w.frame_at) { return }
+    w.frame_at = now + 250_000_000
+    let (frame, _) = view_call(server, w, "{\"action\":\"frame\",\"ticket\":$ticket,\"previous\":${std.json.encode<str>(w.hash)}}")?
+    w.tries = 0
+    if !w.calling { w.wait_ns = 85_000_000 }
+    if frame.hash is .Some(hash) { w.hash = hash.clone() }
+    if frame.jpeg is .Some(jpeg) {
+        w.wait_ns = 18_000_000
+        if shot_of(SCREEN, jpeg) is .Some(shot) { tell(line, server, news, News.Screen { name: w.name.clone(), shot: shot.clone() }) }
+    }
+}
+
+/// Takes what was asked, then does one round for the desktop on show, if any. `w.wait_ns` is how long to wait before the next.
+pub fn view_round(line: std.sync.Shared<std.sync.Mutex<Server>>, mut server: Server, mut w: Watching, asks: std.sync.Channel<ViewAsk>, calls: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>, news: std.sync.Channel<News>)
+    needs { Wire, std.sys.Clock }
+{
+    while asks.try_recv() is .Ok(ask) { take_ask(server, mut w, ask, calls) }
+    let now = server_on(line)
+    if now.turn != server.turn {
+        // The old login can still close what it was watching.
+        if w.name.len() == 0 || w.ticket.len() > 0 { stop_watching(server, mut w, calls) }
+        server = now
+    }
+    listen(mut w, calls, heard)
+    if w.name.len() == 0 { return }
+    // Nothing opens out of sight.
+    if w.hidden && w.ticket.len() == 0 { w.wait_ns = 2_000_000_000; return }
+    let failed = (try watch_once(line, server, mut w, calls, news)).err()
+    let .Some(why) = failed else { return }
+    let again = w.machine.len() == 0 && (w.ticket.len() > 0 || w.tries > 0) && w.tries < MAX_TRIES && passes(why)
+    let next = Watching { calls: w.calls, hidden: w.hidden, plays: w.plays, plays_own: w.plays_own, name: w.name.clone(), instance: w.instance.clone(), tries: w.tries + 1, wait_ns: 250_000_000 * (1u64 << w.tries) }
+    let name = w.name.clone()
+    stop_watching(server, mut w, calls)
+    if again { w = move next }
+    tell(line, server, news, if again { News.ViewLost { name } } else { News.ViewFailed { name, error: why.message.clone() } })
+}
+
+/// Shows one desktop at a time until it's closed.
+pub fn answer_views(line: std.sync.Shared<std.sync.Mutex<Server>>, asks: std.sync.Channel<ViewAsk>, calls: std.sync.Channel<CallAsk>, heard: std.sync.Channel<Heard>, video: std.sync.Channel<VideoAsk>, said: std.sync.Channel<VideoSaid>, news: std.sync.Channel<News>)
+    needs { nako_media.C, Wire, std.sys.Clock }
+{
+    let w = Watching { plays_own: true }
+    let server = server_on(line)
+    // The ticket whose video is playing, and whether video failed here, which leaves still pictures.
+    let shown: str = ""
+    let broken = false
+    loop {
+        if w.name.len() == 0 {
+            let .Some(ask) = (try asks.recv()).ok() else { return }
+            take_ask(server, mut w, ask, calls)
+        } else {
+            match asks.recv_timeout(w.wait_ns) {
+                .Ok(ask) => take_ask(server, mut w, ask, calls),
+                .Err(why) => if why is .Closed { stop_watching(server, mut w, calls); return },
+            }
+        }
+        while said.try_recv() is .Ok(item) {
+            if item.ticket != shown { continue }
+            match item.now { .Playing => w.tries = 0, .Lost => w.lost = true, .Broken => { w.lost = true; broken = true } }
+        }
+        // Looking for the decoder loads it, so that waits for a desktop.
+        w.plays = !broken && w.name.len() > 0 && nako_media.C.video_ready() == 1
+        view_round(line, mut server, mut w, asks, calls, heard, news)
+        let ticket: str = if w.video { w.ticket.clone() } else { "" }
+        if ticket == shown { continue }
+        shown = ticket.clone()
+        let own = w.machine.len() > 0
+        let path = "/api/${if own { "machines/${segment(w.machine)}" } else { "desktops/${segment(w.name)}" }}/video"
+        let _ = video.send(if ticket.len() == 0 { VideoAsk.Stop } else { VideoAsk.Show { server: server.clone(), name: w.name.clone(), path, ticket, own } })
+    }
+}
+
+pub fn open_viewer(mut s: State, name: str, instance: str, machine: str) {
+    s.viewer = .Some(Viewer { name: name.clone(), machine: machine.len() > 0 })
+    s.view_asks.push(.Open { name: name.clone(), instance: instance.clone(), machine: machine.clone() })
+}
+
+/// Clears what came from a desktop that is gone, so nothing old stays on show. The chat beside it stays.
+pub fn lost_viewer(mut s: State, name: str) {
+    let .Some(had) = s.viewer else { return }
+    if had.name != name { return }
+    let next = Viewer { name: had.name.clone(), machine: had.machine, full: had.full }
+    // The chat stays on show, but nothing in it is running.
+    if had.dive.status is .Some(st) && (st.session ?? "").len() > 0 { next.dive.status = .Some(DiveStatus { active: false, message: "", session: st.session.clone(), chat_seq: st.chat_seq, annotations: .None, cursor: .None }) }
+    s.viewer = .Some(next)
+    drop_glass(mut s)
+    s.screen_px = .None
+    if s.shots.remove(SCREEN) is .Some(p) { s.dropped.push(p.id) }
+}
+
+/// The window went out of sight. The microphone goes quiet and a call still starting ends.
+pub fn hide_viewer(mut s: State, hidden: bool) {
+    s.view_asks.push(.Hide(hidden))
+    if !hidden { return }
+    if s.viewer is .Some(had) && had.dive.call is .Some(c) {
+        let w = had.clone()
+        w.dive.call = if c.started { .Some(CallState { muted: true, ..c }) } else { .None }
+        s.viewer = .Some(w)
+    }
+}
+
+pub fn close_viewer(mut s: State) -> Vec<Ask> {
+    let had = dive_session(s)
+    s.viewer = .None
+    s.dive_lines = []
+    drop_glass(mut s)
+    s.screen_px = .None
+    if s.shots.remove(SCREEN) is .Some(p) { s.dropped.push(p.id) }
+    s.view_asks.push(.Close)
+    s.desks.loaded_at = 0
+    // The open chat's own events stopped while the server was told to watch another.
+    if had.len() > 0 && had != s.open && s.open.len() > 0 { [refresh(s)] } else { [] }
+}
+
+/// Applies what the server said about the desktop on show.
+pub fn viewed(mut s: State, name: str, move seen: Seen) -> Vec<Ask> needs { std.sys.Clock } {
+    let .Some(had) = s.viewer else { return [] }
+    let w = had.clone()
+    if w.name != name { return [] }
+    let picks: str = if w.choice is .Some(c) { c.id.clone() } else { "" }
+    let now_picks: str = if seen.choice is .Some(c) { c.id.clone() } else { "" }
+    if seen.signing_in != w.signing_in || picks != now_picks {
+        w.over = .None
+        w.picked = false
+        w.asked_at = std.sys.Clock.now()
+        w.dive.input = ""
+        w.dive.waiting = false
+    }
+    w.signing_in = seen.signing_in.clone()
+    w.choice = seen.choice.clone()
+    s.viewer = .Some(w)
+    s.dive_dirty = true
+    take_dive(mut s, move seen)
+}
+
+pub fn send_input(mut s: State, events: str) {
+    let .Some(w) = s.viewer else { return }
+    if w.signing_in.len() > 0 { return }
+    // Someone using their own computer takes it back from Dive.
+    let stops = w.machine && dive_live(w.dive) && !only_motion(events) && !events.starts_with("{\"kind\":\"release\"")
+    if w.machine && dive_live(w.dive) && only_motion(events) { return }
+    s.view_asks.push(.Input(events.clone()))
+    if stops { stop_dive(mut s) }
+}
+
+/// Points at an account, or picks it. `.None` is no account, or Cancel.
+pub fn point_account(mut s: State, index: Option<u64>, pick: bool) needs { std.sys.Clock } {
+    let .Some(had) = s.viewer else { return }
+    let w = had.clone()
+    let .Some(choice) = had.choice else { return }
+    let id = choice.id.clone()
+    if w.picked || (pick && std.sys.Clock.now() - w.asked_at < SETTLE_NS) || (!pick && w.over == index) { return }
+    w.over = index
+    w.picked = pick
+    s.viewer = .Some(w)
+    s.view_asks.push(.Point("{\"id\":${std.json.encode<str>(id)},\"index\":${index ?? 4_294_967_295},\"select\":$pick}"))
+}
+
+/// Linux input codes for the keys that aren't plain text.
+priv fn key_code(key: ui.KeyIn) -> u64 {
+    match key {
+        .Backspace => 14, .Tab => 15, .Enter => 28, .Space => 57, .Home => 102, .Up => 103, .PageUp => 104, .Left => 105
+        .Right => 106, .End => 107, .Down => 108, .PageDown => 109, .Delete => 111,
+        .F { n } => if n <= 10 { 58 + n.to_u64() } else { 76 + n.to_u64() },
+        .Char { ch } => {
+            let rows = "1234567890-=  qwertyuiop[]  asdfghjkl;'` \\zxcvbnm,./"
+            let c = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            for i in 0..rows.len() { if c > 32 && rows.byte(i).to_u32() == c { return i + 2 } }
+            0
+        },
+        _ => 0,
+    }
+}
+
+priv fn key_json(code: u64, down: bool) -> str { "{\"kind\":\"key\",\"code\":$code,\"down\":$down}" }
+
+priv fn press(key: ui.KeyIn, mods: ui.Mods) -> Option<str> {
+    let shortcut = mods.cmd || mods.ctrl || mods.opt
+    // Plain characters arrive as text, but a space only comes as a key.
+    if !shortcut && key is .Char { .. } { return .None }
+    let code = key_code(key)
+    if code == 0 { return .None }
+    let held: Vec<u64> = []
+    if mods.cmd || mods.ctrl { held.push(29) }
+    if mods.shift { held.push(42) }
+    if mods.opt { held.push(56) }
+    let out: Vec<str> = []
+    for h in held { out.push(key_json(h, true)) }
+    out.push(key_json(code, true))
+    out.push(key_json(code, false))
+    for h in held { out.push(key_json(h, false)) }
+    .Some(std.text.join(out, ","))
+}
+
+/// Where on the desktop the pointer is. The box that gets the input has its middle where the screen's is, and the picture is `at.zoom` away from it.
+priv fn motion_json(e: ui.InputEvent, at: ViewerLayout) -> str {
+    let x = 65535.0 * std.num.clamp((e.x - e.rect.w / 2.0 - at.zoom.x) / std.num.max(at.shot.w, 1.0) + 0.5, 0.0, 1.0)
+    let y = 65535.0 * std.num.clamp((e.y - e.rect.h / 2.0 - at.zoom.y) / std.num.max(at.shot.h, 1.0) + 0.5, 0.0, 1.0)
+    "$MOTION,\"x\":${x.to_u64()},\"y\":${y.to_u64()}}"
+}
+
+priv fn button_json(right: bool, down: bool) -> str { "{\"kind\":\"button\",\"right\":$right,\"down\":$down}" }
+
+/// What an input on the picture of the screen does on the desktop. `live` is while Dive drives, when keys stay here.
+priv fn remote(e: ui.InputEvent, live: bool, at: ViewerLayout) -> ui.Reply<Msg> {
+    match e.kind {
+        .Move => .Send(.Remote(motion_json(e, at))),
+        .Down { button, .. } => if button is .Middle { .Pass } else { .Send(.Remote("${motion_json(e, at)},${button_json(button is .Right, true)}")) },
+        .Up { button } => if button is .Middle { .Pass } else { .Send(.Remote("${motion_json(e, at)},${button_json(button is .Right, false)}")) },
+        .Cancel => .Send(.Remote("{\"kind\":\"release\"}")),
+        .Wheel { dx, dy, .. } => .Send(.Remote("${motion_json(e, at)},{\"kind\":\"scroll\",\"dx\":$dx,\"dy\":$dy}")),
+        .Key { key, .. } => if !live && press(key, e.mods) is .Some(events) { .Send(.Remote(events)) } else { .Pass },
+        .Text { text } => if live { .Pass } else { .Send(.Remote("{\"kind\":\"text\",\"value\":${std.json.encode<str>(text)}}")) },
+        _ => .Pass,
+    }
+}
+
+pub fn viewer_id() -> ui.Id { ui.Id.root().child("all").child("viewer").child("place").child("panel").child("body") }
+pub fn screen_id() -> ui.Id { viewer_id().child("screen").child("picture") }
+
+/// Where everything in the viewer goes. `shot` is the picture inside `screen`, and `chat_h` is set when the chat is under it.
+/// `fit` is the picture's size before zooming, and `shot` after it.
+pub struct ViewerLayout { pub screen: ui.Size, pub fit: ui.Size, pub shot: ui.Size, pub zoom: LookAt, pub panel: f32, pub body: f32, pub chat_w: f32, pub chat_h: f32, pub inset: f32, pub beside: bool }
+
+priv const BAR_H: f32 = 44.0
+
+pub fn viewer_layout(s: State, w: Viewer, window: ui.Size) -> ViewerLayout {
+    let inset: f32 = if w.full { 0.0 } else { 14.0 }
+    let most_w = std.num.max(window.w - if w.full { 0.0 } else { 48.0 }, 1.0)
+    let most_h = std.num.max(window.h - BAR_H - if w.full { 0.0 } else { 48.0 + inset }, 1.0)
+    let shot = s.shots.lookup(SCREEN)
+    let aspect: f32 = if shot is .Some(p) { p.w / p.h } else { 16.0 / 9.0 }
+    let prompt = w.signing_in.len() > 0
+    let chat = w.dive.status is .Some(_) && (!w.machine || shot is .Some(_))
+    let beside = chat && most_w >= 900.0
+    let chat_w: f32 = if !beside { 0.0 } else if most_w >= 1240.0 { 370.0 } else { 320.0 }
+    let room = std.num.max(most_w - 2.0 * inset - if beside { chat_w + 18.0 } else { 0.0 }, 1.0)
+    let screen = ui.Size { w: room, h: most_h }
+    let chat_h: f32 = 0.0
+    if chat && !beside {
+        if !w.full { screen.w = std.num.min(room, 820.0) }
+        screen.h = std.num.min(std.num.max(most_h * 0.44, 180.0), screen.w / aspect)
+        if prompt { screen.h = std.num.min(screen.h, 280.0) }
+        chat_h = std.num.max(most_h - screen.h, std.num.min(260.0, most_h))
+    } else if !w.full {
+        if prompt { screen = ui.Size { w: std.num.min(room, 620.0), h: std.num.min(most_h, 380.0) } } else {
+            screen.w = std.num.min(std.num.min(room, if beside { 1040.0 } else { 1228.0 }), most_h * aspect)
+            screen.h = if beside { std.num.max(screen.w / aspect, std.num.min(425.0, most_h)) } else { screen.w / aspect }
+        }
+    }
+    let wide = std.num.min(screen.w, screen.h * aspect)
+    let fit = ui.Size { w: wide, h: wide / aspect }
+    let zoom = held_in(w.zoom, fit, screen)
+    ViewerLayout { screen, fit, shot: ui.Size { w: fit.w * zoom.scale, h: fit.h * zoom.scale }, zoom, panel: screen.w + 2.0 * inset + if beside { chat_w + 18.0 } else { 0.0 }, body: screen.h + chat_h, chat_w, chat_h, inset, beside }
+}
+
+priv fn bar_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Fixed(34.0), h: .Fixed(34.0), align: .Center, justify: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, hover_bg: veil(0.06), pressed_bg: veil(0.10) }) }) { mut v =>
+        v.on_click(move msg)
+        v.describe(0, label)
+        icon_in(s, mut v, "icon", icon, 17.0, 1.0)
+    }
+}
+
+/// Says a sign-in is going on, with the accounts to pick from when the site offers several.
+priv fn draw_private(mut v: ui.View<Msg>, w: Viewer, size: ui.Size) needs { Theme } {
+    v.scroll("sign-in", ui.Box { w: .Fixed(std.num.clamp(size.w - 36.0, 1.0, 400.0)), h: .Hug, max_h: std.num.max(size.h - 20.0, 1.0), gap: 12.0 }) { mut v =>
+        flat(mut v, "title", if w.choice is .Some(_) { "Which account?" } else { "Signing in privately…" }, 13.0, SANS_MEDIUM, TEXT, 20.0)
+        flat(mut v, "site", w.signing_in, 12.0, ui.FACE_MONO, MUTED, 18.0)
+        let .Some(choice) = w.choice else { return }
+        for i in 0..choice.accounts.len() {
+            v.row("account-$i", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, border_w: 1.0, border: edge_on(CARD, 0.08), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                v.on_click(.Account { index: .Some(i), pick: true })
+                words_in(mut v, "text", "${i + 1}. ${choice.accounts[i]}", 13.0, SANS_MEDIUM, TEXT)
+            }
+            v.on_input { move e => match e.kind { .Move => .Send(.Account { index: .Some(i), pick: false }), .Leave => .Send(.Account { index: .None, pick: false }), _ => .Pass } }
+        }
+        v.row("cancel", ui.Box { h: .Fixed(28.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 14.0, hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+            v.on_click(.Account { index: .None, pick: true })
+            words_in(mut v, "text", "Cancel", 13.0, SANS_MEDIUM, TEXT)
+        }
+    }
+}
+
+/// Where the panel's top is in a window `h` points tall.
+priv fn viewer_top(w: Viewer, at: ViewerLayout, h: f32) -> f32 { if w.full { 0.0 } else { std.num.max((h - BAR_H - at.body - at.inset) / 2.0, 0.0) } }
+
+priv const MOST_ZOOM: f32 = 5.0
+
+/// Zooms the desktop on show, or an open picture, around the pointer. Returns whether to draw again.
+pub fn take_pinch(mut s: State, pinch: ui.Pinch) -> bool needs { std.sys.Clock } {
+    if s.modal is .Picture { .. } { act_look(mut s, .Wheel { x: pinch.x, y: pinch.y, by: pinch.by.ln() }); return true }
+    let .Some(had) = s.viewer else { return false }
+    let w = had.clone()
+    if w.signing_in.len() > 0 || s.shots.lookup(SCREEN) is .None { return false }
+    let at = viewer_layout(s, w, ui.Size { w: s.window_w, h: s.window_h })
+    let x = pinch.x - (s.window_w - at.panel) / 2.0 - at.inset
+    let y = pinch.y - viewer_top(w, at, s.window_h) - BAR_H
+    if x < 0.0 || y < 0.0 || x > at.screen.w || y > at.screen.h { return false }
+    w.zoom = zoomed_at(at.zoom, std.num.min(pinch.by, MOST_ZOOM / at.zoom.scale), x - at.screen.w / 2.0, y - at.screen.h / 2.0, at.fit, at.screen)
+    s.viewer = .Some(w)
+    s.dive_dirty = true
+    true
+}
+
+priv fn draw_screen(s: State, mut v: ui.View<Msg>, w: Viewer, at: ViewerLayout) needs { Theme } {
+    let shot = s.shots.lookup(SCREEN)
+    v.row("screen", ui.Box { w: .Fixed(at.screen.w), h: .Fixed(at.screen.h), align: .Center, justify: .Center, style: v.style(ui.Style { bg: ink(CARD), radius: if w.full { 0.0 } else { 10.0 }, clip_children: true }) }) { mut v =>
+        if w.error.len() > 0 { words_in(mut v, "said", w.error, 13.0, SANS, MUTED); return }
+        if w.signing_in.len() > 0 { draw_private(mut v, w, at.screen); return }
+        let .Some(p) = shot else { icon_in(s, mut v, "wait", "loader", 24.0, 0.6); return }
+        // A box this much wider and taller, kept in the middle, moves a picture that is larger than the screen's room.
+        v.row("shift", ui.Box { w: .Fixed(at.shot.w + 2.0 * at.zoom.x.abs()), h: .Fixed(at.shot.h + 2.0 * at.zoom.y.abs()), pad: ui.Insets { left: std.num.max(2.0 * at.zoom.x, 0.0), top: std.num.max(2.0 * at.zoom.y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("picture", ui.Box { w: .Fixed(at.shot.w), h: .Fixed(at.shot.h) }) { mut v =>
+                v.image("shot", at.shot, p.id)
+                draw_marks(s, mut v, w.dive, at.shot)
+                draw_dive_cursor(s, mut v, w.dive, at.shot)
+            }
+        }
+        let live = dive_live(w.dive)
+        v.on_input { move e => remote(e, live, at) }
+    }
+}
+
+pub fn draw_viewer(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(w) = s.viewer else { return }
+    let at = viewer_layout(s, w, ui.Size { w: v.width(), h: v.height() })
+    let prompt = w.signing_in.len() > 0
+    let chat = at.beside || at.chat_h > 0.0
+    let live = dive_live(w.dive)
+    let left = (v.width() - at.panel) / 2.0
+    let top = viewer_top(w, at, v.height())
+    v.stack("viewer", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, if Theme.light() { 0.892 } else { 0.64 })) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Dive(.Escape))
+        v.col("place", ui.Box { w: .Hug, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(at.panel), pad: ui.Insets { left: at.inset, top: 0.0, right: at.inset, bottom: at.inset }, style: v.style(ui.Style { overlay: true, bg: ink(BG), radius: if w.full { 0.0 } else { 20.0 } }) }) { mut v =>
+                v.key(.Escape, ui.Mods {}, .Dive(.Escape))
+                v.row("bar", ui.Box { h: .Fixed(BAR_H), gap: 6.0, align: .Center, pad: ui.Insets.xy(if w.full { 12.0 } else { 2.0 }, 0.0) }) { mut v =>
+                    dot_in(mut v, "dot", if w.error.len() > 0 { DANGER } else if nako_drives(w.dive) { PRIMARY } else { SUCCESS }, 7.0)
+                    // A personal computer says here why Dive stopped.
+                    let why: str = if w.machine && !live && w.dive.status is .Some(d) { d.message.clone() } else { "" }
+                    line_in(mut v, "name", if why.len() > 0 { why } else { w.name }, 13.0, SANS, if why.len() > 0 { WARNING } else { TEXT })
+                    if chat && live { small_outline(s, mut v, "stop", "stop_red", 10.0, if w.dive.call is .Some(_) { "Hang up" } else if w.dive.private { "Stop Nako" } else { "Stop Dive" }, true, .Dive(.Stop)) }
+                    if !prompt { bar_button(s, mut v, "size", if w.full { "square" } else { "expand" }, if w.full { "Restore" } else { "Maximize" }, .SizeViewer) }
+                    bar_button(s, mut v, "close", "close", "Close desktop", .CloseViewer)
+                }
+                if at.beside {
+                    v.row("body", ui.Box { h: .Fixed(at.body), gap: 18.0 }) { mut v => draw_screen(s, mut v, w, at); draw_dive_chat(s, mut v, w, at.chat_w, at.body, false) }
+                } else {
+                    v.col("body", ui.Box { h: .Fixed(at.body) }) { mut v => draw_screen(s, mut v, w, at); if chat { draw_dive_chat(s, mut v, w, at.screen.w, at.chat_h, true) } }
+                }
+            }
+        }
+    }
+}

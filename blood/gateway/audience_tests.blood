@@ -1,0 +1,88 @@
+namespace nako_gateway
+
+priv const TEST_CONFIG: str = r#"{"slack":{"coworker_access":true,"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"},"draft_channels":{"C1":{"team":"TEAM","draft_only":["UDRAFT"],"repo":"a/b","id":4,"base":"main","roots":["src/"],"app_id":1,"installation":2,"key":"k","preset":"p","allow_same_repo":true}}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}},"discord":{"enabled":true,"settings":{"my_account":"99999999999999999"}}}}"#
+
+priv fn seed_access() needs { sql.Db } fails { sql.Error, Refused } {
+    let _ = sql"CREATE TABLE kv(key TEXT PRIMARY KEY, value TEXT NOT NULL)".exec()?
+    nako_agent.db.set_kv("config:default", TEST_CONFIG)?
+    let _ = access_add("slack-users", ["UOWNER", "UMATE"])?
+    let _ = access_add("slack-admins", ["UOWNER"])?
+}
+
+priv fn work_event(user: str, channel: str) -> ChatEvent {
+    ChatEvent { team: "TEAM", internal: true, draft: .None, workspace: .Some(EventWorkspace { channel: channel.clone(), user: user.clone(), linked_turn: .None }) }
+}
+
+priv fn mate_chat(c: Config, channel: str) -> str {
+    let scope = profile_scope(c, slack_profile(c, "UMATE", true), .Some(Workspace { channel: .Some(channel.clone()), linked_turn: .None }), .Some("UMATE"))
+    "$channel:17.1:guest$scope:team:UMATE"
+}
+
+test "only the listed owner account gets the owner's chat" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let c = get_config()?
+        assert audience(c, "slack", .Some("D1:owner:UOWNER"), .Some("dm"), .Some("UOWNER"), .None)? is .Owner
+        assert audience(c, "slack", .Some("D1:owner:UMATE"), .Some("dm"), .Some("UMATE"), .None)? is .Nobody
+        assert audience(c, "slack", .Some("C1:owner:UOWNER"), .Some("channel"), .Some("UOWNER"), .None)? is .Nobody
+        let _ = access_remove("slack-admins", ["UOWNER"])?
+        assert audience(c, "slack", .Some("D1:owner:UOWNER"), .Some("dm"), .Some("UOWNER"), .None)? is .Nobody
+    }
+}
+
+test "a platform Nako doesn't know gets no chat, even with settings that name an owner there" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"discord\":{", "\"unknown\":{"))?
+        // Listed everywhere an owner could be, so only the platform itself can refuse them.
+        for list in ["discord-owners", "unknown-owners", "unknown-users"] { let _ = access_add(list, ["99999999999999999"])? }
+        let c = get_config()?
+        assert c.module_enabled("unknown") && c.my_account("unknown") == Option<str>.Some("99999999999999999")
+        for kind in ["dm", "channel"] { for chat in ["chat", "1:owner:99999999999999999", "1:owner-channel:99999999999999999"] {
+            assert audience(c, "unknown", .Some(chat.clone()), .Some(kind.clone()), .Some("99999999999999999"), .None)? is .Nobody
+        } }
+    }
+}
+
+test "a teammate needs a verified event for this channel and sender, a listing and no block" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let c = get_config()?
+        let chat = mate_chat(c, "C1")
+        assert audience(c, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .Some(work_event("UMATE", "C1")))? is .Team(_)
+        assert audience(c, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .None)? is .Nobody
+        assert audience(c, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .Some(work_event("UOTHER", "C1")))? is .Nobody
+        assert audience(c, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .Some(work_event("UMATE", "C2")))? is .Nobody
+        let _ = access_add("slack-blocked", ["UMATE"])?
+        assert audience(c, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .Some(work_event("UMATE", "C1")))? is .Nobody
+    }
+}
+
+test "changing the shared permissions closes a teammate's old chat" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let chat = mate_chat(get_config()?, "C1")
+        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"read\"", "\"write\""))?
+        assert audience(get_config()?, "slack", .Some(chat.clone()), .Some("channel"), .Some("UMATE"), .Some(work_event("UMATE", "C1")))? is .Nobody
+    }
+}
+
+test "a draft-only sender gets just the approved draft channel" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:") } {
+        seed_access()?
+        let c = get_config()?
+        let target = json_get(json_get(c.slack(), "draft_channels"), "C1").encode()
+        let event = ChatEvent { team: "TEAM", internal: true, workspace: .None, draft: .Some(EventDraft { channel: "C1", target: target.clone() }) }
+        let stale = ChatEvent { team: "TEAM", internal: true, workspace: .None, draft: .Some(EventDraft { channel: "C1", target: "{}" }) }
+        assert audience(c, "slack", .Some("C1:17.1:draft:team:UDRAFT"), .Some("channel"), .Some("UDRAFT"), .Some(event.clone()))? is .Team(_)
+        assert audience(c, "slack", .Some("C1:17.1:draft:team:UDRAFT"), .Some("channel"), .Some("UDRAFT"), .Some(stale))? is .Nobody
+        assert audience(c, "slack", .Some("C1:17.1:draft:team:UNEW"), .Some("channel"), .Some("UNEW"), .Some(event.clone()))? is .Nobody
+    }
+}
+
+test "settings that link the owner to a teammate or share an identity are refused" {
+    let owner = r#"{"slack":{"people":[{"slack_id":"UOWNER"}]},"modules":{"slack":{"settings":{"my_account":"UOWNER"}}}}"#
+    let shared = r#"{"slack":{"people":[{"slack_id":"UA"},{"slack_id":"UA","portal_account":"ann"}]}}"#
+    assert (try read_config(owner)).is_err()
+    assert (try read_config(shared)).is_err()
+}

@@ -1,0 +1,33 @@
+/// What the Portal's routes call to answer a coworker's request.
+namespace nako_gateway
+
+pub service OwnerRequests {
+    /// Returns the private chat a reply or instruction opened, and nothing for accept or decline. A refusal's text is what the owner reads.
+    fn answer(id: str, answer: OwnerAnswer, files: Vec<AnswerFile>, model: Option<std.json.Value>) -> Option<str> fails { Refused, sql.Error };
+}
+
+/// Saves the answer and writes it into Portal chats at once, unless another server sends them. Slack answers wait in the saved row for the Slack worker.
+pub layer OwnerRequests.Local(home: str, sends: bool): OwnerRequests needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, RequestChats, ConnectorReach } {
+    fn answer(id: str, answer: OwnerAnswer, files: Vec<AnswerFile>, model: Option<std.json.Value>) -> Option<str> fails { Refused, sql.Error } {
+        // Checked here so the chat tool and the routes can't differ.
+        if unreachable_answer(id, answer.decision, answer.instruction)? is .Some(why) { fail Refused { why } }
+        let chat = answer_request(home, id, answer, files, model)?
+        // The answer is saved by now, so a delivery problem must not look like a refused answer.
+        if sends && (try due_requests("portal", .Some(id.clone()), [])) is .Err(_) { std.sys.Stdio.eprintln("requests: an answer is saved but still waiting to be delivered") }
+        chat
+    }
+}
+
+/// Holds open request ids in memory, for testing routes. Each can be answered once, by the same rules about the words.
+pub layer OwnerRequests.Memory(open: std.sync.Shared<std.sync.Mutex<Vec<str>>>): OwnerRequests {
+    fn answer(id: str, answer: OwnerAnswer, files: Vec<AnswerFile>, model: Option<std.json.Value>) -> Option<str> fails { Refused, sql.Error } {
+        let _ = check_answer(answer, files.len(), model is .Some(m) && !m.is_null())?
+        let found = open.with_mutex { mut ids =>
+            let had = ids.contains(id)
+            ids.retain { other => other != id }
+            had
+        }
+        if !found { fail Refused { why: "This request has already been answered or expired." } }
+        if answer.decision == "reply" { .Some("chat-$id") } else { .None }
+    }
+}

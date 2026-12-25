@@ -1,0 +1,108 @@
+/// The model picker's refresh button. A worker asks every connected provider for its models, and the database thread saves what they said.
+namespace nako_server
+
+/// Read before the request leaves the database thread. `home` and `revision` are a member's.
+priv struct RefreshTicket { account: str, home: str, revision: str, asks: Vec<nako_agent.model.ListAsk>, proof: Proof }
+
+priv struct RefreshSave { id: u64, ticket: RefreshTicket, lists: Vec<Vec<nako_agent.model.CatalogModel>> }
+
+/// `view` is none when it was refused, and `why` says why.
+priv struct RefreshAnswer { why: str, view: Option<nako_agent.model.ModelView> }
+
+pub struct RefreshDesk { priv tickets: Map<u64, RefreshTicket>, priv saves: Vec<RefreshSave>, priv answers: Map<u64, RefreshAnswer> }
+
+pub fn RefreshDesk.new() -> RefreshDesk { RefreshDesk { tickets: Map.new(), saves: [], answers: Map.new() } }
+
+pub fn RefreshDesk.forget(mut d: RefreshDesk, request: u64) { let _ = d.tickets.remove(request); let _ = d.answers.remove(request) }
+
+pub fn admit_refresh(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, account: str, proof: Proof, site: Site)
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let ticket = if account == "default" {
+        RefreshTicket { account: account.clone(), home: "", revision: "", asks: owner_lists(site)?, proof: proof.clone() }
+    } else {
+        let home = member_home(site.home, account)?
+        RefreshTicket {
+            account: account.clone(), revision: nako_agent.model.member_revision(home) ?? fail refuse(NO_MODEL),
+            asks: nako_agent.model.member_asks(home) ?? fail refuse(NO_MODEL), home, proof: proof.clone(),
+        }
+    }
+    realm.with_mutex { mut r => r.refreshes.tickets.insert(request, ticket.clone()) }
+}
+
+priv fn owner_lists(site: Site) -> Vec<nako_agent.model.ListAsk> needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    let config = model_config()?
+    try { nako_agent.model.owner_asks(site.reach, config)? } catch { nako_agent.vault.BadToken { why } => fail refuse(why) }
+}
+
+priv fn ask_list_aside(ask: nako_agent.model.ListAsk, reach: nako_agent.model.Reach, cancel: std.tasks.CancelToken) -> Vec<nako_agent.model.CatalogModel>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    let found = nako_agent.model.ask_list(ask, reach, cancel)
+    nako_agent.tools.ToolState.give_thread()
+    found
+}
+
+/// Asks side by side while threads are free, and the rest in turn. The lists are in the order of `asks`.
+priv fn ask_lists(asks: Vec<nako_agent.model.ListAsk>, reach: nako_agent.model.Reach, cancel: std.tasks.CancelToken) -> Vec<Vec<nako_agent.model.CatalogModel>>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool }
+{
+    let aside: u64 = 0
+    while aside + 1 < asks.len() && nako_agent.tools.ToolState.take_thread() { aside += 1 }
+    let out: Vec<Vec<nako_agent.model.CatalogModel>> = []
+    scope {
+        let crew: Vec<std.tasks.Task<Vec<nako_agent.model.CatalogModel>, std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..aside { crew.push_linear(fork { ask_list_aside(asks[i], reach, cancel) }) }
+        let rest: Vec<Vec<nako_agent.model.CatalogModel>> = []
+        for i in aside..asks.len() { rest.push(nako_agent.model.ask_list(asks[i], reach, cancel)) }
+        Vec.drain_with(move crew, { move w => out.push(w.join_ok()) })
+        out.append_move(move rest)
+    }
+    out
+}
+
+/// Runs on a worker, since a provider may take eight seconds to answer.
+pub fn answer_refresh(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState, nako_agent.model.ClaudePool } fails { Refused }
+{
+    let ticket = realm.with_mutex({ mut r => r.refreshes.tickets.remove(request) }) ?? fail Refused { status: 500, message: "" }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch(HELPERS_OVER, call)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    let lists = ask_lists(ticket.asks, site.reach, call.token())
+    realm.with_mutex { mut r => r.refreshes.saves.push(RefreshSave { id: request, ticket: ticket.clone(), lists: lists.clone() }) }
+    while !is_closing(realm) {
+        if realm.with_mutex({ mut r => r.refreshes.answers.remove(request) }) is .Some(a) { return json_reply(a.view.clone() ?? fail refuse(a.why)) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    fail offline()
+}
+
+/// Saves what workers read, on the database thread.
+pub fn save_refreshes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } {
+    for one in realm.with_mutex({ mut r => std.mem.replace(mut r.refreshes.saves, []) }) {
+        let answer = try { RefreshAnswer { why: "", view: .Some(save_refresh(one, site, token)?) } } catch {
+            Refused { message, .. } => RefreshAnswer { why: message.clone(), view: .None },
+            _ => { std.sys.Stdio.eprintln("portal: saving refreshed model lists failed"); RefreshAnswer { why: NO_MODEL.clone(), view: .None } }
+        }
+        realm.with_mutex { mut r => r.refreshes.answers.insert(one.id, answer.clone()) }
+    }
+}
+
+priv fn save_refresh(one: RefreshSave, site: Site, token: str) -> nako_agent.model.ModelView
+    needs { sql.Db, PortalStore, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused, nako_agent.model.BadSignIns, nako_agent.vault.BadToken }
+{
+    let t = one.ticket
+    // Access or a login may have changed while the worker asked.
+    let by = caller_by(t.proof, token)? ?? fail refuse(NO_MODEL)
+    try { check_member(.RefreshModels, by)? } catch { Refused { .. } => fail refuse("Member account unavailable"), err => fail err }
+    if by.account.account_id != t.account { fail refuse(NO_MODEL) }
+    let owner = t.account == "default"
+    if !owner && (member_home(site.home, t.account)? != t.home || nako_agent.model.member_revision(t.home)? != t.revision) { fail refuse(NO_MODEL) }
+    let now = if owner { owner_lists(site)? } else { nako_agent.model.member_asks(t.home)? }
+    for i in 0..t.asks.len() {
+        if one.lists[i].len() > 0 && now.any({ n => n.key == t.asks[i].key }) { save_catalog(t.asks[i].key, one.lists[i])? }
+    }
+    if owner { default_now(site)? } else { own_model(site, t.account, .None, .None)? }
+}

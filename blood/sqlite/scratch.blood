@@ -1,0 +1,71 @@
+/// An empty database in memory that reads other files, for searches that end by a deadline and say in SQLite's words what went wrong.
+namespace nako_sqlite
+
+pub linear struct Scratch { db: i64 }
+
+pub struct SqlFailed { pub why: str, pub late: bool = false }
+
+pub struct Found { pub rows: sql.Rows, pub more: bool }
+
+/// Everything run on it stops `ms` from now.
+pub fn Scratch.open(ms: i64) -> Scratch needs { C } fails { SqlFailed } {
+    let db = C.scratch(5_000)
+    if db <= 0 { fail SqlFailed { why: "out of memory" } }
+    C.stop_after(db, ms)
+    Scratch { db }
+}
+
+pub fn Scratch.close(move s: Scratch) needs { C } {
+    let Scratch { db } = move s
+    let _ = C.close(db)
+}
+
+priv fn failed(db: i64) -> SqlFailed needs { C } {
+    let b = Vec.zeroed_u8(C.message_size(db).to_u64())
+    C.message(db, mut b)
+    SqlFailed { why: std.text.from_utf8_lossy(b), late: C.code(db) % 256 == 9 }
+}
+
+/// Opens a file for reading only, under a name.
+pub fn Scratch.attach(s: Scratch, path: str, name: str) needs { C } fails { SqlFailed } {
+    let uri = "file:${path.replace("%", "%25").replace("?", "%3f").replace("#", "%23")}?mode=ro"
+    let _ = s.ask("ATTACH DATABASE ? AS $name", [sql.text(uri)], 0)?
+}
+
+/// From here on nothing can be changed, opened or looked up with PRAGMA.
+pub fn Scratch.lock(s: Scratch) needs { C } fails { SqlFailed } {
+    let _ = s.ask("PRAGMA query_only = ON", [], 0)?
+    if C.guard(s.db) != 0 { fail failed(s.db) }
+}
+
+/// The first statement's rows, up to `most`. Too few values are refused, but none at all leaves every parameter null, as Bun does.
+pub fn Scratch.ask(s: Scratch, query: str, params: [sql.Val], most: u64) -> Found needs { C } fails { SqlFailed } {
+    let st = C.prepare_first(s.db, std.bytes.of_str(query))
+    if st == 0 { if C.code(s.db) == 0 { fail SqlFailed { why: "Invalid SQL statement" } }; fail failed(s.db) }
+    defer { let _ = C.finalize(st) }
+    let wanted = C.params(st).to_i64().to_u64()
+    if wanted > 0 && params.len() > 0 {
+        if params.len() != wanted { fail SqlFailed { why: "SQLite query expected $wanted values, received ${params.len()}" } }
+        for i in 0..wanted {
+            let code = bind(st, (i + 1).to_i32(), params[i]) ?? fail SqlFailed { why: "That value can't be used in SQL" }
+            if code != 0 { fail failed(s.db) }
+        }
+    }
+    let count = C.columns(st)
+    let out = Found { rows: sql.Rows { columns: [], items: [] }, more: false }
+    for c in 0..count {
+        let b = Vec.zeroed_u8(C.name_size(st, c).to_u64())
+        C.name_copy(st, c, mut b)
+        out.rows.columns.push(std.text.from_utf8_lossy(b))
+    }
+    while true {
+        let code = C.step(st)
+        if code == 101 { break }
+        if code != 100 { fail failed(s.db) }
+        if out.rows.items.len() >= most { out.more = true; break }
+        let vals: Vec<sql.Val> = []
+        for c in 0..count { vals.push(cell(st, c)) }
+        out.rows.items.push(sql.Record { vals })
+    }
+    out
+}

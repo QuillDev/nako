@@ -1,0 +1,13 @@
+/// The Blood side of message_log.ts.
+namespace nako_compare_access
+
+priv fn message_log(c: std.json.Value) -> str needs { sql.Db } fails { sql.Error } {
+    load_rows("platform_events", get(c, "events"))?
+    match nako_gateway.read_message_log(get(c, "args"))? {
+        .Rows { value } => value.encode(),
+        .Slack { channel, thread, limit, .. } => {
+            let asked = nako_gateway.json_list([nako_gateway.json_str(channel), nako_gateway.json_opt(thread), std.json.Value.from_i64(limit.to_i64())])
+            nako_gateway.json_object(["source", "messages"], [nako_gateway.json_str("slack"), asked]).encode()
+        }
+    }
+}

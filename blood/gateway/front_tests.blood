@@ -1,0 +1,61 @@
+namespace nako_gateway
+
+/// A front in memory, reached the way Nako reaches the real one.
+priv layer ChatWire.Front(line: std.sync.Shared<std.sync.Mutex<FrontLine>>, news: std.sync.Channel<DiscordNews>): ChatWire {
+    fn ask(req: http.ClientRequest) -> http.ClientResponse fails { http.ClientError } {
+        let at = req.url.rfind("/") ?? 0
+        let took = std.num.parse_u64(req.url[at + 1..].clone()) ?? 0
+        let said = line.with_mutex { mut l => l.gather_discord(news); l.reply(.Some(took)) }
+        let body = std.bytes.Bytes.new()
+        body.push_str(said)
+        http.ClientResponse { status: 200, body: std.bytes.Bytes.into_vec(move body) }
+    }
+}
+
+priv fn heard_texts(news: std.sync.Channel<DiscordNews>) -> Vec<str> {
+    let out: Vec<str> = []
+    while news.try_recv() is .Ok(item) { if item is .Event { event, .. } { out.push(json_text(event, "content") ?? "") } }
+    out
+}
+
+test "messages wait for the next Nako, and none reaches two" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let line = std.sync.Shared.new_mutex(FrontLine.new(1000))
+        defer std.sync.Shared.release_mutex(move line)
+        let arriving: std.sync.Channel<DiscordNews> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move arriving)
+        let seen: Vec<Vec<str>> = []
+        // Nobody listens before the first and between the two.
+        let sent: Vec<Vec<str>> = [["a", "b"], ["c"]]
+        for texts in sent {
+            for t in texts { let _ = arriving.send(DiscordNews.Event { event: json_object(["content"], [json_str(t)]), edit: false }) }
+            let news: std.sync.Channel<DiscordNews> = std.sync.Channel.unbounded()
+            defer std.sync.Channel.release(move news)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            provide { ChatWire.Front(line, arriving) } {
+                scope {
+                    let nako = fork { follow_discord(FrontDoor { url: "http://127.0.0.1:1", token: "t" }, news, stop.token()) }
+                    std.sys.Clock.sleep(std.time.millis(400))
+                    stop.cancel()
+                    nako.join_ok()
+                }
+            }
+            seen.push(heard_texts(news))
+        }
+        assert seen == sent
+    }
+}
+
+test "a message Nako fetched but never confirmed is given out again" {
+    let l = FrontLine.new(1000)
+    let news: std.sync.Channel<SlackNews> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let _ = news.send(SlackNews.Event { team: "T", event: json_str("one") })
+    l.gather_slack(news)
+    let first = parse_json(l.reply(.Some(0)))?
+    // The one that fetched it is gone. The next begins from nothing.
+    assert parse_json(l.reply(.Some(0)))? == first
+    let last = json_get(first, "last").as_i64() ?? 0
+    assert json_get(parse_json(l.reply(.Some(last.to_u64())))?, "items").len() == 0
+}

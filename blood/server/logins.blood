@@ -1,0 +1,281 @@
+/// Saved logins: passwords, one-time code secrets and notes, sealed in the vault that sign-ins read.
+namespace nako_server
+
+/// What the vault keeps for one login. Times are milliseconds.
+@derive(std.Json)
+priv struct SavedLogin {
+    v: i64, kind: str, label: str, username: Option<str>, password: Option<str>, @std.Json(rename: "totpSecret") totp_secret: Option<str>,
+    uris: Vec<str>, folder: Option<str>, notes: Option<str>, @std.Json(rename: "sourceId") source_id: Option<str>,
+    @std.Json(rename: "createdAt") created_at: f64, @std.Json(rename: "updatedAt") updated_at: f64,
+}
+
+priv struct LoginEntry { id: str, login: SavedLogin }
+
+@derive(std.Json)
+priv struct LoginInfo {
+    id: str, label: str, username: Option<str>, uris: Vec<str>, folder: Option<str>, has_password: bool, has_totp: bool, has_notes: bool,
+    created_at: f64, updated_at: f64,
+}
+
+@derive(std.Json)
+priv struct TotpCode { code: str, remaining_ms: i64, period_ms: i64 }
+
+@derive(std.Json)
+priv struct LoginSecret { id: str, username: Option<str>, password: Option<str>, notes: Option<str>, has_totp: bool, totp: Option<TotpCode> }
+
+@derive(std.Json)
+priv struct LoginWrite {
+    id: Option<str>, label: Option<str>, username: Option<str>, password: Option<str>, totp_secret: Option<str>,
+    uris: Option<Vec<str>>, folder: Option<str>, notes: Option<str>,
+}
+
+/// A login about to be saved, not yet trimmed.
+priv struct LoginDraft {
+    id: Option<str> = .None, source_id: Option<str> = .None, label: str, username: Option<str>, password: Option<str>, totp_secret: Option<str>,
+    uris: Vec<str>, folder: Option<str>, notes: Option<str>,
+}
+
+priv fn login_dir(home: str) -> str { "$home/nakopass" }
+
+/// Trimmed text, or none when nothing is left.
+priv fn trimmed(raw: Option<str>) -> Option<str> {
+    let clean = nako_agent.text.trim(raw ?? "")
+    if clean == "" { .None } else { .Some(clean) }
+}
+
+priv fn longer(raw: Option<str>, limit: u64) -> bool { nako_agent.text.units(raw ?? "") > limit }
+
+priv fn now_ms() -> f64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1_000_000).to_f64() }
+
+priv fn is_login_id(id: str) -> bool {
+    if id == "" || id.len() > 128 || !std.text.is_ascii_alnum(id.byte(0)) { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !std.text.is_ascii_alnum(b) && b != '_' && b != '-' { return false } }
+    true
+}
+
+priv fn check_login_id(raw: str) -> str fails { Refused } {
+    let id = nako_agent.text.trim(raw)
+    if !is_login_id(id) { fail refuse("Invalid login ID") }
+    id
+}
+
+/// An address without its query and fragment, which can hold secrets.
+priv fn clean_uri(raw: str) -> str {
+    let text = nako_agent.text.trim(raw)
+    if text == "" { return "" }
+    let web: Option<str> = match (try std.url.parse(text)).ok() {
+        .Some(u) => if u.scheme == "https" || u.scheme == "http" { .Some("${u.origin()}${if u.path == "/" { "" } else { u.path.clone() }}") } else { .None },
+        .None => .None,
+    }
+    if web is .Some(address) { return address.clone() }
+    for i in 0..text.len() { if text.byte(i) == '?' || text.byte(i) == '#' { return text[..i].clone() } }
+    text
+}
+
+priv fn clean_uris(raw: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for one in raw {
+        let clean = clean_uri(one)
+        if clean != "" && !out.contains(clean) { out.push(clean) }
+        if out.len() == 64 { break }
+    }
+    out
+}
+
+// Order
+
+priv const MARKS: str = "\t\n\r _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$"
+priv const ACCENTED: str = "àáâãäåçèéêëìíîïñòóôõöùúûüýÿ"
+priv const PLAIN: str = "aaaaaaceeeeiiiinooooouuuuyy"
+
+/// Where a character sorts, ignoring case and Western European accents: marks, then digits, then letters.
+priv fn label_rank(c: u32) -> u32 {
+    let low: u32 = std.text.lower_char(std.text.Char.check(c) ?? return c)
+    let at: u32 = 0
+    for mark: u32 in MARKS.chars() { if mark == low { return at }; at += 1 }
+    let i: u64 = 0
+    for accented: u32 in ACCENTED.chars() { if accented == low { return 256 + PLAIN.byte(i).to_u32() }; i += 1 }
+    256 + low
+}
+
+priv fn compare_labels(a: str, b: str) -> Ordering {
+    let left: Vec<u32> = []
+    for c: u32 in a.chars() { left.push(label_rank(c)) }
+    let right: Vec<u32> = []
+    for c: u32 in b.chars() { right.push(label_rank(c)) }
+    for i in 0..std.num.min(left.len(), right.len()) { if left[i] != right[i] { return left[i].cmp(right[i]) } }
+    left.len().cmp(right.len())
+}
+
+// One-time codes
+
+priv struct TotpRule { secret: Vec<u8>, algorithm: str, digits: u64, seconds: u64 }
+
+priv fn from_base32(raw: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let held: u64 = 0
+    let bits: u64 = 0
+    for c: u32 in raw.chars() {
+        if c == '=' || c == '-' || nako_agent.text.is_space(c) { continue }
+        let digit: u32 = if c >= 'A' && c <= 'Z' { c - 65 } else if c >= 'a' && c <= 'z' { c - 97 } else if c >= '2' && c <= '7' { c - 24 } else { return .None }
+        held = ((held << 5) | digit.to_u64()) & 0xffff
+        bits += 5
+        if bits >= 8 { bits -= 8; out.push(((held >> bits) & 0xff).to_u8()) }
+    }
+    if out.len() == 0 { .None } else { .Some(out) }
+}
+
+/// Reads a bare secret or an otpauth:// address. Other schemes, such as steam://, aren't supported.
+priv fn read_totp(raw: str) -> Option<TotpRule> {
+    let text = nako_agent.text.trim(raw)
+    if !text.contains("://") { return .Some(TotpRule { secret: from_base32(text) ?? return .None, algorithm: "sha1", digits: 6, seconds: 30 }) }
+    let url = std.url.parse(text) ?? return .None
+    if url.scheme != "otpauth" || std.text.ascii_lower_str(url.host) != "totp" { return .None }
+    let query = url.query ?? ""
+    let secret = from_base32((try std.url.query_param(query, "secret")).ok() ?? "") ?? return .None
+    let algorithm = std.text.ascii_lower_str((try std.url.query_param(query, "algorithm")).ok() ?? "sha1")
+    let digits = std.num.parse_u64((try std.url.query_param(query, "digits")).ok() ?? "6") ?? return .None
+    let seconds = std.num.parse_u64((try std.url.query_param(query, "period")).ok() ?? "30") ?? return .None
+    if algorithm != "sha1" && algorithm != "sha256" && algorithm != "sha512" { return .None }
+    if digits < 4 || digits > 10 || seconds < 1 || seconds > 300 { return .None }
+    .Some(TotpRule { secret, algorithm: algorithm.clone(), digits, seconds })
+}
+
+/// The RFC 6238 code at a time in milliseconds.
+priv fn totp_at(raw: str, at_ms: i64) -> Option<TotpCode> {
+    let rule = read_totp(raw) ?? return .None
+    let period = rule.seconds.to_i64() * 1000
+    let counter: Vec<u8> = []
+    counter.push_u64_be((at_ms / period).to_u64())
+    let mac: Vec<u8> = []
+    match rule.algorithm { "sha256" => mac.push_bytes(std.crypto.hmac_sha256(rule.secret, counter)), "sha512" => mac.push_bytes(std.crypto.hmac_sha512(rule.secret, counter)), _ => mac.push_bytes(std.crypto.hmac_sha1(rule.secret, counter)) }
+    let from = (mac[mac.len() - 1] & 0x0f).to_u64()
+    let number = (std.bytes.load_u32_be(mac, from) & 0x7fff_ffff).to_u64()
+    let limit: u64 = 1
+    for _ in 0..rule.digits { limit *= 10 }
+    let code = "${number % limit}"
+    while code.len() < rule.digits { code = "0$code" }
+    .Some(TotpCode { code, remaining_ms: period - at_ms % period, period_ms: period })
+}
+
+priv fn totp_now(raw: str) -> Option<TotpCode> needs { std.sys.Clock } { totp_at(raw, std.sys.Clock.wall().ns / 1_000_000) }
+
+// The vault
+
+priv fn login_info(e: LoginEntry) -> LoginInfo {
+    let l = e.login.clone()
+    LoginInfo {
+        id: e.id.clone(), label: l.label, username: l.username, uris: l.uris, folder: l.folder, has_password: (l.password ?? "") != "", has_totp: (l.totp_secret ?? "") != "",
+        has_notes: (l.notes ?? "") != "", created_at: l.created_at, updated_at: l.updated_at,
+    }
+}
+
+priv fn blob_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    match rows.cell(row, column) { .Some(v) => match v { .Blob(b) => std.text.from_utf8_lossy(b), .Text(b) => std.text.from_utf8_lossy(b), _ => "" }, .None => "" }
+}
+
+/// Opens every login, or the one with `id`. Damaged ones are left out.
+priv fn read_logins(home: str, id: str) -> Vec<LoginEntry> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let dir = login_dir(home)
+    if !is_there("$dir/vault.db") || !is_there("$dir/vault.key") { return [] }
+    let key = std.sys.Fs.read_text("$dir/vault.key") ?? ""
+    let db = bsqlite.Database.open("$dir/vault.db")?
+    defer bsqlite.Database.close(move db)
+    let rows = if id == "" { db.query("SELECT id, value FROM logins ORDER BY updated_at DESC")? } else { db.query_params("SELECT id, value FROM logins WHERE id = ?", [bsqlite.OwnedVal.text(id)])? }
+    let out: Vec<LoginEntry> = []
+    for i in 0..rows.len() {
+        let raw = nako_agent.vault.open_token(key, blob_text(rows, i, 1)) ?? continue
+        let login = std.json.decode<SavedLogin>(raw) ?? continue
+        if login.v == 1 && login.kind == "nakopass_login" { out.push(LoginEntry { id: doc_text(rows, i, 0), login }) }
+    }
+    out
+}
+
+priv fn list_logins(home: str) -> Vec<LoginInfo> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let out = [login_info(e) for e in read_logins(home, "")?]
+    out.sort_by { a, b => compare_labels(a.label, b.label) }
+    out
+}
+
+priv fn find_login(home: str, raw_id: str) -> Option<LoginEntry> needs { std.sys.Fs } fails { bsqlite.Error, Refused } {
+    let found = read_logins(home, check_login_id(raw_id)?)?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+priv fn reveal_login(e: LoginEntry) -> LoginSecret needs { std.sys.Clock } {
+    let l = e.login.clone()
+    let secret = l.totp_secret ?? ""
+    LoginSecret { id: e.id.clone(), username: l.username, password: l.password, notes: l.notes, has_totp: secret != "", totp: if secret == "" { .None } else { totp_now(secret) } }
+}
+
+/// None when the login has no code to show.
+priv fn login_code(home: str, id: str) -> Option<TotpCode> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error, Refused } {
+    let entry = find_login(home, id)? ?? return .None
+    let secret = entry.login.totp_secret ?? ""
+    if secret == "" { return .None }
+    .Some(totp_now(secret) ?? fail refuse("Unsupported OTP secret format"))
+}
+
+priv fn remove_login(home: str, raw_id: str) -> bool needs { std.sys.Fs } fails { bsqlite.Error, Refused } {
+    let id = check_login_id(raw_id)?
+    let path = "${login_dir(home)}/vault.db"
+    if !is_there(path) { return false }
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    db.exec_params("DELETE FROM logins WHERE id = ?", [bsqlite.OwnedVal.text(id)])? > 0
+}
+
+priv fn opt_cell(v: Option<str>) -> bsqlite.OwnedVal { match v { .Some(s) => bsqlite.OwnedVal.text(s), .None => bsqlite.OwnedVal.Null } }
+
+/// Saves a login over the one with its id or import source, if there is one. Also returns whether there was.
+priv fn save_login(home: str, d: LoginDraft) -> (LoginInfo, bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { bsqlite.Error, std.sys.IoError, std.os.Errno, nako_agent.vault.BadToken, Refused }
+{
+    if longer(d.username, 300) || longer(d.password, 16_384) || longer(d.totp_secret, 2048) || longer(d.folder, 200) || longer(d.notes, 32_768) || longer(d.source_id, 128) { fail refuse("Invalid login payload") }
+    let given: Option<str> = match d.id { .Some(raw) => .Some(check_login_id(raw)?), .None => .None }
+    let dir = login_dir(home)
+    let key = vault_key(dir)?
+    let db = bsqlite.Database.open_rw("$dir/vault.db")?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("PRAGMA journal_mode = WAL")?
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS logins (id TEXT PRIMARY KEY, source_id TEXT UNIQUE, value BLOB NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)")?
+    let column = if given.is_some() { "id" } else { "source_id" }
+    let source = trimmed(d.source_id)
+    let rows = db.query_params("SELECT id, created_at FROM logins WHERE $column = ?", [opt_cell(if given.is_some() { given.clone() } else { source.clone() })])?
+    let found = rows.len() > 0
+    let now = now_ms()
+    let label = nako_agent.text.head(nako_agent.text.trim(d.label), 200)
+    let login = SavedLogin {
+        v: 1, kind: "nakopass_login", label: if label == "" { "Untitled login" } else { label }, username: trimmed(d.username), password: some_text(d.password),
+        totp_secret: trimmed(d.totp_secret), uris: clean_uris(d.uris), folder: trimmed(d.folder), notes: trimmed(d.notes), source_id: source.clone(),
+        created_at: if found { number_cell(rows, 0, 1) } else { now }, updated_at: now,
+    }
+    let id = if found { doc_text(rows, 0, 0) } else { given ?? new_uuid()? }
+    let sealed = bsqlite.OwnedVal.blob(std.bytes.of_str(nako_agent.vault.seal_token(key, std.json.encode(login))?))
+    if found {
+        let _ = db.exec_params("UPDATE logins SET source_id = ?, value = ?, updated_at = ? WHERE id = ?", [opt_cell(source), sealed, bsqlite.OwnedVal.Real(now), bsqlite.OwnedVal.text(id)])?
+    } else {
+        let _ = db.exec_params("INSERT INTO logins (id, source_id, value, created_at, updated_at) VALUES (?, ?, ?, ?, ?)", [bsqlite.OwnedVal.text(id), opt_cell(source), sealed, bsqlite.OwnedVal.Real(now), bsqlite.OwnedVal.Real(now)])?
+    }
+    (login_info(LoginEntry { id, login }), found)
+}
+
+priv fn new_uuid() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let out = ""
+    std.Uuid.v4()?.push_text(mut out)
+    out
+}
+
+priv fn read_login_write(req: http.Request) -> LoginDraft fails { Refused } {
+    let body = read_vault_body<LoginWrite>(req, ["id", "label", "uris"])?
+    if body.id == .Some("") { fail refuse(BAD_BODY) }
+    let uris = body.uris ?? []
+    if longer(body.id, 128) || longer(body.label, 200) || longer(body.username, 300) || longer(body.password, 16_384) || longer(body.totp_secret, 2048)
+        || longer(body.folder, 200) || longer(body.notes, 32_768) || uris.len() > 64 || uris.any({ u => nako_agent.text.units(u) > 1024 }) { fail refuse("Invalid login payload") }
+    let cleaned = clean_uris(uris)
+    if some_text(body.password).is_none() && trimmed(body.totp_secret).is_none() && trimmed(body.username).is_none() && trimmed(body.notes).is_none() {
+        fail refuse("Login must include a username, password, OTP secret, or note")
+    }
+    let label = trimmed(body.label) ?? if cleaned.len() > 0 { cleaned[0].clone() } else { trimmed(body.username) ?? "" }
+    LoginDraft { id: body.id, label, username: body.username, password: body.password, totp_secret: body.totp_secret, uris: cleaned, folder: body.folder, notes: body.notes }
+}

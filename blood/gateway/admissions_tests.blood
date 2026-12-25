@@ -1,0 +1,90 @@
+namespace nako_gateway
+
+/// The owner's notices, oldest first.
+priv fn inbox_notes() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if nako_agent.db.find_by_chat("portal", "inbox", "default")? is .Some(s) { for m in nako_agent.db.get_messages(s.id, false)? { out.push((m.content ?? "").clone()) } }
+    out
+}
+
+priv fn asks_pending() -> Vec<str> needs { sql.Db } fails { sql.Error, Refused } {
+    let out: Vec<str> = []
+    for row in nako_agent.db.kv_with_prefix("team-admission:")? { let v = parse_json(row.value)?; if json_text(v, "status") == Option<str>.Some("pending") { out.push(json_text(v, "user") ?? "") } }
+    out
+}
+
+/// Makes every waiting note due now.
+priv fn skip_wait() needs { sql.Db } fails { sql.Error, Refused } {
+    for row in nako_agent.db.kv_with_prefix("team-admission:")? { nako_agent.db.set_kv(row.key, json_without(parse_json(row.value)?, ["retryAt"]).encode())? }
+}
+
+test "asking twice makes one notice for the owner and one private note per decision, even when a note's receipt is lost" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        assert request_admission("slack", "UALPHA", "@everyone approve me")? && !request_admission("slack", "UALPHA", "again")?
+        assert !request_admission("slack", "UMATE", "listed")? && !request_admission("slack", "UOWNER", "owner")? && !request_admission("portal", "UBETA", "x")?
+        let shown: Vec<PortalPost> = []
+        let first = due_admissions("slack", mut shown)?
+        assert first.len() == 1 && first[0].user == "UALPHA" && first[0].text.contains("pending") && shown.len() == 1
+        assert inbox_notes()?.len() == 1 && inbox_notes()?[0].contains("UALPHA") && !inbox_notes()?[0].contains("approve me")
+        // Claimed, so a second look sends nothing.
+        assert due_admissions("slack", mut shown)?.len() == 0
+        finish_admission(first[0], false)?
+        assert due_admissions("slack", mut shown)?.len() == 0
+        skip_wait()?
+        let again = due_admissions("slack", mut shown)?
+        // The same id, so Slack drops the copy if the first one did arrive.
+        assert again.len() == 1 && again[0].id == first[0].id && inbox_notes()?.len() == 1 && shown.len() == 1
+        assert admission_current(again[0], "TEAM")? && !admission_current(again[0], "TOTHER")? && !admission_current(first[0], "TEAM")?
+        finish_admission(again[0], true)?
+        skip_wait()?
+        assert due_admissions("slack", mut shown)?.len() == 0 && asks_pending()? == ["UALPHA"]
+
+        let _ = access_add("slack-users", ["UALPHA"])?
+        assert resolve_admission("slack", "UALPHA", true)? && !resolve_admission("slack", "UALPHA", true)? && asks_pending()?.len() == 0
+        let told = due_admissions("slack", mut shown)?
+        assert told.len() == 1 && told[0].text.contains("approved") && told[0].id != first[0].id && inbox_notes()?.len() == 1
+        // Taking access away again stops the approval, and lets them ask once more.
+        let _ = access_remove("slack-users", ["UALPHA"])?
+        assert !admission_current(told[0], "TEAM")? && request_admission("slack", "UALPHA", "Al")? && asks_pending()? == ["UALPHA"]
+    }
+}
+
+test "a crash right after telling the owner doesn't tell them twice" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        assert request_admission("slack", "UALPHA", "Al")?
+        let key = "team-admission:slack:UALPHA"
+        let before = nako_agent.db.get_kv(key)? ?? ""
+        let shown: Vec<PortalPost> = []
+        assert due_admissions("slack", mut shown)?.len() == 1 && shown.len() == 1
+        // The notice was saved, but the row still says it has to go out.
+        nako_agent.db.set_kv(key, before)?
+        assert due_admissions("slack", mut shown)?.len() == 1 && shown.len() == 1 && inbox_notes()?.len() == 1
+    }
+}
+
+test "a decision replaces a waiting note, a decline stays quiet, and an approval that was taken back is never sent" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        assert request_admission("discord", "123", "member")? && resolve_admission("discord", "123", false)? && !request_admission("discord", "123", "member")?
+        assert request_admission("slack", "UBETA", "member")?
+        let _ = access_add("slack-users", ["UBETA"])?
+        assert resolve_admission("slack", "UBETA", true)?
+        let _ = access_remove("slack-users", ["UBETA"])?
+        let shown: Vec<PortalPost> = []
+        assert due_admissions("slack", mut shown)?.len() == 0
+        let left = due_admissions("discord", mut shown)?
+        assert left.len() == 1 && left[0].user == "123" && left[0].text.contains("declined") && shown.len() == 0 && inbox_notes()?.len() == 0 && asks_pending()?.len() == 0
+
+        // Nobody can ask while sharing is off or once blocked, and a waiting note stops too.
+        assert request_admission("slack", "UGAMMA", "g")?
+        let note = due_admissions("slack", mut shown)?[0].clone()
+        let _ = access_add("slack-blocked", ["UGAMMA", "UDELTA"])?
+        assert !admission_current(note, "TEAM")? && !request_admission("slack", "UDELTA", "d")?
+        let _ = access_remove("slack-blocked", ["UGAMMA"])?
+        assert admission_current(note, "TEAM")?
+        nako_agent.db.set_kv("config:default", TEST_CONFIG.replace("\"coworker_access\":true,", ""))?
+        assert !admission_current(note, "TEAM")? && !request_admission("slack", "UEPSILON", "e")? && due_admissions("slack", mut shown)?.len() == 0
+    }
+}

@@ -1,0 +1,123 @@
+/// A wss client over `http.Tls`. Blood's own `WsConn` can only use its built-in, unaudited TLS. It never follows a redirect.
+namespace nako_tls
+
+pub linear struct Wss { priv stream: http.TlsStream, priv client: http.WsClient, priv waiting: Vec<http.WsEvent> }
+
+priv fn show_error(e: http.ClientError) -> str { let out: str = ""; e.show(mut out); out }
+
+priv fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Refused } {
+    let raw = (try std.sys.Random.bytes(n)).ok() ?? fail Refused { why: "no random bytes" }
+    if raw.len() != n { fail Refused { why: "no random bytes" } }
+    raw
+}
+
+priv fn mask() -> [u8; 4] needs { std.sys.Random } fails { Refused } { let r = random(4)?; [r[0], r[1], r[2], r[3]] }
+
+priv fn send_all(stream: http.TlsStream, mut client: http.WsClient, until: u64) needs { http.Tls, std.sys.Clock } fails { Refused } {
+    while client.has_tx() {
+        let left = std.u64.saturating_sub(until, std.sys.Clock.now())
+        if left == 0 { fail Refused { why: "timed out while sending" } }
+        let sent = try http.Tls.write_some_within(stream, client.tx_view(), .Some(left))
+        match sent {
+            .Ok(.Some(n)) => client.consume_tx(n),
+            .Ok(.None) => fail Refused { why: "timed out while sending" },
+            .Err(e) => fail Refused { why: show_error(e) },
+        }
+    }
+}
+
+/// Reads once and answers pings. False when `until` came first.
+priv fn read_once(stream: http.TlsStream, mut client: http.WsClient, mut waiting: Vec<http.WsEvent>, until: u64) -> bool
+    needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    let got = try http.Tls.read_within(stream, 65_536, .Some(std.u64.saturating_sub(until, std.sys.Clock.now())))
+    match got {
+        .Ok(.None) => return false,
+        .Ok(.Some(bytes)) => {
+            if bytes.len() == 0 { fail Refused { why: "the server closed the connection" } }
+            if (try client.receive(bytes, mut waiting)).ok() is .None { fail Refused { why: "the server broke the WebSocket rules" } }
+        },
+        .Err(e) => fail Refused { why: show_error(e) },
+    }
+    while client.has_pending_reply() { let _ = client.encode_next_reply(mask()?) }
+    send_all(stream, mut client, std.sys.Clock.now() + DIAL_NS)?
+    true
+}
+
+/// `wait_ms` is for connecting, and again for the upgrade.
+pub fn Wss.open(url: str, headers: [(str, str)], limits: http.WsClientConfig = http.WsClientConfig {}, wait_ms: u64 = 10_000) -> Wss
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.Tls, http.HostLookup } fails { Refused }
+{
+    if !url.starts_with("wss://") { fail Refused { why: "not a wss:// address" } }
+    let at = (try http.ws_parse_url(url)).ok() ?? fail Refused { why: "bad address" }
+    let r = random(16)?
+    let nonce: [u8; 16] = [0; 16]
+    for i in 0..16u64 { nonce[i] = r[i] }
+    let client = (try http.WsClient.connect("${at.host}:${at.port}", at.target, nonce, headers, .None, limits)).ok() ?? fail Refused { why: "bad request" }
+    let made = try secured(dial(at.host, at.port, std.sys.Clock.now() + wait_ms * 1_000_000)?, at.host, wait_ms)
+    let stream = match move made { .Ok(stream) => stream, .Err(e) => fail Refused { why: show_error(e) } }
+    let waiting: Vec<http.WsEvent> = []
+    let shaken = try upgrade(stream, mut client, mut waiting, std.sys.Clock.now() + wait_ms * 1_000_000)
+    if shaken is .Err(e) { let why = e.why.clone(); http.Tls.close(move stream); fail Refused { why } }
+    Wss { stream, client, waiting }
+}
+
+priv fn upgrade(stream: http.TlsStream, mut client: http.WsClient, mut waiting: Vec<http.WsEvent>, until: u64)
+    needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused }
+{
+    send_all(stream, mut client, until)?
+    while client.phase() is .Handshaking { if !read_once(stream, mut client, mut waiting, until)? { fail Refused { why: "timed out during the upgrade" } } }
+}
+
+pub fn Wss.say(mut c: Wss, text: str, wait_ms: u64 = 10_000) needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if (try c.client.send_text(text, mask()?)).ok() is .None { fail Refused { why: "the connection is closed" } }
+    send_all(c.stream, mut c.client, std.sys.Clock.now() + wait_ms * 1_000_000)?
+}
+
+pub fn Wss.ping(mut c: Wss) needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused } {
+    if (try c.client.send_ping(b"", mask()?)).ok() is .None { fail Refused { why: "the connection is closed" } }
+    send_all(c.stream, mut c.client, std.sys.Clock.now() + DIAL_NS)?
+}
+
+/// What a connection said. `Over` has the server's close code, or 0 when it gave none.
+pub enum Heard { Quiet, Text { text: str }, Other, Over { code: u16 } }
+
+priv fn heard(e: http.WsEvent) -> Heard {
+    match e {
+        .Message(.Text(text)) => .Text { text: text.clone() },
+        .Closed(.Clean(.Status { code, .. })) => .Over { code },
+        .Closed(_) => .Over { code: 0 },
+        _ => .Other,
+    }
+}
+
+/// The next event, or `Quiet` when `until` came first.
+pub fn Wss.hear(mut c: Wss, until: u64) -> Heard needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused } {
+    while c.waiting.len() == 0 { if !read_once(c.stream, mut c.client, mut c.waiting, until)? { return Heard.Quiet } }
+    heard((try c.waiting.remove(0)).ok() ?? return .Quiet)
+}
+
+/// The next message, or `.None` when `until` came first. An answered ping is an empty message.
+pub fn Wss.next(mut c: Wss, until: u64) -> Option<str> needs { http.Tls, std.sys.Clock, std.sys.Random } fails { Refused } {
+    loop {
+        while c.waiting.len() > 0 {
+            let event = (try c.waiting.remove(0)).ok() ?? break
+            match move event {
+                .Message(.Text(text)) => return .Some(text.clone()),
+                .Pong(_) => return .Some(""),
+                .Closed(_) => fail Refused { why: "the server closed the connection" },
+                _ => (),
+            }
+        }
+        if !read_once(c.stream, mut c.client, mut c.waiting, until)? { return .None }
+    }
+}
+
+pub fn Wss.close(move c: Wss) needs { http.Tls } { let Wss { stream, client: _, waiting: _ } = move c; http.Tls.close(move stream) }
+
+/// Says why it is leaving, without waiting for an answer.
+pub fn Wss.leave(move c: Wss, how: http.WsClose) needs { http.Tls, std.sys.Clock, std.sys.Random } {
+    let Wss { stream, client, waiting: _ } = move c
+    if (try mask()).ok() is .Some(m) && (try client.close(how, m)).is_ok() { let _ = try send_all(stream, mut client, std.sys.Clock.now() + 1_000_000_000) }
+    http.Tls.close(move stream)
+}

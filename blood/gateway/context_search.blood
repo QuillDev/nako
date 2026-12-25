@@ -1,0 +1,272 @@
+/// `search_context`: ranked search and read-only SQL over chats, logged Slack, Discord and GitHub events, and cached docs. Each search
+/// builds its own empty database, reads the real ones through it, and is stopped after 30 seconds.
+namespace nako_gateway
+
+/// Who is searching. `members` adds what members said in their Portal chats. `erp` and `github` say the person has their own login there,
+/// so the shared copy stays out.
+pub struct ContextReader { pub members: bool, pub erp: bool = false, pub github: bool = false }
+
+priv const SEARCH_MS: i64 = 30_000
+priv const TOO_LATE: str = "The search ran past 30s and was stopped; narrow it"
+priv const ERP_ELSEWHERE: str = "Use connected ERP tools for ERP context."
+priv const NOT_ALLOWED: str = "ATTACH, PRAGMA, and internal schemas are not allowed"
+priv const ROW: str = "channel, at, who, place, place_id, thread, text, link, id, detail"
+/// Names the search defines itself, so they are not hidden.
+priv const OWN_VIEWS: str = "sessions messages platform_events context context_chat context_event context_doc hits logged"
+
+// Private desktop chats can quote the screen, so they are never found.
+priv const SEARCHABLE: str = r#"(s.source <> 'portal' OR coalesce(s.chat_id, '') NOT GLOB 'machine-*')"#
+/// `@chat` is the searching chat, the only one that can find itself while temporary.
+priv const OWNER_CHAT: str = r#"s.account_id = 'default' AND (s.source <> 'portal' OR s.user_id IS NOT 'member') AND @searchable AND (s.temporary = 0 OR s.chat_id = @chat)"#
+/// What members and Nako said in members' own Portal chats, without private desktop or Google chats, tool calls or injected text.
+priv const MEMBER_CHAT: str = r#"(@searchable AND s.source = 'portal' AND s.hidden = 0 AND s.chat_id NOT IN ('', 'inbox') AND s.chat_id NOT LIKE 'legacy-inbox-%'
+    AND s.chat_id NOT LIKE 'google-private-%' AND NOT EXISTS (SELECT 1 FROM @db.kv WHERE key = 'portal:google-history:' || s.account_id || ':' || s.chat_id)
+    AND (s.ended_at IS NULL OR s.end_reason = 'handoff') AND COALESCE(m.display_kind, '') IN ('', 'steer')
+    AND (m.role = 'assistant' OR COALESCE(m.sender_type, 'user') = 'user') AND m.tool_calls IS NULL
+    AND COALESCE(m.finish_reason, '') NOT IN ('failure', 'error', 'tool_calls')
+    AND m.content NOT LIKE '%SECRET:%' AND m.content NOT LIKE '%MEDIA:%' AND m.content NOT LIKE '%[attached:%' AND m.content NOT LIKE '%[Image attached at:%'
+    AND s.account_id NOT IN ('', 'default') AND s.user_id = 'member' AND EXISTS (SELECT 1 FROM @db.kv WHERE key = 'portal:role:' || s.account_id))"#
+/// When each platform's log began. Its own chats are found through the log from then on. Imported ones never are.
+priv const LOGGED: str = r#"CREATE TEMP TABLE logged AS SELECT platform, MIN(at) AS since FROM @db.platform_events WHERE profile = 'default' AND platform IN (@sources) GROUP BY platform"#
+priv const CHAT_VIEW: str = r#"CREATE TEMP VIEW context_chat AS
+    SELECT m.id AS rid, 'chat' AS channel, m.timestamp AS at,
+      CASE WHEN m.role = 'assistant' THEN 'nako' WHEN s.source = 'portal' AND s.user_id = 'member' THEN
+        COALESCE((SELECT value FROM @db.kv WHERE key = 'portal:name:' || s.account_id), 'member')
+        ELSE COALESCE(m.sender_id, s.user_id, 'user') END AS who,
+      COALESCE(NULLIF(s.title, ''), NULLIF(s.display_name, ''), s.chat_id, s.id) AS place, s.id AS place_id, NULL AS thread,
+      m.content AS text, 'session:' || s.id AS link, 'chat:' || m.id AS id, s.source AS detail
+    FROM @db.messages m JOIN @db.sessions s ON s.id = m.session_id
+    WHERE @visible
+      AND m.role IN ('user', 'assistant') AND COALESCE(m.content, '') <> '' AND COALESCE(m.display_kind, '') NOT IN ('handoff_hidden', 'turn_context')
+      AND (coalesce(s.profile_name, 'default') <> 'default' OR m.timestamp < COALESCE((SELECT since FROM temp.logged l WHERE l.platform = s.source), 1e18))"#
+priv const EVENT_VIEW: str = r#"CREATE TEMP VIEW context_event AS
+    SELECT e.id AS rid, e.platform AS channel, e.at AS at,
+      CASE WHEN e.kind = 'sent' THEN 'nako' ELSE COALESCE(e.user_name, e.user_id) END AS who,
+      COALESCE('#' || ltrim(n.value, '#'), e.channel) AS place, e.channel AS place_id, e.thread_id AS thread, e.text AS text,
+      CASE WHEN e.platform = 'github' THEN json_extract(e.raw, '$.url') ELSE e.platform || ':' || e.channel || COALESCE('/' || e.message_id, '') END AS link,
+      e.platform || ':' || e.id AS id, e.kind AS detail
+    FROM @db.platform_events e LEFT JOIN @db.kv n ON n.key = 'gateway-channel:' || e.profile || ':' || e.platform || ':' || e.channel
+    WHERE e.profile = 'default' AND e.platform IN (@sources) AND e.kind IN ('message', 'sent', 'edited', 'context_item') AND COALESCE(e.text, '') <> ''"#
+priv const DOC_VIEW: str = r#"CREATE TEMP VIEW context_doc AS
+    SELECT c.id AS rid, 'doc' AS channel, CAST(unixepoch(d.modified_time) AS REAL) AS at, NULLIF(d.last_modifying_user, '') AS who,
+      d.name AS place, d.doc_id AS place_id, c.location AS thread, c.content AS text,
+      COALESCE(NULLIF(c.deep_link, ''), d.web_view_link) AS link, 'doc:' || c.id AS id,
+      d.doc_type || ' in ' || COALESCE(NULLIF(d.folder_path, ''), d.source) AS detail
+    FROM @docs.chunks c JOIN @docs.docs d ON d.doc_id = c.doc_id WHERE d.trashed = 0 @erp"#
+priv const RANKED: str = r#"SELECT v.channel, v.at, v.who, v.place, v.place_id, v.thread, snippet(@fts, @column, '<<', '>>', '...', 24), v.link, v.id, v.detail
+    FROM @from JOIN @view v ON v.rid = @fts.rowid
+    WHERE @fts MATCH ?1 AND (?2 IS NULL OR v.at >= ?2) AND (?3 IS NULL OR v.at < ?3) ORDER BY bm25(@weights) LIMIT ?4"#
+
+/// One search's database, and the names the real ones have in it.
+priv struct Search { db: str, docs: str, chat: str, reader: ContextReader, sources: str }
+
+priv fn quoted(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+priv fn filled(s: Search, query: str) -> str {
+    let owner = OWNER_CHAT.replace("@chat", quoted(s.chat))
+    let visible = if s.reader.members { "(($owner) OR $MEMBER_CHAT)" } else { owner.clone() }
+    // The chat id is text from outside, so nothing after it may be filled in from it.
+    query.replace("@visible", visible).replace("@owner", owner).replace("@searchable", SEARCHABLE).replace("@db", s.db).replace("@docs", s.docs).replace("@sources", s.sources)
+}
+
+priv fn do_all(at: nako_sqlite.Scratch, query: str) needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } { let _ = at.ask(query, [], 0)? }
+
+priv fn define_views(at: nako_sqlite.Scratch, s: Search) needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } {
+    for q in [LOGGED, CHAT_VIEW, EVENT_VIEW] { do_all(at, filled(s, q))? }
+    let parts: Vec<str> = ["SELECT $ROW FROM context_chat", "SELECT $ROW FROM context_event"]
+    if s.docs.len() > 0 {
+        do_all(at, filled(s, DOC_VIEW.replace("@erp", if s.reader.erp { "AND d.source <> 'erp_context' AND d.doc_id NOT LIKE 'erp:%'" } else { "" })))?
+        parts.push("SELECT $ROW FROM context_doc")
+    }
+    do_all(at, "CREATE TEMP VIEW context AS ${std.text.join(parts, " UNION ALL ")}")?
+}
+
+/// Covers every other table of `db` with an empty view, since a bare name would reach it.
+priv fn cover_tables(at: nako_sqlite.Scratch, db: str) needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } {
+    let own = OWN_VIEWS.split(" ")
+    for row in at.ask("SELECT name FROM $db.sqlite_master WHERE type IN ('table', 'view') AND name NOT LIKE 'sqlite_%'", [], std.u64.MAX)?.rows.items {
+        let .Text(name) = row.vals[0] else { continue }
+        if !own.contains(name) { do_all(at, "CREATE TEMP VIEW IF NOT EXISTS \"${name.replace("\"", "\"\"")}\" AS SELECT NULL AS hidden WHERE 0")? }
+    }
+}
+
+/// Bare names in the caller's SQL reach only the owner's own rows.
+priv fn scope_tables(at: nako_sqlite.Scratch, s: Search) needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } {
+    for q in [
+        "CREATE TEMP VIEW sessions AS SELECT * FROM @db.sessions s WHERE @owner",
+        "CREATE TEMP VIEW messages AS SELECT m.* FROM @db.messages m JOIN @db.sessions s ON s.id = m.session_id WHERE @owner",
+        "CREATE TEMP VIEW platform_events AS SELECT * FROM @db.platform_events WHERE profile = 'default' AND platform IN (@sources)",
+    ] { do_all(at, filled(s, q))? }
+    cover_tables(at, s.db)?
+    if s.docs.len() > 0 && s.reader.erp { cover_tables(at, s.docs)? }
+}
+
+priv struct Ranked { place: u64, at: f64, vals: Vec<sql.Val> }
+
+priv fn real_of(v: sql.Val) -> f64 { match v { .Real(f) => f, .Int(n) => n.to_f64(), _ => 0.0 } }
+
+/// The best of each source, merged by their places. All events rank together.
+priv fn ranked(at: nako_sqlite.Scratch, s: Search, wanted: str, channels: Vec<str>, after: sql.Val, before: sql.Val, limit: i64) -> Vec<Ranked> needs { nako_sqlite.C } fails { nako_sqlite.SqlFailed } {
+    let out: Vec<Ranked> = []
+    if wanted == "" { return out }
+    let queries: Vec<str> = []
+    if channels.contains("chat") { queries.push(RANKED.replace("@from", "${s.db}.messages_fts").replace("@view", "context_chat").replace("@weights", "messages_fts").replace("@fts", "messages_fts").replace("@column", "0")) }
+    let logs: Vec<str> = []
+    for c in ["slack", "discord", "github"] { if channels.contains(c) && s.sources.contains(quoted(c)) { logs.push(quoted(c)) } }
+    if logs.len() > 0 {
+        do_all(at, "CREATE VIRTUAL TABLE temp.event_fts USING fts5(text, tokenize='porter unicode61')")?
+        do_all(at, "INSERT INTO event_fts(rowid, text) SELECT rid, text FROM context_event WHERE channel IN (${std.text.join(logs, ", ")})")?
+        queries.push(RANKED.replace("@from", "event_fts").replace("@view", "context_event").replace("@weights", "event_fts").replace("@fts", "event_fts").replace("@column", "0"))
+    }
+    if channels.contains("doc") && s.docs.len() > 0 { queries.push(RANKED.replace("@from", "${s.docs}.chunks_fts").replace("@view", "context_doc").replace("@weights", "chunks_fts, 4.0, 2.0, 3.0, 1.0").replace("@fts", "chunks_fts").replace("@column", "3")) }
+    for q in queries {
+        let found = at.ask(q, [sql.text(wanted), after.clone(), before.clone(), sql.int(limit)], std.u64.MAX)?
+        for i in 0..found.rows.items.len() { let vals = found.rows.items[i].vals.clone(); out.push(Ranked { place: i, at: real_of(vals[1]), vals }) }
+    }
+    // Same place and time: chats first, then events, then docs.
+    let order: Vec<u64> = [i for i in 0..out.len()]
+    order.sort_by { a, b =>
+        if out[a].place != out[b].place { out[a].place.cmp(out[b].place) } else if out[a].at > out[b].at { std.Ordering.Less } else if out[a].at < out[b].at { std.Ordering.Greater } else { a.cmp(b) }
+    }
+    if order.len() > limit.to_u64() { order.truncate(limit.to_u64()) }
+    [out[i].clone() for i in order]
+}
+
+priv fn cell_json(v: sql.Val, most: u64) -> std.json.Value {
+    match v {
+        .Int(n) => std.json.Value.from_i64(n),
+        .Real(f) => if f - f == 0.0 { std.json.Value.Number { value: std.json.Number { text: js_number(f) } } } else { .Null },
+        .Bytes(b) => json_str("[${b.len()} bytes]"),
+        .Text(t) => {
+            if t.len() <= most { return json_str(t) }
+            let all = nako_agent.text.units(t)
+            if all <= most { return json_str(t) }
+            json_str("${nako_agent.text.head(t, most / 2)}\n[... ${all - most} chars cut ...]\n${nako_agent.text.tail(t, most / 2)}")
+        }
+        _ => .Null,
+    }
+}
+
+/// `query` without comments and quoted text.
+priv fn bare_sql(query: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < query.len() {
+        let end: u64 = 0
+        if query.byte(at) == '-' && at + 1 < query.len() && query.byte(at + 1) == '-' { end = query.find_from("\n", at) ?? query.len() }
+        else if query.byte(at) == '/' && at + 1 < query.len() && query.byte(at + 1) == '*' { end = (query.find_from("*/", at + 2) ?? 0) + 2; if end == 2 { end = 0 } }
+        else if query.byte(at) == '\'' {
+            let from = at + 1
+            while (try query.find_from("'", from)).ok() is .Some(close) {
+                if close + 1 < query.len() && query.byte(close + 1) == '\'' { from = close + 2; continue }
+                end = close + 1
+                break
+            }
+        }
+        if end > at { out.push(" "); at = end; continue }
+        let next = at + 1
+        while !query.is_char_boundary(next) { next += 1 }
+        out.push(query[at..next])
+        at = next
+    }
+    out
+}
+
+/// Names what the caller may not do, in words. The database itself refuses it as well.
+priv fn is_forbidden(query: str, erp: bool) -> bool {
+    let bare = std.text.lower(bare_sql(query))
+    let from: u64 = 0
+    for i in 0..bare.len() + 1 {
+        if i < bare.len() {
+            let c = bare.byte(i)
+            if c == '_' || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        }
+        let word: str = bare[bare.floor_char_boundary(from)..i].clone()
+        from = i + 1
+        if word == "attach" || word.starts_with("pragma") || (erp && (word == "docs" || word == "chunks" || word == "chunks_fts")) { return true }
+    }
+    false
+}
+
+priv fn bound(v: std.json.Value) -> sql.Val {
+    if v.as_str() is .Some(s) { return sql.text(s) }
+    let n = v.as_f64() ?? return sql.null()
+    if n > -9.0e15 && n < 9.0e15 && n == n.to_i64().to_f64() { sql.int(n.to_i64()) } else { sql.real(n) }
+}
+
+/// Seconds since 1970 for an ISO date, or for a year or month alone.
+priv fn date_arg(args: std.json.Value, key: str) -> sql.Val needs { std.sys.Fs, nako_agent.tools.ToolState } fails { Refused } {
+    let raw = json_text(args, key) ?? ""
+    if raw == "" { return sql.null() }
+    let day = if text_matches("[0-9]{4}", raw) { "$raw-01-01" } else if text_matches("[0-9]{4}-[0-9]{2}", raw) { "$raw-01" } else { raw.clone() }
+    let ms = parse_time(day, host_zone()?) ?? fail Refused { why: "after and before take ISO dates, like 2026-11-01" }
+    sql.real(ms.to_f64() / 1000.0)
+}
+
+/// Runs on a tool's own thread, since it can take the whole 30 seconds.
+pub fn search_context(args: std.json.Value, db: str, store: str, chat: str, reader: ContextReader) -> std.json.Value
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused }
+{
+    let query = json_text(args, "query") ?? ""
+    let script = json_text(args, "sql") ?? ""
+    let doc = json_text(args, "doc_id") ?? ""
+    let searching = !nako_agent.text.is_blank(query) || script != ""
+    try {
+        if json_text(args, "log_outcome") is .Some(outcome) { return log_doc_outcome(store, args, outcome, doc, reader.erp)? }
+        if doc != "" && !searching { return read_cached_doc(store, doc, json_get(args, "limit").as_i64() ?? 30, reader.erp)? }
+        if !searching { return tool_error("Pass a query, sql, or a doc_id to read.") }
+        run_search(args, db, store, chat, reader, query, script)?
+    } catch {
+        nako_sqlite.SqlFailed { why, late } => tool_error(if late { TOO_LATE } else { why })
+        e => fail e
+    }
+}
+
+priv fn run_search(args: std.json.Value, db: str, store: str, chat: str, reader: ContextReader, query: str, script: str) -> std.json.Value
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Random, nako_agent.tools.ToolState } fails { Refused, nako_sqlite.SqlFailed }
+{
+    let after = date_arg(args, "after")?
+    let before = date_arg(args, "before")?
+    let limit = json_get(args, "limit").as_i64() ?? 30
+    // Nobody can name the real databases, because their names are new each time.
+    let key = random_hex(12) ?? fail Refused { why: "No random numbers are available" }
+    let index = "$store/index.sqlite"
+    let has_docs = std.sys.Fs.exists(index) ?? false
+    let s = Search {
+        db: "h_$key", docs: if !has_docs { "" } else if reader.erp { "d_$key" } else { "docs" }, chat: chat.clone(), reader: reader.clone(),
+        sources: if reader.github { "'slack', 'discord'" } else { "'slack', 'discord', 'github'" },
+    }
+    let at = nako_sqlite.Scratch.open(SEARCH_MS)?
+    defer nako_sqlite.Scratch.close(move at)
+    at.attach(db, s.db)?
+    if has_docs { at.attach(index, s.docs)? }
+    define_views(at, s)?
+    let hits = ranked(at, s, nako_agent.text.fts_match(query), string_list(json_get(args, "channels"))?, after, before, limit)?
+    if script == "" {
+        let names = ROW.replace("text", "snippet").split(", ")
+        let results: Vec<std.json.Value> = []
+        for i in 0..hits.len() {
+            let o = std.json.object()
+            o.push("rank", std.json.Value.from_i64(i.to_i64() + 1))
+            for j in 0..names.len() { o.push(names[j], cell_json(hits[i].vals[j], std.u64.MAX)) }
+            results.push(o.finish())
+        }
+        return json_object(["results"], [json_list(results)])
+    }
+    if is_forbidden(script, reader.erp) { return tool_error(NOT_ALLOWED) }
+    scope_tables(at, s)?
+    do_all(at, "CREATE TEMP TABLE hits (rank, ${ROW.replace("text", "snippet")})")?
+    for i in 0..hits.len() {
+        let vals: Vec<sql.Val> = [sql.int(i.to_i64() + 1)]
+        vals.append_cloned(hits[i].vals)
+        let _ = at.ask("INSERT INTO hits VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", vals, 0)?
+    }
+    at.lock()?
+    let given = json_get(args, "params")
+    let params: Vec<sql.Val> = []
+    for i in 0..given.len() { params.push(bound(given.at(i) ?? .Null)) }
+    let found = at.ask(script, params, limit.to_u64())?
+    let most = json_get(args, "max_cell").as_u64() ?? 4_000
+    let rows: Vec<std.json.Value> = [json_list([cell_json(v, most) for v in row.vals]) for row in found.rows.items]
+    json_object(["columns", "rows", "truncated"], [json_strings(found.rows.columns), json_list(rows), .Bool { value: found.more }])
+}

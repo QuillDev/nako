@@ -1,0 +1,35 @@
+/// How a tool call reaches a connected server.
+namespace nako_agent.tools
+
+pub shareable service Servers {
+    /// Runs a server's tool. `turn` names the turn that may stop it.
+    fn call(name: str, args: std.json.Value, turn: str) -> std.json.Value;
+    /// Takes the owner's settings as they are now, connecting what changed. `managed` are the servers modules look after.
+    fn use_settings(config: std.json.Value, managed: Vec<nako_agent.mcp.Managed>);
+    /// The servers as the settings page lists them.
+    fn list() -> std.json.Value;
+    /// Starts a browser sign-in, coming back to `redirect`. Slow, like try_out.
+    fn sign_in(name: str, redirect: str) -> std.json.Value;
+    /// Null when there is no such sign-in anymore.
+    fn sign_in_state(flow: str) -> std.json.Value;
+    fn cancel_sign_in(flow: str);
+    /// The browser came back: ok, failed, rejected or expired. Slow, like try_out.
+    fn finish(name: str, code: str, state: str, error: str, iss: str) -> str;
+    /// Whether a server connected or failed since this was last asked.
+    fn take_changed() -> bool;
+    /// Tries a server on the side. Takes as long as the server does, so never call it on the main thread.
+    fn try_out(name: str) -> std.json.Value;
+}
+
+/// For programs that connect to nothing.
+pub layer Servers.None: Servers {
+    fn call(name: str, _args: std.json.Value, _turn: str) -> std.json.Value { error("Unknown tool \"$name\"") }
+    fn use_settings(_config: std.json.Value, _managed: Vec<nako_agent.mcp.Managed>) {}
+    fn take_changed() -> bool { false }
+    fn sign_in(name: str, _redirect: str) -> std.json.Value { error("No MCP server named \"$name\"") }
+    fn sign_in_state(_flow: str) -> std.json.Value { .Null }
+    fn cancel_sign_in(_flow: str) {}
+    fn finish(_name: str, _code: str, _state: str, _error: str, _iss: str) -> str { "expired" }
+    fn list() -> std.json.Value { .List { items: std.buf.new() } }
+    fn try_out(name: str) -> std.json.Value { error("No MCP server named \"$name\"") }
+}

@@ -1,0 +1,36 @@
+namespace nako_server
+
+/// Every `"group.name"` in a file whose group is one of the prompts'.
+priv fn prompt_names(text: str, groups: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = text.split("\"")
+    for part in parts {
+        if !nako_gateway.text_matches("[a-z_]+\\.[a-z_]+", part) { continue }
+        let group: str = part.split(".")[0].clone()
+        if groups.contains(group) { out.push(part.clone()) }
+    }
+    out
+}
+
+test "every prompt the code asks for is one that ships" {
+    provide { std.sys.Fs = std.sys.SystemFs } {
+        let groups: Vec<str> = []
+        for name in nako_agent.prompts.shipped_names() { let group: str = name.split(".")[0].clone(); if !groups.contains(group) { groups.push(group) } }
+        // Addresses that only look like a prompt's name.
+        let others = ["slack.com", "discord.gg", "portal.db"]
+        let found: Set<str> = Set.new()
+        let missing: Vec<str> = []
+        for folder in ["agent/model", "agent/skills", "agent/turn", "gateway", "server"] {
+            for file in std.sys.Fs.list(folder)? {
+                if !file.name.ends_with(".blood") || file.name.ends_with("_tests.blood") { continue }
+                for name in prompt_names(std.sys.Fs.read_text("$folder/${file.name}")?, groups) {
+                    if others.any({ o => o == name }) { continue }
+                    let _ = found.insert(name.clone())
+                    if !nako_agent.prompts.shipped_names().contains(name) { missing.push("$folder/${file.name} $name") }
+                }
+            }
+        }
+        assert missing == Vec.new<str>()
+        assert found.contains("handoff.note") && found.contains("dive.guidance") && found.contains("team.tools")
+    }
+}

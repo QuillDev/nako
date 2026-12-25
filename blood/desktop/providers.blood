@@ -1,0 +1,648 @@
+/// The Providers page and its dialogs: details, adding one, a custom one, and signing in to an account.
+namespace nako_desktop
+
+/// Where a sign-in to a provider's account has got to.
+pub enum SignInStep {
+    Starting,
+    Paste { attempt: str, url: str, opened: bool },
+    /// The provider's page asks for `code`, and the server is asked every `every_ns` whether it was typed there.
+    Device { attempt: str, url: str, code: str, every_ns: u64, poll_at: u64 },
+    Finishing { attempt: str },
+    Failed { error: str },
+}
+
+/// What the open provider dialog holds.
+pub struct ProviderForm {
+    pub saving: bool = false,
+    pub name: str = "",
+    pub url: str = "",
+    pub models: Vec<str> = [],
+    /// A PNG in base64.
+    pub icon: str = "",
+    pub key_cleared: bool = false,
+}
+
+pub enum ProviderOp {
+    Open(str), Add, Custom(str), Replace(str), SignIn(str), OpenPage, Finish, SaveKey, SaveCustom, Remove(str),
+    RemoveAccount { slug: str, account: str },
+    Name(str), Url(str), Model { at: u64, text: str }, AddModel, DropModel(u64), PickIcon, DropIcon, ClearKey,
+    /// The page opened by itself, so the cursor goes to the code once its field is drawn.
+    CodeShown, FocusCode,
+}
+
+pub enum ProviderAsk {
+    Start { turn: u64, slug: str },
+    Poll { slug: str, attempt: str },
+    Finish { slug: str, attempt: str, code: str },
+    Cancel { slug: str, attempt: str },
+    SaveKey { turn: u64, slug: str, body: str },
+    SaveCustom { turn: u64, body: str },
+    /// Has the server look for models again.
+    Refresh,
+}
+
+pub enum ProviderNews {
+    /// Without `prompt` the start failed.
+    Started { turn: u64, slug: str, prompt: Option<SignInPrompt>, error: str },
+    Progress { attempt: str, state: SignInState },
+    /// `error` is empty when it saved.
+    Saved { turn: u64, error: str },
+    IconRead { turn: u64, icon: str, error: str },
+}
+
+@derive(std.Json)
+pub struct SignInPrompt { pub mode: str, pub attempt: str, pub url: str = "", pub user_code: str = "", pub verification_url: str = "", pub poll_interval: i64 = 0 }
+
+@derive(std.Json)
+pub struct SignInResult { pub outcome: str }
+
+@derive(std.Json)
+pub struct SignInState { pub status: str, pub result: Option<SignInResult> = .None, pub error: str = "" }
+
+priv const DETAIL_W: f32 = 440.0
+priv const CUSTOM_W: f32 = 460.0
+/// The server takes icons up to this many bytes.
+priv const ICON_MOST: u64 = 65_536
+priv const FORM_ICON: str = "provider form"
+
+// The server's side
+
+pub fn answer_provider(server: Server, ask: ProviderAsk) -> Option<News>
+    needs { Wire, std.sys.Clock }
+{
+    match ask {
+        .Start { turn, slug } => {
+            let item = try {
+                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}").with_json_body("{}"))?
+                ProviderNews.Started { turn, slug: slug.clone(), prompt: .Some(std.json.decode<SignInPrompt>(said)?), error: "" }
+            } catch {
+                Refused { message } => ProviderNews.Started { turn, slug: slug.clone(), prompt: .None, error: message },
+                std.json.Bad { .. } => ProviderNews.Started { turn, slug: slug.clone(), prompt: .None, error: "The server sent a bad reply" },
+            }
+            .Some(News.Provider(item))
+        },
+        .Poll { slug, attempt } => {
+            let state = try { read<SignInState>(server, "${signin_path(slug)}/${segment(attempt)}")? } catch { Refused { message } => SignInState { status: "error", error: message } }
+            .Some(News.Provider(.Progress { attempt: attempt.clone(), state }))
+        },
+        .Finish { slug, attempt, code } => {
+            // Checking a code takes the provider up to 90 seconds.
+            let wait = http.ClientTimeout { headers_ms: 100_000, total_ms: 100_000, ..http.ClientTimeout.default() }
+            let body = "{\"code\":${std.json.encode<str>(code)}}"
+            let state = try {
+                let said = call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}/${segment(attempt)}/code").with_json_body(body).with_timeout(wait))?
+                SignInState { status: "done", result: .Some(std.json.decode<SignInResult>(said)?) }
+            } catch {
+                Refused { message } => SignInState { status: "error", error: message },
+                std.json.Bad { .. } => SignInState { status: "error", error: "The server sent a bad reply" },
+            }
+            .Some(News.Provider(.Progress { attempt: attempt.clone(), state }))
+        },
+        .Cancel { slug, attempt } => {
+            let _ = try call(server, http.ClientRequest.post("${server.url}${signin_path(slug)}/${segment(attempt)}/cancel").with_json_body("{}"))
+            .None
+        },
+        .SaveKey { turn, slug, body } => .Some(News.Provider(.Saved { turn, error: refusal(server, "/api/providers/${segment(slug)}/key", body) })),
+        .SaveCustom { turn, body } => .Some(News.Provider(.Saved { turn, error: refusal(server, "/api/providers/custom", body) })),
+        .Refresh => {
+            let item = try {
+                let said = call(server, http.ClientRequest.post("${server.url}/api/model/refresh").with_json_body("{}"))?
+                News.Part { part: .Model(std.json.decode<ModelChoice>(said)?), path: "/api/model" }
+            } catch {
+                Refused { message } => News.Failed { error: message },
+                std.json.Bad { .. } => News.Failed { error: "The server sent a bad reply" },
+            }
+            .Some(item)
+        },
+    }
+}
+
+priv fn signin_path(slug: str) -> str { "/api/providers/${segment(slug)}/accounts/signin" }
+
+/// Posts a change. Returns why it was refused, or empty.
+priv fn refusal(server: Server, path: str, body: str) -> str needs { Wire, std.sys.Clock } {
+    try { let _ = call(server, http.ClientRequest.post("${server.url}$path").with_json_body(body))?; "" } catch { Refused { message } => message }
+}
+
+priv fn bad_icon(turn: u64, error: str) -> News { News.Provider(.IconRead { turn, icon: "", error: error.clone() }) }
+
+/// Turns a picture into a PNG small enough for the server.
+pub fn icon_news(turn: u64, bytes: Option<Vec<u8>>) -> News {
+    let .Some(raw) = bytes else { return bad_icon(turn, "Could not read the file.") }
+    let .Some(full) = (try image.decode(raw, image.Caps {})).ok() else { return bad_icon(turn, "That file isn't an image.") }
+    let most = std.num.max(full.w, full.h)
+    for side in [128u32, 96, 64, 32] {
+        let png = try {
+            if most <= side { image.png_encode(full)? } else { image.png_encode(image.resize(full, std.num.max(full.w * side / most, 1), std.num.max(full.h * side / most, 1))?)? }
+        } catch { _ => return bad_icon(turn, "Could not convert the icon.") }
+        if png.len() <= ICON_MOST { return News.Provider(.IconRead { turn, icon: std.enc.base64_str(png, .Standard), error: "" }) }
+    }
+    bad_icon(turn, "That icon is too detailed to fit in 64 KB.")
+}
+
+// What the dialogs do
+
+pub fn is_provider_dialog(m: Modal) -> bool { m is .Provider { .. } || m is .AddProvider || m is .CustomProvider(_) || m is .ProviderSignIn { .. } }
+
+priv fn provider_of(s: State, slug: str) -> Option<Provider> {
+    for p in s.set.providers ?? [] { if p.slug == slug { return .Some(p.clone()) } }
+    .None
+}
+
+priv fn provider_title(s: State, slug: str) -> str {
+    if slug == "antigravity" { return "Google Antigravity" }
+    if provider_of(s, slug) is .Some(p) { p.label.clone() } else { slug.clone() }
+}
+
+/// Starts a dialog over, so a late answer to the last one is ignored.
+priv fn fresh_provider(mut s: State) {
+    clear_secret(mut s)
+    s.provider_turn += 1
+    s.set.provider = ProviderForm {}
+    s.set.error = ""
+}
+
+priv fn attempt_of(step: SignInStep) -> str {
+    match step { .Paste { attempt, .. } | .Device { attempt, .. } | .Finishing { attempt } => attempt.clone(), _ => "" }
+}
+
+/// Tells the server to forget a sign-in that is being left.
+priv fn cancel_provider_sign_in(mut s: State) {
+    if s.modal is .ProviderSignIn { slug, step } {
+        let attempt = attempt_of(step)
+        if attempt.len() > 0 { s.provider_asks.push(.Cancel { slug: slug.clone(), attempt }) }
+    }
+}
+
+pub fn close_provider(mut s: State) {
+    cancel_provider_sign_in(mut s)
+    fresh_provider(mut s)
+    s.modal = .None
+}
+
+priv fn sign_in_failed(mut s: State, move error: str) {
+    cancel_provider_sign_in(mut s)
+    clear_secret(mut s)
+    let .ProviderSignIn { slug, .. } = s.modal else { return }
+    s.modal = .ProviderSignIn { slug: slug.clone(), step: .Failed { error } }
+}
+
+priv fn start_provider_sign_in(mut s: State, slug: str) {
+    fresh_provider(mut s)
+    s.modal = .ProviderSignIn { slug: slug.clone(), step: .Starting }
+    s.provider_asks.push(.Start { turn: s.provider_turn, slug: slug.clone() })
+}
+
+priv fn open_sign_in_page(mut s: State) {
+    let .ProviderSignIn { slug, step } = s.modal else { return }
+    let url: str = match step { .Paste { url, .. } | .Device { url, .. } => url.clone(), _ => return }
+    if !url.starts_with("https://") && !url.starts_with("http://") { sign_in_failed(mut s, "Invalid sign-in link."); return }
+    if step is .Paste { attempt, .. } { s.modal = .ProviderSignIn { slug: slug.clone(), step: .Paste { attempt: attempt.clone(), url: url.clone(), opened: true } } }
+    s.link = .Some(url)
+}
+
+/// Whether `url` was this dialog's sign-in page, which then says it didn't open.
+pub fn sign_in_not_opened(mut s: State, url: str) -> bool {
+    let mine = s.modal is .ProviderSignIn { step, .. } && match step { .Paste { url: u, .. } | .Device { url: u, .. } => u == url, _ => false }
+    if mine { sign_in_failed(mut s, "Could not open the sign-in page in your browser.") }
+    mine
+}
+
+/// Asks whether a code typed on a provider's page went through.
+pub fn poll_provider_sign_in(mut s: State) needs { std.sys.Clock } {
+    let .ProviderSignIn { slug, step: .Device { attempt, url, code, every_ns, poll_at } } = s.modal else { return }
+    if std.sys.Clock.now() < poll_at { return }
+    s.provider_asks.push(.Poll { slug: slug.clone(), attempt: attempt.clone() })
+    s.modal = .ProviderSignIn { slug: slug.clone(), step: .Device { attempt: attempt.clone(), url: url.clone(), code: code.clone(), every_ns, poll_at: std.u64.MAX } }
+}
+
+/// The body that saves the open form, or why it can't be sent. A key left alone stays as it is.
+priv fn custom_body(s: State, slug: str) -> Result<str, str> {
+    let f = s.set.provider
+    if f.name.trim().len() == 0 { return .Err("Add a provider name.") }
+    if f.url.trim().len() == 0 { return .Err("Add the base URL.") }
+    let models = [m.trim().clone() for m in f.models if m.trim().len() > 0]
+    let body = "{\"label\":${std.json.encode<str>(f.name.trim())},\"base_url\":${std.json.encode<str>(f.url.trim())},\"models\":${std.json.encode<Vec<str>>(models)},\"icon\":${std.json.encode<str>(f.icon)}"
+    if slug.len() > 0 { body.push(",\"slug\":${std.json.encode<str>(slug)}") }
+    let key = s.secret.trim()
+    if key.len() > 0 { body.push(",\"api_key\":${std.json.encode<str>(key)}") } else if slug.len() > 0 && f.key_cleared { body.push(",\"api_key\":\"\"") }
+    body.push("}")
+    .Ok(body)
+}
+
+pub fn act_provider(mut s: State, move op: ProviderOp) {
+    if s.set.provider.saving { return }
+    match move op {
+        .Open(slug) => {
+            if s.me.role == "owner" && slug == "antigravity" { start_provider_sign_in(mut s, slug); return }
+            fresh_provider(mut s)
+            s.modal = .Provider { slug, replacing: false }
+        },
+        .Replace(slug) => { fresh_provider(mut s); s.modal = .Provider { slug, replacing: true } },
+        .Add => { fresh_provider(mut s); s.set.typed.insert("provider-filter", ""); s.modal = .AddProvider },
+        .Custom(slug) => {
+            fresh_provider(mut s)
+            if provider_of(s, slug) is .Some(p) {
+                s.set.provider = ProviderForm { name: p.label.clone(), url: p.base_url.clone(), models: p.models.clone(), icon: p.icon.clone() }
+                show_provider_icon(mut s, FORM_ICON, p.icon)
+            }
+            s.modal = .CustomProvider(slug)
+        },
+        .SignIn(slug) => start_provider_sign_in(mut s, slug),
+        .OpenPage => open_sign_in_page(mut s),
+        .Finish => {
+            let .ProviderSignIn { slug, step: .Paste { attempt, .. } } = s.modal else { return }
+            let code = s.secret.trim().clone()
+            if code.len() == 0 { return }
+            s.provider_asks.push(.Finish { slug: slug.clone(), attempt: attempt.clone(), code })
+            s.modal = .ProviderSignIn { slug: slug.clone(), step: .Finishing { attempt: attempt.clone() } }
+            clear_secret(mut s)
+        },
+        .SaveKey => {
+            let .Provider { slug, .. } = s.modal else { return }
+            let value = s.secret.trim().clone()
+            if value.len() == 0 { return }
+            s.set.provider.saving = true
+            s.set.error = ""
+            s.provider_asks.push(.SaveKey { turn: s.provider_turn, slug: slug.clone(), body: "{\"value\":${std.json.encode<str>(value)}}" })
+        },
+        .SaveCustom => {
+            let .CustomProvider(slug) = s.modal else { return }
+            match custom_body(s, slug) {
+                .Ok(body) => {
+                    s.set.provider.saving = true
+                    s.set.error = ""
+                    s.provider_asks.push(.SaveCustom { turn: s.provider_turn, body: body.clone() })
+                },
+                .Err(why) => s.set.error = why.clone(),
+            }
+        },
+        .Remove(slug) => { close_provider(mut s); post_tab(mut s, "/api/providers/${segment(slug)}/remove", "{}") },
+        .RemoveAccount { slug, account } => post_tab(mut s, "/api/providers/${segment(slug)}/accounts/${segment(account)}/remove", "{}"),
+        .Name(text) => s.set.provider.name = text,
+        .Url(text) => s.set.provider.url = text,
+        .Model { at, text } => if at < s.set.provider.models.len() { s.set.provider.models[at] = text },
+        .AddModel => s.set.provider.models.push(""),
+        .DropModel(at) => s.set.provider.models = [s.set.provider.models[i].clone() for i in 0..s.set.provider.models.len() if i != at],
+        .PickIcon => s.file_asks.push(.PickIcon { turn: s.provider_turn }),
+        .DropIcon => s.set.provider.icon = "",
+        .ClearKey => { clear_secret(mut s); s.set.provider.key_cleared = true },
+        .CodeShown | .FocusCode => (),
+    }
+}
+
+pub fn learn_provider(mut s: State, move item: ProviderNews) needs { std.sys.Clock } {
+    match move item {
+        .Started { turn, slug, prompt, error } => {
+            let waiting = turn == s.provider_turn && s.modal is .ProviderSignIn { step, .. } && step is .Starting
+            if !waiting { if prompt is .Some(p) { s.provider_asks.push(.Cancel { slug, attempt: p.attempt.clone() }) }; return }
+            let .Some(p) = prompt else { sign_in_failed(mut s, error); return }
+            if p.mode == "code" {
+                let every_ns = std.num.max(p.poll_interval, 1).to_u64() * 1_000_000_000
+                s.modal = .ProviderSignIn { slug, step: .Device { attempt: p.attempt.clone(), url: p.verification_url.clone(), code: p.user_code.clone(), every_ns, poll_at: std.sys.Clock.now() + every_ns } }
+                return
+            }
+            let opens = slug != "antigravity"
+            s.modal = .ProviderSignIn { slug, step: .Paste { attempt: p.attempt.clone(), url: p.url.clone(), opened: false } }
+            if opens { open_sign_in_page(mut s); s.code_shown = true }
+        },
+        .Progress { attempt, state } => {
+            let .ProviderSignIn { slug, step } = s.modal else { return }
+            if attempt_of(step) != attempt { return }
+            if state.status == "error" { sign_in_failed(mut s, state.error); return }
+            if state.status == "done" {
+                let again = state.result is .Some(r) && r.outcome == "refreshed"
+                let title = provider_title(s, slug)
+                fresh_provider(mut s)
+                confirm(mut s, move title, DETAIL_W, if again && s.me.role != "owner" { "Account refreshed" } else { "Signed in" })
+                read_providers(mut s)
+                s.provider_asks.push(.Refresh)
+                return
+            }
+            if step is .Device { url, code, every_ns, .. } { s.modal = .ProviderSignIn { slug: slug.clone(), step: .Device { attempt, url: url.clone(), code: code.clone(), every_ns, poll_at: std.sys.Clock.now() + every_ns } } }
+        },
+        .Saved { turn, error } => {
+            if error.len() == 0 {
+                read_providers(mut s)
+                if s.me.role == "owner" { s.tab_asks.push(.Read { part: "model", path: "/api/model" }) } else { s.provider_asks.push(.Refresh) }
+            }
+            if turn != s.provider_turn { return }
+            s.set.provider.saving = false
+            if error.len() > 0 { s.set.error = error; return }
+            match s.modal {
+                .Provider { slug, .. } => { let title = provider_title(s, slug); fresh_provider(mut s); confirm(mut s, move title, DETAIL_W, "API key saved") },
+                .CustomProvider(slug) => { let title: str = if slug.len() > 0 { provider_title(s, slug) } else { "OpenAI-compatible" }; fresh_provider(mut s); confirm(mut s, move title, CUSTOM_W, "Provider saved") },
+                _ => (),
+            }
+        },
+        .IconRead { turn, icon, error } => {
+            if turn != s.provider_turn || !(s.modal is .CustomProvider(_)) { return }
+            s.set.error = error
+            if icon.len() == 0 { return }
+            show_provider_icon(mut s, FORM_ICON, icon)
+            s.set.provider.icon = icon
+        },
+    }
+}
+
+priv fn read_providers(mut s: State) { if s.tab == "providers" { load_tab(mut s) } }
+
+// Icons. A custom provider's own is kept with the other pictures under "provider <slug>".
+
+priv fn show_provider_icon(mut s: State, key: str, icon: str) {
+    if icon.len() == 0 { return }
+    let .Some(png) = (try std.enc.base64_decode_vec(icon, .Standard)).ok() else { return }
+    let .Some(art) = (try image.decode(png, image.Caps {})).ok() else { return }
+    s.new_shots.push(Pixels { path: key.clone(), w: art.w, h: art.h, rgba: art.pixels.clone() })
+}
+
+pub fn note_provider_icons(mut s: State, all: Vec<Provider>) {
+    let had = [k.clone() for k in s.shots.keys_view() if k.starts_with("provider ") && k != FORM_ICON]
+    for k in had { if !all.any({ p => p.icon.len() > 0 && k == "provider ${p.slug}" }) { if s.shots.remove(k) is .Some(p) { s.dropped.push(p.id) } } }
+    for p in all { show_provider_icon(mut s, "provider ${p.slug}", p.icon) }
+}
+
+priv fn draw_icon_picture(mut v: ui.View<Msg>, key: str, p: Picture, size: f32) {
+    let scale = size / std.num.max(p.w, p.h)
+    v.row(key, ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center }) { mut v => v.image("art", ui.Size { w: p.w * scale, h: p.h * scale }, p.id) }
+}
+
+/// The provider's own mark. Returns whether it has one.
+priv fn draw_provider_mark(s: State, mut v: ui.View<Msg>, slug: str, size: f32) -> bool needs { Theme } {
+    if s.shots.lookup("provider $slug") is .Some(p) { draw_icon_picture(mut v, "mark", p, size); return true }
+    let name = provider_mark(slug)
+    if name == "plug" && !slug.starts_with("custom-") { return false }
+    icon_in(s, mut v, "mark", name, size, if name == "plug" { 0.6 } else { 1.0 })
+    true
+}
+
+// The page
+
+priv fn provider_note(p: Provider) -> str {
+    let accounts = p.accounts ?? []
+    if p.kind == "custom" { return "OpenAI-compatible" }
+    if p.slug == "antigravity" { return if accounts.len() > 0 && accounts[0].email.len() > 0 { accounts[0].email.clone() } else { "signed in" } }
+    if p.kind == "key" { return "API key" }
+    if accounts.any({ a => !a.signed_in }) { "needs sign-in" } else { "signed in" }
+}
+
+/// Goes to the Providers page, for someone with no model to use yet.
+pub fn connect_button(s: State, mut v: ui.View<Msg>) needs { Theme } { neutral_with_icon(s, mut v, "connect", "plug", "Connect a provider", .Tab("providers")) }
+
+priv fn neutral_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, bg: ink(BUTTON), hover_bg: lit_button(BUTTON), pressed_bg: held_button(BUTTON), radius: 12.0, pad: ui.Insets.xy(11.0, 0.0) }) }) { mut v =>
+        v.on_click(move msg)
+        icon_in(s, mut v, "icon", icon, 13.0, 1.0)
+        words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+    }
+}
+
+priv fn draw_providers(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    v.col("list", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("top", ui.Box { h: .Fixed(28.0), gap: 8.0, align: .Center, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 4.0 } }) { mut v =>
+            line_in(mut v, "text", "Connected providers", 11.0, SANS, MUTED)
+            neutral_with_icon(s, mut v, "add", "plus", "Add", .Provider(.Add))
+        }
+        let .Some(all) = s.set.providers else {
+            draw_loading(s, mut v, 4, true, 6.0)
+            return
+        }
+        let any = false
+        for p in all {
+            if !p.connected && (p.accounts ?? []).len() == 0 { continue }
+            any = true
+            v.row("provider-${p.slug}", ui.Box { h: .Fixed(51.0), gap: 12.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(6.0, 0.0), hover_bg: veil(0.06) }) }) { mut v =>
+                v.on_click(.Provider(if p.slug.starts_with("custom-") { .Custom(p.slug.clone()) } else { .Open(p.slug.clone()) }))
+                if !draw_provider_mark(s, mut v, p.slug, 18.0) { icon_in(s, mut v, "icon", "plug", 16.0, 0.6) }
+                name_and_note(mut v, p.label, SANS, 13.0, 20.0, provider_note(p))
+                icon_in(s, mut v, "arrow", "chevron_right", 15.0, 0.6)
+            }
+        }
+        if !any { draw_none(mut v, "Nothing set up yet.", 8.0) }
+        if s.me.role != "owner" && s.default_model is .Some(_) && !needs_provider(s) {
+            v.row("next", ui.Box { pad: ui.Insets { left: 0.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v => submit_button(mut v, "new", "New chat", true, .NewChat) }
+        }
+    }
+}
+
+// The dialogs
+
+/// A tall pink button with an icon.
+pub fn pink_with_icon(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, move msg: Msg) needs { Theme } {
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(34.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 17.0, pad: ui.Insets.xy(16.0, 0.0), bg: ink(PRIMARY), hover_bg: lit_button(PRIMARY), pressed_bg: held_button(PRIMARY) }) }) { mut v =>
+        v.on_click(move msg)
+        white_icon(s, mut v, "icon", icon, 13.0)
+        words_in(mut v, "text", label, 13.0, SANS_MEDIUM, 0xffffff)
+    }
+}
+
+priv fn wrapped(mut v: ui.View<Msg>, key: str, text: str) needs { Theme } { help_with(mut v, key, text, "", DETAIL_W - 40.0) }
+
+priv fn draw_provider_sign_in(s: State, mut v: ui.View<Msg>, slug: str, step: SignInStep) needs { Theme } {
+    let google = slug == "antigravity"
+    module_frame(s, mut v, provider_title(s, slug), "", DETAIL_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 12.0 }) { mut v =>
+            match step {
+                .Starting => wrapped(mut v, "says", "Getting your sign-in link…"),
+                .Finishing { .. } => wrapped(mut v, "says", "Checking your sign-in…"),
+                .Failed { error } => problem(s, mut v, error),
+                .Device { code, .. } => {
+                    v.row("code", ui.Box { h: .Fixed(24.0), gap: 8.0, align: .Center }) { mut v =>
+                        words_in(mut v, "text", code, 13.0, SANS_MEDIUM, TEXT)
+                        icon_button(s, mut v, "copy", if s.copied == code { "check_green" } else { "copy" }, "Copy code", .Copy(code.clone()), if s.copied == code { 1.0 } else { 0.6 })
+                    }
+                    wrapped(mut v, "says", "Enter this code on the sign-in page. We’ll check for approval automatically.")
+                },
+                .Paste { opened, .. } => {
+                    wrapped(mut v, "says", if opened && google { "Paste the code from Google or the full callback URL." } else if opened { "Paste the authorization code from the sign-in page." } else if google { "Sign in with Google, then come back here with the code." } else { "Sign in, then come back here with the authorization code." })
+                    if opened {
+                        v.row("entry", ui.Box {}) { mut v =>
+                            draw_hidden(s, mut v, if google { "Code or callback URL" } else { "Authorization code" })
+                            v.on_key(.Enter, ui.Mods {}, .Provider(.Finish))
+                        }
+                    }
+                },
+            }
+        }
+    }) { mut v =>
+        match step {
+            .Failed { .. } => big_button(mut v, "retry", "Try again", PRIMARY, true, .Provider(.SignIn(slug.clone()))),
+            .Device { .. } => pink_with_icon(s, mut v, "open", "external", "Open sign-in page", .Provider(.OpenPage)),
+            .Paste { opened, .. } => if opened {
+                bare_button(s, mut v, "open", "external", if google { "Reopen Google" } else { "Reopen page" }, true, .Provider(.OpenPage))
+                big_button(mut v, "finish", "Finish sign-in", PRIMARY, s.secret.trim().len() > 0, .Provider(.Finish))
+            } else { pink_with_icon(s, mut v, "open", "external", if google { "Sign in with Google" } else { "Open sign-in page" }, .Provider(.OpenPage)) },
+            _ => (),
+        }
+    }
+}
+
+priv fn draw_provider_account(s: State, mut v: ui.View<Msg>, slug: str, a: ProviderAccount) needs { Theme } {
+    let title = if a.email.len() > 0 { a.email.clone() } else { a.label.clone() }
+    let parts: Vec<str> = []
+    if a.email.len() > 0 && a.label.len() > 0 && a.label != a.email { parts.push(a.label.clone()) }
+    if a.plan.len() > 0 { parts.push(a.plan.clone()) }
+    parts.push(if a.signed_in { "signed in" } else { "signed out" })
+    v.row("account-${a.id}", ui.Box { h: .Fixed(46.0), gap: 10.0, align: .Center }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(ui.Style { radius: 4.0, bg: if a.signed_in { ink(PRIMARY) } else { .None }, border_w: if a.signed_in { 0.0 } else { 1.5 }, border: ink(MUTED) }) })
+        name_and_note(mut v, title, SANS, 13.0, 20.0, std.text.join(parts, " · "))
+        if a.removable { icon_button(s, mut v, "remove", "trash", "Remove $title", .Provider(.RemoveAccount { slug: slug.clone(), account: a.id.clone() })) }
+    }
+}
+
+priv fn draw_provider(s: State, mut v: ui.View<Msg>, slug: str, replacing: bool) needs { Theme } {
+    let .Some(p) = provider_of(s, slug) else { return }
+    let signs_in = p.accounts is .Some(_) || p.kind == "signin" || p.login.len() > 0
+    let typing = !signs_in && p.kind == "key" && (!p.connected || replacing)
+    module_frame(s, mut v, p.label, "", DETAIL_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 12.0 }) { mut v =>
+            if s.me.role == "owner" || p.description.len() > 0 {
+                v.row("about", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                    let _ = draw_provider_mark(s, mut v, p.slug, 20.0)
+                    help_with(mut v, "text", p.description, "", DETAIL_W - 70.0)
+                }
+            }
+            if signs_in {
+                let accounts = p.accounts ?? []
+                v.col("accounts", ui.Box { gap: 4.0 }) { mut v =>
+                    if accounts.len() == 0 { wrapped(mut v, "none", "No accounts yet.") }
+                    for a in accounts { draw_provider_account(s, mut v, p.slug, a) }
+                }
+            } else if typing {
+                wrapped(mut v, "says", "Paste your API key.")
+                draw_secret_entry(s, mut v, "Paste ${if p.env_var.len() > 0 { p.env_var } else { "API key" }}", .Some(Msg.Provider(.SaveKey)))
+                if p.signup_url.len() > 0 {
+                    let site = if p.signup_url.starts_with("https://") { cut(p.signup_url, "https://".len(), p.signup_url.len()) } else { p.signup_url.clone() }
+                    while site.ends_with("/") { site = cut(site, 0, site.len() - 1) }
+                    ghost_with_icon(s, mut v, "site", "", "Get one at $site", "", .OpenLink(p.signup_url.clone()))
+                }
+            } else if p.kind == "key" { wrapped(mut v, "says", "An API key is saved.") } else {
+                wrapped(mut v, "says", if p.command.len() > 0 { "Run ${p.command} on the host to sign in." } else { "Sign-in is unavailable for this provider." })
+            }
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v =>
+        if signs_in { big_button(mut v, "sign-in", if s.me.role == "owner" { "Add an account" } else { "Add or refresh account" }, BUTTON, true, .Provider(.SignIn(p.slug.clone()))) } else if typing {
+            bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
+            big_button(mut v, "save", "Save key", PRIMARY, !s.set.provider.saving && s.secret.trim().len() > 0, .Provider(.SaveKey))
+        } else if p.kind == "key" {
+            bare_button(s, mut v, "remove", "", "Remove", true, .Provider(.Remove(p.slug.clone())))
+            v.spacer("between", .Fill, .Fixed(1.0))
+            big_button(mut v, "replace", "Replace key", BUTTON, true, .Provider(.Replace(p.slug.clone())))
+        }
+    }
+}
+
+priv fn add_row(s: State, mut v: ui.View<Msg>, key: str, label: str, done: bool, move msg: Msg, mark: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.row(key, ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center, style: v.style(ui.Style { radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+        v.on_click(move msg)
+        mark(mut v)
+        line_in(mut v, "name", label, 13.0, SANS, TEXT)
+        if done { icon_in(s, mut v, "done", "check_pink", 15.0, 1.0) }
+        icon_in(s, mut v, "arrow", "chevron_right", 14.0, 0.6)
+    }
+}
+
+priv fn draw_add_provider(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let owner = s.me.role == "owner"
+    let query = lower(typed_in(s, "provider-filter").trim())
+    module_frame(s, mut v, "Add a provider", "", DETAIL_W, false, false, { mut v =>
+        v.col("all", ui.Box { gap: 10.0 }) { mut v =>
+            typed_field(s, mut v, "provider-filter", "Search providers")
+            v.scroll("rows", ui.Box { h: .Hug, max_h: if owner { 320.0 } else { 360.0 }, gap: 2.0 }) { mut v =>
+                for p in s.set.providers ?? [] {
+                    if p.kind == "custom" || !(lower(p.label).contains(query) || lower(p.slug).contains(query) || lower(p.description).contains(query)) { continue }
+                    let straight = !owner && p.kind == "signin" && (p.accounts ?? []).len() == 0
+                    add_row(s, mut v, "add-${p.slug}", p.label, p.connected, .Provider(if straight { .SignIn(p.slug.clone()) } else { .Open(p.slug.clone()) })) { mut v =>
+                        if !draw_provider_mark(s, mut v, p.slug, 18.0) && !owner { icon_in(s, mut v, "mark", "plug", 18.0, 0.6) }
+                    }
+                }
+                if "openai-compatible".contains(query) || "openai compatible".contains(query) || (!owner && "custom".contains(query)) {
+                    v.row("line", ui.Box { pad: ui.Insets.xy(0.0, 4.0) }) { mut v => v.rect("rule", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: edge_on(CARD, 0.08) }) }) }
+                    add_row(s, mut v, "add-custom", "OpenAI-compatible", false, .Provider(.Custom(""))) { mut v => icon_in(s, mut v, "mark", "plug", 18.0, 1.0) }
+                }
+            }
+        }
+    }) { mut v => () }
+}
+
+priv fn tall_field(mut v: ui.View<Msg>, key: str, hint: str, value: str, send: |move str| -> Msg) needs { Theme } {
+    let st = large_style(mut v, value.len() == 0)
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed(36.0), style: st }, send)
+}
+
+@inline
+priv fn labelled(mut v: ui.View<Msg>, key: str, label: str, optional: bool, body: |mut ui.View<Msg>| -> ()) needs { Theme } {
+    v.col(key, ui.Box { gap: 6.0 }) { mut v =>
+        v.row("label", ui.Box { h: .Fixed(12.5), gap: 4.0, align: .Center }) { mut v =>
+            words_in(mut v, "text", label, 11.0, SANS_MEDIUM, TEXT)
+            if optional { words_in(mut v, "optional", "(optional)", 11.0, SANS, MUTED) }
+        }
+        body(mut v)
+    }
+}
+
+priv fn draw_custom_provider(s: State, mut v: ui.View<Msg>, slug: str) needs { Theme } {
+    let f = s.set.provider
+    let saved = provider_of(s, slug)
+    let has_key = saved is .Some(p) && p.has_key && !f.key_cleared
+    module_frame(s, mut v, if saved is .Some(p) { p.label.clone() } else { "OpenAI-compatible" }, "", CUSTOM_W, false, true, { mut v =>
+        v.col("all", ui.Box { gap: 14.0 }) { mut v =>
+            labelled(mut v, "name", "Provider name", false) { mut v =>
+                v.row("line", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    v.row("icon", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: edge_on(CARD, 0.08), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                        v.on_click(.Provider(.PickIcon))
+                        v.describe(0, "Choose icon")
+                        let art = if f.icon.len() > 0 { s.shots.lookup(FORM_ICON) } else { Option<Picture>.None }
+                        if art is .Some(p) { draw_icon_picture(mut v, "art", p, 24.0) } else { icon_in(s, mut v, "plus", "plus", 16.0, 0.6) }
+                    }
+                    tall_field(mut v, "typed", "Provider name", f.name) { move text => Msg.Provider(.Name(move text)) }
+                    if f.icon.len() > 0 { icon_button(s, mut v, "clear", "close", "Remove icon", .Provider(.DropIcon)) }
+                }
+            }
+            labelled(mut v, "url", "Base URL", false) { mut v => tall_field(mut v, "typed", "https://api.example.com/v1", f.url) { move text => Msg.Provider(.Url(move text)) } }
+            labelled(mut v, "key", "API key", true) { mut v =>
+                let hint = if has_key { "Saved. Paste a new key to replace it." } else { "Paste the API key" }
+                v.row("entry", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                    if s.secret_shown { tall_field(mut v, "value", hint, s.secret) { move text => Msg.Secret(move text) } } else { draw_hidden(s, mut v, hint, 36.0) }
+                    icon_button(s, mut v, "eye", if s.secret_shown { "eye_off" } else { "eye" }, "Toggle visibility", .ShowSecret)
+                    if has_key { ghost_with_icon(s, mut v, "clear", "", "Clear", "", .Provider(.ClearKey)) }
+                }
+            }
+            labelled(mut v, "models", "Model IDs", true) { mut v =>
+                for i in 0..f.models.len() {
+                    v.row("model-$i", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                        tall_field(mut v, "typed", "model-id", f.models[i]) { move text => Msg.Provider(.Model { at: i, text }) }
+                        icon_button(s, mut v, "remove", "close", "Remove model", .Provider(.DropModel(i)))
+                    }
+                }
+                v.row("add", ui.Box { w: .Hug, h: .Fixed(24.0), gap: 6.0, align: .Center, style: v.style(ui.Style { focus_look: .Button, radius: 12.0, pad: ui.Insets.xy(11.0, 0.0), hover_bg: edge_on(CARD, 0.06) }) }) { mut v =>
+                    v.on_click(.Provider(.AddModel))
+                    icon_in(s, mut v, "icon", "plus", 13.0, 1.0)
+                    words_in(mut v, "text", "Add model", 11.0, SANS_MEDIUM, TEXT)
+                }
+            }
+            if s.set.error.len() > 0 { problem(s, mut v, s.set.error) }
+        }
+    }) { mut v =>
+        if slug.len() > 0 {
+            bare_button(s, mut v, "remove", "", "Remove", !f.saving, .Provider(.Remove(slug.clone())))
+            v.spacer("between", .Fill, .Fixed(1.0))
+        }
+        bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)
+        big_button(mut v, "save", if f.saving { "Checking models…" } else if slug.len() > 0 { "Save" } else { "Add provider" }, PRIMARY, !f.saving, .Provider(.SaveCustom))
+    }
+}
+
+/// The field a new model's name is typed into.
+pub fn last_model_id(s: State) -> ui.Id { ui.Id.root().child("all").child("modal").child("place").child("panel").child("body").child("all").child("models").child("model-${std.num.max(s.set.provider.models.len(), 1) - 1}").child("typed") }
+
+pub fn draw_provider_dialog(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    match s.modal {
+        .Provider { slug, replacing } => draw_provider(s, mut v, slug, replacing),
+        .AddProvider => draw_add_provider(s, mut v),
+        .CustomProvider(slug) => draw_custom_provider(s, mut v, slug),
+        .ProviderSignIn { slug, step } => draw_provider_sign_in(s, mut v, slug, step),
+        _ => (),
+    }
+}

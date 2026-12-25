@@ -1,0 +1,136 @@
+/// Settings > MCP servers: list, add, remove, turn on and off, choose tools, test and sign in.
+namespace nako_server
+
+@derive(std.Json)
+priv struct McpList { servers: Vec<std.json.Value>, codex: bool }
+
+@derive(std.Json)
+priv struct McpName { name: str }
+
+@derive(std.Json)
+priv struct McpEnabled { enabled: bool }
+
+@derive(std.Json)
+priv struct McpPicks { tools: Vec<str>, on: Vec<str> }
+
+priv fn is_text(v: std.json.Value) -> bool { v is .Str { .. } }
+
+/// The add form, checked. Problems never repeat what was typed, since it may hold a key.
+priv fn read_server_form(req: http.Request) -> std.json.Value fails { Refused } {
+    let raw = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    let bad = Refused { status: 400, message: "bad server" }
+    if !raw.is_object() || nako_agent.tools.arg_text(raw, "name") == "" { fail bad }
+    for key in ["url", "command", "token"] { if raw.get_view(key) is .Some(v) && !(v is .Str { .. }) { fail refuse("bad server") } }
+    if raw.get_view("args") is .Some(v) {
+        if !v.is_array() { fail refuse("bad server") }
+        for i in 0..v.len() { if !is_text(v.at(i) ?? std.json.Value.Null) { fail refuse("bad server") } }
+    }
+    if (try raw.get("env")).ok() is .Some(v) {
+        if !v.is_object() { fail refuse("bad server") }
+        if v is .Object { values, .. } { for i in 0..values.len() { if !is_text(values.get(i)) { fail refuse("bad server") } } }
+    }
+    if (try raw.get("auth")).ok() is .Some(v) { if !is_text(v) && !(v.is_object() && nako_agent.tools.arg_opt(v, "type").is_some()) { fail refuse("bad server") } }
+    raw
+}
+
+/// Applies one edit to the saved settings and connects what changed. The write lock is taken before reading, so another server's edit isn't lost.
+priv fn save_servers(route: Route, name: str, req: http.Request, site: Site) -> str needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused } {
+    let (made, _) = sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { edit_servers(route, name, req)? } }?
+    follow_servers(site)?
+    made
+}
+
+/// Picks up servers that were added, changed or removed elsewhere: by another server on a shared home, in Modules, or with the vault. The rest stay connected.
+pub fn follow_servers(site: Site) needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error } {
+    let config = try { nako_gateway.get_config()?.root } catch { nako_gateway.Refused { .. } => return, err => fail err }
+    if module_servers(site, config) is .Some(managed) { nako_agent.tools.Servers.use_settings(config, managed) }
+}
+
+priv fn check_owner(config: std.json.Value, name: str) fails { Refused } { if nako_agent.mcp.managed_name(config) == Option<str>.Some(name.clone()) { fail refuse(nako_agent.mcp.IN_MODULES) } }
+
+priv fn edit_servers(route: Route, name: str, req: http.Request) -> (str, std.json.Value) needs { sql.Db } fails { sql.Error, Refused } {
+    let config = model_config()?
+    if !(route is .McpAdd) { check_owner(config, name)? }
+    let made = name.clone()
+    let next = try {
+        match route {
+            .McpAdd => { let (all, id) = nako_agent.mcp.add_server(config, read_server_form(req)?)?; check_owner(config, id)?; made = id; all }
+            .McpEnabled => nako_agent.mcp.enable_server(config, name, read_body<McpEnabled>(req, "Invalid request body")?.enabled)?,
+            .McpTools => { let picks = read_body<McpPicks>(req, "bad tool list")?; nako_agent.mcp.choose_tools(config, name, picks.tools, picks.on)? }
+            _ => nako_agent.mcp.remove_server(config, name)?,
+        }
+    } catch {
+        nako_agent.mcp.BadServer { why } => fail refuse(why),
+        Refused { status, message } => fail Refused { status, message },
+    }
+    try { nako_gateway.put_config(next)? } catch {
+        nako_gateway.Refused { .. } => fail refuse("These settings can't be saved"),
+        err => fail err,
+    }
+    (made, next)
+}
+
+pub fn answer_mcp(route: Route, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error, Refused }
+{
+    if !Gateway.online() { fail offline() }
+    if route is .McpCatalog { let none: Vec<McpName> = []; return json_reply(none) }
+    if route is .McpInstall { fail refuse("Installing MCP servers isn't available here") }
+    if route is .Mcp {
+        // Listed in the settings' own order.
+        let rows = nako_agent.tools.Servers.list()
+        let servers: Vec<std.json.Value> = []
+        let config = model_config()?
+        let mine = nako_agent.mcp.managed_name(config) ?? ""
+        for c in nako_agent.mcp.read_servers(config) {
+            if c.name == mine { continue }
+            for i in 0..rows.len() { let row = rows.at(i) ?? std.json.Value.Null; if nako_agent.tools.arg_text(row, "name") == c.name { servers.push(row) } }
+        }
+        return json_reply(McpList { servers, codex: false })
+    }
+    if route is .McpCancel {
+        nako_agent.tools.Servers.cancel_sign_in(path_param(req))
+        realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
+        return ok_reply()
+    }
+    if route is .McpFlow {
+        let flow = nako_agent.tools.Servers.sign_in_state(path_param(req))
+        if flow.is_null() { fail refuse("That sign-in expired. Start it again") }
+        return json_reply(flow)
+    }
+    let name = save_servers(route, if route is .McpAdd { "" } else { path_param(req) }, req, site)?
+    realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
+    if route is .McpAdd { json_reply(McpName { name }) } else { ok_reply() }
+}
+
+/// Runs on a worker, since a server may take as long as it likes.
+pub fn test_mcp(req: http.Request) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
+    let said = nako_agent.tools.Servers.try_out(path_param(req))
+    if said.get_view("ok").is_none() { fail refuse(nako_agent.tools.arg_text(said, "error")) }
+    json_reply(said)
+}
+
+/// Also on a worker: it asks the sign-in server first.
+pub fn start_mcp_signin(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { nako_agent.tools.Servers } fails { Refused } {
+    let name = path_param(req)
+    let back = "${site.web_origin()}/api/mcp/oauth/callback/"
+    std.url.encode_component(mut back, name)
+    let said = nako_agent.tools.Servers.sign_in(name, back)
+    if said.get_view("flow_id").is_none() { fail refuse(nako_agent.tools.arg_text(said, "error")) }
+    realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) }
+    json_reply(said)
+}
+
+/// Where the sign-in page sends the browser back.
+pub fn finish_mcp_signin(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { nako_agent.tools.Servers } {
+    let outcome = nako_agent.tools.Servers.finish(path_param(req), query_value(req, "code") ?? "", query_value(req, "state") ?? "", query_value(req, "error") ?? "", query_value(req, "iss") ?? "")
+    if outcome == "ok" { realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) } }
+    let status: u16 = match outcome { "ok" => 200, "failed" => 400, "rejected" => 409, _ => 404 }
+    let (title, line) = match outcome {
+        "ok" => ("Signed in", "You can close this tab and go back to Nako."),
+        "failed" => ("Sign-in didn't finish", "The server said no. Go back to Nako and try again."),
+        "rejected" => ("Sign-in already used", "This link was already used. Go back to Nako and try again."),
+        _ => ("Sign-in expired", "Go back to Nako and start it again."),
+    }
+    http.Response.text(status, "<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'><title>$title</title><body style='font:15px system-ui;margin:3rem auto;max-width:28rem;padding:0 1rem'><h1 style='font-size:20px'>$title</h1><p>$line</p>").with_content_type("text/html; charset=utf-8")
+}

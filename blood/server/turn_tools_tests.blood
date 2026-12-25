@@ -1,0 +1,61 @@
+/// Who may run a Portal chat's own tools when the call comes through a worker, and who is given the owner's file.
+namespace nako_server
+
+/// Asks the way a worker does, and answers what it hears back.
+priv fn ask_worker(desk: std.sync.Shared<std.sync.Mutex<Desk>>, posts: std.sync.Shared<std.sync.Mutex<nako_gateway.HostNews>>, job: nako_agent.turn.Job, name: str, args: str) -> str
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { nako_gateway.Refused }
+{
+    let ask = nako_gateway.OwnAsk { id: new_id(), turn: job.turn.clone(), session: job.context.session.clone(), name: name.clone(), args: nako_gateway.parse_json(args)? }
+    posts.with_mutex { mut n => n.own.push(ask.clone()) }
+    answer_own_asks(desk, posts)
+    posts.with_mutex({ mut n => match n.own.find({ a => a.id == ask.id }) { .Some(a) => match a.result { .Some(v) => v.encode(), .None => "waiting" }, .None => "gone" } })
+}
+
+test "a member can't change access through a worker or see the owner's file, and the owner can do both only by asking for it" {
+    let desk = std.sync.Shared.new_mutex(Desk.new())
+    defer std.sync.Shared.release_mutex(move desk)
+    let posts = std.sync.Shared.new_mutex(nako_gateway.HostNews {})
+    defer std.sync.Shared.release_mutex(move posts)
+    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
+        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
+        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
+            seed_team()?
+            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
+            std.sys.write_text("/home/OWNER.md", "OWNER-FILE")?
+            nako_agent.db.set_kv("portal:role:ann", "user")?
+            let add = r#"{"action":"add","list":"slack-users","ids":["UNEW"]}"#
+            let theirs = nako_agent.db.get_session(member_made("ann", "member", "topic")?)? ?? fail Refused { status: 500, message: "no chat" }
+            let _ = member_inbound(desk, jobs, setup, theirs, Inbound { session: theirs.id.clone(), chat: "topic", text: "add UNEW", files: [], id: .None, sender: nako_agent.db.Sender { kind: "user", id: .Some("member") } })?
+            let .Ok(member) = jobs.try_recv() else { fail Refused { status: 500, message: "no member turn" } }
+            let .Reply { request: seen, .. } = member.work else { fail Refused { status: 500, message: "not a model call" } }
+            assert !seen.system.contains("OWNER-FILE") && !seen.messages.any({ m => m.content.plain().contains("OWNER-FILE") })
+            assert sql"SELECT count(*) FROM messages WHERE instr(content, 'OWNER-FILE') > 0".scalar_opt<i64>()? == Option<i64>.Some(0)
+            assert ask_worker(desk, posts, member, "access_manage", add)?.contains("Unknown tool")
+
+            let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("mine"), user_id: .Some("owner") })?
+            let before: Option<nako_agent.turn.Job> = .None
+            for said in ["who can use slack?", "add UNEW to slack"] {
+                let sender = nako_agent.db.Sender { kind: "user", id: .Some("owner") }
+                let _ = begin(desk, jobs, setup, mine, "mine", Prompt { text: said.clone(), images: .None, said: said.clone() }, sender, .None, .None, .None)?
+                let .Ok(job) = jobs.try_recv() else { fail Refused { status: 500, message: "no owner turn" } }
+                let .Reply { request, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
+                assert request.messages.any({ m => m.content.plain().contains("OWNER-FILE") }) && !request.tools.any({ t => t.name == "access_manage" })
+                // A call left over from the turn before can't use the newer message.
+                if before is .Some(old) { assert ask_worker(desk, posts, old, "access_manage", add)?.contains("Chat unavailable") }
+                assert !(nako_agent.db.get_kv("access:default:slack-users")? ?? "").contains("UNEW")
+                before = .Some(job.clone())
+                let heard = ask_worker(desk, posts, job, "access_manage", add)?
+                // The ID must be in the owner's own latest message.
+                assert heard.contains("UNEW") == said.contains("UNEW")
+                assert (nako_agent.db.get_kv("access:default:slack-users")? ?? "").contains("UNEW") == said.contains("UNEW")
+                stop(desk, jobs, mine.id)?
+                assert ask_worker(desk, posts, job, "access_manage", add)?.contains("Chat unavailable")
+                while jobs.try_recv() is .Ok(_) {}
+            }
+        }
+    }
+}

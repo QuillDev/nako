@@ -1,0 +1,41 @@
+/// How many tasks each part of a server gets. A task past the machine's thread limit waits forever without an error, so they must all fit.
+namespace nako_gateway
+
+/// Workers for one chat platform: `chat` talks to it, `turns` runs model calls and tools.
+@derive(Copy, std.Eq)
+pub struct ChatCrew { pub chat: u64, pub turns: u64 }
+
+/// Workers for scheduled jobs: `runners` runs jobs a tool asked for, `turns` runs model calls and tools.
+@derive(Copy, std.Eq)
+pub struct CronCrew { pub runners: u64, pub turns: u64 }
+
+/// `workers` runs the model calls and tools of Portal chats. `readers` answers slow page requests, such as documents.
+@derive(Copy, std.Eq)
+pub struct Crews { pub workers: u64, pub readers: u64, pub chat: ChatCrew, pub cron: CronCrew }
+
+priv const MOST: Crews = Crews { workers: 64, readers: 32, chat: ChatCrew { chat: 8, turns: 32 }, cron: CronCrew { runners: 4, turns: 16 } }
+/// A job's turn holds a worker while it runs another job, so there are more of those than runners.
+priv const LEAST: Crews = Crews { workers: 4, readers: 4, chat: ChatCrew { chat: 2, turns: 2 }, cron: CronCrew { runners: 1, turns: 3 } }
+
+/// What a size takes. Each platform also has a task for its connection, and jobs have one for the clock.
+pub fn crew_tasks(c: Crews, chats: u64, jobs: bool) -> u64 { c.workers + c.readers + chats * (1 + c.chat.chat + c.chat.turns) + (if jobs { 1 + c.cron.runners + c.cron.turns } else { 0 }) }
+
+/// The fewest threads these can work with.
+pub fn least_threads(chats: u64, jobs: bool) -> u64 { crew_tasks(LEAST, chats, jobs) }
+
+/// `extra` out of `gap` of the way from `low` to `high`, rounded down.
+priv fn grow(low: u64, high: u64, extra: u64, gap: u64) -> u64 { low + (high - low) * extra / gap }
+
+/// Shares `room` threads between Portal chats, `chats` platforms and scheduled jobs. None when even the smallest crews don't fit.
+pub fn size_crews(room: u64, chats: u64, jobs: bool) -> Option<Crews> {
+    let least = crew_tasks(LEAST, chats, jobs)
+    if room < least { return .None }
+    let gap = crew_tasks(MOST, chats, jobs) - least
+    let extra = std.num.min<u64>(room - least, gap)
+    .Some(Crews {
+        workers: grow(LEAST.workers, MOST.workers, extra, gap),
+        readers: grow(LEAST.readers, MOST.readers, extra, gap),
+        chat: ChatCrew { chat: grow(LEAST.chat.chat, MOST.chat.chat, extra, gap), turns: grow(LEAST.chat.turns, MOST.chat.turns, extra, gap) },
+        cron: CronCrew { runners: grow(LEAST.cron.runners, MOST.cron.runners, extra, gap), turns: grow(LEAST.cron.turns, MOST.cron.turns, extra, gap) },
+    })
+}

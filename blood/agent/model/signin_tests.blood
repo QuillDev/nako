@@ -1,0 +1,15 @@
+namespace nako_agent.model
+
+priv fn prompt_text(provider: str, said: str) -> str {
+    match read_prompt(provider, said) { .Some(.Paste { url }) => url.clone(), .Some(.Code { code, page }) => "$code at $page", .None => "" }
+}
+
+test "a sign-in link is shown only once it is whole, and only from the provider's own site" {
+    let link = "https://claude.ai/oauth/authorize?code=true&x=1"
+    assert prompt_text("claude-subscription", "Open $link\n") == link
+    assert prompt_text("claude-subscription", "Open $link") == ""
+    assert prompt_text("claude-subscription", "Open https://claude.ai.evil.test/oauth/authorize?x=1\n") == ""
+    assert prompt_text("antigravity", "https://accounts.google.com/o/oauth2/v2/auth?a=b \n") == "https://accounts.google.com/o/oauth2/v2/auth?a=b"
+    assert prompt_text("openai-codex", "ABCD-EFGHI\nhttps://auth.openai.com/codex/device\n") == ""
+    assert prompt_text("openai-codex", "https://auth.openai.com/codex/device\n\u{1b}[94m  TEST-ABCDE\u{1b}[0m\n") == "TEST-ABCDE at https://auth.openai.com/codex/device"
+}

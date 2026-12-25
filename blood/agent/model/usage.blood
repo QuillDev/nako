@@ -1,0 +1,289 @@
+/// Settings > Usage: plan limits, credits and spending as the providers report them.
+namespace nako_agent.model
+
+@derive(std.Json)
+pub struct UsageLimit { pub label: str, pub used_percent: f64, pub resets_at: Option<str>, @std.Json(omit_empty: true) pub scope: Option<str> = .None }
+
+@derive(std.Json)
+pub struct UsageCredits { pub balance: f64, pub in_use: bool }
+
+@derive(std.Json)
+pub struct ResetOption { pub id: str, pub label: str, pub usable: bool, pub available: i64, @std.Json(omit_empty: true) pub expires_at: Option<str> }
+
+@derive(std.Json)
+pub struct UsageResets { pub account: str, pub available: i64, pub usable: bool, @std.Json(omit_empty: true) pub options: Option<Vec<ResetOption>> = .None }
+
+@derive(std.Json)
+pub struct UsageAccount {
+    pub label: str, pub windows: Vec<UsageLimit>, pub note: Option<str>,
+    @std.Json(omit_empty: true) pub credits: Option<UsageCredits> = .None, @std.Json(omit_empty: true) pub resets: Option<UsageResets> = .None,
+}
+
+/// Why usage couldn't be read or a reset wasn't used. The words can be shown to the owner.
+pub struct UsageFailed { pub why: str }
+
+priv struct Answered { status: u16, body: Option<std.json.Value> }
+
+priv fn is_good(a: Answered) -> bool { a.status >= 200 && a.status < 300 }
+
+/// Where a usage service is, for a server that may dial https itself.
+priv fn service_home(name: str) -> str {
+    match name { "chatgpt" => "https://chatgpt.com/backend-api", "elevenlabs" => "https://api.elevenlabs.io", _ => provider_home(name) }
+}
+
+/// One request to `<proxy>/<name>`, or to the service itself over https when the owner turned that on, sent once. Keys go to the proxy in clear
+/// text, so it must be on this machine. Redirects aren't followed.
+priv fn ask_service(reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    ask_service_up_to(1_000_000, reach, name, path, headers, body, limit_ms, cancel)?
+}
+
+/// `ask_service` for an answer of up to `most` bytes.
+priv fn ask_service_up_to(most: u64, reach: Reach, name: str, path: str, headers: Vec<(str, str)>, body: Option<str>, limit_ms: u64, cancel: std.tasks.CancelToken) -> Answered
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let base = if reach.proxy != "" { "${reach.proxy}/$name" } else { service_home(name) }
+    if (reach.proxy != "" && !is_local_proxy(reach.proxy)) || !may_dial(reach.secure, base) { fail UsageFailed { why: "This server needs the provider proxy to reach $name" } }
+    let url = "$base/$path"
+    let q = match body { .Some(raw) => http.ClientRequest.post(url).with_json_body(raw), .None => http.ClientRequest.get(url) }
+    provide { nako_tls.OpenSsl(reach.secure.test_ca) } {
+        // An error can hold the request, so it isn't repeated.
+        try {
+            for h in headers { q = q.with_header(h.0, h.1)? }
+            q = q.with_timeout(http.ClientTimeout { connect_ms: limit_ms, headers_ms: limit_ms, total_ms: limit_ms, idle_ms: limit_ms })
+            let s = http.HttpStream.open_with_cancel(q, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) }, cancel)?
+            defer http.HttpStream.close(move s)
+            let status = s.status()
+            let raw = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel)?)
+            Answered { status, body: (try std.json.Value.parse(raw)).ok() }
+        } catch { _ => fail UsageFailed { why: if body.is_some() { "The provider didn't confirm this. Refresh usage before trying again." } else { "The provider couldn't be reached" } } }
+    }
+}
+
+/// `Date.toISOString()`, or none for a missing time, 1970 or one out of range.
+priv fn iso_moment(ms: f64) -> Option<str> {
+    if !std.f64.is_finite(ms) || ms < 1.0 || ms > 9.2e12 { return .None }
+    let whole = ms.to_i64()
+    let rest = "${whole % 1000}"
+    .Some("${std.time.format_civil(std.time.utc(std.time.Timestamp { ns: whole * 1_000_000 }), "%Y-%m-%dT%H:%M:%S")}.${"0".repeat(3 - rest.len())}${rest}Z")
+}
+
+priv fn codex_limits(body: std.json.Value) -> Vec<UsageLimit> {
+    let out: Vec<UsageLimit> = []
+    for (key, usual) in [("primary_window", "Current session"), ("secondary_window", "Current week")] {
+        let row = at(at(body, "rate_limit"), key)
+        let used = at(row, "used_percent").as_f64() ?? continue
+        // A plan with only a weekly limit reports it as the primary one.
+        let seconds = at(row, "limit_window_seconds").as_f64() ?? 0.0
+        let label = if seconds == 18000.0 { "Current session" } else if seconds == 604800.0 { "Current week" } else { usual.clone() }
+        out.push(UsageLimit { label, used_percent: used, resets_at: match at(row, "reset_at").as_f64() { .Some(s) => iso_moment(s * 1000.0), .None => .None } })
+    }
+    out
+}
+
+priv fn flag_at(v: std.json.Value, key: str) -> Option<bool> { at(v, key).as_bool() }
+
+priv fn codex_credits(body: std.json.Value) -> Option<UsageCredits> {
+    let row = at(body, "credits")
+    let raw = at(row, "balance")
+    let balance = raw.as_f64() ?? (try std.num.parse_f64(nako_agent.text.trim(raw.as_str() ?? ""))).ok() ?? return .None
+    if !std.f64.is_finite(balance) || balance < 0.0 || flag_at(row, "unlimited") == .Some(true) { return .None }
+    let in_use = flag_at(at(body, "rate_limit"), "limit_reached") == .Some(true) && balance > 0.0 && flag_at(row, "has_credits") != .Some(false)
+        && flag_at(row, "overage_limit_reached") != .Some(true) && flag_at(at(body, "spend_control"), "reached") != .Some(true)
+    .Some(UsageCredits { balance, in_use })
+}
+
+/// Binds a confirmed reset to the login the page showed, even when its token names no workspace. People in one workspace share its ID, so the user is part of the key.
+priv fn codex_reset_account(login: Login) -> str {
+    let parts: Vec<str> = [p.clone() for p in [login.account.clone(), login.user.clone()] if p != ""]
+    if parts.len() > 0 { std.text.join(parts, ":") } else { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(login.key))) }
+}
+
+priv fn codex_headers(login: Login) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = [("authorization", "Bearer ${login.key}"), ("accept", "application/json"), ("user-agent", "nako-bun")]
+    if login.account != "" { out.push(("ChatGPT-Account-ID", login.account.clone())) }
+    out
+}
+
+/// Each ChatGPT login's limits. One that can't be read doesn't hide the others.
+pub fn codex_usages(reach: Reach, home: str, cancel: std.tasks.CancelToken) -> Vec<UsageAccount>
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { BadSignIns }
+{
+    let out: Vec<UsageAccount> = []
+    for login in all_codex_in(read_own("$home/auth.json")?, home)? {
+        out.push(try { UsageAccount { label: login.email.clone(), ..codex_usage(reach, live_codex(reach, login)?, cancel)? } } catch {
+            UsageFailed { .. } => UsageAccount { label: login.email.clone(), windows: [], note: .Some("Usage could not be read from ChatGPT") }
+        })
+    }
+    out
+}
+
+/// A ChatGPT plan's limits. `chatgpt` on the proxy is https://chatgpt.com/backend-api.
+priv fn codex_usage(reach: Reach, login: Login, cancel: std.tasks.CancelToken) -> UsageAccount
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    let r = ask_service(reach, "chatgpt", "wham/usage", codex_headers(login), .None, 15_000, cancel)?
+    if !is_good(r) { fail UsageFailed { why: "ChatGPT usage request failed (HTTP ${r.status})" } }
+    let body = r.body ?? fail UsageFailed { why: "ChatGPT sent an answer that can't be read" }
+    let windows = codex_limits(body)
+    let credits = codex_credits(body)
+    let left = at(at(body, "rate_limit_reset_credits"), "available_count").as_f64() ?? -1.0
+    let resets: Option<UsageResets> = if left >= 0.0 && left <= 9_007_199_254_740_991.0 && std.f64.floor(left) == left {
+        .Some(UsageResets { account: codex_reset_account(login), available: left.to_i64(), usable: left > 0.0 })
+    } else { .None }
+    UsageAccount { label: "", windows, note: if windows.len() > 0 || credits.is_some() { .None } else { .Some("Usage could not be read from ChatGPT") }, credits, resets }
+}
+
+priv fn live_codex(reach: Reach, login: Login) -> Login
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { UsageFailed }
+{
+    try { ready_login(reach, login)? } catch { ModelError { message: why, .. } => fail UsageFailed { why } }
+}
+
+/// Spends one of the ChatGPT account's resets and says so. Without `force` only a used-up window is reset.
+pub fn redeem_codex(reach: Reach, home: str, account: str, force: bool, cancel: std.tasks.CancelToken) -> str
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { UsageFailed }
+{
+    let missing = UsageFailed { why: "Refresh usage and select a linked ChatGPT account" }
+    let all = (try all_codex_in(read_own("$home/auth.json") ?? fail UsageFailed { why: "Could not read the provider credential file" }, home)).ok() ?? fail missing
+    let chosen = (all.find({ l => codex_reset_account(l) == account }) ?? fail UsageFailed { why: "Refresh usage and select a linked ChatGPT account" }).clone()
+    let login = live_codex(reach, chosen)?
+    // auth.json may have changed since. A reset is never spent on someone else's plan.
+    if login.account != chosen.account || login.user != chosen.user { fail UsageFailed { why: "Refresh usage and select a linked ChatGPT account" } }
+    let now = codex_usage(reach, login, cancel)?
+    let usable = match now.resets { .Some(r) => r.usable, .None => false }
+    if !usable { fail UsageFailed { why: "No ChatGPT reset credits are available" } }
+    if !force && !now.windows.any({ w => w.used_percent >= 100.0 }) { fail UsageFailed { why: "Confirm before using a reset on a window with allowance remaining" } }
+    defer ClaudePool.forget(codex_source(home, chosen.id))
+    let ask = obj([("redeem_request_id", t(request_uuid()?))]).encode()
+    let r = ask_service(reach, "chatgpt", "wham/rate-limit-reset-credits/consume", codex_headers(login), .Some(ask), 15_000, cancel)?
+    if !is_good(r) { fail UsageFailed { why: "ChatGPT reset request failed (HTTP ${r.status})" } }
+    let why = match field(r.body ?? .Null, "code") {
+        "reset" => return "ChatGPT limits reset.",
+        "nothing_to_reset" => "ChatGPT reported no limits to reset",
+        "no_credit" => "No ChatGPT reset credits remain",
+        "already_redeemed" => "ChatGPT already processed this reset",
+        _ => "ChatGPT did not confirm the reset",
+    }
+    fail UsageFailed { why }
+}
+
+priv fn request_uuid() -> str needs { std.sys.Random } fails { UsageFailed } {
+    let out = ""
+    (std.Uuid.v4() ?? fail UsageFailed { why: "Couldn't make a request id" }).push_text(mut out)
+    out
+}
+
+/// `Number.toFixed(2)`, which rounds the exact value rather than its shortest form.
+priv fn two_places(x: f64) -> str {
+    if x < 0.0 { return "-${two_places(-x)}" }
+    let scaled = x * 100.0
+    let missed = std.f64.fma(x, 100.0, -scaled)
+    let cents = std.f64.floor(scaled)
+    let over = scaled - cents
+    if over > 0.5 || (over == 0.5 && missed >= 0.0) { cents += 1.0 }
+    let n = cents.to_i64()
+    "${n / 100}.${if n % 100 < 10 { "0" } else { "" }}${n % 100}"
+}
+
+/// OpenRouter reports dollars rather than limits that reset.
+pub fn openrouter_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let read = [std.json.Value.Null, std.json.Value.Null]
+    let paths = ["credits", "key"]
+    for i in 0..2 {
+        let headers: Vec<(str, str)> = [("authorization", "Bearer $key"), ("accept", "application/json")]
+        if (try ask_service(reach, "openrouter", paths[i], headers, .None, 10_000, cancel)).ok() is .Some(r) && is_good(r) { read[i] = at(r.body.clone() ?? .Null, "data") }
+    }
+    let (credits, about) = (read[0].clone(), read[1].clone())
+    let parts: Vec<str> = []
+    if at(credits, "total_credits").as_f64() is .Some(total) && at(credits, "total_usage").as_f64() is .Some(spent) { parts.push("Credit balance $$${two_places(total - spent)}") }
+    if at(about, "limit").as_f64() is .Some(limit) && at(about, "limit_remaining").as_f64() is .Some(left) { parts.push("Key allowance $$${two_places(left)} of $$${two_places(limit)} remaining") }
+    if at(about, "usage").as_f64() is .Some(spent) { parts.push("Key spending $$${two_places(spent)} total") }
+    UsageAccount { label: "", windows: [], note: .Some(if parts.len() > 0 { std.text.join(parts, " · ") } else { "OpenRouter usage could not be read" }) }
+}
+
+/// 1234567 as 1,234,567.
+priv fn grouped(x: f64) -> str {
+    if x < 0.0 { return "-${grouped(-x)}" }
+    let digits = "${std.f64.round(x).to_i64()}"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+/// ElevenLabs counts characters per billing month.
+pub fn elevenlabs_usage(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> UsageAccount needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } {
+    let body = std.json.Value.Null
+    if (try ask_service(reach, "elevenlabs", "v1/user/subscription", [("xi-api-key", key.clone()), ("accept", "application/json")], .None, 10_000, cancel)).ok() is .Some(r) && is_good(r) { body = r.body.clone() ?? .Null }
+    let unread = UsageAccount { label: "", windows: [], note: .Some("ElevenLabs usage could not be read") }
+    let used = at(body, "character_count").as_f64() ?? return unread
+    let limit = at(body, "character_limit").as_f64() ?? 0.0
+    if limit == 0.0 { return unread }
+    let resets_at = iso_moment((at(body, "next_character_count_reset_unix").as_f64() ?? 0.0) * 1000.0)
+    UsageAccount { label: "", windows: [UsageLimit { label: "Current month", used_percent: std.f64.min(100.0, used / limit * 100.0), resets_at }], note: .Some("${grouped(used)} of ${grouped(limit)} characters") }
+}
+
+/// "claude-fable-5-2" or "Fable" as "Fable".
+priv fn short_model(scope: str) -> str {
+    let name = if std.text.ascii_lower_str(scope).starts_with("claude-") { scope[7..].clone() } else { scope.clone() }
+    let end = std.text.skip_bytes(name, 0, { c => c < '0' || c > '9' })
+    if end < name.len() {
+        name = name[..end].clone()
+        while name.ends_with("-") || name.ends_with(" ") { name = name[..name.len() - 1].clone() }
+    }
+    if name == "" { return name }
+    let first = std.text.decode_char(name, 0).len
+    "${std.text.upper(name[..first])}${name[first..]}"
+}
+
+/// A Claude login's row. A limit for one model comes after the account's own.
+pub fn claude_row(login: ClaudeLogin, limits: Vec<UsageWindow>) -> UsageAccount needs { std.sys.Fs } fails { BadSignIns } {
+    let windows: Vec<UsageLimit> = []
+    for scoped in [false, true] {
+        for w in limits { if (w.scope != "") == scoped { windows.push(UsageLimit { label: w.label.clone(), used_percent: w.percent, resets_at: w.resets_at.clone(), scope: if scoped { .Some(short_model(w.scope)) } else { .None } }) } }
+    }
+    let label = if login.token != "" { "Claude" } else { claude_who(login.source)?.label }
+    UsageAccount { label, windows, note: if windows.len() > 0 { .None } else { .Some("Usage could not be read from Claude Code") } }
+}
+
+priv struct ClaudeWho { label: str, identity: str, organization: str, token: str }
+
+/// Who a login in a folder belongs to.
+priv fn claude_who(source: str) -> ClaudeWho needs { std.sys.Fs } fails { BadSignIns } {
+    let info = section(read_own("${std.path.parent(source) ?? ""}/.claude.json")?, "oauthAccount")
+    let login = section(read_own(source)?, "claudeAiOauth")
+    let email = text_at(info, "emailAddress")
+    let organization = text_at(info, "organizationUuid")
+    let who = first_of([text_at(info, "accountUuid"), std.text.lower(email)])
+    let pair: Vec<str> = [who.clone(), organization.clone()]
+    ClaudeWho { label: first_of([email, "Claude"]), identity: if who == "" { "" } else { std.json.encode(pair) }, organization, token: text_at(login, "accessToken") }
+}
+
+/// Every login of one person that reports usage.
+pub struct UsageLogins { pub claude: Vec<ClaudeLogin>, pub codex: bool, pub agy: str, pub openrouter: str }
+
+pub fn owner_usage_logins(home: str, config: std.json.Value) -> UsageLogins needs { std.sys.Fs, nako_agent.tools.ToolState } {
+    UsageLogins { claude: claude_logins(home, config), codex: codex_login(home).is_some(), agy: nako_agent.tools.which("agy"), openrouter: setting(home, key_names("openrouter")) }
+}
+
+/// Only from the member's own folder and vault. Broken files there refuse everything.
+pub fn member_usage_logins(home: str) -> UsageLogins needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { BadSignIns, nako_agent.vault.BadToken } {
+    let _ = own_custom(home)?
+    let keys = nako_agent.vault.read_values(home)?
+    UsageLogins {
+        claude: [ClaudeLogin { member: true, ..l.clone() } for l in folder_logins(home, .Null)], codex: codex_login(home).is_some(),
+        agy: if agy_saved(home)?.len() > 0 { nako_agent.tools.which("agy") } else { "" }, openrouter: value_of(keys, key_names("openrouter")[0]),
+    }
+}
+
+/// Changes whenever a member's keys, custom providers or Antigravity account do.
+pub fn member_revision(home: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { BadSignIns, nako_agent.vault.BadToken } {
+    let parts: Vec<str> = [if std.sys.Fs.exists("$home/providers.json") ?? true { std.sys.Fs.read_text("$home/providers.json") ?? fail BadSignIns {} } else { "" }]
+    for k in nako_agent.vault.read_values(home)? { parts.push(k.name.clone()); parts.push(k.value.clone()) }
+    for a in agy_saved(home)? { parts.push(a.email.clone()) }
+    std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(std.json.encode(parts))))
+}

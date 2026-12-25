@@ -1,0 +1,102 @@
+/// One streamed call to a provider. https:// is dialed only when the owner turned it on. Otherwise it is left to a local proxy.
+namespace nako_agent.model
+
+priv const ANTHROPIC_BETAS: str = "interleaved-thinking-2025-05-14,fine-grained-tool-streaming-2025-05-14"
+
+priv fn url_part(s: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(s) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' { out.push_byte(b) }
+        else { out.push("%"); out.push(std.text.ascii_upper_str(std.text.to_hex([b]))) }
+    }
+    out
+}
+
+priv fn build(route: Route, r: Request) -> http.ClientRequest fails { http.InvalidHeader } {
+    let base = route.base_url.clone()
+    while base.ends_with("/") { base = base[..base.len() - 1].clone() }
+    let path = match route.wire {
+        .Chat => "/chat/completions",
+        .Responses | .Codex => "/responses",
+        .Anthropic => "/v1/messages",
+        .Gemini => "/v1beta/models/${url_part(if route.model.starts_with("models/") { route.model[7..].clone() } else { route.model.clone() })}:streamGenerateContent?alt=sse",
+    }
+    let q = http.ClientRequest.post("$base$path").with_json_body(request_body(route, r)).with_header("accept", "text/event-stream")?
+    q = match route.wire {
+        .Anthropic => q.with_header("x-api-key", route.key)?.with_header("anthropic-version", "2023-06-01")?.with_header("anthropic-beta", ANTHROPIC_BETAS)?,
+        .Gemini => q.with_header("x-goog-api-key", route.key)?,
+        // A server of the owner's own may need no key.
+        .Chat if route.key == "" => q,
+        _ => q.with_header("authorization", "Bearer ${route.key}")?,
+    }
+    if route.wire == .Codex {
+        q = q.with_header("originator", "nako-agent")?.with_header("user-agent", "nako-bun")?
+        // The Codex backend keeps a chat's prompt cache on the server this header picks.
+        if r.session != "" { q = q.with_header("session_id", r.session)? }
+        if route.account != "" { q = q.with_header("ChatGPT-Account-ID", route.account)? }
+    }
+    if route.provider == "openrouter" { q = q.with_header("HTTP-Referer", "https://portal.nakode.moe")?.with_header("X-Title", "Nako")? }
+    q
+}
+
+priv fn transport_error(e: http.ClientError) -> ModelError {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Cancelled => ModelError { kind: .Interrupted, message: "Interrupted" },
+            .Insecure | .InvalidUrl { .. } | .InvalidHeader { .. } => ModelError { kind: .Other, message: std.text.show(e) },
+            _ => ModelError { kind: .Connection, message: std.text.show(e) },
+        },
+        .Response { .. } => ModelError { kind: .Connection, message: std.text.show(e) },
+    }
+}
+
+/// Streams one reply into `emit`. Firing `cancel` ends it with an Interrupted error.
+pub fn stream_reply(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, ClaudePool } fails { ModelError }
+{
+    if route.guarded { stream_guarded(route, r, cancel) { e => emit(e) }? } else if route.login_home == "" || route.problem != "" { stream_once(route, r, cancel) { e => emit(e) }? } else { stream_codex(route, r, cancel) { e => emit(e) }? }
+}
+
+/// A member's own address. It is checked again here, and an error keeps only its status, since the page could echo the key.
+priv fn stream_guarded(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    if !is_member_address(route.base_url) { fail ModelError { kind: .Other, message: "Use a public HTTPS URL for a custom provider." } }
+    try { provide { PublicHosts } { stream_once(route, r, cancel) { e => emit(e) }? } } catch {
+        ModelError { kind: .Http, status, retry_after, .. } => fail http_error(route.provider, status, "", retry_after)
+        ModelError { kind: .Interrupted, message, .. } => fail ModelError { kind: .Interrupted, message }
+        ModelError { kind, .. } => fail ModelError { kind, message: "Could not reach the custom provider over HTTPS." }
+    }
+}
+
+priv fn stream_once(route: Route, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { ModelError }
+{
+    if route.problem != "" { fail ModelError { kind: .Other, message: route.problem.clone() } }
+    if !may_dial(route.secure, route.base_url) { fail ModelError { kind: .Other, message: "This server can't connect to ${route.provider} directly" } }
+    provide { nako_tls.OpenSsl(route.secure.test_ca) } {
+        let request = try { build(route, r)? } catch { _ => fail ModelError { kind: .Other, message: "The ${route.provider} key can't be sent as a header" } }
+        // Codex can stall while thinking; the rest may think quietly for longer.
+        let idle: u64 = if route.wire == .Codex { 240_000 } else { 600_000 }
+        request = request.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: idle, total_ms: if route.guarded { 300_000 } else { 0 }, idle_ms: idle })
+        try {
+            let s = http.HttpStream.open_with_cancel(request, http.StreamConfig { allow_http: true, allow_private_ips: true }, cancel)?
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() {
+                let body = std.text.from_utf8_lossy(s.read_all_bytes_with_cancel(cancel) ?? [])
+                let after: Option<i64> = match s.header("retry-after") { .Some(raw) => (try std.num.parse_i64(raw)).ok(), .None => .None }
+                fail http_error(route.provider, s.status().to_i64(), body, after)
+            }
+            let parser = http.SseParser.new()
+            let d = Decoder.new(route.provider, route.wire)
+            while s.next_sse_with_cancel(mut parser, cancel)? is .Some(event) {
+                if event.data == "[DONE]" { break }
+                for e in d.read(event.data, event.event)? { emit(e) }
+            }
+            for e in d.finish() { emit(e) }
+        } catch {
+            ModelError { kind, message, status, body, retry_after, limit_bytes } => fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+            e => fail transport_error(e)
+        }
+    }
+}

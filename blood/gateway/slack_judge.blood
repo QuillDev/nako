@@ -1,0 +1,120 @@
+/// Asks a model whether an untagged Slack message is for Nako. The database thread picks the model, and a worker asks it.
+namespace nako_gateway
+
+/// What the judge runs on, and the channel's rules as it may see them.
+pub struct JudgeSetup { pub model: nako_agent.model.TurnModel, pub rules: str }
+
+priv const JUDGE_TIME: u64 = 20_000_000_000
+
+/// The preset picked for the judge, else what the chat itself runs on.
+priv fn judge_pick(c: Config, key: str, source: str, chat: str, session: str, pin: nako_agent.model.Pin) -> nako_agent.model.Pin needs { sql.Db } fails { sql.Error, Refused } {
+    let row: Option<nako_agent.db.Session> = if session == "" { .None } else { nako_agent.db.get_session(session)? }
+    if session != "" {
+        let ours = row is .Some(r) && r.account_id == "default" && (r.user_id ?? "") != "member" && r.source == source && (source == "portal" || (r.chat_id ?? "") == chat)
+        if !ours { fail Refused { why: "Chat unavailable" } }
+    }
+    let preset = nako_agent.db.get_kv(key)? ?? ""
+    if preset != "" {
+        for p in nako_agent.model.read_presets()? { if p.id == preset { return nako_agent.model.Pin { provider: p.provider.clone(), model: p.model.clone(), effort: p.effort.clone() } } }
+    }
+    let .Some(own) = row else { return pin.clone() }
+    let provider = own.provider.clone() ?? ""
+    let model = own.model.clone() ?? ""
+    let pinned = if provider == "" && model == "" { pin.clone() } else { nako_agent.model.Pin { provider, model } }
+    let effort = nako_agent.db.get_kv("session_effort:$session")? ?? ""
+    if effort == "" { effort = pinned.effort.clone() }
+    if effort == "" { effort = json_text(json_get(c.root, "model"), "reasoning_effort") ?? "" }
+    nako_agent.model.Pin { provider: pinned.provider.clone(), model: pinned.model.clone(), effort }
+}
+
+/// A subscription reached through someone's own address could show the chat to another service.
+priv fn judge_may_use(c: Config, r: nako_agent.model.Route) -> bool {
+    if r.problem != "" || r.agy.is_some() { return false }
+    if r.provider != "openai-codex" && r.provider != "claude-subscription" { return true }
+    !["model", "fallback_model"].any({ key =>
+        let m = json_get(c.root, key)
+        (json_text(m, "base_url") ?? "") != "" && nako_agent.model.canonical_provider(json_text(m, "provider") ?? "") == r.provider
+    })
+}
+
+/// The models that may judge, in order.
+priv fn judge_routes(reach: nako_agent.model.Reach, c: Config, pick: nako_agent.model.Pin) -> Vec<nako_agent.model.Route>
+    needs { std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { nako_agent.vault.BadToken }
+{
+    if reach.fixed is .Some(only) { return [only.clone()] }
+    let routes: Vec<nako_agent.model.Route> = []
+    let provider = nako_agent.model.canonical_provider(pick.provider)
+    let standard = nako_agent.model.default_routes(reach, c.root, false)?
+    if provider != "" && provider != "auto" && pick.model != "" {
+        // One of the default routes keeps its own address.
+        let known = standard.find({ r => r.provider == provider && r.model == pick.model })
+        if known is .None { known = nako_agent.model.route_to(reach, c.root, provider, pick.model, "", "")? }
+        if known is .Some(r) { routes.push(r.clone()) }
+    }
+    for r in standard { if !routes.any({ o => o.provider == r.provider && o.model == r.model }) { routes.push(r.clone()) } }
+    routes.retain { r => judge_may_use(c, r) }
+    for r in mut routes { if r.claude is .Some(plan) { let locked = plan.clone(); locked.locked = true; r.claude = .Some(locked) } }
+    routes
+}
+
+/// What judges a Drive comment. `session` is the file's chosen chat, or "" when it has none. None when no model may judge.
+pub fn comment_judge(reach: nako_agent.model.Reach, session: str) -> Option<nako_agent.model.TurnModel>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused, nako_agent.vault.BadToken }
+{
+    let c = get_config()?
+    let pick = judge_pick(c, "comment_judge_preset:default", "portal", "", session, nako_agent.model.Pin {})?
+    let routes = judge_routes(reach, c, pick)?
+    if routes.len() == 0 { .None } else { .Some(nako_agent.model.TurnModel { routes, effort: pick.effort.clone() }) }
+}
+
+/// None when no model may judge, so the local rules decide. `hide` takes saved secrets out of the rules.
+priv fn judge_setup(reach: nako_agent.model.Reach, chat: str, session: str, rules: str, hide: bool) -> Option<JudgeSetup>
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, nako_agent.vault.BadToken }
+{
+    let c = get_config()?
+    let pick = judge_pick(c, "slack_judge_preset:default", "slack", chat, session, channel_pin(c, chat))?
+    let routes = judge_routes(reach, c, pick)?
+    if routes.len() == 0 { std.sys.Stdio.eprintln("slack judge: no eligible model. Pick a model for the Slack judge in Settings. Using local rules."); return .None }
+    let shown = if hide { nako_agent.vault.redact(rules, nako_agent.vault.read_secrets(reach.home)?) } else { rules.clone() }
+    .Some(JudgeSetup { model: nako_agent.model.TurnModel { routes, effort: pick.effort.clone() }, rules: shown })
+}
+
+/// RESPOND or SKIP alone on the first line, then the reason.
+priv fn read_verdict(text: str) -> Option<SlackVerdict> {
+    let lines = nako_agent.text.trim(text).split("\n")
+    let word = std.text.upper(nako_agent.text.trim(lines[0]))
+    if word != "RESPOND" && word != "SKIP" { return .None }
+    .Some(SlackVerdict { respond: word == "RESPOND", reason: nako_agent.text.trim(std.text.join(lines.slice(1, lines.len()), " ")) })
+}
+
+/// Asks within the time limit, or until `over` is stopped. `allowed` is asked before every model call.
+priv fn run_judge(model: nako_agent.model.TurnModel, session: str, source: str, system: str, prompt: str, over: str, allowed: () -> bool from { allowed }) -> ModelSaid
+    needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let request = nako_agent.model.Request {
+        session: session.clone(), source: source.clone(), system: system.clone(), messages: [nako_agent.model.ChatMessage { role: "user", content: .Text { text: prompt.clone() } }],
+        max_tokens: .Some(2048), effort: model.effort.clone(),
+    }
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch_until(over, call, std.sys.Clock.now() + JUDGE_TIME)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    ask_models(model.routes, request, call.token(), allowed)
+}
+
+/// Whether to act on a Drive comment, and the tokens it took. None when it couldn't decide.
+pub fn judge_comment(model: nako_agent.model.TurnModel, session: str, system: str, text: str, over: str) -> (Option<SlackVerdict>, Vec<ModelUse>)
+    needs { ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let said = run_judge(model, session, "drive", system, text, over, { => true })
+    (match said.text { .Some(t) => read_verdict(t), .None => .None }, said.used.clone())
+}
+
+pub layer SlackJudge.Live: SlackJudge needs { SlackDesk, ReplyModel, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    fn judge(brief: JudgeBrief) -> Option<SlackVerdict> {
+        let setup = brief.setup.clone() ?? return .None
+        let said = run_judge(setup.model, brief.session, "slack", brief.system, brief.prompt, SLACK_REPLIES, { => (SlackDesk.ask(.MayJudge { plan: brief.plan.clone() }) ?? SlackAnswer.No) is .Yes })
+        if brief.session != "" && said.used.len() > 0 { let _ = try SlackDesk.ask(.JudgeUsed { session: brief.session.clone(), used: said.used.clone() }) }
+        read_verdict(said.text ?? return .None)
+    }
+}

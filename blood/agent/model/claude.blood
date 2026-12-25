@@ -1,0 +1,538 @@
+/// The Claude subscription, through the owner's own `claude` command. Claude Code only writes the reply: Nako runs the tools.
+namespace nako_agent.model
+
+pub struct ClaudePlan {
+    pub home: str,
+    pub logins: Vec<ClaudeLogin>,
+    /// For shared chats: message text can't make Claude Code read or attach files of this machine.
+    pub locked: bool = false,
+    /// What was saved for this chat: the login it uses, and how long its cache lives.
+    pub login: str = "",
+    pub cache: str = "",
+}
+
+/// Something about a chat's Claude use to save. Workers can't write to the database.
+pub enum ClaudeNote { Cache { key: str, value: str }, Login { key: str, first: str, eligible: Vec<str> } }
+
+pub fn save_claude_note(note: ClaudeNote) needs { sql.Db } fails { sql.Error } {
+    match note {
+        .Cache { key, value } => nako_agent.db.set_kv(key, value)?,
+        .Login { key, first, eligible } => { let _ = nako_agent.db.claim_claude_account(key, first, eligible)? }
+    }
+}
+
+/// Adds what the chat saved to its Claude and ChatGPT routes.
+pub fn recall_claude(mut routes: Vec<Route>, session: str) needs { sql.Db } fails { sql.Error } {
+    if session == "" { return }
+    for r in mut routes {
+        if r.wire == .Codex && r.login_home != "" { r.pinned = nako_agent.db.get_kv(nako_agent.db.pair_key("codex_account", r.login_home, session))? ?? "" }
+        let held = r.claude.clone()
+        if held is .Some(plan) {
+            let next = plan.clone()
+            next.login = nako_agent.db.get_kv(nako_agent.db.pair_key("claude_account", plan.home, session))? ?? ""
+            next.cache = nako_agent.db.get_kv(nako_agent.db.pair_key("claude_cache", plan.home, session))? ?? ""
+            r.claude = .Some(next)
+        }
+    }
+}
+
+priv const LOCKED_SETTINGS: str = r#"{"disableAllHooks":true,"claudeMdExcludes":["/**"],"enabledPlugins":{"cc-plugin-agents-md@builtin":false,"cc-plugin-privacy@builtin":false,"cc-plugin-plugin-authoring@builtin":false,"cc-plugin-verbs@builtin":false}}"#
+priv const NOT_DONE: str = "Claude Code did not complete the request. Check the Claude subscription and CLI."
+/// How long an answered Claude Code process may take to leave before it is killed.
+priv const LEAVE_NS: u64 = 10_000_000_000
+
+priv fn claude_error(why: str) -> ModelError { ModelError { kind: .Other, message: why.clone() } }
+priv fn stopped_error() -> ModelError { ModelError { kind: .Interrupted, message: "Interrupted" } }
+
+/// Only the search path is shared with a member's program, never the owner's keys, proxies or settings.
+priv fn member_env(login: ClaudeLogin) -> Vec<str> needs { nako_agent.tools.ToolState } {
+    let folder = std.path.parent(login.source) ?? "/"
+    let env = nako_agent.tools.ToolState.env()
+    env.retain { entry => entry.starts_with("PATH=") }
+    for entry in ["HOME=$folder", "TMPDIR=$folder", "CLAUDE_CODE_SAFE_MODE=1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1"] { env.push(entry.clone()) }
+    env
+}
+
+priv fn login_env(login: ClaudeLogin, max_tokens: Option<i64>) -> Vec<str> needs { nako_agent.tools.ToolState } {
+    let env = if login.member { member_env(login) } else { nako_agent.tools.ToolState.env() }
+    let dropped = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+        "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_DISABLE_AUTO_MEMORY", "CLAUDE_CODE_DISABLE_CLAUDE_MDS", "ENABLE_TOOL_SEARCH", "DISABLE_AUTO_COMPACT"]
+    env.retain { entry => !dropped.any({ key => entry.starts_with("$key=") }) }
+    env.push(if login.token != "" { "CLAUDE_CODE_OAUTH_TOKEN=${login.token}" } else { "CLAUDE_CONFIG_DIR=${std.path.parent(login.source) ?? "/"}" })
+    // Nako shortens chats itself. Claude Code would drop history on its own.
+    for entry in ["CLAUDE_CODE_DISABLE_AUTO_MEMORY=1", "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1", "ENABLE_TOOL_SEARCH=false", "DISABLE_AUTO_COMPACT=1"] { env.push(entry.clone()) }
+    if max_tokens is .Some(n) { env.retain { entry => !entry.starts_with("CLAUDE_CODE_MAX_OUTPUT_TOKENS=") }; env.push("CLAUDE_CODE_MAX_OUTPUT_TOKENS=$n") }
+    env
+}
+
+priv fn temp_root() -> str needs { nako_agent.tools.ToolState } {
+    for entry in nako_agent.tools.ToolState.env() { if entry.starts_with("TMPDIR=") && entry.len() > 7 { return std.path.normalize(entry[7..].clone()) } }
+    "/tmp"
+}
+
+priv fn start_claude(args: Vec<str>, env: Vec<str>, cwd: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("claude")
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    std.sys.spawn_io(cmd, options)?
+}
+
+/// Lines read so far from a process, and whether it has closed its output.
+priv struct Lines { raw: std.bytes.Bytes, at: u64 = 0, ended: bool = false }
+
+priv fn read_more(mut child: std.sys.IoChild, mut lines: Lines, wait_ns: u64) {
+    if lines.ended { return }
+    let quiet = try { child.read_stdout_within(mut lines.raw, wait_ns)? == 0 } catch { std.sys.IoError { kind, .. } => !(kind is .TimedOut) }
+    if quiet { lines.ended = true }
+}
+
+/// The next whole line. None once the output ended.
+priv fn next_line(mut child: std.sys.IoChild, mut lines: Lines, cancel: std.tasks.CancelToken) -> Option<str> needs { std.tasks.Tasks } fails { ModelError } {
+    let from = lines.at
+    while true {
+        if cancel.is_cancelled() { fail stopped_error() }
+        let size = lines.raw.len()
+        let end = std.bytes.find_byte(lines.raw.view_of(), from, size, '\n')
+        if end < size || (lines.ended && lines.at < size) {
+            let line = std.text.from_utf8_lossy(lines.raw.view_of()[lines.at..end])
+            lines.at = std.num.min(end + 1, size)
+            if lines.at == size { lines.raw = std.bytes.Bytes.new(); lines.at = 0 }
+            return .Some(line)
+        }
+        if lines.ended { return .None }
+        from = size
+        read_more(mut child, mut lines, 50_000_000)
+    }
+    .None
+}
+
+/// Writes to the process while reading what it says, so neither side waits on a full pipe. False when it stopped listening.
+priv fn send_line(mut child: std.sys.IoChild, mut lines: Lines, line: str, cancel: std.tasks.CancelToken) -> bool needs { std.tasks.Tasks } fails { ModelError } {
+    let bytes = std.bytes.of_str(line)
+    let sent: u64 = 0
+    while sent < bytes.len() {
+        if cancel.is_cancelled() { fail stopped_error() }
+        let wrote: Option<u64> = try { .Some(child.write_some(bytes[sent..])?) } catch { std.sys.IoError { kind, .. } => if kind is .WouldBlock { .Some(0) } else { .None } }
+        let .Some(n) = wrote else { return false }
+        sent += n
+        if n == 0 {
+            if lines.ended { return false }
+            read_more(mut child, mut lines, 5_000_000)
+        }
+    }
+    true
+}
+
+priv fn read_frame(line: str) -> std.json.Value fails { ModelError } {
+    std.json.Value.parse(line) ?? fail claude_error("Claude Code sent a line that isn't JSON")
+}
+
+/// Asks Claude Code one question without starting a chat. Null when it doesn't answer within 5 seconds.
+priv fn ask_claude(login: ClaudeLogin, id: str, question: str, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let args: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", "", "--setting-sources", "", "--disable-slash-commands", "--no-session-persistence"]
+    let child = start_claude(args, login_env(login, .None), if login.member { std.path.parent(login.source) ?? "/" } else { temp_root() }) ?? return .Null
+    let lines = Lines { raw: std.bytes.Bytes.new() }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let _ = (try send_line(mut child, mut lines, "{\"type\":\"control_request\",\"request_id\":\"$id\",\"request\":$question}\n", cancel)).ok()
+    child.close_stdin()
+    while !lines.ended && std.sys.Clock.now() < deadline && !cancel.is_cancelled() { read_more(mut child, mut lines, 50_000_000) }
+    let left = if lines.ended { std.num.max(deadline, std.sys.Clock.now() + 1) - std.sys.Clock.now() } else { 0 }
+    let done: Option<std.sys.Exit> = child.wait_within(left) ?? .None
+    std.sys.IoChild.abort(move child)
+    if !(done is .Some(exit) && exit is .Code { code } && code == 0) { return .Null }
+    for line in nako_agent.text.trim(std.text.from_utf8_lossy(lines.raw.view_of())).split("\n") {
+        let row = std.json.Value.parse(line) ?? return .Null
+        if field(row, "type") == "control_response" && field(at(row, "response"), "request_id") == id { return at(at(row, "response"), "response") }
+    }
+    .Null
+}
+
+/// Asks with a member's login while keeping its folder in place, since the program can write there until it ends.
+priv fn ask_member_claude(login: ClaudeLogin, id: str, question: str, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { LoginInUse, std.sys.IoError }
+{
+    let folder = std.path.parent(login.source) ?? "/"
+    if !ClaudePool.hold(folder) { fail LoginInUse {} }
+    defer ClaudePool.let_go(folder)
+    let lock = lock_login_use(folder, ClaudePool.shared_logins())?
+    defer LoginLock.release(move lock)
+    if !std.sys.Fs.exists(login.source)? { return .Null }
+    ask_claude(login, id, question, cancel)
+}
+
+priv const USAGE_QUESTION: str = "{\"subtype\":\"get_usage\",\"skip_behaviors\":true}"
+
+priv fn learn_usage(login: ClaudeLogin, cancel: std.tasks.CancelToken) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+    let look = ClaudePool.look_of(login.source)
+    let said = if login.member { ask_member_claude(login, "usage", USAGE_QUESTION, cancel) ?? std.json.Value.Null } else { ask_claude(login, "usage", USAGE_QUESTION, cancel) }
+    let windows = if said.is_null() { [] } else { usage_windows(at(said, "rate_limits")) }
+    ClaudePool.learned(login.source, look, windows, now_ms())
+}
+
+/// Each login's limits for the usage page, none for one that can't be read. The tasks of `look_at_logins` ask, so this starts none.
+pub fn newest_limits(logins: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken) -> Vec<Vec<UsageWindow>> needs { std.sys.Clock, std.tasks.Tasks, ClaudePool } {
+    let out: Vec<Option<Vec<UsageWindow>>> = [Option<Vec<UsageWindow>>.None for _ in logins]
+    let deadline = std.sys.Clock.now() + 20_000_000_000
+    while out.any({ o => o.is_none() }) && std.sys.Clock.now() < deadline && !cancel.is_cancelled() {
+        for i in 0..logins.len() {
+            if out[i].is_some() { continue }
+            match ClaudePool.newest_usage(logins[i].source, now_ms()) {
+                .Known { windows } | .Old { windows } => out[i] = .Some(windows.clone()),
+                .Unknown => ClaudePool.want_look(logins[i]),
+                .Looking => {}
+            }
+        }
+        if out.any({ o => o.is_none() }) { let _ = cancel.wait_timeout(20_000_000) }
+    }
+    [o.clone() ?? [] for o in out]
+}
+
+/// Each login's limits. Old ones are used as they are and added to `stale` to be looked at again.
+priv fn read_usage(logins: Vec<ClaudeLogin>, cancel: std.tasks.CancelToken, mut stale: Vec<ClaudeLogin>) -> Vec<Vec<UsageWindow>>
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
+{
+    let missing: Vec<ClaudeLogin> = []
+    let out: Vec<Vec<UsageWindow>> = []
+    for login in logins {
+        let windows: Vec<UsageWindow> = []
+        match ClaudePool.usage(login.source, now_ms()) {
+            .Known { windows: known } => windows = known.clone(),
+            .Old { windows: known } => { windows = known.clone(); stale.push(login.clone()) }
+            .Unknown => missing.push(login.clone()),
+            .Looking => {}
+        }
+        out.push(windows)
+    }
+    if missing.len() > 0 {
+        for login in missing { ClaudePool.want_look(login) }
+    }
+    let deadline = std.sys.Clock.now() + 6_000_000_000
+    for i in 0..logins.len() {
+        if out[i].len() > 0 { continue }
+        while !cancel.is_cancelled() && std.sys.Clock.now() < deadline {
+            match ClaudePool.usage(logins[i].source, now_ms()) {
+                .Known { windows } | .Old { windows } => { out[i] = windows.clone(); break }
+                .Unknown => { learn_usage(logins[i], cancel) }
+                .Looking => { let _ = cancel.wait_timeout(20_000_000) }
+            }
+        }
+    }
+    out
+}
+
+/// A chat someone types into starts on the 5 minute cache and moves to the 1 hour one after a longer pause, then stays there.
+/// Moving while the short one is still warm would write the whole prompt again.
+priv fn cache_life(plan: ClaudePlan, r: Request, now: i64) -> str {
+    let saved = std.json.Value.parse(plan.cache) ?? std.json.Value.Null
+    let machine = r.source == "cron" || r.source == "oneshot" || r.source == "tool"
+    let paused = saved.is_object() && !machine && now - count(saved, "at") > 300_000
+    if field(saved, "ttl") == "1h" || paused { "1h" } else { "5m" }
+}
+
+priv fn write_private(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, body)?
+}
+
+priv fn claude_args(model: str, r: Request, system: Vec<str>, dir: str, locked: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = [r.system.clone()]
+    words.append_cloned(system)
+    words.retain { w => w != "" }
+    write_private("$dir/system.md", std.text.join(words, "\n\n"))?
+    let args: Vec<str> = ["-p", "--model", model.clone(), "--system-prompt-file", "$dir/system.md", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+        "--no-session-persistence", "--tools", "", "--disable-slash-commands", "--strict-mcp-config", "--setting-sources", "", "--max-turns", "1", "--permission-mode", "dontAsk"]
+    if r.session != "" {
+        // Claude Code wants a UUID for its conversation.
+        let hex = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(r.session)))
+        args.push("--session-id")
+        args.push("${hex[..8]}-${hex[8..12]}-8${hex[13..16]}-a${hex[17..20]}-${hex[20..32]}")
+    }
+    if r.tools.len() > 0 {
+        let tools: Vec<std.json.Value> = []
+        for s in r.tools { tools.push(obj([("name", t(s.name)), ("description", t(s.description)), ("inputSchema", schema_of(s))])) }
+        write_private("$dir/tools.json", list(tools).encode())?
+        args.push("--mcp-config")
+        args.push(obj([("mcpServers", obj([("nako", obj([("command", t(std.sys.Process.self_path()?)), ("args", list([t(CLAUDE_TOOLS), t("$dir/tools.json")]))]))]))]).encode())
+    }
+    if r.effort != "" { args.push("--effort"); args.push(r.effort.clone()) }
+    if locked { args.push("--restricted"); args.push("--settings"); args.push(LOCKED_SETTINGS.clone()) }
+    args
+}
+
+priv fn load_history(mut child: std.sys.IoChild, mut lines: Lines, frames: Vec<ClaudeFrame>, cancel: std.tasks.CancelToken)
+    needs { std.sys.Process, std.tasks.Tasks } fails { ModelError }
+{
+    for frame in frames {
+        if !send_line(mut child, mut lines, frame.line, cancel)? {
+            // What it said before it stopped listening is still read.
+            let _ = (try std.sys.Process.kill(child.pid().to_u64(), 9)).ok()
+            return
+        }
+        if !frame.history { continue }
+        while true {
+            let line = next_line(mut child, mut lines, cancel)? ?? fail claude_error("Claude Code closed while loading conversation history")
+            let said = read_frame(line)?
+            if field(said, "type") != "result" { continue }
+            if nako_agent.tools.arg_bool(said, "is_error") || count_opt(said, "num_turns") != .Some(0) { fail claude_error("Claude Code could not restore conversation history") }
+            break
+        }
+    }
+    child.close_stdin()
+}
+
+/// Nako's name for a tool. Claude Code knows it with a prefix.
+priv fn own_name(e: StreamEvent, tools: Vec<nako_agent.tools.ToolSpec>) -> StreamEvent {
+    match e {
+        .Call { call } if call.name.starts_with(TOOL_PREFIX) => { let c = call.clone(); c.name = c.name[TOOL_PREFIX.len()..].clone(); .Call { call: c } }
+        .BlockStart { kind, name } => {
+            let ours = tools.any({ s => "$TOOL_PREFIX${s.name}" == name })
+            .BlockStart { kind: kind.clone(), name: if ours { name[TOOL_PREFIX.len()..].clone() } else { name.clone() } }
+        }
+        _ => e.clone(),
+    }
+}
+
+/// Reads one reply up to its result line, and answers the events that end it.
+priv fn read_reply(mut child: std.sys.IoChild, mut lines: Lines, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> Vec<StreamEvent> needs { std.tasks.Tasks } fails { ModelError } {
+    let d = Decoder.new("claude-subscription", .Anthropic)
+    let result: Option<std.json.Value> = .None
+    let called = false
+    let complete = false
+    while next_line(mut child, mut lines, cancel)? is .Some(line) {
+        let frame = read_frame(line)?
+        let kind = field(frame, "type")
+        if kind == "assistant" {
+            let status: i64 = match field(frame, "error") { "authentication_failed" => 401, "billing_error" => 402, "rate_limit" => 429, _ => 0 }
+            if status > 0 { fail http_error("claude-subscription", status, field(frame, "error"), .None) }
+        }
+        // Claude Code takes a while to exit, and nothing after the result is needed.
+        if kind == "result" { result = .Some(frame); break }
+        let event = at(frame, "event")
+        if kind != "stream_event" || !event.is_object() { continue }
+        if field(event, "type") == "message_stop" { complete = true }
+        for e in d.read(event.encode(), "")? { if e is .Call { .. } { called = true }; emit(own_name(e, r.tools)) }
+    }
+    if cancel.is_cancelled() { fail stopped_error() }
+    let last = result ?? fail claude_error(NOT_DONE)
+    let how = field(last, "subtype")
+    let paused = called && how == "error_max_turns"
+    if !complete || (!paused && (nako_agent.tools.arg_bool(last, "is_error") || how != "success")) {
+        let why = field(last, "result")
+        // Named so the chat is shortened and sent again.
+        if std.text.lower(why).contains("prompt is too long") { fail http_error("claude-subscription", 400, why, .None) }
+        fail claude_error(if why == "" { NOT_DONE } else { why })
+    }
+    d.finish()
+}
+
+/// An answered process may still be saving a refreshed login, so it leaves by itself.
+priv fn let_leave(move child: std.sys.IoChild, mut lines: Lines) needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + LEAVE_NS
+    while !lines.ended && std.sys.Clock.now() < deadline { lines.raw = std.bytes.Bytes.new(); read_more(mut child, mut lines, 200_000_000) }
+    let now = std.sys.Clock.now()
+    let gone: Option<std.sys.Exit> = if now < deadline { child.wait_within(deadline - now) ?? .None } else { .None }
+    if gone.is_some() { let _ = (try std.sys.IoChild.close_exit(move child)).ok() } else { std.sys.IoChild.abort(move child) }
+}
+
+/// One request on one login. Every event is out before the process is waited for.
+priv fn ask_login(route: Route, plan: ClaudePlan, r: Request, login: ClaudeLogin, life: str, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ModelError, std.sys.IoError }
+{
+    let history = to_anthropic(r.messages)
+    if history.messages.len() == 0 || history.messages[history.messages.len() - 1].role != "user" { fail claude_error("Claude needs a user message or a tool result") }
+    let env = login_env(login, r.max_tokens)
+    // The first request lets Claude Code cache the shared tools and instructions. Later ones keep the cache for the chat.
+    if history.messages.len() > 1 { env.retain { e => !e.starts_with("DISABLE_PROMPT_CACHING=") }; env.push("DISABLE_PROMPT_CACHING=1"); mark_cache(mut history.messages, life) }
+    // Locked mode still attaches files under the working folder, so shared chats get an empty one. Its path is in the prompt, so it stays the same.
+    let cwd = "${plan.home}/cache/${if plan.locked { "claude-empty" } else { "claude-workspace" }}"
+    if !std.sys.Fs.exists(cwd)? {
+        std.sys.Fs.make_dir_all("${plan.home}/cache")?
+        let made: Option<()> = try std.sys.Fs.create_dir_mode(cwd, if plan.locked { 0o500 } else { 0o700 })
+        if made.is_none() && !std.sys.Fs.exists(cwd)? { fail claude_error("The Claude folder can't be made") }
+    }
+    // A member's tools need the same limits as a shared chat's.
+    let limited = plan.locked || (login.member && r.tools.len() > 0)
+    if limited { env.retain { e => !e.starts_with("CLAUDE_CODE_SAFE_MODE=") } }
+    let dir = "${if login.member { cwd.clone() } else { temp_root() }}/nako-claude-${nako_agent.tools.random_name()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    defer { let _ = (try std.sys.Fs.remove_tree(dir)).ok() }
+    let args = claude_args(route.model, r, history.system, dir, limited)?
+    let child = start_claude(args, env, cwd) ?? fail claude_error("Claude Code couldn't be started. Check that claude is installed.")
+    let lines = Lines { raw: std.bytes.Bytes.new() }
+    let said = try {
+        load_history(mut child, mut lines, claude_frames(history.messages), cancel)?
+        read_reply(mut child, mut lines, r, cancel) { e => emit(e) }?
+    } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => {
+            std.sys.IoChild.abort(move child)
+            fail ModelError { kind, message, status, body, retry_after, limit_bytes }
+        }
+    }
+    // A member can remove a login as soon as the reply ends, so theirs is free before that.
+    if login.member { let_leave(move child, mut lines); for e in said { emit(e) }; return }
+    for e in said { emit(e) }
+    let_leave(move child, mut lines)
+}
+
+/// Asks with a member's login while keeping its folder in place until the program has left.
+priv fn ask_held_login(route: Route, plan: ClaudePlan, r: Request, login: ClaudeLogin, life: str, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError, std.sys.IoError }
+{
+    if !login.member { ask_login(route, plan, r, login, life, cancel) { e => emit(e) }?; return }
+    let folder = std.path.parent(login.source) ?? "/"
+    if !ClaudePool.hold(folder) { fail claude_error("Claude login unavailable") }
+    defer ClaudePool.let_go(folder)
+    let lock = lock_login_use(folder, ClaudePool.shared_logins()) ?? fail claude_error("Claude login unavailable")
+    defer LoginLock.release(move lock)
+    if !std.sys.Fs.exists(login.source)? { fail claude_error("Claude login unavailable") }
+    ask_login(route, plan, r, login, life, cancel) { e => emit(e) }?
+}
+
+/// Tasks that always ask logins for their limits. More start while threads are free.
+priv const FIXED_LOOKERS: u64 = 2
+/// The threads `look_at_logins` always holds, its own included.
+pub const LOOKERS: u64 = FIXED_LOOKERS + 1
+
+priv fn look_once(login: ClaudeLogin, cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+    if login.chatgpt is .Some(ask) { learn_codex(login.source, ask, cancel) } else { learn_usage(login, cancel) }
+}
+
+priv fn keep_looking(cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+    while !cancel.is_cancelled() {
+        if ClaudePool.next_look() is .Some(login) { look_once(login, cancel) } else { let _ = cancel.wait_timeout(20_000_000) }
+    }
+}
+
+priv fn look_extra(cancel: std.tasks.CancelToken) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+    while !cancel.is_cancelled() && ClaudePool.next_look() is .Some(login) { look_once(login, cancel) }
+    nako_agent.tools.ToolState.give_thread()
+}
+
+/// Asks for the limits that turns are missing or that got old, until `over` is stopped. A reply starts no task for this, since that task might never get a thread.
+pub fn look_at_logins(over: str) needs { nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, http.HostLookup, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } {
+    let call = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move call)
+    let watched = nako_agent.tools.ToolState.watch(over, call)
+    defer nako_agent.tools.ToolState.unwatch(watched)
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        defer Vec.drain_with(move crew, { move w => w.join_ok() })
+        for _ in 0..FIXED_LOOKERS { crew.push_linear(fork { keep_looking(call.token()) }) }
+        while !call.token().wait_timeout(20_000_000) {
+            for _ in 0..ClaudePool.looks_waiting() {
+                if !nako_agent.tools.ToolState.take_thread() { break }
+                crew.push_linear(fork { look_extra(call.token()) })
+            }
+        }
+    }
+}
+
+/// Keeps the chat on the first login, unless another turn already chose one that still works.
+priv fn login_note(home: str, session: str, ranked: Vec<ClaudeLogin>) -> StreamEvent {
+    let eligible: Vec<str> = []
+    for l in ranked { eligible.push(l.source.clone()) }
+    .Note { note: .Login { key: nako_agent.db.pair_key("claude_account", home, session), first: ranked[0].source.clone(), eligible } }
+}
+
+/// What one attempt came to. No `login` means none can take the model now; no `error` means the reply is done.
+priv struct Attempt { login: Option<ClaudeLogin>, started: bool, error: Option<ModelError> }
+
+/// Picks a login, the chat's own when it still has room, and asks it once.
+priv fn try_login(route: Route, plan: ClaudePlan, r: Request, available: Vec<ClaudeLogin>, pinned: str, life: str, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ()) -> Attempt
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool }
+{
+    let stale: Vec<ClaudeLogin> = []
+    let picked: Option<ClaudeLogin> = .None
+    if available.find({ l => l.source == pinned }) is .Some(own) {
+        let only: Vec<ClaudeLogin> = [own.clone()]
+        let ranked = rank_logins(only, read_usage(only, cancel, mut stale), route.model)
+        if ranked.len() > 0 { picked = .Some(ranked[0].clone()) }
+    }
+    if picked.is_none() {
+        let ranked = rank_logins(available, read_usage(available, cancel, mut stale), route.model)
+        if ranked.len() > 0 {
+            picked = .Some(ranked[0].clone())
+            if r.session != "" { emit(login_note(plan.home, r.session, ranked)) }
+        }
+    }
+    // Queued before anything can end the attempt, or a login would stay marked as being looked at.
+    for old in stale { ClaudePool.want_look(old) }
+    if cancel.is_cancelled() { return Attempt { login: picked, started: false, error: .Some(stopped_error()) } }
+    let .Some(login) = picked else { return Attempt { login: .None, started: false, error: .None } }
+    let started = false
+    let error: Option<ModelError> = try {
+        ask_held_login(route, plan, r, login, life, cancel) { e => started = true; emit(e) }?
+        .None
+    } catch {
+        ModelError { kind, message, status, body, retry_after, limit_bytes } => .Some(ModelError { kind, message, status, body, retry_after, limit_bytes }),
+        std.sys.IoError { kind, .. } => .Some(claude_error("Claude Code couldn't be run: $kind")),
+    }
+    Attempt { login: .Some(login), started, error }
+}
+
+/// Streams one reply, moving to another login when one is refused before it said anything. The chat then stays on that login.
+pub fn stream_claude(route: Route, plan: ClaudePlan, r: Request, cancel: std.tasks.CancelToken, emit: |StreamEvent| -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks, nako_agent.tools.ToolState, ClaudePool } fails { ModelError }
+{
+    let available: Vec<ClaudeLogin> = []
+    for l in plan.logins { if l.token != "" || (std.sys.Fs.exists(l.source) ?? false) { available.push(l.clone()) } }
+    if available.len() == 0 { fail claude_error("Sign in to a Claude subscription in Providers") }
+    let life = "5m"
+    // A request without tools (a summary) is a one-off that leaves the chat's cache alone.
+    if r.session != "" && r.tools.len() > 0 {
+        let now = now_ms()
+        life = cache_life(plan, r, now)
+        emit(.Note { note: .Cache { key: nako_agent.db.pair_key("claude_cache", plan.home, r.session), value: "{\"ttl\":\"$life\",\"at\":$now}" } })
+    }
+    let refused: Option<ModelError> = .None
+    while available.len() > 0 {
+        let tried = try_login(route, plan, r, available, plan.login, life, cancel) { e => emit(e) }
+        let .Some(login) = tried.login.clone() else { break }
+        let .Some(error) = tried.error.clone() else { return }
+        if error.kind != .Http || (error.status != 401 && error.status != 402 && error.status != 429) { fail error }
+        rest_login(login, route.model, error.status)
+        if tried.started || cancel.is_cancelled() { fail error }
+        refused = .Some(error)
+        available.retain { l => l.source != login.source }
+    }
+    if cancel.is_cancelled() { fail stopped_error() }
+    if refused is .Some(error) { fail error.clone() }
+    fail http_error("claude-subscription", 429, "All linked Claude accounts are at a limit for this model or temporarily unavailable", .None)
+}
+
+/// The argument that makes this program list Nako's tools for Claude Code.
+pub const CLAUDE_TOOLS: str = "claude-tools"
+
+/// Speaks MCP on stdin and stdout, so Claude Code learns the tools. Nako runs each call itself.
+pub fn serve_claude_tools(manifest: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let tools = std.json.Value.parse(std.sys.Fs.read_text(manifest)?)?
+    let raw = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(raw.view_of(), from, raw.len(), '\n')
+        if end == raw.len() { if std.sys.Stdio.read_in(mut raw)? == 0 { return }; continue }
+        let line = std.text.from_utf8_lossy(raw.view_of()[from..end])
+        from = end + 1
+        let ask = std.json.Value.parse(line) ?? continue
+        let id = ask.get("id") ?? continue
+        let method = field(ask, "method")
+        let answer = match method {
+            "initialize" => obj([("protocolVersion", t(field(at(ask, "params"), "protocolVersion"))), ("capabilities", obj([("tools", obj([]))])), ("serverInfo", obj([("name", t("nako")), ("version", t("1"))]))]),
+            "ping" => obj([]),
+            "tools/list" => obj([("tools", tools.clone())]),
+            "tools/call" => obj([("content", list([obj([("type", t("text")), ("text", t("Nako will execute this tool and return its result in the next round."))])]))]),
+            _ => std.json.Value.Null,
+        }
+        let reply = if answer.is_null() { ("error", obj([("code", std.json.Value.from_i64(-32601)), ("message", t("Method not found"))])) } else { ("result", answer) }
+        std.sys.Stdio.write_out("${obj([reply, ("jsonrpc", t("2.0")), ("id", id)]).encode()}\n")?
+    }
+}

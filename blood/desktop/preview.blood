@@ -1,0 +1,240 @@
+/// Reading a text file or a table in a dialog.
+namespace nako_desktop
+
+pub const MAX_PREVIEWED: u64 = 33_554_432
+priv const MAX_TEXT: u64 = 32_768
+priv const MOST_ROWS: u64 = 100
+priv const MOST_COLUMNS: u64 = 20
+priv const MOST_CELL: u64 = 256
+priv const TEXT_W: f32 = 780.0
+
+/// The start of a file: the rows of a table, or text. `cut` says the table goes on. `sheet` names the one shown of a workbook's `sheets`.
+pub struct PreviewPage { pub text: str = "", pub rows: Vec<Vec<str>> = [], pub table: bool = false, pub cut: bool = false, pub sheet: str = "", pub sheets: u64 = 1 }
+
+pub struct Preview {
+    pub page: Option<PreviewPage> = .None,
+    pub failed: bool = false,
+    pub laid: Vec<Laid> = [],
+    pub room: f32 = 0.0,
+    pub rev: u64 = 0,
+    /// Which of a workbook's sheets this is.
+    pub sheet: u64 = 0,
+    /// The first column in view.
+    pub from: u64 = 0,
+    /// Whether the dialog has gone back to its top since it opened.
+    pub placed: bool = false,
+}
+
+/// What a click on a file does. `with` are the files shown beside it.
+pub fn open_file(s: State, file: FileRef, with: Vec<FileRef>) -> Msg {
+    if s.in_tab && file.session.len() > 0 && has_end(file.path, [".html", ".htm", ".pdf"]) { return .OpenPage(file.clone()) }
+    if is_for_browser(file.path) && file.session.len() > 0 { return .OpenLink("${s.origin}${file_url(file, false)}") }
+    if is_pdf(file.path) && !s.in_tab { return .View { files: [file.clone()], at: 0 } }
+    if is_picture(file.path) && !s.broken.contains(file.path) {
+        let files = [f.clone() for f in with if is_picture(f.path) && !s.broken.contains(f.path)]
+        return .View { at: files.find_index({ f => f.path == file.path }) ?? 0, files }
+    }
+    if (is_audio(file.path) || is_video(file.path)) && file.session.len() > 0 {
+        return .PlayFile { file: file.clone(), reel: if is_video(file.path) { [f.clone() for f in with if is_video(f.path)] } else { [] } }
+    }
+    if is_readable(file.path) { .Preview(file.clone()) } else { .Save(file.clone()) }
+}
+
+pub fn preview_of(path: str, bytes: Vec<u8>, sheet: u64) -> Option<PreviewPage> {
+    let name = lower(path)
+    if name.ends_with(".xlsx") { return sheet_of(bytes, sheet) }
+    if !is_text_file(path) { return .None }
+    let all = std.text.from_utf8_lossy(bytes.view_of())
+    if name.ends_with(".csv") { return .Some(table_of(all, ',')) }
+    if name.ends_with(".tsv") { return .Some(table_of(all, '\t')) }
+    if all.len() <= MAX_TEXT { return .Some(PreviewPage { text: all.clone() }) }
+    .Some(PreviewPage { text: "${cut(all, 0, all.floor_char_boundary(MAX_TEXT))}\n…" })
+}
+
+/// Splits a table into cells. Quotes hold commas and line breaks, and a doubled quote is one.
+priv fn table_of(text: str, mark: u8) -> PreviewPage {
+    let out = PreviewPage { table: true }
+    let row: Vec<str> = []
+    let cell: str = ""
+    let quoted = false
+    let from: u64 = 0
+    let at: u64 = 0
+    while at <= text.len() {
+        let end = at == text.len()
+        let c: u8 = if end { '\n' } else { text.byte(at) }
+        if quoted && !end {
+            if c != '"' { at += 1; continue }
+            cell.push(text[from..at])
+            if at + 1 < text.len() && text.byte(at + 1) == '"' { cell.push("\""); at += 2 } else { quoted = false; at += 1 }
+            from = at
+            continue
+        }
+        if c == '"' && at == from && cell.len() == 0 { quoted = true; at += 1; from = at; continue }
+        if c != mark && c != '\n' && c != '\r' { at += 1; continue }
+        cell.push(text[from..at])
+        let line = c == '\n' || c == '\r'
+        // A blank line is no row.
+        if !line || row.len() > 0 || cell.len() > 0 {
+            if row.len() < MOST_COLUMNS { row.push(cut(cell, 0, cell.floor_char_boundary(std.num.min(cell.len(), MOST_CELL)))) } else { out.cut = true }
+        }
+        cell = ""
+        if line && row.len() > 0 {
+            if out.rows.len() == MOST_ROWS { out.cut = true; return out }
+            out.rows.push(std.mem.replace(mut row, []))
+        }
+        at += 1
+        from = at
+    }
+    out
+}
+
+/// How wide each column is.
+pub fn columns_of(rows: Vec<Vec<str>>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for row in rows {
+        for c in 0..row.len() {
+            let n: u64 = 0
+            for _ in row[c].chars() { n += 1 }
+            let w = std.num.min(std.num.max(n.to_f32() * 8.0 + 28.0, 88.0), 280.0)
+            if c == out.len() { out.push(w) } else { out[c] = std.num.max(out[c], w) }
+        }
+    }
+    out
+}
+
+priv fn sum(all: Vec<f32>, from: u64) -> f32 {
+    let n: f32 = 0.0
+    for i in from..all.len() { n += all[i] }
+    n
+}
+
+/// Breaks the text into lines for the dialog's width. Returns whether it did.
+pub fn prepare_preview(mut s: State, mut w: Widths, sh: ui.Window, width: f32) -> bool needs { ui.WindowHost } {
+    if !(s.modal is .Preview { .. }) { return false }
+    let .Some(page) = s.preview.page.clone() else { return false }
+    let room = std.num.min(TEXT_W, width - 32.0) - 40.0
+    if page.table || s.preview.room == room { return false }
+    // A line break at the end shows as an empty line.
+    s.preview.laid = lay_file(mut w, sh, if page.text.ends_with("\n") { "${page.text} " } else { page.text }, room)
+    s.preview.room = room
+    s.revs += 1
+    s.preview.rev = s.revs
+    true
+}
+
+/// Starts a preview at its top. The dialog keeps the last one's place otherwise.
+pub fn place_preview(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.preview.placed || s.preview.page is .None || !(s.modal is .Preview { .. }) { return false }
+    let id = ui.Id.root().child("all").child("modal").child("place").child("panel").child("body")
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    s.preview.placed = true
+    let at = scene.scroll_of(id)
+    at > 0.0 && scene.eph.scroll_by(id, 0.0 - at, range.most, scene.now_ns)
+}
+
+/// The message in the open chat that shows a file.
+pub fn message_with(s: State, file: FileRef) -> Option<Block> {
+    for b in s.blocks { if b.of == file.session && b.row == file.row && b.files.contains(file.path) { return .Some(b.clone()) } }
+    .None
+}
+
+pub fn show_in_chat(mut s: State) {
+    let file = match s.modal { .Preview { file } => file.clone(), .Picture { files, at } => files[at].clone(), _ => return }
+    let found = message_with(s, file)
+    s.modal = .None
+    if found is .Some(b) { let _ = s.expanded.remove(files_key(b)); s.reveal = b.key.clone() }
+}
+
+/// Scrolls to the message "Show in chat" asked for.
+pub fn reveal_message(mut s: State, mut scene: ui.Scene<Msg>) -> bool {
+    if s.reveal.len() == 0 { return false }
+    let id = transcript_id()
+    let .Some(pane) = scene.rect_of(id) else { return false }
+    let .Some(range) = scene.scroll_range_for(id.bits) else { return false }
+    let key = std.mem.replace(mut s.reveal, "")
+    for b in s.blocks {
+        if b.key != key { continue }
+        let .Some(r) = scene.rect_of(block_id(s, b)) else { return false }
+        if r.y >= pane.y && r.y + r.h <= pane.y + pane.h { return false }
+        return scene.eph.scroll_by(id, r.y - pane.y - 48.0, range.most, scene.now_ns)
+    }
+    false
+}
+
+/// The furthest the table moves: its last column is in view from there.
+priv fn last_start(wide: Vec<f32>, room: f32) -> u64 {
+    let last: u64 = 0
+    while last + 1 < wide.len() && sum(wide, last) > room - 2.0 { last += 1 }
+    last
+}
+
+priv fn draw_table(s: State, mut v: ui.View<Msg>, page: PreviewPage, room: f32) needs { Theme } {
+    let wide = columns_of(page.rows)
+    if wide.len() == 0 { words_in(mut v, "none", "No data to preview", 13.0, SANS, MUTED); return }
+    let from = std.num.min(s.preview.from, last_start(wide, room))
+    v.col("grid", ui.Box { style: v.style(ui.Style { radius: 8.0, border_w: 1.0, border: edge_on(CARD, 0.08), clip_children: true }) }) { mut v =>
+        for r in 0..page.rows.len() {
+            v.row_ix(r, ui.Box { w: .Fixed(sum(wide, from)), h: .Fixed(34.0), align: .Center, style: v.style(ui.Style { bg: if r == 0 { ink(SECOND) } else if r % 2 == 0 { laid_on(CARD, shade(SECOND), 0.4) } else { .None } }) }) { mut v =>
+                for c in from..wide.len() {
+                    v.row_ix(c, ui.Box { w: .Fixed(wide[c]), pad: ui.Insets.xy(12.0, 0.0) }) { mut v => line_in(mut v, "text", if c < page.rows[r].len() { page.rows[r][c].replace("\n", " ") } else { "" }, 13.0, if r == 0 { SANS_MEDIUM } else { SANS }, TEXT) }
+                }
+            }
+        }
+    }
+    if page.cut { words_in(mut v, "limit", "Preview limited to $MOST_ROWS rows and $MOST_COLUMNS columns.", 11.0, SANS, MUTED) }
+}
+
+/// An arrow that stays in place, dimmed, when there is nothing further that way.
+priv fn step_button(s: State, mut v: ui.View<Msg>, key: str, icon: str, label: str, enabled: bool, move msg: Msg, opacity: f32 = 1.0) needs { Theme } {
+    if enabled { icon_button(s, mut v, key, icon, label, move msg, opacity); return }
+    v.row(key, ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => icon_in(s, mut v, "icon", icon, 16.0, 0.4 * opacity) }
+}
+
+pub fn draw_preview(s: State, mut v: ui.View<Msg>, file: FileRef) needs { Theme } {
+    let p = s.preview.clone()
+    let table = p.page is .Some(page) && page.table
+    let w: f32 = if p.page is .Some(page) { if page.table { std.num.min(std.num.max(sum(columns_of(page.rows), 0) + 42.0, 400.0), 980.0) } else { TEXT_W } } else { 420.0 }
+    w = std.num.min(w, v.width() - 32.0)
+    let sent = file.session.len() > 0
+    module_frame(s, mut v, file_name(file.path), "", w, false, sent || (p.page is .Some(page) && table && page.sheets > 1) || (p.page is .Some(page) && table && last_start(columns_of(page.rows), w - 40.0) > 0), { mut v =>
+        if p.page is .Some(page) {
+            if table { v.col("table", ui.Box { gap: 8.0 }) { mut v => draw_table(s, mut v, page, w - 40.0) } } else { v.col_rev("text", if is_light(s) { p.rev * 2 + 1 } else { p.rev * 2 }, ui.Box {}) { mut v => draw_laid(s, mut v, p.laid, TEXT, 18.0) } }
+        } else { v.row("state", ui.Box { min_h: 20.0, align: .Center }) { mut v => words_in(mut v, "text", if p.failed { if sent { "This file is no longer available or is too large to preview." } else if is_readable(file.path) { "Couldn’t preview this file." } else { "No preview for this file type." } } else { "Loading preview…" }, 13.0, SANS, MUTED) } }
+    }) { mut v =>
+        if p.page is .Some(page) && page.sheet.len() > 0 {
+            v.row("sheet", ui.Box { w: .Fill }) { mut v => line_in(mut v, "name", page.sheet, 13.0, SANS_MEDIUM, TEXT) }
+            if page.sheets > 1 {
+                step_button(s, mut v, "sheet-left", "chevron_left", "Previous sheet", p.sheet > 0, .OpenSheet(p.sheet - std.num.min(p.sheet, 1)))
+                words_in(mut v, "sheet-at", "${p.sheet + 1} / ${page.sheets}", 11.0, SANS, MUTED)
+                step_button(s, mut v, "sheet-right", "chevron_right", "Next sheet", p.sheet + 1 < page.sheets, .OpenSheet(p.sheet + 1))
+            }
+        }
+        // Blood's Linux window reports no sideways scrolling, so buttons move a wide table.
+        if p.page is .Some(page) && table {
+            let last = last_start(columns_of(page.rows), w - 40.0)
+            if last > 0 {
+                step_button(s, mut v, "left", "chevron_left", "Previous columns", p.from > 0, .MovePreview(false))
+                step_button(s, mut v, "right", "chevron_right", "More columns", p.from < last, .MovePreview(true))
+            }
+        }
+        if message_with(s, file) is .Some(_) { icon_button(s, mut v, "find", "message_square", "Show in chat", .ShowInChat) }
+        if sent && (p.page is .Some(_) || p.failed) { icon_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(file.clone())) }
+    }
+}
+
+/// How tall the bar over an HTML file is. The page's own frame starts under it.
+pub const PAGE_BAR: f32 = 40.0
+
+priv fn draw_html(s: State, mut v: ui.View<Msg>, file: FileRef) needs { Theme } {
+    v.col("html", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: ink(BG) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        v.row("bar", ui.Box { h: .Fixed(PAGE_BAR), gap: 4.0, align: .Center, pad: ui.Insets { left: 10.0, top: 0.0, right: 5.0, bottom: 0.0 } }) { mut v =>
+            line_in(mut v, "name", file_name(file.path), 13.0, SANS, TEXT)
+            icon_button(s, mut v, "open", "external", "Open in a new tab", .OpenLink("${s.origin}${file_url(file, false)}"))
+            icon_button(s, mut v, "save", "arrow_down_to_line", "Download", .Save(file.clone()))
+            icon_button(s, mut v, "close", "close", "Close preview", .CloseModal)
+        }
+        // Seen only when there is no frame over it.
+        if has_end(file.path, [".pdf"]) { v.row("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => words_in(mut v, "text", "This browser can't show PDFs here.", 13.0, SANS, MUTED) } }
+    }
+}

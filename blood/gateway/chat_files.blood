@@ -1,0 +1,73 @@
+/// Files Nako attaches in Slack and Discord, named by `MEDIA:/path` lines in what she says.
+namespace nako_gateway
+
+pub struct ChatFile { pub path: str, pub name: str, pub data: Vec<u8> }
+
+/// `missing` means a line named a file that can't be sent. Its line is still in the text.
+pub struct Attached { pub text: str, pub files: Vec<ChatFile> = [], pub missing: bool = false }
+
+/// Reads the files a text names. With `can_send` off, none are read.
+pub fn read_attached(text: str, can_send: bool) -> Attached needs { std.sys.Fs } {
+    if !names_file(text) { return Attached { text: text.clone() } }
+    if !can_send { return Attached { text: text.clone(), missing: true } }
+    let split = extract_media_lines(text)
+    let out = Attached { text: split.text.clone(), missing: names_file(split.text) }
+    for path in split.media {
+        let data = std.sys.Fs.read(path) ?? { out.missing = true; out.text = join_filled([out.text, "MEDIA:$path"], "\n"); continue }
+        let parts = path.split("/")
+        out.files.push(ChatFile { path: path.clone(), name: parts[parts.len() - 1].clone(), data })
+    }
+    out
+}
+
+priv fn file_lines(files: Vec<ChatFile>) -> str { std.text.join(["MEDIA:${f.path}" for f in files], "\n") }
+
+/// A form with Discord's JSON and the files, and its content type.
+priv fn file_form(payload: str, files: Vec<ChatFile>, mark: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.append_cloned(std.bytes.of_str("--$mark\r\nContent-Disposition: form-data; name=\"payload_json\"\r\n\r\n$payload\r\n"))
+    for i in 0..files.len() {
+        let name = files[i].name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
+        out.append_cloned(std.bytes.of_str("--$mark\r\nContent-Disposition: form-data; name=\"files[$i]\"; filename=\"$name\"\r\nContent-Type: application/octet-stream\r\n\r\n"))
+        out.append_cloned(files[i].data)
+        out.append_cloned(std.bytes.of_str("\r\n"))
+    }
+    out.append_cloned(std.bytes.of_str("--$mark--\r\n"))
+    out
+}
+
+/// Where a shared file landed in this channel, or "" while Slack is still sharing it.
+priv fn shared_ts(info: std.json.Value, channel: str) -> str {
+    let shares = json_get(json_get(info, "file"), "shares")
+    for kind in ["public", "private"] {
+        if json_get(json_get(shares, kind), channel).at_view(0) is .Some(first) { return json_text(first.to_owned(), "ts") ?? "" }
+    }
+    ""
+}
+
+/// Shares files in a channel as one message. `allowed` is asked again before every step. Empty when Slack didn't say where they landed.
+priv fn share_files(channel: str, thread: Option<str>, comment: str, files: Vec<ChatFile>, allowed: () -> bool from { allowed }) -> str needs { SlackWeb, std.sys.Clock } fails { Refused } {
+    let shared: Vec<std.json.Value> = []
+    let first: str = ""
+    for f in files {
+        let start = slack_write("files.getUploadURLExternal", json_object(["filename", "length"], [json_str(f.name), std.json.Value.from_i64(f.data.len().to_i64())]), allowed)?
+        let id = json_text(start, "file_id") ?? fail Refused { why: "Slack gave no upload address" }
+        let url = json_text(start, "upload_url") ?? fail Refused { why: "Slack gave no upload address" }
+        if !allowed() { fail Refused { why: "Slack chat unavailable" } }
+        SlackWeb.put_file(url, f.data)?
+        if first == "" { first = id.clone() }
+        shared.push(json_object(["id", "title"], [json_str(id), json_str(f.name)]))
+    }
+    let keys: Vec<str> = ["files", "channel_id"]
+    let values: Vec<std.json.Value> = [json_list(shared), json_str(channel)]
+    if thread is .Some(t) { keys.push("thread_ts"); values.push(json_str(t)) }
+    if comment != "" { keys.push("initial_comment"); values.push(json_str(comment)) }
+    let _ = slack_write("files.completeUploadExternal", json_object(keys, values), allowed)?
+    // The files are out now, so a failed look only loses the message's id.
+    for _ in 0..10 {
+        let info: Option<Option<std.json.Value>> = try slack_read("files.info", one("file", first))
+        if info is .Some(.Some(found)) { let ts = shared_ts(found, channel); if ts != "" { return ts } }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    ""
+}

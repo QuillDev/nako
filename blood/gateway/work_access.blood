@@ -1,0 +1,169 @@
+/// What a turn gets from its sender's own connected accounts, and the questions a worker asks before it uses one.
+namespace nako_gateway
+
+/// A Google account without its login.
+pub struct GoogleAccount { pub label: str, pub products: Vec<str>, pub write: bool }
+
+priv const ERP_CHANGE_NS: u64 = 30_000_000_000
+
+/// Read from disk only. A message that needs no Google must never renew its login.
+priv fn google_account(home: str, account: Option<str>, a: WorkAccounts) -> Option<GoogleAccount> needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error } {
+    let .Some(id) = account else { return .None }
+    let .Some(revision) = a.google else { return .None }
+    if !own_login(a.google) || !is_member(id)? { return .None }
+    let generation = nako_agent.db.get_kv("portal:credential-generation:$id")? ?? "initial"
+    if generation != "initial" && !is_uuid_v4(generation) { return .None }
+    let raw = (nako_agent.vault.read_secret("$home/member-providers/${sha256_hex(id)}/$generation/work", "google_${revision.replace("-", "")}") ?? return .None) ?? return .None
+    let login = std.json.Value.parse(raw) ?? return .None
+    let grant = json_get(login, "google")
+    let label = json_text(login, "label") ?? ""
+    if label == "" || !grant.is_object() { return .None }
+    .Some(GoogleAccount { label, products: string_list(json_get(grant, "products")) ?? return .None, write: json_flag(grant, "write") })
+}
+
+priv fn describe_google(g: GoogleAccount) -> str {
+    let access = ["$p ${if g.write && p != "gmail" { "read and write" } else { "read-only" }}" for p in g.products]
+    "${g.label} (${std.text.join(access, ", ")})"
+}
+
+/// Names the ERP's tools as its shared connection would.
+priv fn erp_prefix(c: Config) -> str {
+    "mcp__${clean_name(erp_name(c))}__"
+}
+
+priv fn erp_name(c: Config) -> str {
+    let alias = json_text(json_get(c.module("drive_sync"), "settings"), "erp_server") ?? ""
+    if alias.len() > 0 { alias } else { "erp" }
+}
+
+/// The connected accounts as this turn's tools see them. None while the sender uses only shared logins.
+pub fn work_context(c: Config, p: TurnPlan, sent: SentMessage) -> Option<nako_agent.tools.WorkContext> {
+    let revisions = p.accounts.scope()
+    let s = p.ask.session.clone()
+    if p.owner || revisions == "" || is_machine_chat(s.chat_id ?? "") { return .None }
+    let own = nako_agent.tools.WorkContext { account: p.account_id.clone() ?? "", scope: sha256_hex("${p.actor}:$revisions"), revisions, erp: p.accounts.erp.clone() ?? "", erp_prefix: erp_prefix(c), erp_name: erp_name(c), actor: p.actor.clone(), event: human_event(p, sent) }
+    // A guest runs nothing on this machine, so only the ERP's tools use a login.
+    if !is_guest_plan(p) { own.github = p.accounts.github.clone() ?? ""; own.google = p.accounts.google.clone() ?? "" }
+    .Some(own)
+}
+
+/// Names the message a person really sent, the same in both servers. "" when there is none.
+priv fn human_event(p: TurnPlan, sent: SentMessage) -> str {
+    let s = p.ask.session.clone()
+    if sent.id == "" { return "" }
+    if s.source == "portal" { return json_list([json_str("portal:${s.account_id}"), parse_json(sent.id) ?? return ""]).encode() }
+    json_list([json_str("${s.source}:${p.ask.requester}"), json_opt(sent.workspace), json_str(chat_channel((s.chat_id ?? "").clone()).clone()), json_str(sent.id)]).encode()
+}
+
+/// Whether members may use their own ERP logins: only while the module and its tools are on.
+pub fn erp_on(config: std.json.Value) -> bool {
+    let erp = json_get(json_get(config, "modules"), "erp")
+    json_flag(erp, "enabled") && json_get(json_get(erp, "settings"), "mcp_enabled").as_bool() != Option<bool>.Some(false)
+}
+
+/// A guest's ERP tools. They are offered directly, without asking the ERP what they take.
+pub fn guest_erp_specs(c: Config, p: TurnPlan) -> Vec<nako_agent.tools.ToolSpec> {
+    if !own_login(p.accounts.erp) || !erp_on(c.root) { return [] }
+    let prefix = erp_prefix(c)
+    [nako_agent.tools.ToolSpec { name: "$prefix$t", description: "", schema: r#"{"type":"object","propertyNames":{"type":"string"},"additionalProperties":{}}"# } for t in nako_agent.tools.ERP_TOOLS]
+}
+
+pub fn is_google_chat(chat: str) -> bool { chat.starts_with("google-private-") }
+
+/// Whether a private Google chat still belongs to the Google login it was opened with. A chat never moves to a newer one.
+pub fn google_chat_open(s: nako_agent.db.Session) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(revision) = work_revision(s.account_id, "google")? else { return false }
+    (s.chat_id ?? "").starts_with("google-private-$revision-")
+}
+
+/// The same, with a login still saved. Whether Google takes it is only known once a message is sent.
+pub fn google_chat_active(home: str, s: nako_agent.db.Session) -> bool needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    google_chat_open(s)? && google_account(home, .Some(s.account_id.clone()), work_accounts(s.account_id)?)? is .Some(_)
+}
+
+// The database thread
+
+/// Whether this turn's sender may use their connected accounts now.
+priv fn may_work(ctx: nako_agent.tools.ToolContext, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(w) = ctx.work else { return false }
+    if ctx.platform == "slack" { return turn_allowed(slack, ctx.turn) ?? false }
+    if ctx.platform == "discord" { return turn_allowed(discord, ctx.turn) ?? false }
+    if ctx.platform != "portal" { return false }
+    let s = nako_agent.db.get_session(ctx.session)? ?? return false
+    if s.account_id != w.account || s.ended_at is .Some(_) || is_machine_chat(s.chat_id ?? "") { return false }
+    let who = portal_member(get_config()?, asking_chat(s)?, "member")?
+    (who.accounts ?? WorkAccounts.none()).scope() == w.revisions
+}
+
+/// Queues a question to Slack about who asked for a change. The answer comes through `end_check`.
+priv fn ask_write(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, turn: str) -> Option<str> {
+    turns.with_mutex { mut t =>
+        let who: Option<(str, str)> = .None
+        for l in t.live.values_view() { if l.turn.options.key == turn { who = .Some((l.plan.ask.requester.clone(), (l.plan.ask.session.chat_id ?? "").clone())) } }
+        let (user, chat) = who ?? return Option<str>.None
+        t.count += 1
+        let id = "write-${t.count}"
+        t.writes.insert(id.clone(), .None)
+        t.checks.push(SlackCheck { id: id.clone(), user, chat })
+        Option<str>.Some(id)
+    }
+}
+
+/// False when `id` isn't such a question.
+priv fn end_write(mut t: SlackTurns, id: str, allowed: bool) -> bool {
+    if !id.starts_with("write-") { return false }
+    // Nobody waits for it any more when it is gone.
+    if t.writes.contains(id) { t.writes.insert(id.clone(), .Some(allowed)) }
+    true
+}
+
+priv fn take_write(turns: std.sync.Shared<std.sync.Mutex<SlackTurns>>, id: str, drop: bool) -> HostAnswer {
+    turns.with_mutex { mut t =>
+        let said = t.writes.lookup(id) ?? Option<bool>.Some(false)
+        if said is .None && !drop { return HostAnswer.Wait { platform: "write", id: id.clone() } }
+        let _ = t.writes.remove(id)
+        HostAnswer.Done { value: .Bool { value: said ?? false } }
+    }
+}
+
+priv fn answer_work_ask(ask: HostAsk, slack: std.sync.Shared<std.sync.Mutex<SlackTurns>>, discord: std.sync.Shared<std.sync.Mutex<SlackTurns>>) -> HostAnswer needs { sql.Db } {
+    let yes = try {
+        match ask {
+            .MayWork { ctx } => may_work(ctx, slack, discord)?,
+            .MayWrite { ctx } => {
+                if ctx.platform == "slack" && may_work(ctx, slack, discord)? { if ask_write(slack, ctx.turn) is .Some(id) { return .Wait { platform: "write", id } } }
+                ctx.platform != "slack" && may_work(ctx, slack, discord)?
+            }
+            .HoldWrite { key, value, event } => hold_write(key, value, event)?,
+            .EndWrite { key, value, next } => { end_hold(key, value, next)?; true }
+            _ => false,
+        }
+    } catch { _ => false }
+    .Done { value: .Bool { value: yes } }
+}
+
+// Workers
+
+priv fn ask_yes(calls: std.sync.Channel<HostCall>, ask: HostAsk) -> bool { match ask_host(calls, ask) { .Some(.Done { value }) => value.as_bool() ?? false, _ => false } }
+
+pub fn turn_may_work(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tools.ToolContext) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    ctx.work is .Some(_) && !nako_agent.tools.call_over(ctx) && ask_yes(calls, .MayWork { ctx: ctx.clone() })
+}
+
+/// Asked before a change. For Slack that means Slack's own fresh answer about the sender, then everything else once more.
+pub fn turn_may_write(calls: std.sync.Channel<HostCall>, ctx: nako_agent.tools.ToolContext) -> bool needs { std.sys.Clock, nako_agent.tools.ToolState } {
+    if ctx.work is .None { return false }
+    let until = std.sys.Clock.now() + ERP_CHANGE_NS
+    let next = ask_host(calls, .MayWrite { ctx: ctx.clone() })
+    while next is .Some(.Wait { platform, id }) {
+        if nako_agent.tools.call_over(ctx) || std.sys.Clock.now() >= until { let _ = ask_host(calls, .Drop { platform: platform.clone(), id: id.clone() }); return false }
+        std.sys.Clock.sleep(std.time.millis(25))
+        next = ask_host(calls, .Result { platform: platform.clone(), id: id.clone() })
+    }
+    (match next { .Some(.Done { value }) => value.as_bool() ?? false, _ => false }) && turn_may_work(calls, ctx)
+}
+
+pub fn ask_hold(calls: std.sync.Channel<HostCall>, key: str, value: str, event: str) -> bool { ask_yes(calls, .HoldWrite { key: key.clone(), value: value.clone(), event: event.clone() }) }
+
+/// `next` is what the ERP confirmed. None lets go of the hold.
+pub fn ask_end_hold(calls: std.sync.Channel<HostCall>, key: str, value: str, next: Option<str>) { let _ = ask_yes(calls, .EndWrite { key: key.clone(), value: value.clone(), next: next.clone() }) }

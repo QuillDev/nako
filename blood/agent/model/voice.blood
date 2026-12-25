@@ -1,0 +1,70 @@
+/// ElevenLabs' speech: what an account offers, and text read aloud with each character's time.
+namespace nako_agent.model
+
+@derive(std.Json)
+pub struct VoiceOption { pub value: str, pub label: str }
+
+@derive(std.Json)
+pub struct VoiceOptions { pub models: Vec<VoiceOption>, pub voices: Vec<VoiceOption> }
+
+pub struct SpokenChar { pub text: str, pub start: f64, pub end: f64 }
+
+pub struct Spoken { pub audio: Vec<u8>, pub chars: Vec<SpokenChar> }
+
+/// Why the voice provider didn't help. The words can be shown to the owner. `refused` is false when it couldn't be asked at all.
+pub struct VoiceFailed { pub why: str, pub refused: bool }
+
+priv const VOICE_MS: u64 = 120_000
+/// Base64 of the longest piece's sound is around 10 MB.
+priv const MAX_SPOKEN: u64 = 67_108_864
+
+priv fn ask_voice(reach: Reach, key: str, path: str, body: Option<str>, cancel: std.tasks.CancelToken) -> std.json.Value
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { VoiceFailed }
+{
+    let r = try { ask_service_up_to(MAX_SPOKEN, reach, "elevenlabs", path, [("xi-api-key", key.clone())], body, VOICE_MS, cancel)? } catch { UsageFailed { why } => fail VoiceFailed { why, refused: false } }
+    if r.status == 200 { return r.body ?? fail VoiceFailed { why: "ElevenLabs sent an answer that can't be read", refused: false } }
+    if r.status == 401 { fail VoiceFailed { why: "ElevenLabs didn't accept the API key", refused: true } }
+    let detail = at(r.body ?? .Null, "detail")
+    let said = detail.as_str() ?? at(detail, "message").as_str() ?? ""
+    fail VoiceFailed { why: if said == "" { "ElevenLabs answered ${r.status}" } else { "ElevenLabs said: $said" }, refused: true }
+}
+
+priv fn list_of(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+priv fn voice_option(row: std.json.Value, key: str) -> VoiceOption {
+    let value = text_at(row, key)
+    VoiceOption { label: first_of([text_at(row, "name"), value.clone()]), value }
+}
+
+pub fn voice_options(reach: Reach, key: str, cancel: std.tasks.CancelToken) -> VoiceOptions
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { VoiceFailed }
+{
+    let models = ask_voice(reach, key, "v1/models", .None, cancel)?
+    let voices = ask_voice(reach, key, "v2/voices?page_size=100", .None, cancel)?
+    VoiceOptions {
+        models: [voice_option(m, "model_id") for m in list_of(models) if at(m, "can_do_text_to_speech").as_bool() == .Some(true)],
+        voices: [voice_option(v, "voice_id") for v in list_of(at(voices, "voices"))],
+    }
+}
+
+pub fn speak_piece(reach: Reach, key: str, voice: str, model: str, text: str, cancel: std.tasks.CancelToken) -> Spoken
+    needs { nako_tls.C, std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup, std.tasks.Tasks } fails { VoiceFailed }
+{
+    let ask = obj([("text", t(text)), ("model_id", t(model))]).encode()
+    let said = ask_voice(reach, key, "v1/text-to-speech/$voice/with-timestamps?output_format=mp3_44100_128", .Some(ask), cancel)?
+    let sound = at(said, "audio_base64").as_str() ?? fail VoiceFailed { why: "malformed base64", refused: true }
+    let audio = std.enc.base64_decode_vec(std.bytes.of_str(sound), .Standard) ?? fail VoiceFailed { why: "malformed base64", refused: true }
+    let timing = at(said, "alignment")
+    let texts = list_of(at(timing, "characters"))
+    let starts = list_of(at(timing, "character_start_times_seconds"))
+    let ends = list_of(at(timing, "character_end_times_seconds"))
+    let chars: Vec<SpokenChar> = []
+    for i in 0..std.num.min(texts.len(), std.num.min(starts.len(), ends.len())) {
+        chars.push(SpokenChar { text: texts[i].as_str() ?? "", start: starts[i].as_f64() ?? 0.0, end: ends[i].as_f64() ?? 0.0 })
+    }
+    Spoken { audio, chars }
+}

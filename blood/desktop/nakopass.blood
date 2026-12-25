@@ -1,0 +1,102 @@
+/// The owner's Nakopass master password, on the Account page.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct MasterStatus { pub configured: bool }
+
+/// A password box: what was typed, and the dots that stand in for it.
+pub struct HiddenBox { pub text: str = "", pub dots: ui.TextField = ui.TextField {} }
+
+pub struct MasterForm {
+    pub configured: Option<bool> = .None,
+    pub editing: bool = false,
+    /// The current password, the new one, and the new one again.
+    pub boxes: Vec<HiddenBox> = [],
+    pub saving: bool = false,
+    pub error: str = "",
+    /// When the last save went through, while the button still says so.
+    pub done_at: u64 = 0,
+}
+
+pub enum MasterOp { Edit(bool), Type { at: u64, change: ui.FieldChange }, Save }
+
+priv const LEAST_MASTER: u64 = 15
+priv const SAVED_FOR_NS: u64 = 1_000_000_000
+
+pub fn clear_master(mut s: State) {
+    for b in mut s.set.master.boxes { std.text.zeroize(mut b.text) }
+    s.set.master.boxes = [HiddenBox {}, HiddenBox {}, HiddenBox {}]
+}
+
+priv fn count_letters(text: str) -> u64 {
+    let n: u64 = 0
+    // Every byte but a continuation starts a letter.
+    for i in 0..text.len() { if text.byte(i) & 0xc0 != 0x80 { n += 1 } }
+    n
+}
+
+pub fn act_master(mut s: State, move op: MasterOp) {
+    if s.set.master.saving { return }
+    match move op {
+        .Edit(on) => { clear_master(mut s); s.set.master.editing = on; s.set.master.error = "" },
+        .Type { at, change } => if at < s.set.master.boxes.len() { edit_dots(mut s.set.master.boxes[at].text, mut s.set.master.boxes[at].dots, change) },
+        .Save => {
+            if !s.set.master.editing { return }
+            let password = s.set.master.boxes[1].text.clone()
+            if count_letters(password) < LEAST_MASTER || password.trim().len() == 0 { s.set.master.error = "Use at least 15 characters."; return }
+            if password != s.set.master.boxes[2].text { s.set.master.error = "The passwords don’t match."; return }
+            let current: str = if s.set.master.configured == .Some(true) { "\"current\":${std.json.encode<str>(s.set.master.boxes[0].text)}," } else { "" }
+            s.set.master.error = ""
+            s.set.master.saving = true
+            s.tab_asks.push(.SetMaster { body: "{$current\"password\":${std.json.encode<str>(password)}}" })
+            clear_master(mut s)
+        },
+    }
+}
+
+pub fn master_saved(mut s: State, error: str) needs { std.sys.Clock } {
+    if s.tab != "account" { return }
+    s.set.master.saving = false
+    if error.len() > 0 { s.set.master.error = error.clone(); return }
+    s.set.master.configured = .Some(true)
+    s.set.master.editing = false
+    s.set.master.done_at = std.sys.Clock.now()
+}
+
+/// Puts the button's own label back after a save. Returns whether it did.
+pub fn poll_master(mut s: State) -> bool needs { std.sys.Clock } {
+    if s.set.master.done_at == 0 || std.sys.Clock.now() - s.set.master.done_at < SAVED_FOR_NS { return false }
+    s.set.master.done_at = 0
+    true
+}
+
+pub fn draw_master(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let .Some(configured) = s.set.master.configured else { return }
+    let m = s.set.master.clone()
+    heading(mut v, "nakopass", "Nakopass")
+    if !m.editing {
+        v.col("closed", ui.Box { pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v => setting_row(mut v, "master", "Master password") { mut v =>
+            if m.done_at == 0 { small_button(mut v, "button", if configured { "Change" } else { "Set up" }, true, .Master(.Edit(true))); return }
+            done_button(s, mut v, "saved", "Change")
+        } }
+        return
+    }
+    v.col("master", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 4.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let first: u64 = if configured { 0 } else { 1 }
+        for i in first..m.boxes.len() {
+            let label: str = if i == 0 { "Current master password" } else if i == 2 { "Confirm master password" } else if configured { "New master password" } else { "Master password" }
+            v.col_ix(i, ui.Box { gap: 6.0 }) { mut v =>
+                v.row("label-row", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v => words_in(mut v, "label", label, 13.0, SANS, TEXT) }
+                let st = large_style(mut v, m.boxes[i].text.len() == 0)
+                v.text_field("typed", if i == 1 { "At least 15 characters" } else { label }, m.boxes[i].dots, ui.FieldSpec { h: .Fixed(36.0), style: st }) { move change => Msg.Master(.Type { at: i, change }) }
+                v.on_key(.Enter, ui.Mods {}, .Master(.Save))
+            }
+        }
+        if m.error.len() > 0 { problem(s, mut v, m.error) }
+        words_in(mut v, "note", if configured { "Changing this locks all nakopass clients." } else { "Use this password to unlock nakopass on all your devices." }, 11.0, SANS, MUTED)
+        v.row("buttons", ui.Box { gap: 8.0, align: .Center, justify: .End }) { mut v =>
+            plain_button(mut v, "cancel", "Cancel", !m.saving, .Master(.Edit(false)))
+            pill_button(mut v, "save", if configured { "Change password" } else { "Set password" }, true, !m.saving, .Master(.Save))
+        }
+    }
+}

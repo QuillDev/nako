@@ -1,0 +1,59 @@
+/// The host's memory and recent CPU load, from Linux's /proc.
+namespace nako_server
+
+priv const LOAD_WINDOW: f64 = 60.0
+
+pub struct CpuSample { at: f64, busy: f64, total: f64 }
+
+@derive(std.Json)
+priv struct MemoryLoad { used: f64, total: f64, percent: f64 }
+
+@derive(std.Json)
+priv struct CpuLoad { percent: Option<f64> }
+
+@derive(std.Json)
+priv struct MachineLoad { memory: MemoryLoad, cpu: CpuLoad, warn_at: u64 }
+
+/// None where /proc doesn't report CPU time.
+pub fn sample_cpu() -> Option<CpuSample> needs { std.sys.Fs, std.sys.Clock } {
+    let stat = std.sys.Fs.read_text("/proc/stat") ?? return .None
+    for line in stat.split("\n") {
+        if !line.starts_with("cpu ") { continue }
+        let fields = nako_agent.text.words(line)
+        if fields.len() < 5 { return .None }
+        let total = 0.0
+        let idle = 0.0
+        for i in 1..fields.len() {
+            let n = std.num.parse_f64(fields[i]) ?? return .None
+            // Guest time is already counted in user time.
+            if i <= 8 { total += n }
+            if i == 4 || i == 5 { idle += n }
+        }
+        return .Some(CpuSample { at: nako_agent.db.now(), busy: total - idle, total })
+    }
+    .None
+}
+
+priv fn read_memory() -> Option<MemoryLoad> needs { std.sys.Fs } {
+    let info: Map<str, f64> = Map.new()
+    for line in (std.sys.Fs.read_text("/proc/meminfo") ?? return .None).split("\n") {
+        let fields = nako_agent.text.words(line)
+        if fields.len() >= 2 { info.insert(fields[0].clone(), (std.num.parse_f64(fields[1]) ?? 0.0) * 1024.0) }
+    }
+    let total = info.lookup("MemTotal:") ?? return .None
+    let free = info.lookup("MemAvailable:") ?? info.lookup("MemFree:") ?? 0.0
+    .Some(MemoryLoad { used: total - free, total, percent: if total > 0.0 { nearest(100.0 * (total - free) / total) } else { 0.0 } })
+}
+
+pub fn machine_load_reply(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response needs { std.sys.Fs, std.sys.Clock } fails { Refused } {
+    let missing = Refused { status: 404, message: "machine load isn't available here" }
+    let now = sample_cpu() ?? fail missing
+    let memory = read_memory() ?? fail Refused { status: 404, message: "machine load isn't available here" }
+    let first = realm.with_mutex { mut r =>
+        r.cpu.push(now.clone())
+        while r.cpu.len() > 2 && r.cpu[1].at <= now.at - LOAD_WINDOW { let _ = (try r.cpu.remove(0)).ok() }
+        r.cpu[0].clone()
+    }
+    let spent = now.total - first.total
+    json_reply(MachineLoad { memory, cpu: CpuLoad { percent: if spent > 0.0 { .Some(nearest(100.0 * (now.busy - first.busy) / spent)) } else { .None } }, warn_at: 75 })
+}

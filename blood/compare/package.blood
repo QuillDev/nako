@@ -1,0 +1,11 @@
+Package {
+    name: "nako_compare"
+    entry: "nako_compare.main"
+    deps: [
+        Dep { name: "nako_agent", source: .Path { path: "../agent" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "nako_sqlite", source: .Path { path: "../sqlite" }, caps: [.Clock], allow_ffi: true }
+        Dep { name: "nako_tls", source: .Path { path: "../tls" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

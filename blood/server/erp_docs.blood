@@ -1,0 +1,145 @@
+/// Keeps the document store in step with the ERP's context documents. Ported from docs/sync-erp.ts. It only reads from the ERP.
+namespace nako_server
+
+priv const ERP_SOURCE: str = "erp_context"
+priv const ERP_FAILED: str = "failed_pulls:erp_context"
+priv const ERP_DIRTY: str = "dirty_docs:erp_context"
+priv const ERP_PAGE: u64 = 100
+
+/// One signed read of the ERP, by path. Tests answer it themselves.
+pub shareable service ErpWeb {
+    fn read(path: str) -> std.json.Value fails { StoreFault };
+}
+
+/// `failed` and `dirty` are the documents to try again, by the ERP's id.
+pub struct ErpSync {
+    rules: ChunkRules, web: str, failed: Map<str, std.json.Value>, dirty: Map<str, std.json.Value>,
+    listed: i64 = 0, pulled: i64 = 0, removed: i64 = 0, skipped: i64 = 0, left_alone: Vec<std.json.Value> = [], errors: Vec<std.json.Value> = [],
+}
+
+pub fn erp_doc_id(id: str) -> str { "erp:$id" }
+
+priv fn ErpSync.settled(mut y: ErpSync, id: str) { let _ = y.failed.remove(id); let _ = y.dirty.remove(id) }
+
+priv fn ErpSync.note_dirty(mut y: ErpSync, id: str, d: DirtyDoc) needs { std.sys.Clock } {
+    let row: Vec<(str, std.json.Value)> = [("doc_id", js_text(d.id)), ("rel_dir", js_text(d.dir)), ("dirty_files", nako_gateway.json_strings(d.files)), ("flagged_at", js_text(now_iso()))]
+    y.dirty.insert(id.clone(), js_object(row))
+    let shown: Vec<(str, std.json.Value)> = [("erp_id", js_text(id))]
+    for (k, v) in row { shown.push((k.clone(), v.clone())) }
+    y.left_alone.push(js_object(shown))
+}
+
+priv fn ErpSync.note_failed(mut y: ErpSync, id: str, name: str, why: str) needs { std.sys.Clock } {
+    let tries = (nako_gateway.json_get(y.failed.lookup(id) ?? std.json.Value.Null, "attempts").as_i64() ?? 0) + 1
+    y.failed.insert(id.clone(), js_object([("name", js_text(name)), ("error", js_text(why)), ("failed_at", js_text(now_iso())), ("attempts", std.json.Value.from_i64(tries))]))
+    y.errors.push(js_object([("erp_id", js_text(id)), ("name", js_text(name)), ("error", js_text(why))]))
+}
+
+/// Every document the login can see. An answer that isn't a list fails the whole pass: read as empty, it would remove every document.
+priv fn list_erp_docs(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<std.json.Value> needs { ErpWeb } fails { StoreFault } {
+    let out: Vec<std.json.Value> = []
+    let page: u64 = 1
+    loop {
+        if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } }
+        let said = ErpWeb.read("/erp-context?search=&page=$page&limit=$ERP_PAGE")?
+        let rows = if said.is_array() { said.clone() } else { nako_gateway.json_get(said, "data") }
+        if !rows.is_array() { fail StoreFault { why: "The ERP's list of documents can't be read" } }
+        out.append_move(json_items(rows))
+        if !nako_gateway.json_flag(nako_gateway.json_get(said, "pageInfo"), "hasNextPage") { return out }
+        page += 1
+    }
+}
+
+/// Whether a document from elsewhere already stands for this one.
+priv fn is_linked_elsewhere(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let from = sql"SELECT d.source FROM docs d JOIN remote_refs r ON r.doc_id = d.doc_id WHERE r.remote_name = 'erp_context' AND r.remote_id = $id LIMIT 1".scalar_opt<str>()?
+    match from { .Some(source) => source != ERP_SOURCE, .None => false }
+}
+
+priv fn pull_erp_doc(s: DocStore, id: str, rules: ChunkRules, web: str)
+    needs { ErpWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { DirtyDoc, StoreFault, std.sys.IoError, sql.Error }
+{
+    let said = ErpWeb.read("/erp-context/${url_part(id)}")?
+    let inner = nako_gateway.json_get(said, "data")
+    let doc = if inner is .Object { .. } { inner } else { said }
+    if !(doc is .Object { .. }) || !(nako_gateway.json_get(doc, "body") is .Str { .. } | .Null) { fail StoreFault { why: "The ERP's document can't be read" } }
+    let body = nako_gateway.json_text(doc, "body") ?? ""
+    let owner = nako_gateway.json_text(nako_gateway.json_get(doc, "owner"), "name") ?? ""
+    let version = first_filled([cell_text(nako_gateway.json_get(doc, "revision")), "1"])
+    let _ = s.save(DocSave {
+        id: erp_doc_id(id), account: "erp", remote: id.clone(), name: first_filled([nako_gateway.json_text(doc, "title") ?? "", id.clone()]), mime: "text/markdown", folder: "ERP Context", parents: [], owners: if owner == "" { [] } else { [owner] },
+        modifier: nako_gateway.json_text(nako_gateway.json_get(doc, "updatedBy"), "name") ?? "", modified: nako_gateway.json_text(doc, "updatedAt") ?? "", version: version.clone(), head: version, md5: "",
+        size: .Some(body.len().to_i64()), link: erp_link(web, id, ""), files: [("content.md", if body.ends_with("\n") { body.clone() } else { "$body\n" })],
+        chunks: chunk_markdown(rules, body, ChunkPlace { erp: id.clone(), web: web.clone(), headings: Map.new() }), reason: "Sync", extra: [], source: ERP_SOURCE.clone(),
+    })?
+}
+
+/// Reads a listed document unless it is the same as the stored one. A failure is noted, to be tried again next time.
+priv fn ErpSync.take(mut y: ErpSync, s: DocStore, id: str, item: std.json.Value)
+    needs { ErpWeb, sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sql.Error }
+{
+    if is_linked_elsewhere(id)? { y.skipped += 1; y.settled(id); return }
+    let name = nako_gateway.json_text(item, "title") ?? ""
+    if !y.failed.contains(id) && !y.dirty.contains(id) && stored_doc(erp_doc_id(id))? is .Some(d) {
+        if d.trashed == 0 && d.version == cell_text(nako_gateway.json_get(item, "revision")) && d.modified_time == (nako_gateway.json_text(item, "updatedAt") ?? "") && d.name == name { y.skipped += 1; return }
+    }
+    let why = try { pull_erp_doc(s, id, y.rules, y.web)?; "" } catch {
+        DirtyDoc { id: doc, dir, files } => { y.note_dirty(id, DirtyDoc { id: doc, dir, files }); return }
+        StoreFault { why: said } => said,
+        std.sys.IoError { kind, .. } => "The document couldn't be saved: ${kind.message()}",
+        _ => "The document index couldn't be written",
+    }
+    if why != "" { y.note_failed(id, name, why); return }
+    y.pulled += 1
+    y.settled(id)
+}
+
+@derive(sql.Row)
+priv struct ErpStored { doc_id: str, remote_id: str }
+
+/// Takes out what the ERP no longer lists. Runs only after every page was read. Only the ERP's own documents are looked at.
+priv fn ErpSync.drop_missing(mut y: ErpSync, s: DocStore, listed: Set<str>)
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
+{
+    for d in sql"SELECT doc_id, remote_id FROM docs WHERE source = 'erp_context' AND trashed = 0".query_as<ErpStored>()? {
+        if listed.contains(d.remote_id) { continue }
+        try { s.trash(d.doc_id, "Removed from ERP Context")? } catch {
+            DirtyDoc { id, dir, files } => { y.note_dirty(d.remote_id, DirtyDoc { id, dir, files }); continue }
+            StoreFault { why } => fail StoreFault { why },
+            std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path },
+            err => fail err,
+        }
+        y.removed += 1
+        y.settled(d.remote_id)
+    }
+}
+
+/// One pass. The caller holds the store's lock and has prepared the store.
+priv fn sync_erp_docs(s: DocStore, realm: std.sync.Shared<std.sync.Mutex<Realm>>, rules: ChunkRules, web: str) -> ErpSync
+    needs { nako_sqlite.C, ErpWeb, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { StoreFault, std.sys.IoError, sql.Error }
+{
+    provide { nako_sqlite.OpenAs("${s.root}/index.sqlite", false) } {
+        let y = ErpSync { rules: rules.clone(), web: web.clone(), failed: load_queue(ERP_FAILED)?, dirty: load_queue(ERP_DIRTY)? }
+        let items = list_erp_docs(realm)?
+        y.listed = items.len().to_i64()
+        let seen: Set<str> = Set.new()
+        for item in items {
+            let id = cell_text(nako_gateway.json_get(item, "id"))
+            if id == "" { continue }
+            if is_closing(realm) { fail StoreFault { why: "Nako is stopping" } }
+            let _ = seen.insert(id.clone())
+            y.take(s, id, item)?
+        }
+        y.drop_missing(s, seen)?
+        save_queue(ERP_FAILED, y.failed)?
+        save_queue(ERP_DIRTY, y.dirty)?
+        y
+    }
+}
+
+pub fn ErpSync.report(y: ErpSync, ms: i64) -> std.json.Value {
+    js_object([
+        ("source", js_text(ERP_SOURCE)), ("listed", std.json.Value.from_i64(y.listed)), ("pulled", std.json.Value.from_i64(y.pulled)), ("removed", std.json.Value.from_i64(y.removed)), ("skipped", std.json.Value.from_i64(y.skipped)),
+        ("dirty_skipped", nako_gateway.json_list(y.left_alone)), ("pending_retries", std.json.Value.from_i64(y.failed.len().to_i64())), ("errors", nako_gateway.json_list(y.errors)), ("duration_ms", std.json.Value.from_i64(ms)),
+    ])
+}

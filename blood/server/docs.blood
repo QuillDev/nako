@@ -1,0 +1,366 @@
+/// Synced documents, read from the doc store that the sync job keeps on disk.
+namespace nako_server
+
+priv const MAX_SHEET_ROWS: u64 = 5000
+priv const MAX_DOC_TEXT: u64 = 2_097_152
+
+@derive(std.Json)
+priv struct DocRemote { kind: str, label: str, url: str }
+
+@derive(std.Json)
+priv struct DocSummary {
+    doc_id: str, name: str, doc_type: str, folder_path: str, modified_time: str, last_synced_at: str, remotes: Vec<DocRemote>,
+}
+
+@derive(std.Json)
+priv struct DocsList { initialized: bool, docs: Vec<DocSummary>, synced_at: Option<str>, healthy: bool, sync_error: str }
+
+@derive(std.Json)
+priv struct DocTab { title: str, gid: str }
+
+@derive(std.Json)
+priv struct DocSlide { index: i64, title: str, asset: str, notes: str }
+
+@derive(std.Json)
+@std.Json(tag: "kind")
+priv enum DocContent {
+    @std.Json(rename: "markdown") Markdown { doc: DocSummary, markdown: str },
+    @std.Json(rename: "slides") Slides { doc: DocSummary, revision_key: str, pdf_available: bool, slides: Vec<DocSlide>, markdown: str },
+    @std.Json(rename: "sheet") Sheet { doc: DocSummary, tabs: Vec<DocTab>, active_tab: str, rows: Vec<Vec<str>>, formulas: Map<str, str>, truncated: bool },
+    @std.Json(rename: "text") Text { doc: DocSummary, text: str },
+    @std.Json(rename: "unsupported") Unsupported { doc: DocSummary },
+}
+
+priv struct IndexedDoc { summary: DocSummary, local_path: str }
+
+priv struct SlidePreview { dir: str, revision_key: str, pdf: str, slides: Vec<DocSlide> }
+
+pub fn doc_text(rows: bsqlite.RowSet, row: u64, column: u64) -> str {
+    match rows.cell(row, column) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+pub fn json_at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? std.json.Value.Null }
+
+priv fn read_json(path: str) -> std.json.Value needs { std.sys.Fs } {
+    std.json.decode<std.json.Value>(std.sys.Fs.read_text(path) ?? "null") ?? std.json.Value.Null
+}
+
+pub fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok() }
+
+/// `rel` under `root`, or none when it would leave it.
+priv fn inside_dir(root: str, rel: str) -> Option<str> {
+    if rel.starts_with("/") { return .None }
+    let parts: Vec<str> = []
+    for part in rel.split("/") {
+        if part == "" || part == "." { continue }
+        if part == ".." { if parts.len() == 0 { return .None }; parts.truncate(parts.len() - 1); continue }
+        parts.push(part.clone())
+    }
+    if parts.len() == 0 || parts[0].starts_with("..") { return .None }
+    .Some("$root/${std.text.join(parts, "/")}")
+}
+
+priv fn web_url(raw: str) -> str {
+    let url = nako_agent.text.trim(raw)
+    let lower = std.text.ascii_lower_str(url)
+    if lower.starts_with("https://") || lower.starts_with("http://") { url.clone() } else { "" }
+}
+
+priv fn first_url(urls: Vec<str>) -> str {
+    for raw in urls { let url = web_url(raw); if url != "" { return url } }
+    ""
+}
+
+priv fn doc_remotes(source: str, link: str, meta: str, refs: Vec<str>) -> Vec<DocRemote> {
+    let saved = json_at(std.json.decode<std.json.Value>(meta) ?? std.json.Value.Null, "remotes")
+    let out: Vec<DocRemote> = []
+    if source == "gdrive" || refs.contains("gdrive") || saved.get_view("gdrive").is_some() {
+        out.push(DocRemote { kind: "gdrive", label: "Drive", url: first_url([text_field(json_at(saved, "gdrive"), "web_view_link"), link.clone()]) })
+    }
+    if source == "erp_context" || refs.contains("erp_context") || saved.get_view("erp_context").is_some() {
+        let erp = json_at(saved, "erp_context")
+        let own = if source == "erp_context" { link.clone() } else { "" }
+        out.push(DocRemote { kind: "erp_context", label: "ERP", url: first_url([text_field(erp, "web_view_link"), text_field(erp, "url"), own]) })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct DocRow {
+    doc_id: str, name: str, doc_type: str, folder_path: str, modified_time: str, last_synced_at: str, source: str, web_view_link: str, meta_json: str, local_path: str,
+}
+
+@derive(sql.Row)
+priv struct RefRow { doc_id: str, remote_name: str }
+
+/// Every document that isn't in the trash, or none before the first sync.
+priv fn indexed_docs(store: str) -> Option<Vec<IndexedDoc>> needs { nako_sqlite.C, std.sys.Fs } fails { sql.Error } {
+    let path = "$store/index.sqlite"
+    if !is_there(path) { return .None }
+    provide { nako_sqlite.OpenAs(path, true) } { .Some(read_index()?) }
+}
+
+priv fn read_index() -> Vec<IndexedDoc> needs { sql.Db } fails { sql.Error } {
+    let refs: Map<str, Vec<str>> = Map.new()
+    if sql"SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'remote_refs'".scalar_opt<str>()?.is_some() {
+        for row in sql"SELECT doc_id, remote_name FROM remote_refs".query_as<RefRow>()? {
+            let names = refs.lookup(row.doc_id) ?? []
+            names.push(row.remote_name.clone())
+            refs.insert(row.doc_id.clone(), names)
+        }
+    }
+    let out: Vec<IndexedDoc> = []
+    for d in sql"SELECT doc_id, name, doc_type, folder_path, modified_time, last_synced_at, source, web_view_link, meta_json, local_path FROM docs WHERE trashed = 0 ORDER BY folder_path, name".query_as<DocRow>()? {
+        let remotes = doc_remotes(d.source, d.web_view_link, d.meta_json, refs.lookup(d.doc_id) ?? [])
+        out.push(IndexedDoc {
+            summary: DocSummary {
+                doc_id: d.doc_id.clone(), name: d.name.clone(), doc_type: d.doc_type.clone(), folder_path: d.folder_path.clone(),
+                modified_time: d.modified_time.clone(), last_synced_at: d.last_synced_at.clone(), remotes,
+            },
+            local_path: d.local_path.clone(),
+        })
+    }
+    out
+}
+
+priv fn list_docs(store: str) -> DocsList needs { nako_sqlite.C, std.sys.Fs } fails { sql.Error } {
+    let health = read_json("$store/sync_health.json")
+    let failing = (json_at(health, "alerting").as_bool() ?? false) || (json_at(health, "consecutive_failures").as_f64() ?? 0.0) > 0.0
+    let sync_error = if failing { text_field(health, "last_error") } else { "" }
+    let found = indexed_docs(store)? ?? return DocsList { initialized: false, docs: [], synced_at: .None, healthy: !failing, sync_error }
+    let newest = ""
+    for d in found { if d.summary.last_synced_at > newest { newest = d.summary.last_synced_at.clone() } }
+    DocsList { initialized: true, docs: [d.summary.clone() for d in found], synced_at: some_text(.Some(newest)), healthy: !failing, sync_error }
+}
+
+/// CSV rows, and whether more followed the most a sheet shows.
+pub fn csv_rows(text: str, most: u64) -> (Vec<Vec<str>>, bool) {
+    let rows: Vec<Vec<str>> = []
+    let row: Vec<str> = []
+    let cell = std.bytes.Bytes.new()
+    let quoted = false
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if quoted {
+            if c != '"' { cell.push_byte(c) }
+            else if i < text.len() && text.byte(i) == '"' { cell.push_byte(c); i += 1 }
+            else { quoted = false }
+            continue
+        }
+        if c == '"' && cell.len() == 0 { quoted = true }
+        else if c == ',' || c == '\n' {
+            row.push(std.text.from_utf8_lossy(cell.view_of()))
+            cell.clear()
+            if c == ',' { continue }
+            rows.push(std.mem.replace(mut row, []))
+            if rows.len() >= most { return (rows, i < text.len()) }
+        } else if c != '\r' { cell.push_byte(c) }
+    }
+    if cell.len() > 0 || row.len() > 0 {
+        row.push(std.text.from_utf8_lossy(cell.view_of()))
+        rows.push(row)
+    }
+    (rows, false)
+}
+
+priv fn doc_file(path: str) -> str needs { std.sys.Fs } { std.text.from_utf8_lossy(std.sys.Fs.read(path) ?? []) }
+
+priv fn bounded_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) ?? []
+    if raw.len() <= MAX_DOC_TEXT { return std.text.from_utf8_lossy(raw) }
+    "${std.text.from_utf8_lossy(raw.slice(0, MAX_DOC_TEXT))}\n\n…(truncated)"
+}
+
+priv fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } }
+    out
+}
+
+/// A tab's id, saved as a number or as text.
+priv fn tab_id(tab: std.json.Value) -> str {
+    let id = json_at(tab, "sheetId")
+    if id.is_null() { "" } else { id.as_str() ?? std.json.encode(id) }
+}
+
+priv fn read_sheet(doc: DocSummary, dir: str, wanted: str) -> DocContent needs { std.sys.Fs } {
+    let tabs = [t.clone() for t in list_items(json_at(read_json("$dir/sheet_meta.json"), "tabs")) if text_field(t, "title") != "" && text_field(t, "csv_file") != ""]
+    let nothing = DocContent.Unsupported { doc: doc.clone() }
+    if tabs.len() == 0 { return nothing }
+    let at = if wanted == "" { 0 } else { tabs.find_index({ t => text_field(t, "title") == wanted || tab_id(t) == wanted }) ?? 0 }
+    let tab = tabs[at].clone()
+    let path = inside_dir(dir, text_field(tab, "csv_file")) ?? return nothing
+    if !is_there(path) { return nothing }
+    let (rows, truncated) = csv_rows(doc_file(path), MAX_SHEET_ROWS)
+    let formulas: Map<str, str> = Map.new()
+    if inside_dir(dir, text_field(tab, "formulas_file")) is .Some(file) {
+        if read_json(file) is .Object { keys, values } {
+            for i in 0..keys.len() { if values[i].as_str() is .Some(formula) { formulas.insert(keys[i].clone(), formula) } }
+        }
+    }
+    .Sheet { doc: doc.clone(), tabs: [DocTab { title: text_field(t, "title"), gid: tab_id(t) } for t in tabs], active_tab: text_field(tab, "title"), rows, formulas, truncated }
+}
+
+priv fn is_asset_name(s: str) -> bool {
+    if s == "" || s == "." || s == ".." { return false }
+    for i in 0..s.len() { let c = s.byte(i); if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' { return false } }
+    true
+}
+
+/// A deck's rendered slides. One bad slide voids the preview.
+priv fn slide_preview(store: str, id: str) -> Option<SlidePreview> needs { std.sys.Fs } {
+    let folder = ""
+    let odd = false
+    for c in id.chars() {
+        let plain = c == '.' || c == '_' || c == '-' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+        if plain { folder.push_scalar(c) } else if !odd { folder.push("_") }
+        odd = !plain
+    }
+    let dir = inside_dir("$store/previews", folder) ?? return .None
+    let manifest = read_json("$dir/manifest.json")
+    let items = list_items(json_at(manifest, "slides"))
+    if text_field(manifest, "doc_id") != id || items.len() == 0 { return .None }
+    let slides: Vec<DocSlide> = []
+    for item in items {
+        let asset = text_field(item, "asset")
+        if !is_asset_name(asset) || !asset.ends_with(".png") || asset.len() < 5 || !is_there("$dir/$asset") { return .None }
+        let given = json_at(item, "index").as_i64() ?? 0
+        slides.push(DocSlide { index: if given > 0 { given } else { slides.len().to_i64() + 1 }, title: text_field(item, "title"), asset, notes: text_field(item, "notes") })
+    }
+    let pdf = text_field(manifest, "pdf_file")
+    let ready = is_asset_name(pdf) && pdf.ends_with(".pdf") && pdf.len() > 4 && is_there("$dir/$pdf")
+    .Some(SlidePreview { dir, revision_key: text_field(manifest, "revision_key"), pdf: if ready { pdf } else { "" }, slides })
+}
+
+priv fn read_doc(store: str, d: IndexedDoc, tab: str) -> DocContent needs { std.sys.Fs } {
+    let doc = d.summary.clone()
+    let dir = inside_dir("$store/repo", d.local_path) ?? return .Unsupported { doc }
+    if !is_there(dir) { return .Unsupported { doc } }
+    if is_there("$dir/sheet_meta.json") { return read_sheet(doc, dir, tab) }
+    let markdown = "$dir/content.md"
+    if doc.doc_type == "slides" {
+        if slide_preview(store, doc.doc_id) is .Some(p) {
+            return .Slides { doc, revision_key: p.revision_key.clone(), pdf_available: p.pdf != "", slides: p.slides.clone(), markdown: if is_there(markdown) { bounded_text(markdown) } else { "" } }
+        }
+    }
+    if is_there(markdown) { return .Markdown { doc, markdown: bounded_text(markdown) } }
+    let sheets: Vec<str> = ["content.csv", "data.csv"]
+    let texts: Vec<str> = ["content.txt", "extracted.txt"]
+    let csv = ""
+    for name in sheets { if csv == "" && is_there("$dir/$name") { csv = name.clone() } }
+    if csv == "" {
+        for name in texts { if is_there("$dir/$name") { return .Text { doc, text: bounded_text("$dir/$name") } } }
+        for entry in std.sys.Fs.list(dir) ?? [] { if csv == "" && entry.name.ends_with(".csv") { csv = entry.name.clone() } }
+    }
+    if csv == "" { return .Unsupported { doc } }
+    let (rows, truncated) = csv_rows(doc_file("$dir/$csv"), MAX_SHEET_ROWS)
+    .Sheet { doc: doc.clone(), tabs: [DocTab { title: doc.name.clone(), gid: "0" }], active_tab: doc.name.clone(), rows, formulas: Map.new(), truncated }
+}
+
+priv fn find_doc(store: str, id: str) -> Option<IndexedDoc> needs { nako_sqlite.C, std.sys.Fs } fails { sql.Error } {
+    let docs = indexed_docs(store)? ?? return .None
+    let at = docs.find_index({ d => d.summary.doc_id == id }) ?? return .None
+    .Some(docs[at].clone())
+}
+
+/// A deck's name as a file name.
+priv fn deck_name(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let bad = c < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|'
+        if bad { out.push("_") } else { out.push_scalar(c) }
+    }
+    let short = nako_agent.text.head(nako_agent.text.squash(out), 120)
+    if short == "" { "deck" } else { short }
+}
+
+priv fn trimmed_query(req: http.Request, key: str) -> str { nako_agent.text.trim(query_value(req, key) ?? "") }
+
+priv fn asset_reply(req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, store: str) -> http.Outcome needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock } fails { Refused, sql.Error } {
+    let id = trimmed_query(req, "id")
+    let name = trimmed_query(req, "name")
+    if id == "" || nako_agent.text.units(id) > 500 || name.len() > 120 || !is_asset_name(name) { fail refuse("Invalid document asset request") }
+    let missing = Refused { status: 404, message: "No document asset with that id" }
+    let doc = find_doc(store, id)? ?? fail missing
+    let preview = if doc.summary.doc_type == "slides" { slide_preview(store, id) } else { Option<SlidePreview>.None }
+    let p = preview ?? fail Refused { status: 404, message: "No document asset with that id" }
+    let pdf = p.pdf == name
+    if !pdf && !p.slides.any({ s => s.asset == name }) { fail Refused { status: 404, message: "No document asset with that id" } }
+    let shown = if pdf { "${deck_name(doc.summary.name)}.pdf" } else { name.clone() }
+    let headers: Vec<(str, str)> = [
+        ("Content-Disposition", disposition(shown, query_value(req, "download") != .Some("1"))),
+        ("Cache-Control", "private, max-age=86400"), ("X-Content-Type-Options", "nosniff"), ("Content-Security-Policy", "sandbox"),
+    ]
+    send_path(req, request_id, "${p.dir}/$name", if pdf { "application/pdf" } else { "image/png" }, headers, .None, realm)?
+}
+
+/// Doc reads, environment commands, dictation and master passwords can take seconds, so they run on worker threads. The server's
+/// main thread has already checked who is asking.
+pub layer SlowWorker(site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>, line: std.sync.Channel<PeerWork>): http.WorkerHandler needs { nako_tls.C, std.tasks.Tasks, nako_sqlite.C, nako_agent.tools.Servers, nako_agent.tools.ToolState, nako_agent.model.ClaudePool, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        try {
+            if route_of(meta) is .Create || is_shared_route(route_of(meta)) { return .Reply(answer_shared(route_of(meta), req, meta.request_id, line, realm, site)?) }
+            if route_of(meta) is .Search | .Errors { return .Reply(answer_long_read(route_of(meta), req, site)?) }
+            if route_of(meta) is .File { return .Reply(answer_thumb(meta.request_id, realm, site.home)?) }
+            if route_of(meta) is .Providers { return .Reply(providers_reply(realm, meta.request_id)?) }
+            if route_of(meta) is .StartSignIn | .FinishSignIn | .StartDevice { return .Reply(answer_signin(route_of(meta), req, meta.request_id, realm)?) }
+            if is_work_route(route_of(meta)) { return .Reply(answer_work(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .ReviewEvent { return .Reply(answer_review_event(req, realm, site)) }
+            if route_of(meta) is .AddCommentWatch { return .Reply(answer_add_watch(req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .WakeTest | .LocalRing { return .Reply(ring_wake(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .StartRelease { return .Reply(start_release(realm, site)?) }
+            if route_of(meta) is .Release { return .Reply(answer_release(req, realm, site)?) }
+            if route_of(meta) is .RefreshModels { return .Reply(answer_refresh(meta.request_id, realm, site)?) }
+            if route_of(meta) is .SaveCustom { return .Reply(answer_custom(req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .SetModule | .ModuleAccount { return .Reply(answer_module(route_of(meta), req, meta.request_id, realm)?) }
+            if route_of(meta) is .Usage | .UseReset { return .Reply(answer_usage(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .Speak | .VoiceOptions { return .Reply(answer_speak(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .ViewMachine { return .Reply(answer_machine_view(req, meta.request_id, realm)?) }
+            if route_of(meta) is .LocalLocation { return .Reply(answer_locate(meta.request_id, realm)?) }
+            if route_of(meta) is .LogFilters { return .Reply(answer_filters(meta.request_id, realm)?) }
+            if is_desktop_route(route_of(meta)) { return answer_desktops(route_of(meta), req, meta.request_id, realm, site)? }
+            if route_of(meta) is .McpTest { return .Reply(test_mcp(req)?) }
+            if route_of(meta) is .McpSignIn { return .Reply(start_mcp_signin(req, realm, site)?) }
+            if route_of(meta) is .McpCallback { return .Reply(finish_mcp_signin(req, realm)) }
+            if takes_desk_token(route_of(meta)) { return .Reply(answer_desk_token(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .VaultUnlock | .SetMaster | .ImportLogins { return .Reply(answer_slow_vault(route_of(meta), req, realm, site)?) }
+            if route_of(meta) is .Dictation | .UpdateDictation | .Transcribe { return .Reply(answer_speech(route_of(meta), req, meta.request_id, realm, site)?) }
+            if route_of(meta) is .Environments | .StopEnvironment { return .Reply(answer_environments(route_of(meta), req, realm, site)?) }
+            answer_docs(route_of(meta), req, meta.request_id, realm, site)?
+        } catch {
+            Refused { status, message } => .Reply(refusal(Refused { status, message })),
+        }
+    }
+}
+
+priv fn answer_docs(route: Route, req: http.Request, request_id: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
+    needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Refused }
+{
+    let query = trimmed_query(req, "q")
+    let limit: u64 = 30
+    if route is .DocSearch {
+        if nako_agent.text.units(query) > 500 { fail refuse("Search query is too long") }
+        if query_value(req, "limit") is .Some(raw) {
+            limit = (whole(raw) ?? 0).to_u64()
+            if limit < 1 || limit > 50 { fail refuse("Invalid search limit") }
+        }
+    }
+    try {
+        if route is .DocSearch { return .Reply(json_reply(search_docs(site.doc_store, site.doc_rules, query, limit)?)) }
+        if route is .Docs { return .Reply(json_reply(list_docs(site.doc_store)?)) }
+        if route is .DocAsset { return asset_reply(req, request_id, realm, site.doc_store)? }
+        let id = trimmed_query(req, "id")
+        let tab = trimmed_query(req, "tab")
+        if id == "" || nako_agent.text.units(id) > 500 || nako_agent.text.units(tab) > 200 { fail refuse("Invalid document request") }
+        let doc = find_doc(site.doc_store, id)? ?? fail Refused { status: 404, message: "No document with that id" }
+        .Reply(json_reply(read_doc(site.doc_store, doc, tab)))
+    } catch {
+        Refused { status, message } => fail Refused { status, message },
+        err => {
+            std.sys.Stdio.eprintln("portal: reading the doc index failed: ${std.text.show(err)}")
+            fail Refused { status: 500, message: "The document index couldn't be read" }
+        }
+    }
+}

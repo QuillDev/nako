@@ -1,0 +1,515 @@
+/// Chat reads and edits: the database, the live state and the gateway put together.
+namespace nako_server
+
+pub const INBOX: str = "inbox"
+
+/// Live state plus the sockets it is delivered to. Only the server's main thread touches it.
+pub struct Realm {
+    pub hub: Hub,
+    pub sockets: Vec<Socket>,
+    pub wake_at_ms: u64,
+    /// When to look for idle temporary chats again.
+    pub tidy_at_ms: u64,
+    /// SQLite's count of other connections' commits, when it was last read.
+    pub other_writes: Option<i64>,
+    /// A hash of what windows showed then.
+    pub shown: str,
+    pub reloaded_ms: u64,
+    pub scans: Map<str, Scan>,
+    pub signins: SignIns,
+    pub cpu: Vec<CpuSample>,
+    pub sending: Map<u64, Sending>,
+    /// Checked files whose previews are being made, by request.
+    pub thumbs: Map<u64, str>,
+    /// Who asked for a file, by request. Without an entry nothing is sent.
+    pub askers: Map<u64, str>,
+    /// Picture previews made lately, oldest first, by the file they came from.
+    pub previews: Vec<(str, Vec<u8>)>,
+    /// Teammates' checked messages with files, whose pictures a worker makes, by request.
+    pub forms: Map<u64, MessageForm>,
+    /// Requests for files and chat messages to answer on the main thread.
+    pub files: Vec<FileWait>,
+    /// Files the owner's chats showed lately, oldest first.
+    pub shown_files: Vec<ShownFile>,
+    pub environments: EnvBoard,
+    pub speech: SpeechDesk,
+    pub nakopass: Nakopass,
+    pub asks: AskBoard,
+    /// Provider lists on their way to a worker, by request.
+    pub providers: Map<u64, ProviderPage>,
+    pub modules: ModuleDesk,
+    pub usage: UsageDesk,
+    pub custom: CustomDesk,
+    /// The owner's own modules and the calls to them.
+    pub own: ModuleBoard,
+    /// What a worker needs to reach the voice provider, by request.
+    pub voices: Map<u64, VoiceTicket>,
+    pub refreshes: RefreshDesk,
+    pub work: WorkDesk,
+    pub watch: WatchDesk,
+    pub review: ReviewBoard,
+    pub alarm: WakeDesk,
+    pub release: ReleaseBoard,
+    pub restart: RestartBoard,
+    pub signs: SignInDesk,
+    pub names: NameDesk,
+    pub whereabouts: Whereabouts,
+    /// The private API couldn't start, so the server stops.
+    pub local_failed: bool,
+    pub sends: Vec<ParkedSend>,
+    /// Sends that were refused at once.
+    pub sends_done: Vec<(http.ConnId, Refused)>,
+    /// What a worker needs to answer about desktops, by request.
+    pub desktops: Map<u64, DesktopTicket>,
+    /// Which allocation each desktop without an id of its own was when a worker last looked, by folder.
+    pub old_desks: Map<str, str>,
+    pub viewers: Vec<DeskViewer>,
+    pub machines: MachineDesk,
+    pub dives: DiveDesk,
+    pub streams: Vec<VideoStream>,
+}
+
+pub fn Realm.new() -> Realm { Realm { hub: Hub.new(), sockets: [], wake_at_ms: 0, tidy_at_ms: 0, other_writes: .None, shown: "", reloaded_ms: 0, scans: Map.new(), signins: SignIns.new(), cpu: [], sending: Map.new(), thumbs: Map.new(), askers: Map.new(), shown_files: [], previews: [], forms: Map.new(), files: [], environments: EnvBoard {}, speech: SpeechDesk.new(), nakopass: Nakopass.new(), providers: Map.new(), modules: ModuleDesk.new(), usage: UsageDesk.new(), custom: CustomDesk.new(), own: ModuleBoard {}, voices: Map.new(), refreshes: RefreshDesk.new(), work: WorkDesk.new(), watch: WatchDesk.new(), review: ReviewBoard {}, alarm: WakeDesk {}, release: ReleaseBoard {}, restart: RestartBoard {}, signs: SignInDesk.new(), names: NameDesk.new(), sends: [], sends_done: [], whereabouts: Whereabouts.new(), local_failed: false, desktops: Map.new(), old_desks: Map.new(), viewers: [], machines: MachineDesk.new(), dives: DiveDesk {}, streams: [], asks: AskBoard.new() } }
+
+pub fn owner_session(id: str) -> Option<nako_agent.db.Session> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = nako_agent.db.get_session(id)? else { return .None }
+    let member = row.source == "portal" && (row.user_id ?? "") == "member"
+    if row.account_id != "default" || member { .None } else { .Some(row) }
+}
+
+/// The chat behind a session the owner has in the Portal.
+pub fn chat_of(id: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = owner_session(id)? else { return .None }
+    if row.source == "portal" { row.chat_id.clone() } else { .None }
+}
+
+pub fn session_of(chat: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    match nako_agent.db.find_by_chat("portal", chat, "default")? { .Some(row) => .Some(row.id.clone()), .None => .None }
+}
+
+/// The thread an edit applies to: the one that continues this chat.
+priv fn live_owner(id: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    if owner_session(id)? is .None { fail refuse("No chat with that id") }
+    match nako_agent.db.live_session(id)? { .Some(live) => live.id.clone(), .None => fail refuse("No chat with that id") }
+}
+
+pub fn is_quiet(id: str) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = nako_agent.db.live_session(id)? else { return false }
+    row.source == "portal" && (row.archived != 0 || row.snoozed_until.is_some())
+}
+
+priv fn listed(row: nako_agent.db.Session, preview: str) -> str {
+    let title = row.title.clone() ?? ""
+    if title != "" { title } else if preview != "" { preview.clone() } else { nako_agent.db.UNTITLED.clone() }
+}
+
+priv fn listed_start(row: nako_agent.db.Session) -> f64 {
+    let woke = row.woke_at ?? 0.0
+    if woke > row.started_at { woke } else { row.started_at }
+}
+
+pub fn list_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> Vec<SessionRow>
+    needs { sql.Db, PortalStore, std.sys.Clock } fails { sql.Error }
+{
+    let out: Vec<SessionRow> = []
+    let members = chat_groups()?
+    let notes = thread_notes()?
+    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", limit: 300 })? {
+        let first = nako_agent.db.first_message(row)?
+        let title = listed(row, first.preview)
+        let inbox = (row.chat_id ?? "") == INBOX
+        let seen = if inbox { std.num.parse_i64(PortalStore.meta("seen:${row.id}")? ?? "0") ?? 0 } else { 0 }
+        let (status, finished) = realm.with_mutex { mut r =>
+            r.hub.titles.insert(row.id.clone(), title.clone())
+            (r.hub.status.lookup(row.id), r.hub.unread.contains(row.id))
+        }
+        let chat = row.chat_id.clone() ?? ""
+        let group: Option<ChatGroup> = match members.lookup(chat) { .Some(g) => .Some(with_live_lead(g)?), .None => .None }
+        let group_status: Option<str> = if group.is_some() { .Some(thread_status(realm, site, row, notes.lookup(chat))?) } else { .None }
+        out.push(SessionRow {
+            id: row.id.clone(), title, started_at: listed_start(row), preview: first.preview.clone(), message_count: row.message_count,
+            source: "portal", notifications: inbox, pinned: row.pinned != 0, unread: inbox && row.message_count > seen, status, finished,
+            group, group_status, temporary: if row.temporary != 0 { .Some(true) } else { .None }, spawned_from: first.spawned_from.clone(),
+        })
+    }
+    out
+}
+
+pub fn archived_chats() -> Vec<ArchivedSession> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<ArchivedSession> = []
+    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", archived: true, limit: 300 })? {
+        out.push(ArchivedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row) })
+    }
+    out
+}
+
+pub fn snoozed_chats() -> Vec<SnoozedSession> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<SnoozedSession> = []
+    for row in nako_agent.db.list_sessions(nako_agent.db.SessionFilter { source: "portal", snoozed: true, limit: 300 })? {
+        out.push(SnoozedSession { id: row.id.clone(), title: listed(row, nako_agent.db.first_message(row)?.preview), started_at: listed_start(row), snoozed_until: row.snoozed_until ?? 0.0 })
+    }
+    out
+}
+
+/// The ids of chats a text tags as `@session:<id>` or links as `#/c/<id>`.
+pub fn tagged_chats(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in ["@session:", "#/c/"] {
+        let from: u64 = 0
+        while (try text.find_from(tag, from)).ok() is .Some(found) {
+            let at = found + tag.len()
+            from = at
+            if tag == "@session:" {
+                if at < text.len() && (text.byte(at) == '"' || text.byte(at) == '\'' || text.byte(at) == '`') { at += 1 }
+                let host = id_end(text, at)
+                if host > at && host < text.len() && text.byte(host) == '/' && id_end(text, host + 1) > host + 1 { at = host + 1 }
+            }
+            let end = id_end(text, at)
+            while end > at && text.byte(end - 1) == '.' { end -= 1 }
+            if end > at { out.push(text[at..end].clone()) }
+        }
+    }
+    out
+}
+
+priv fn id_end(text: str, from: u64) -> u64 {
+    let at = from
+    while at < text.len() && is_id_byte(text.byte(at)) { at += 1 }
+    at
+}
+
+/// GitHub pull requests a text links to.
+pub fn pull_links(text: str) -> Vec<PullLink> {
+    let start = "https://github.com/"
+    let out: Vec<PullLink> = []
+    let from: u64 = 0
+    while (try text.find_from(start, from)).ok() is .Some(found) {
+        let owner = found + start.len()
+        from = owner
+        let slash = id_end(text, owner)
+        if slash == owner || slash >= text.len() || text.byte(slash) != '/' { continue }
+        let repo_end = id_end(text, slash + 1)
+        if repo_end == slash + 1 || !text[repo_end..].starts_with("/pull/") { continue }
+        let number = repo_end + 6
+        let end = number
+        while end < text.len() && text.byte(end) >= '0' && text.byte(end) <= '9' { end += 1 }
+        if end == number { continue }
+        out.push(PullLink { key: "${text[owner..repo_end]}#${text[number..end]}", url: text[found..end].clone() })
+        from = end
+    }
+    out
+}
+
+priv fn add_link(mut links: Vec<PullLink>, link: PullLink) {
+    if !links.any({ l => l.key == link.key }) { links.push(link.clone()) }
+}
+
+/// This thread and the ones it was handed off from, oldest first.
+priv fn handoff_chain(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let chain: Vec<str> = [session.clone()]
+    let .Some(row) = nako_agent.db.get_session(session)? else { return chain }
+    let parent = row.parent_session_id.clone() ?? ""
+    for _ in 0..100 {
+        if parent == "" || chain.contains(parent) { break }
+        let .Some(up) = owner_session(parent)? else { break }
+        if (up.end_reason ?? "") != "handoff" { break }
+        chain.push(parent)
+        parent = up.parent_session_id.clone() ?? ""
+    }
+    chain.reverse()
+    chain
+}
+
+priv fn session_links(session: str) -> Vec<PullLink> needs { sql.Db } fails { sql.Error } {
+    let links: Vec<PullLink> = []
+    let chat = chat_of(session)? ?? session.clone()
+    for row in sql"SELECT repo || '#' || number AS key, url FROM session_prs WHERE session IN ($chat, $session) ORDER BY linked_at DESC".query_as<PullLink>()? { add_link(mut links, row) }
+    for thread in handoff_chain(session)? {
+        for text in sql.column<str>(sql"SELECT content FROM messages WHERE session_id = $thread AND role IN ('user', 'assistant') AND active = 1 AND coalesce(observed, 0) = 0 AND content LIKE '%https://github.com/%/pull/%' ORDER BY id")? {
+            for link in pull_links(text) { add_link(mut links, link) }
+        }
+    }
+    links
+}
+
+pub fn open_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, before: Option<i64>, since: Option<i64>, rules: MediaRules) -> OpenSession
+    needs { sql.Db, PortalStore, Gateway, std.sys.Clock } fails { sql.Error, Refused }
+{
+    let .Some(row) = owner_session(id)? else { fail refuse("No such chat") }
+    if row.source == "tool" { fail refuse("No such chat") }
+    let live = nako_agent.db.live_session(id)? ?? row.clone()
+    let page = nako_agent.transcript.read_page(live, before, since)?
+    note_files(realm, rules, live.id, page.messages)
+    let messages: Vec<HistoryMessage> = []
+    let titles: Map<str, str> = Map.new()
+    let tagged = false
+    for entry in page.messages {
+        for tag in tagged_chats(entry.text ?? "") {
+            tagged = true
+            if titles.contains(tag) || owner_session(tag)? is .None { continue }
+            if nako_agent.db.live_session(tag)? is .Some(named) { titles.insert(tag.clone(), nako_agent.db.display_title(named)?) }
+        }
+        messages.push(HistoryMessage.of(entry))
+    }
+    if (live.chat_id ?? "") == INBOX && PortalStore.saves() { PortalStore.set_meta("seen:${live.id}", "${live.message_count}")? }
+    let links = session_links(live.id)?
+    let online = Gateway.online()
+    realm.with_mutex { mut r =>
+        r.hub.titled(live.id, page.title)
+        OpenSession {
+            session: live.id.clone(), source: page.source.clone(), title: page.title.clone(), messages: messages.clone(),
+            running: r.hub.running.contains(live.id), status: r.hub.status.lookup(live.id), start: 0, cursor: page.cursor, next: page.next,
+            refresh_from: page.refresh_from, moved_to: if live.id != id { .Some(live.id.clone()) } else { .None },
+            requests: r.hub.requests_for(live.id), live: r.hub.live_turn(live.id), queued: r.hub.queued.lookup(live.id) ?? [], gateway: online,
+            last_active: page.last_active, prs: if links.len() > 0 { .Some(links.clone()) } else { .None },
+            chat_titles: if tagged { .Some(titles.clone()) } else { .None },
+        }
+    }
+}
+
+/// Refuses chats that only live on another platform, and Notifications for edits that would lose it.
+priv fn editable(id: str, inbox_refusal: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let chat = chat_of(id)? ?? fail refuse("This chat isn't a portal thread, so it can only be read here")
+    if inbox_refusal != "" && chat == INBOX { fail refuse(inbox_refusal) }
+}
+
+priv fn changed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) { realm.with_mutex { mut r => r.hub.broadcast(Frame.SessionsChanged) } }
+
+pub fn archive_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, archived: bool) needs { sql.Db } fails { sql.Error, Refused } {
+    editable(id, if archived { "The Notifications chat can't be archived" } else { "" })?
+    nako_agent.db.set_archived(live_owner(id)?, archived)?
+    if archived { realm.with_mutex { mut r => r.hub.clear_unread(id) } }
+    changed(realm)
+}
+
+pub fn pin_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, pinned: bool) needs { sql.Db } fails { sql.Error, Refused } {
+    editable(id, "")?
+    nako_agent.db.set_pinned(live_owner(id)?, pinned)?
+    changed(realm)
+}
+
+pub fn chat_title(raw: str) -> str fails { Refused } {
+    let title = nako_agent.text.head_chars(nako_agent.text.trim(raw), 200)
+    if title == "" { fail refuse("Give it a title") }
+    title
+}
+
+pub fn rename_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, raw: str) needs { sql.Db } fails { sql.Error, Refused } {
+    let title = chat_title(raw)?
+    editable(id, "")?
+    nako_agent.db.set_title(live_owner(id)?, title)?
+    realm.with_mutex { mut r => r.hub.titles.insert(id.clone(), title.clone()) }
+    changed(realm)
+}
+
+pub fn snooze_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, until: Option<f64>)
+    needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused }
+{
+    editable(id, if until.is_some() { "The Notifications chat can't be snoozed" } else { "" })?
+    if until is .Some(at) {
+        let now = nako_agent.db.now()
+        if !(at > now - 5.0 && at <= now + 315_360_000.0) { fail refuse("Pick a future time") }
+    }
+    nako_agent.db.set_snoozed_until(live_owner(id)?, until)?
+    if until.is_some() { realm.with_mutex { mut r => r.hub.clear_unread(id) } }
+    changed(realm)
+}
+
+/// Deletes a chat for good, with the files only it used.
+pub fn delete_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, home: str)
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused }
+{
+    editable(id, "The Notifications chat can't be deleted")?
+    delete_live(realm, nako_agent.db.get_session(live_owner(id)?)? ?? fail refuse("No chat with that id"), home)?
+}
+
+/// `live` is a chat the caller already checked the person may delete.
+pub fn delete_live(realm: std.sync.Shared<std.sync.Mutex<Realm>>, live: nako_agent.db.Session, home: str)
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
+{
+    Gateway.abandon(live.id)
+    let gone = nako_agent.db.delete_chat(live, home)?
+    let paths = gone.files.clone()
+    let key: Vec<str> = [live.account_id.clone(), live.chat_id.clone() ?? ""]
+    let digest = std.crypto.sha256(std.bytes.of_str(std.json.encode(key)))
+    paths.push("$home/team-uploads/${std.enc.hex_32(digest)}")
+    for thread in gone.ids { paths.push("$home/team-exports/$thread") }
+    for path in paths {
+        // The chat is already gone, so a file that won't go is only worth a note.
+        if (try std.sys.Fs.remove_tree(path)) is .Err(_) { std.sys.Stdio.eprintln("portal: a deleted chat's file couldn't be removed") }
+    }
+    realm.with_mutex { mut r => r.hub.forget(gone.ids) }
+}
+
+/// Deletes temporary chats that were idle for a day, looking every ten minutes. One that is working is left for later.
+/// `server` is this server's name on a shared home, else "".
+pub fn delete_idle_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, home: str, server: str)
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
+{
+    if realm.with_mutex({ mut r => r.tidy_at_ms > now_ms }) { return }
+    realm.with_mutex { mut r => r.tidy_at_ms = now_ms + 600_000 }
+    for row in nako_agent.db.idle_temporary_chats(idle_since())? { delete_idle(realm, row, home, server)? }
+}
+
+priv fn idle_since() -> f64 needs { std.sys.Clock } { nako_agent.db.now() - 86_400.0 }
+
+priv fn delete_idle(realm: std.sync.Shared<std.sync.Mutex<Realm>>, row: nako_agent.db.Session, home: str, server: str)
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error }
+{
+    if Gateway.is_running(row.id) || nako_agent.db.is_claimed(row)? { return }
+    if server == "" { return delete_live(realm, row, home)? }
+    // Held while deleting, so another server can't start a turn in the chat meanwhile.
+    let claim = nako_agent.db.take_claim(row, server, nako_gateway.random_hex(16) ?? return)? ?? return
+    defer { let _ = (try nako_agent.db.release_claim(claim)).ok() }
+    // Another server may have used, pinned or snoozed it since the list was read.
+    if nako_agent.db.idle_temporary_chats(idle_since())?.any({ r => r.id == row.id }) { delete_live(realm, row, home)? }
+}
+
+/// What a chat is told and who said it: the owner, or the thread `from`.
+pub struct Said { pub text: str, pub sender: nako_agent.db.Sender }
+
+pub fn said_by(text: str, from: Option<str>) -> Said needs { sql.Db } fails { sql.Error, Refused } {
+    let .Some(thread) = from else { return Said { text: text.clone(), sender: nako_agent.db.Sender { kind: "user", id: .Some("owner") } } }
+    if text.starts_with("/") && !text.starts_with("/skill:") { fail refuse("A thread cannot send a command") }
+    if !is_session_id(thread) { fail refuse("The sending thread's id isn't a session id") }
+    let title = ""
+    if owner_session(thread)?.is_some() && nako_agent.db.live_session(thread)? is .Some(row) { title = nako_agent.db.display_title(row)? }
+    Said { text: "${nako_agent.transcript.from_thread_line(thread, title)}$text", sender: nako_agent.db.Sender { kind: "thread", id: .Some(thread.clone()) } }
+}
+
+/// Sends the owner's message, or /stop, to a chat's agent. `from` is the thread that sent it instead. `direct` when the owner is
+/// signed in and sent it themselves.
+pub fn send_to_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, raw: str, move files: Vec<Upload>, client_id: Option<str>, from: Option<str>, direct: bool = false) -> Delivery
+    needs { sql.Db, Gateway, std.sys.Clock } fails { sql.Error, Refused }
+{
+    let text = nako_agent.text.trim(raw)
+    if text == "" && files.len() == 0 { fail refuse("Nothing to send") }
+    let chat = chat_of(id)? ?? fail refuse("This chat isn't a portal thread, so it can't take new messages here")
+    let session = session_of(chat)? ?? id.clone()
+    let said = said_by(text, from)?
+    let desktop = desktop_seat(realm, session, chat, said.text, files.len() > 0, direct)?
+    let ack = Gateway.inbound(Inbound { session: session.clone(), chat: chat.clone(), text: said.text.clone(), files, id: client_id.clone(), sender: said.sender.clone(), desktop, dive: dive_seat(realm, chat, said.sender) })?
+    if (nako_agent.db.get_session(session)?) is .Some(row) && row.snoozed_until.is_some() {
+        nako_agent.db.set_snoozed_until(session, .None)?
+        changed(realm)
+    }
+    if session != id { realm.with_mutex { mut r => r.hub.move_viewers(id, session) } }
+    match ack {
+        .Started { id: message, row_id, timestamp } => {
+            realm.with_mutex { mut r => r.hub.accepted(session) }
+            Delivery.Started { id: message.clone(), row_id: .Some(row_id), timestamp: .Some(timestamp) }
+        }
+        .Queued { id: message, text: held, timestamp } => {
+            realm.with_mutex { mut r => r.hub.queue(session, QueuedMessage { id: message.clone(), text: held.clone(), timestamp }) }
+            Delivery.Queued { id: message.clone(), timestamp }
+        }
+        .Stopped => Delivery.Stopped,
+    }
+}
+
+pub struct NewChat { pub title: Option<str> = .None, pub temporary: bool = false, pub from: Option<str> = .None, pub cwd: Option<str> = .None, pub archived: bool = false, pub yolo: bool = false, pub model: Option<nako_agent.model.ModelChange> = .None }
+
+pub fn create_chat(realm: std.sync.Shared<std.sync.Mutex<Realm>>, text: str, move files: Vec<Upload>, new: NewChat, site: Site) -> (str, Delivery)
+    needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let chat = std.text.to_hex(std.sys.Random.bytes(8)?)
+    let row = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(chat.clone()), title: new.title.clone(), cwd: new.cwd.clone(), temporary: new.temporary })?
+    if new.model is .Some(change) {
+        try { let _ = change_model(realm, site.reach, row.id, change)? } catch {
+            err => {
+                // A chat nobody wrote in would only be left behind.
+                let _ = nako_agent.db.delete_chat(row, site.home)?
+                fail err
+            }
+        }
+    }
+    if new.archived { nako_agent.db.set_archived(row.id, true)? }
+    if new.yolo { nako_agent.db.set_kv("yolo:portal:default:$chat", "1")? }
+    let sent = send_to_chat(realm, row.id, text, move files, .None, new.from)?
+    changed(realm)
+    (row.id.clone(), sent)
+}
+
+/// Checks an answer against what was asked, then passes it on.
+pub fn answer_request(realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: PortalRequest, result: std.json.Value) needs { Gateway } fails { Refused } {
+    Gateway.resolve(request, checked_answer(request, result)?.encode())?
+    realm.with_mutex { mut r => r.hub.settle(request.id) }
+}
+
+pub fn checked_answer(request: PortalRequest, result: std.json.Value) -> std.json.Value fails { Refused } {
+    let answer = std.json.object()
+    if request.method == "secret" {
+        if (result.get_view("declined") ?? std.json.Value.Null).as_bool() == .Some(true) { answer.push("declined", .Bool { value: true }) } else {
+            let value = (result.get_view("value") ?? std.json.Value.Null).as_str() ?? ""
+            if value == "" { fail refuse("Type the secret first") }
+            answer.push("value", .Str { value })
+        }
+    } else if request.method == "approval" {
+        let choice = (result.get_view("choice") ?? std.json.Value.Null).as_str() ?? ""
+        let params = std.json.decode<std.json.Value>(request.params) ?? std.json.Value.Null
+        let offered = false
+        if (params.get("choices") ?? std.json.Value.Null) is .List { items } {
+            for i in 0..items.len() { if items.get(i).as_str() == .Some(choice.clone()) { offered = true } }
+        }
+        if !offered { fail refuse("Pick one of the offered options") }
+        answer.push("choice", .Str { value: choice })
+    } else {
+        let answers = result.get("answers") ?? std.json.Value.Null
+        if !(answers is .Object { .. }) { fail refuse("Answer the questions first") }
+        answer.push("answers", answers)
+    }
+    answer.finish()
+}
+
+/// Applies one piece of turn news to the live state.
+pub fn apply_event(realm: std.sync.Shared<std.sync.Mutex<Realm>>, e: AgentEvent, now_ms: u64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    match e {
+        .TurnStarted(chat) => if stream_session(chat)? is .Some(id) { realm.with_mutex { mut r => r.hub.turn_started(chat, id) } },
+        .TurnFinished { chat, outcome } => {
+            let id = stream_session(chat)?
+            let quiet = if id is .Some(s) { is_quiet(s)? } else { false }
+            realm.with_mutex { mut r => r.hub.turn_finished(chat, id, outcome, quiet); r.dives.turn_over(chat, outcome) }
+        }
+        .Outgoing { chat, id, text } => if stream_session(chat)? is .Some(s) {
+            let quiet = is_quiet(s)?
+            realm.with_mutex { mut r => r.hub.outgoing(chat, s, id, text, quiet, now_ms) }
+        },
+        .Tool { session, tool } => realm.with_mutex { mut r => r.hub.tool(session, tool) },
+        .Ask { chat, request } => if stream_session(chat)? is .Some(s) { realm.with_mutex { mut r => r.hub.ask(chat, s, request) } },
+        .SessionsChanged => changed(realm),
+        .SecretsChanged => realm.with_mutex { mut r => r.hub.broadcast(Frame.SecretsChanged) },
+        .Settled(id) => realm.with_mutex { mut r => r.hub.settle(id) },
+        .Draft { chat, text } => realm.with_mutex { mut r => r.dives.draft(chat, text, std.sys.Clock.now()) },
+        .Steered { chat, id, row_id } => { realm.with_mutex { mut r => r.dives.steered(chat, id) }; if stream_session(chat)? is .Some(s) { realm.with_mutex { mut r => r.hub.steered(chat, s, id, row_id) } } }
+    }
+}
+
+/// What the chat list and open chats show, to tell a change worth reloading for from one that isn't, like a renewed claim.
+priv const SHOWN: str = "SELECT json_array( (SELECT json_group_array(json_array(id, title, message_count, archived, pinned, hidden, snoozed_until, ended_at, model, provider)) FROM (SELECT * FROM sessions WHERE source = 'portal' ORDER BY id)), (SELECT json_group_array(json_array(id, name, color, goal, lead_session)) FROM (SELECT * FROM chat_groups ORDER BY id)), (SELECT json_group_array(json_array(chat, group_id)) FROM (SELECT * FROM chat_group_members ORDER BY chat)), (SELECT json_group_array(json_array(chat, task_state, summary, links_json)) FROM (SELECT * FROM chat_thread_meta ORDER BY chat)), (SELECT json_group_array(json_array(session, repo, number, state)) FROM (SELECT * FROM session_prs ORDER BY session, repo, number))) AS shown"
+
+/// The least time between two reloads for another process's changes. Later ones wait, they are never dropped.
+priv const RELOAD_GAP_MS: u64 = 5000
+
+/// Tells open windows to reload after another process changed what they show. This server's own writes don't count.
+pub fn notice_other_writes(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64) needs { sql.Db } fails { sql.Error } {
+    let (was, before, last) = realm.with_mutex { mut r => (r.other_writes, r.shown.clone(), r.reloaded_ms) }
+    if last > 0 && now_ms < last + RELOAD_GAP_MS { return }
+    let now = sql"PRAGMA data_version".scalar_opt<i64>()?
+    if was == now { return }
+    let shown = nako_gateway.sha256_hex(sql"${sql.frag(SHOWN)}".scalar_opt<str>()? ?? "")
+    let reload = was.is_some() && before != shown
+    // Kept only now, so a failed read is tried again instead of losing the change.
+    realm.with_mutex { mut r => r.other_writes = now; r.shown = shown.clone(); if reload { r.reloaded_ms = now_ms } }
+    if reload { changed(realm) }
+}
+
+/// Wakes chats whose snooze ended.
+pub fn wake_chats(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = nako_agent.db.now()
+    let next = nako_agent.db.next_snooze_at("default")? ?? return
+    if next > now { return }
+    for row in nako_agent.db.wake_due_snoozes(now, "default")? {
+        let title = nako_agent.db.display_title(row)?
+        realm.with_mutex { mut r => r.hub.snooze_woke(row.id, title) }
+    }
+}

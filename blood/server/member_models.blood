@@ -1,0 +1,45 @@
+/// Which model a member's chats use, chosen from the providers they connected.
+namespace nako_server
+
+priv const NO_MODEL: str = "Model unavailable"
+
+pub fn member_options(site: Site, account: str, provider: str, model: str) -> nako_agent.model.ModelOptions
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
+{
+    if !Gateway.online() { fail offline() }
+    try { nako_agent.model.member_model_options(member_home(site.home, account)?, provider, model)? } catch { _ => fail refuse(NO_MODEL) }
+}
+
+/// Other failures could name a path or a login, so they all read the same.
+priv fn own_model(site: Site, account: str, session: Option<str>, change: Option<nako_agent.model.ModelChange>) -> nako_agent.model.ModelView
+    needs { sql.Db, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { Refused }
+{
+    try {
+        let (now, shares) = nako_agent.model.member_model(member_home(site.home, account)?, account, session, change)?
+        if shares && nako_gateway.member_shared_model(site.reach, account)? is .Some(c) {
+            now.provider = c.provider.clone()
+            now.model = c.model.clone()
+            now.context_window = nako_agent.model.context_window_for(c.model)
+        }
+        now
+    } catch {
+        nako_agent.model.NoChoice { why } => fail refuse(why),
+        _ => fail refuse(NO_MODEL),
+    }
+}
+
+pub fn answer_member_model(route: Route, req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock, nako_agent.tools.ToolState } fails { sql.Error, Refused }
+{
+    let change: Option<nako_agent.model.ModelChange> = if route is .SetModel | .SetDefaultModel {
+        .Some(read_model_change(std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON"), "Invalid request body")?)
+    } else { .None }
+    if !Gateway.online() { fail offline() }
+    if route is .DefaultModel | .SetDefaultModel { return json_reply(own_model(site, account, .None, change)?) }
+    let asked = path_param(req)
+    let id = live_member(member_chat(asked, account)? ?? fail Refused { status: 404, message: "" }, account)?.id
+    if change.is_some() && realm.with_mutex({ mut r => r.hub.running.contains(id) }) { fail refuse("Wait for this turn to finish") }
+    let now = own_model(site, account, .Some(id), change)?
+    if change.is_some() { realm.with_mutex { mut r => r.hub.broadcast(Frame.ModelChanged { session: asked }) } }
+    json_reply(now)
+}

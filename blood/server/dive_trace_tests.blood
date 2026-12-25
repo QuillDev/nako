@@ -1,0 +1,18 @@
+namespace nako_server
+
+test "a hosted desktop shows only drawings and pointer moves that succeeded, and never a private line" {
+    let t = DiveTrace {}
+    let actions = DiveActions.new()
+    let drawing = DiveDrawing.new(1280, 720)
+    let asked = r#"{"dir":"in","event":{"type":"computer.commands","updates":[{"op":"ready","command_id":"a","command":{"type":"computer.ink","tool":"pen","points":[[1,1],[9,9]]}},{"op":"ready","command_id":"b","command":{"type":"computer.ink","tool":"pen","points":[[2,2],[8,8]]}},{"op":"ready","command_id":"c","command":{"type":"computer.ink","tool":"text1","points":[[5,5]],"text":"NAKO_HANDOFF account"}},{"op":"ready","command_id":"d","command":{"type":"computer.click","x":512,"y":288}},{"op":"ready","command_id":"e","command":{"type":"computer.move","x":900,"y":100}}]}}"#
+    assert t.read(asked, mut actions, mut drawing, 0).len() == 0 && drawing.marks.len() == 0
+    let news = t.read(r#"{"dir":"out","event":{"type":"computer.command.results","results":[{"command_id":"a","status":"succeeded"},{"command_id":"b","status":"failed"},{"command_id":"c","status":"succeeded"},{"command_id":"d","status":"succeeded"},{"command_id":"e","status":"failed"}]}}"#, mut actions, mut drawing, 1)
+    assert drawing.marks.len() == 1 && news.len() == 1
+    let .Pointer { x, y } = news[0] else { fail DiveTrouble { why: "no pointer" } }
+    assert x == 512.0 && y == 288.0
+    let label = t.read(r#"{"dir":"in","event":{"type":"computer.label.updated","title":"NAKO_TASK: fetch"}}"#, mut actions, mut drawing, 2)
+    assert label.len() == 1 && label[0] is .Label { .. }
+    assert t.read("{\"dir\":\"in\",\"event\":{", mut actions, mut drawing, 3).len() == 0
+    let _ = t.read(r#"{"dir":"in","event":{"type":"annotations.clear"}}"#, mut actions, mut drawing, 4)
+    assert drawing.marks.len() == 0
+}

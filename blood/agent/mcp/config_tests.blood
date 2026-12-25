@@ -1,0 +1,38 @@
+namespace nako_agent.mcp
+
+priv fn json(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? std.json.Value.Null }
+
+test "settings fill in only well-formed names, and unknown ones become empty" {
+    let env: Vec<(str, str)> = [("TOKEN", "old"), ("TOKEN", "new"), ("_x1", "é")]
+    assert fill_in("Bearer $${TOKEN} $${_x1}$${GONE}!", env) == "Bearer new é!"
+    assert fill_in("é😀$${TOKEN}é", env) == "é😀newé"
+    assert fill_in("$${1A} $${} $${A-B} $$TOKEN $${TOKEN", env) == "$${1A} $${} $${A-B} $$TOKEN $${TOKEN"
+}
+
+test "tools get one safe name, and the owner's picks decide which are offered" {
+    assert tool_name("my-erp", "greet.user") == "mcp__my_erp__greet_user"
+    assert tool_name("é", "a😀b") == "mcp_____a__b"
+    let all = read_servers(json("{\"mcp_servers\":{\"a\":{\"command\":\"x\",\"tools\":[\"one\",\"two\"],\"disabled_tools\":[\"two\"],\"timeout\":1.5},\"b\":{\"url\":\"http://h\",\"auth\":\"oauth\",\"enabled\":false}}}"))
+    assert all.len() == 2 && tool_allowed(all[0], "one") && !tool_allowed(all[0], "two") && !tool_allowed(all[0], "three")
+    assert all[0].timeout_ms == 1500 && all[0].enabled && all[0].oauth.is_none()
+    assert !all[1].enabled && all[1].oauth == .Some(true) && tool_allowed(all[1], "any")
+}
+
+test "results reach the model as text, images, data or an error" {
+    assert read_result(json("{\"content\":[{\"type\":\"text\",\"text\":\"a\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"u\"}}]}")).as_str() == .Some("a\n[resource u]")
+    assert read_result(json("{\"isError\":true,\"content\":[]}")).encode() == "{\"error\":\"MCP tool reported an error\"}"
+    assert read_result(json("{\"content\":[],\"structuredContent\":{\"n\":1}}")).encode() == "{\"n\":1}"
+    assert read_result(json("{\"content\":[{\"type\":\"image\",\"data\":\"QQ==\"}]}")).encode() == "{\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"base64\":\"QQ==\"}]}"
+}
+
+test "settings edits touch one server and keep everything else" {
+    let start = json("{\"model\":{\"default\":\"m\"},\"mcp_servers\":{\"a\":{\"command\":\"x\",\"custom\":1,\"disabled_tools\":[\"old\"]},\"b\":{\"url\":\"http://h\"}}}")
+    assert enable_server(start, "a", false)?.encode() == "{\"model\":{\"default\":\"m\"},\"mcp_servers\":{\"a\":{\"command\":\"x\",\"custom\":1,\"disabled_tools\":[\"old\"],\"enabled\":false},\"b\":{\"url\":\"http://h\"}}}"
+    assert part(part(choose_tools(start, "a", ["one", "two"], ["two"])?, "mcp_servers"), "a").encode() == "{\"command\":\"x\",\"custom\":1,\"disabled_tools\":[\"one\"]}"
+    assert part(part(choose_tools(start, "a", ["one"], ["one"])?, "mcp_servers"), "a").encode() == "{\"command\":\"x\",\"custom\":1}"
+    assert remove_server(start, "a")?.encode() == "{\"model\":{\"default\":\"m\"},\"mcp_servers\":{\"b\":{\"url\":\"http://h\"}}}"
+    assert (try remove_server(start, "gone")) is .Err(_)
+    let (next, name) = add_server(json("{}"), json("{\"name\":\" erp \",\"url\":\" http://e \",\"token\":\"made-up\",\"args\":[]}"))?
+    assert name == "erp" && next.encode() == "{\"mcp_servers\":{\"erp\":{\"enabled\":true,\"url\":\"http://e\",\"headers\":{\"Authorization\":\"Bearer made-up\"}}}}"
+    for bad in ["{\"name\":\"../x\",\"url\":\"http://e\"}", "{\"name\":\"-x\",\"url\":\"http://e\"}", "{\"name\":\"x\"}"] { assert (try add_server(json("{}"), json(bad))) is .Err(_) }
+}

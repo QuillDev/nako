@@ -1,0 +1,86 @@
+/// A unified diff of one edit.
+namespace nako_agent.tools
+
+priv struct DiffOp { kind: str, line: str }
+
+/// Longest common subsequence of the changed middle, or delete-all then insert-all when it is too big.
+priv fn diff_middle(a: [str], b: [str], mut out: Vec<DiffOp>) {
+    let n = a.len()
+    let m = b.len()
+    if n * m > 4_000_000 {
+        for line in a { out.push(DiffOp { kind: "-", line: line.clone() }) }
+        for line in b { out.push(DiffOp { kind: "+", line: line.clone() }) }
+        return
+    }
+    let wide = m + 1
+    let lcs: Vec<u32> = Vec.with_capacity((n + 1) * wide)
+    for _ in 0..(n + 1) * wide { lcs.push(0) }
+    let i = n
+    while i > 0 {
+        i -= 1
+        let j = m
+        while j > 0 {
+            j -= 1
+            lcs[i * wide + j] = if a[i] == b[j] { lcs[(i + 1) * wide + j + 1] + 1 } else { std.num.max(lcs[(i + 1) * wide + j], lcs[i * wide + j + 1]) }
+        }
+    }
+    let x: u64 = 0
+    let y: u64 = 0
+    while x < n || y < m {
+        if x < n && y < m && a[x] == b[y] {
+            out.push(DiffOp { kind: " ", line: a[x].clone() })
+            x += 1
+            y += 1
+        } else if x < n && (y >= m || lcs[(x + 1) * wide + y] >= lcs[x * wide + y + 1]) {
+            out.push(DiffOp { kind: "-", line: a[x].clone() })
+            x += 1
+        } else {
+            out.push(DiffOp { kind: "+", line: b[y].clone() })
+            y += 1
+        }
+    }
+}
+
+pub fn unified_diff(path: str, before: str, after: str) -> str {
+    let a = before.split("\n")
+    let b = after.split("\n")
+    let pre: u64 = 0
+    while pre < a.len() && pre < b.len() && a[pre] == b[pre] { pre += 1 }
+    let suf: u64 = 0
+    while suf < a.len() - pre && suf < b.len() - pre && a[a.len() - 1 - suf] == b[b.len() - 1 - suf] { suf += 1 }
+    let ops: Vec<DiffOp> = []
+    for i in 0..pre { ops.push(DiffOp { kind: " ", line: a[i].clone() }) }
+    diff_middle(a.view_of()[pre..a.len() - suf], b.view_of()[pre..b.len() - suf], mut ops)
+    for i in a.len() - suf..a.len() { ops.push(DiffOp { kind: " ", line: a[i].clone() }) }
+    let changed: Vec<u64> = []
+    for i in 0..ops.len() { if ops[i].kind != " " { changed.push(i) } }
+    if changed.len() == 0 { return "" }
+    let name = path.clone()
+    while name.starts_with("/") { name = name[1..].clone() }
+    let out: Vec<str> = ["--- a/$name", "+++ b/$name"]
+    let at: u64 = 0
+    while at < changed.len() {
+        let start = if changed[at] > 3 { changed[at] - 3 } else { 0 }
+        let end = std.num.min(ops.len(), changed[at] + 4)
+        while at + 1 < changed.len() && changed[at + 1] <= end + 3 {
+            at += 1
+            end = std.num.min(ops.len(), changed[at] + 4)
+        }
+        at += 1
+        let a_line: u64 = 1
+        let b_line: u64 = 1
+        for k in 0..start {
+            if ops[k].kind != "+" { a_line += 1 }
+            if ops[k].kind != "-" { b_line += 1 }
+        }
+        let a_count: u64 = 0
+        let b_count: u64 = 0
+        for k in start..end {
+            if ops[k].kind != "+" { a_count += 1 }
+            if ops[k].kind != "-" { b_count += 1 }
+        }
+        out.push("@@ -$a_line,$a_count +$b_line,$b_count @@")
+        for k in start..end { out.push("${ops[k].kind}${ops[k].line}") }
+    }
+    std.text.join(out, "\n")
+}

@@ -1,0 +1,62 @@
+/// Reads the trace file of the program that drives a hosted desktop, one JSON object a line. A drawing or pointer move counts only
+/// once the program says it succeeded.
+namespace nako_server
+
+pub struct DiveTrace { priv waiting: Vec<(str, std.json.Value)> = [] }
+
+/// Commands whose result never came are forgotten past this many.
+priv const MAX_WAITING: u64 = 512
+
+/// Where a command leaves the pointer, or none when it doesn't say.
+priv fn pointer_of(v: std.json.Value) -> Option<(f64, f64)> {
+    let has = [given_field(v, k).is_some() for k in ["x", "y", "dx", "dy", "delta_x", "delta_y"]]
+    match nako_gateway.json_text(v, "type") ?? "" {
+        "computer.move" | "computer.click" => drawn_point(v, .None),
+        "computer.drag" => { let to = drawn_point(nako_gateway.json_get(v, "to"), .None); if to.is_some() { to } else { drawn_point(nako_gateway.json_get(v, "from"), .None) } }
+        "computer.scroll" => if has[0] && has[1] && (has[2] || has[3] || has[4] || has[5]) { drawn_point(v, .None) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Takes in one line. Answers the labels and pointer moves in it. A line that can't be read changes nothing.
+pub fn DiveTrace.read(mut t: DiveTrace, line: str, mut actions: DiveActions, mut drawing: DiveDrawing, now: u64) -> Vec<DiveNews> {
+    let out: Vec<DiveNews> = []
+    let entry = std.json.Value.parse(line) ?? return out
+    let event = nako_gateway.json_get(entry, "event")
+    let kind = nako_gateway.json_text(event, "type") ?? ""
+    let dir = nako_gateway.json_text(entry, "dir") ?? ""
+    if dir == "in" {
+        if kind == "annotations.clear" || kind == "computer.annotations.clear" { drawing.clear() }
+        if kind == "computer.label.updated" { let text = drawn_words(event) ?? ""; if text != "" { out.push(DiveNews.Label { text }) } }
+        if kind == "computer.commands" { t.note(nako_gateway.json_get(event, "updates"), mut actions, now) }
+    }
+    let results = nako_gateway.json_get(event, "results")
+    if dir != "out" || kind != "computer.command.results" || !results.is_array() { return out }
+    actions.complete(results.len(), now)
+    for r in list_items(results) {
+        let id = nako_gateway.json_text(r, "command_id") ?? continue
+        let i = t.waiting.find_index({ w => w.0 == id }) ?? continue
+        let (_, command) = t.waiting.remove(i) ?? continue
+        if nako_gateway.json_text(r, "status") != .Some("succeeded") { continue }
+        let _ = drawing.draw(command)
+        if pointer_of(command) is .Some((x, y)) { out.push(DiveNews.Pointer { x, y }) }
+    }
+    out
+}
+
+priv fn DiveTrace.note(mut t: DiveTrace, given: std.json.Value, mut actions: DiveActions, now: u64) {
+    if !given.is_array() { return }
+    let updates: Vec<DiveUpdate> = []
+    for u in list_items(given) {
+        let op = nako_gateway.json_text(u, "op") ?? continue
+        let id = nako_gateway.json_text(u, "command_id") ?? continue
+        let command = nako_gateway.json_get(u, "command")
+        if op == "ready" && command.is_object() {
+            t.waiting.retain { w => w.0 != id }
+            if t.waiting.len() >= MAX_WAITING { let _ = (try t.waiting.remove(0)).ok() }
+            t.waiting.push((id.clone(), command.clone()))
+        }
+        updates.push(DiveUpdate { op, id, command })
+    }
+    if updates.len() > 0 { actions.begin(updates, now) }
+}

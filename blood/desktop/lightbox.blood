@@ -1,0 +1,281 @@
+/// Pictures from a chat over the whole window: zoom, move, and step through the others sent with them.
+namespace nako_desktop
+
+/// Where the picture sits: its size next to the one that fits the window, and how far it is from the middle.
+@derive(Copy, std.Eq)
+pub struct LookAt { pub scale: f32 = 1.0, pub x: f32 = 0.0, pub y: f32 = 0.0 }
+
+@derive(Copy)
+pub struct LookEase { from: LookAt, to: LookAt, pull: f32, start: u64 }
+
+@derive(Copy)
+pub struct LookPress { x: f32, y: f32, last_x: f32, last_y: f32, moved: bool = false, on_picture: bool = false, clicks: u32 = 1 }
+
+pub struct Looking {
+    pub at: LookAt = LookAt {},
+    /// How far a drag went past the edge, toward the next or previous picture.
+    pub pull: f32 = 0.0,
+    pub ease: Option<LookEase> = .None,
+    pub press: Option<LookPress> = .None,
+    /// Until when the side buttons show. They hide while the pointer rests.
+    pub until: u64 = 0,
+    pub sides: bool = false,
+    /// The picture at its own size, when the one in the chat was made smaller.
+    pub full: Option<Picture> = .None,
+    pub full_px: Option<Pixels> = .None,
+    /// For a PDF: the page on show, how many there are, and whether one is being drawn or couldn't be.
+    pub page: u64 = 0,
+    pub pages: u64 = 0,
+    pub drawing: bool = false,
+    pub failed: bool = false,
+}
+
+pub enum LookOp {
+    Press { x: f32, y: f32, clicks: u32 },
+    Move { x: f32, y: f32 },
+    Release,
+    Cancel,
+    Wheel { x: f32, y: f32, by: f32 },
+    Zoom(f32),
+    Fit,
+    Step(bool),
+}
+
+priv const MOST_SCALE: f32 = 8.0
+priv const KEY_ZOOM: f32 = 1.41421356
+priv const SWIPE: f32 = 70.0
+priv const EASE_NS: u64 = 200_000_000
+priv const SIDES_NS: u64 = 1_000_000_000
+
+/// Keeps a picture larger than the window over its edges, and a smaller one in the middle.
+pub fn held_in(at: LookAt, fit: ui.Size, window: ui.Size) -> LookAt {
+    let scale = std.num.clamp(at.scale, 1.0, MOST_SCALE)
+    let x = std.num.max((fit.w * scale - window.w) / 2.0, 0.0)
+    let y = std.num.max((fit.h * scale - window.h) / 2.0, 0.0)
+    LookAt { scale, x: std.num.clamp(at.x, 0.0 - x, x), y: std.num.clamp(at.y, 0.0 - y, y) }
+}
+
+/// Zooms while the point `x`, `y` from the middle of the window stays where it is.
+pub fn zoomed_at(at: LookAt, factor: f32, x: f32, y: f32, fit: ui.Size, window: ui.Size) -> LookAt {
+    let scale = std.num.clamp(at.scale * factor, 1.0, MOST_SCALE)
+    let by = scale / at.scale
+    held_in(LookAt { scale, x: x - (x - at.x) * by, y: y - (y - at.y) * by }, fit, window)
+}
+
+pub fn look_id() -> ui.Id { ui.Id.root().child("all").child("lightbox") }
+
+priv fn looked_file(s: State) -> Option<FileRef> {
+    let .Picture { files, at } = s.modal else { return .None }
+    if at < files.len() { .Some(files[at].clone()) } else { .None }
+}
+
+priv fn looked(s: State) -> Option<Picture> {
+    if s.look.full is .Some(p) { return .Some(p) }
+    let .Some(file) = looked_file(s) else { return .None }
+    // A PDF's tile is too small to stand in for its page.
+    if is_pdf(file.path) { return .None }
+    s.pictures.lookup(file.path)
+}
+
+/// How large the picture is at first: its own size, or smaller to fit.
+priv fn fit_of(s: State) -> ui.Size {
+    let .Some(p) = looked(s) else { return ui.Size { w: 0.0, h: 0.0 } }
+    let by = std.num.min(std.num.min(std.num.max(s.window_w - 32.0, 1.0) / p.w, std.num.max(s.window_h - 32.0, 1.0) / p.h), 1.0)
+    ui.Size { w: p.w * by, h: p.h * by }
+}
+
+priv fn drop_full(mut s: State) {
+    if s.look.full is .Some(p) { s.dropped.push(p.id) }
+    s.look = Looking { until: s.look.until, sides: s.look.sides }
+}
+
+priv fn ask_full(mut s: State) {
+    let .Some(file) = looked_file(s) else { return }
+    if is_pdf(file.path) { s.look.drawing = true; s.file_asks.push(.Paper { file, at: s.look.page }); return }
+    if file.session.len() == 0 { return }
+    if s.pictures.lookup(file.path) is .Some(p) && std.num.max(p.w, p.h) >= MAX_SIDE.to_f32() { s.file_asks.push(.Full { file }) }
+}
+
+pub fn open_pictures(mut s: State, move files: Vec<FileRef>, at: u64) needs { std.sys.Clock } {
+    if at >= files.len() { return }
+    drop_full(mut s)
+    s.look.sides = true
+    s.look.until = std.sys.Clock.now() + SIDES_NS
+    s.modal = .Picture { files, at }
+    ask_full(mut s)
+}
+
+/// Lets go of the picture that was shown at its own size once the viewer closes.
+pub fn poll_look(mut s: State) -> bool needs { std.sys.Clock } {
+    if !(s.modal is .Picture { .. }) && s.look.full is .Some(_) { drop_full(mut s) }
+    if !(s.modal is .Picture { .. }) && !(s.modal is .Player) { return false }
+    let now = std.sys.Clock.now()
+    let changed = false
+    if s.look.sides && now >= s.look.until { s.look.sides = false; changed = true }
+    let .Some(e) = s.look.ease else { return changed }
+    let t = std.num.min((now - std.num.min(e.start, now)).to_f32() / EASE_NS.to_f32(), 1.0)
+    let k = 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t)
+    s.look.at = held_in(LookAt { scale: e.from.scale + (e.to.scale - e.from.scale) * k, x: e.from.x + (e.to.x - e.from.x) * k, y: e.from.y + (e.to.y - e.from.y) * k }, fit_of(s), ui.Size { w: s.window_w, h: s.window_h })
+    s.look.pull = e.pull * (1.0 - k)
+    if t >= 1.0 { s.look.ease = .None }
+    true
+}
+
+priv fn step_look(mut s: State, on: bool) {
+    let .Picture { files, at } = s.modal else { return }
+    if at < files.len() && is_pdf(files[at].path) {
+        if s.look.drawing || (on && s.look.page + 1 >= s.look.pages) || (!on && s.look.page == 0) { return }
+        s.look.page = if on { s.look.page + 1 } else { s.look.page - 1 }
+        s.look.pull = 0.0
+        ask_full(mut s)
+        return
+    }
+    if (on && at + 1 >= files.len()) || (!on && at == 0) { return }
+    s.modal = .Picture { files: files.clone(), at: if on { at + 1 } else { at - 1 } }
+    drop_full(mut s)
+    ask_full(mut s)
+}
+
+pub fn act_look(mut s: State, move op: LookOp) needs { std.sys.Clock } {
+    if s.modal is .Player { s.look.until = std.sys.Clock.now() + SIDES_NS; s.look.sides = true; return }
+    let .Picture { files, at: index } = s.modal else { return }
+    let paper = index < files.len() && is_pdf(files[index].path)
+    let before = if paper { s.look.page > 0 } else { index > 0 }
+    let after = if paper { s.look.page + 1 < s.look.pages } else { index + 1 < files.len() }
+    let window = ui.Size { w: s.window_w, h: s.window_h }
+    let fit = fit_of(s)
+    let now = std.sys.Clock.now()
+    let mid_x = window.w / 2.0
+    let mid_y = window.h / 2.0
+    let to: Option<LookAt> = .None
+    match move op {
+        .Press { x, y, clicks } => {
+            let at = held_in(s.look.at, fit, window)
+            let on_picture = fit.w > 0.0 && (x - mid_x - at.x).abs() <= fit.w * at.scale / 2.0 && (y - mid_y - at.y).abs() <= fit.h * at.scale / 2.0
+            s.look.press = .Some(LookPress { x, y, last_x: x, last_y: y, on_picture, clicks })
+            s.look.pull = 0.0
+        },
+        .Move { x, y } => {
+            s.look.until = now + SIDES_NS
+            s.look.sides = true
+            let .Some(p) = s.look.press else { return }
+            if !p.moved && (x - p.x) * (x - p.x) + (y - p.y) * (y - p.y) <= 36.0 { return }
+            s.look.press = .Some(LookPress { moved: true, last_x: x, last_y: y, ..p })
+            let dx = x - p.last_x
+            let at = s.look.at
+            let wanted = if s.look.pull != 0.0 { at.x } else { at.x + dx }
+            s.look.ease = .None
+            s.look.at = held_in(LookAt { scale: at.scale, x: wanted, y: at.y + y - p.last_y }, fit, window)
+            s.look.pull += if s.look.pull != 0.0 { dx } else { wanted - s.look.at.x }
+            if (s.look.pull > 0.0 && !before) || (s.look.pull < 0.0 && !after) { s.look.pull = std.num.clamp(s.look.pull, 0.0 - SWIPE / 2.0, SWIPE / 2.0) }
+        },
+        .Release => {
+            let .Some(p) = s.look.press else { return }
+            s.look.press = .None
+            if s.look.pull != 0.0 {
+                if s.look.pull.abs() >= SWIPE { step_look(mut s, s.look.pull < 0.0); return }
+                to = .Some(s.look.at)
+            } else if p.moved { return } else if p.clicks == 2 {
+                to = .Some(if s.look.at.scale > 1.001 { LookAt {} } else { zoomed_at(s.look.at, 2.5, p.x - mid_x, p.y - mid_y, fit, window) })
+            } else if !p.on_picture && s.look.at.scale <= 1.001 { s.modal = .None; return }
+        },
+        .Cancel => { s.look.press = .None; if s.look.pull != 0.0 { to = .Some(s.look.at) } },
+        .Wheel { x, y, by } => {
+            s.look.ease = .None
+            s.look.pull = 0.0
+            s.look.at = zoomed_at(s.look.at, by.exp(), x - mid_x, y - mid_y, fit, window)
+        },
+        .Zoom(by) => to = .Some(zoomed_at(if s.look.ease is .Some(e) { e.to } else { s.look.at }, by, 0.0, 0.0, fit, window)),
+        .Fit => to = .Some(LookAt {}),
+        .Step(on) => step_look(mut s, on),
+    }
+    if to is .Some(end) { s.look.ease = .Some(LookEase { from: held_in(s.look.at, fit, window), to: end, pull: s.look.pull, start: now }) }
+}
+
+priv fn look_key(ch: u32) -> ui.Reply<Msg> {
+    if ch == '0' { .Send(.Look(.Fit)) } else if ch == '+' || ch == '=' { .Send(.Look(.Zoom(KEY_ZOOM))) } else if ch == '-' || ch == '_' { .Send(.Look(.Zoom(1.0 / KEY_ZOOM))) } else { .Pass }
+}
+
+priv fn look_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(.Look(.Press { x: e.x, y: e.y, clicks })) } else { .Take },
+        .Move => .Send(.Look(.Move { x: e.x, y: e.y })),
+        .Up { .. } => .Send(.Look(.Release)),
+        .Cancel => .Send(.Look(.Cancel)),
+        // A notch is 24 points here and 120 in the Rust app.
+        .Wheel { dy, precise, .. } => .Send(.Look(.Wheel { x: e.x, y: e.y, by: std.num.clamp(0.0 - dy * if precise { 1.0 } else { 5.0 }, -180.0, 180.0) * if e.mods.ctrl || e.mods.cmd { 0.01 } else { 0.002 } })),
+        .Key { key, .. } => match key {
+            .Left => .Send(.Look(.Step(false))),
+            .Right => .Send(.Look(.Step(true))),
+            .Char { ch } => if e.mods.opt { .Pass } else { look_key(ch) },
+            _ => .Pass,
+        },
+        .Text { text } => if text.len() == 1 { look_key(text.byte(0).to_u32()) } else { .Pass },
+        _ => .Pass,
+    }
+}
+
+pub fn draw_round(s: State, mut v: ui.View<Msg>, key: str, size: f32, icon: str, icon_size: f32, label: str, x: f32, y: f32, move msg: Msg) {
+    v.col(key, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { fade_enter: true, fade_exit: true }) }) { mut v =>
+        let edge = ui.Color.over_srgb(ui.Color.from_rgb(0, 1.0), ui.Color.from_rgb(0xffffff, 1.0), 0.16)
+        v.row("button", ui.Box { w: .Fixed(size), h: .Fixed(size), align: .Center, justify: .Center, style: v.style(ui.Style { radius: size / 2.0, bg: .Some(ui.Color.from_rgb(0, 0.95)), hover_bg: .Some(ui.Color.from_rgb(0, 1.0)), border_w: 1.0, border: .Some(edge) }) }) { mut v =>
+            v.on_click(move msg)
+            v.describe(0, label)
+            v.image_styled("icon", ui.Size { w: icon_size, h: icon_size }, s.icons.lookup("white $icon") ?? ui.ImageId.none(), v.style(ui.Style { opacity: 0.83 }))
+        }
+    }
+}
+
+priv fn draw_looked(s: State, mut v: ui.View<Msg>, p: Picture) {
+    let fit = fit_of(s)
+    let at = held_in(s.look.at, fit, ui.Size { w: s.window_w, h: s.window_h })
+    let w = fit.w * at.scale
+    let h = fit.h * at.scale
+    let x = at.x + s.look.pull * 0.6
+    // A box this much wider and taller, kept in the middle, moves a picture that is larger than the window.
+    v.row("place", ui.Box { h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.row("shift", ui.Box { w: .Fixed(w + 2.0 * x.abs()), h: .Fixed(h + 2.0 * at.y.abs()), pad: ui.Insets { left: std.num.max(2.0 * x, 0.0), top: std.num.max(2.0 * at.y, 0.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.stack("round", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { radius: std.num.min(6.0 * at.scale, 18.0), clip_children: true }) }) { mut v => v.image("picture", ui.Size { w, h }, p.id) }
+        }
+    }
+}
+
+pub fn draw_pictures(s: State, mut v: ui.View<Msg>, files: Vec<FileRef>, at: u64) needs { Theme } {
+    if at >= files.len() { return }
+    let file = files[at].clone()
+    let paper = is_pdf(file.path)
+    let failed = if paper { s.look.failed } else { s.broken.contains(file.path) }
+    let w = v.width()
+    let h = v.height()
+    // The window blends in linear light. This looks like 0.85 does in the Rust app.
+    v.stack("lightbox", ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(ui.Color.from_rgb(0, if Theme.light() { 0.985 } else { 0.975 })) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseModal)
+        if !(paper && failed) && looked(s) is .Some(p) { draw_looked(s, mut v, p) } else {
+            v.row("state", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if failed { v.text("text", if paper { if s.look.pages > 0 { "Couldn't draw this page." } else { "Couldn't preview this file." } } else { "Image unavailable" }, v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xe6e6e6, 1.0)), font: ui.Font.sized(14.0, SANS) })) } else {
+                    v.rect("wait", ui.Box { w: .Fixed(std.num.clamp(w * 0.5, 180.0, 480.0)), h: .Fixed(std.num.clamp(h * 0.33, 120.0, 300.0)), style: v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x1a1a1a, 1.0)), radius: 8.0 }) })
+                }
+            }
+        }
+        if paper && s.look.pages > 1 {
+            let y = std.num.max((h - 40.0) / 2.0, 56.0)
+            if s.look.page > 0 { draw_round(s, mut v, "previous", 40.0, "chevron_left", 20.0, "Previous page", 12.0, y, .Look(.Step(false))) }
+            if s.look.page + 1 < s.look.pages { draw_round(s, mut v, "next", 40.0, "chevron_right", 20.0, "Next page", w - 52.0, y, .Look(.Step(true))) }
+            v.col("pages", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 12.0, top: 12.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.row("count", ui.Box { w: .Hug, h: .Fixed(36.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { radius: 18.0, bg: .Some(ui.Color.from_rgb(0, 0.95)) }) }) { mut v =>
+                    v.text("text", "${s.look.page + 1} / ${s.look.pages}", v.style(ui.Style { color: .Some(ui.Color.from_rgb(0xffffff, 1.0)), font: ui.Font.sized(13.0, SANS) }))
+                }
+            }
+        }
+        if files.len() > 1 && s.look.sides {
+            let y = std.num.max((h - 40.0) / 2.0, 56.0)
+            if at > 0 { draw_round(s, mut v, "previous", 40.0, "chevron_left", 20.0, "Previous image", 12.0, y, .Look(.Step(false))) }
+            if at + 1 < files.len() { draw_round(s, mut v, "next", 40.0, "chevron_right", 20.0, "Next image", w - 52.0, y, .Look(.Step(true))) }
+        }
+        let x = w - 48.0
+        draw_round(s, mut v, "close", 36.0, "close", 16.0, "Close", x, 12.0, .CloseModal)
+        if file.session.len() > 0 && (paper || !failed) { x -= 44.0; draw_round(s, mut v, "save", 36.0, "arrow_down_to_line", 16.0, "Download ${file_name(file.path)}", x, 12.0, .Save(file.clone())) }
+        if message_with(s, file) is .Some(_) { x -= 44.0; draw_round(s, mut v, "find", 36.0, "message_square", 16.0, "Show in chat", x, 12.0, .ShowInChat) }
+    }
+    v.on_input { move e => look_input(e) }
+}

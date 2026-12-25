@@ -1,0 +1,90 @@
+/// A Slack thread everyone in it shares: one session without a user of its own. Each message is judged by its own sender's permissions.
+namespace nako_gateway
+
+/// The end of a shared thread's chat key.
+priv const SHARED: str = ":shared"
+
+/// What a turn in a shared thread was prepared with.
+priv struct SharedTurn {
+    /// The owner's Slack account, or "".
+    owner: str,
+    /// The same whoever speaks, so nothing private to the owner is in it.
+    instructions: str,
+    /// Everyone who has spoken here, with the permissions they had when this turn began.
+    speakers: std.json.Value,
+    /// Why the thread must move to a fresh session first.
+    handoff: Option<str>,
+}
+
+pub fn is_shared_key(source: str, chat: str) -> bool { source == "slack" && text_matches(r"[CG][A-Z0-9]+:\d+\.\d+:shared", chat) }
+
+/// Whether the owner turned shared threads on for this channel.
+pub fn shares_threads(c: Config, channel: str) -> bool {
+    let set = json_get(c.slack(), "shared_threads")
+    if set.is_str() { return json_text(c.slack(), "shared_threads") == Option<str>.Some("all") }
+    (string_list(set) ?? []).contains(channel)
+}
+
+/// A shared thread's session as one speaker's. Any other session stays as it is.
+pub fn for_person(s: nako_agent.db.Session, user: str) -> nako_agent.db.Session {
+    if s.user_id is .Some(_) || user.len() == 0 || !is_shared_key(s.source, s.chat_id ?? "") { return s.clone() }
+    nako_agent.db.Session { user_id: .Some(user.clone()), ..s.clone() }
+}
+
+/// What a person was last called in Slack.
+priv fn last_name(user: str) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_name FROM platform_events WHERE platform = 'slack' AND user_id = $user AND user_name IS NOT NULL ORDER BY id DESC LIMIT 1".scalar_opt<str>()? ?? ""
+}
+
+/// Everything about a person that decides what they may do here. Hashed over the same text as the TypeScript, since both can serve one home.
+priv fn fingerprint(c: Config, user: str) -> str needs { sql.Db } fails { sql.Error, Refused } {
+    let lists: Vec<std.json.Value> = []
+    for list in ["slack-users", "slack-blocked", "slack-admins"] { lists.push(.Bool { value: access_list(list)?.contains(user) }) }
+    let owner = c.my_account("slack") == Option<str>.Some(user.clone())
+    let rest: std.json.Value = .Bool { value: false }
+    if !owner {
+        let who = work_identity(c, "slack", user)?
+        let profile: std.json.Value = match person_profile(c, "slack", user) { .Some(p) => p.json.clone(), .None => .Null }
+        let accounts = json_object(["github", "google", "services"], [json_opt(who.accounts.github), json_opt(who.accounts.google), match who.accounts.erp { .Some(r) => json_object(["erp"], [json_str(r)]), .None => json_object([], []) }])
+        rest = json_list([profile, json_opt(who.token), accounts, json_get(c.slack(), "coworker_access"), json_get(c.slack(), "profile_instructions")])
+    }
+    sha256_hex(json_list([json_list(lists), .Bool { value: owner }, rest]).encode())
+}
+
+/// Whether anyone's permissions differ from these saved ones.
+priv fn speakers_differ(c: Config, speakers: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    if speakers is .Object { keys, values } {
+        for i in 0..keys.len() { if Option<str>.Some(fingerprint(c, keys.get(i))?) != values.get(i).as_str() { return true } }
+    }
+    false
+}
+
+/// Prepares a sender's plan for a shared thread. A new speaker changes nothing. A known one whose permissions changed moves the thread.
+priv fn share_plan(c: Config, home: str, given: TurnPlan) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let plan = given.clone()
+    let user = plan.ask.requester.clone()
+    let key = "shared-speakers:${plan.ask.session.id}"
+    let saved = parse_json(nako_agent.db.get_kv(key)? ?? "{}")?
+    let moved = speakers_differ(c, saved)?
+    let now: std.json.Value = json_object([], [])
+    if saved is .Object { keys, .. } { for i in 0..keys.len() { now = json_with(now, keys.get(i), json_str(fingerprint(c, keys.get(i))?)) } }
+    now = json_with(now, user, json_str(fingerprint(c, user)?))
+    if !moved { nako_agent.db.set_kv(key, now.encode())? }
+    // Every speaker gets the same text for a layer, so a new speaker adds only their own.
+    for l in mut plan.layers { l.text = hide_secrets(home, l.text)? }
+    if plan.owner { plan.layers.push(nako_agent.turn.ContextLayer { key: "person:$user", text: c.prompt("shared_thread.owner", [("user", user.clone())]) }) }
+    plan.shared = .Some(SharedTurn {
+        owner: c.my_account("slack") ?? "", instructions: "${workspace_instructions(home, c)?}\n\n${c.prompt("shared_thread.rules")}", speakers: now,
+        handoff: if moved { .Some(c.prompt("shared_thread.changed")) } else { .None },
+    })
+    plan
+}
+
+/// The plan for a turn that runs in the chat itself. A worker's turn uses `turn_plan`, since nobody else is in its chat.
+pub fn chat_plan(home: str, settings: str, ask: TurnAsk) -> TurnPlan needs { sql.Db, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    let plan = turn_plan(home, settings, ask)?
+    if is_shared_key(ask.session.source, ask.session.chat_id ?? "") { share_plan(get_config()?, home, plan)? } else { plan }
+}
+
+/// Whether anyone in this turn's thread has different permissions than when it began.
+priv fn speakers_changed(t: SharedTurn) -> bool needs { sql.Db } { try { speakers_differ(get_config()?, t.speakers)? } catch { _ => true } }

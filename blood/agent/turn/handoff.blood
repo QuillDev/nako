@@ -1,0 +1,189 @@
+/// Moving a chat to a fresh thread: Nako writes a note, and the next thread starts from it.
+namespace nako_agent.turn
+
+pub const HANDOFF_KIND: str = "handoff"
+/// Rows the chat doesn't draw: the note request, and copies of messages already shown above.
+pub const HANDOFF_HIDDEN: str = "handoff_hidden"
+priv const HANDOFF_TOOL: str = "thread_handoff"
+/// Room kept for the reply on top of the prompt.
+priv const REPLY_RESERVE: i64 = 16_000
+
+pub struct HandoffOptions {
+    /// Hands off on the first round, for this reason.
+    pub now: Option<str> = .None,
+    /// The model a switch left, which writes the note.
+    pub note_routes: Vec<nako_agent.model.Route> = [],
+    /// The system prompt changed, so the old thread may not answer anymore.
+    pub upgrade: bool = false,
+    /// The message is plain text, even when it looks like a command.
+    pub literal: bool = false,
+}
+
+pub struct Pending { pub text: str, pub images: Option<str>, pub sender: nako_agent.db.Sender }
+
+/// What the next thread starts from. `queued` arrived too late for this one.
+pub struct Handoff { pub note: str, pub upgrade: bool, pub pending: Vec<Pending>, pub queued: Vec<Steer>,
+    /// The next thread's turn goes on with these timings.
+    pub trace: TurnTrace = TurnTrace {} }
+
+pub fn is_handoff_command(body: str) -> bool {
+    let said = nako_agent.text.trim(body)
+    said == "/handoff" || (said.starts_with("/handoff") && nako_agent.text.words(said)[0] == "/handoff")
+}
+
+priv fn note_request(o: TurnOptions, reason: str, upgrade: bool) -> str {
+    if upgrade { nako_agent.prompts.prompt(o.prompts, "handoff.upgrade") } else { nako_agent.prompts.prompt(o.prompts, "handoff.note", [("reason", reason.clone())]) }
+}
+
+/// The first row of the next thread. The chat draws only the note under its first line.
+pub fn handoff_opening(config: std.json.Value, from: str, title: str, handoff: Handoff) -> str {
+    if handoff.upgrade { return nako_agent.prompts.prompt(config, "handoff.upgraded", [("session", from.clone()), ("note", handoff.note.clone())]) }
+    let name = nako_agent.text.head(nako_agent.text.squash(title).replace("\"", "'"), 80)
+    nako_agent.prompts.prompt(config, "handoff.received", [("name", name), ("session", from.clone()), ("note", handoff.note.clone())])
+}
+
+/// A token count that errs high, at three characters a token.
+priv fn generous(messages: Vec<nako_agent.model.ChatMessage>, extra_chars: u64) -> i64 {
+    let chars = extra_chars
+    let images: u64 = 0
+    for m in messages {
+        chars += nako_agent.text.units(m.content.plain()) + 32 + nako_agent.text.units(m.reasoning)
+        for p in m.content.parts() { if p is .Image { .. } { images += 1 } }
+        for c in m.tool_calls { chars += nako_agent.text.units(c.name) + nako_agent.text.units(c.arguments.encode()) }
+    }
+    ((chars + 2) / 3 + images * 2_000).to_i64()
+}
+
+priv fn spec_chars(tools: Vec<nako_agent.tools.ToolSpec>) -> u64 {
+    if tools.len() == 0 { return 0 }
+    let all: buf<std.json.Value> = std.buf.new()
+    for s in tools {
+        let o = std.json.object()
+        o.push("name", nako_agent.tools.text(s.name))
+        o.push("description", nako_agent.tools.text(s.description))
+        o.push("inputSchema", std.json.Value.parse(s.schema) ?? std.json.Value.Null)
+        all.push(o.finish())
+    }
+    nako_agent.text.units(std.json.Value.List { items: move all }.encode())
+}
+
+/// What the next request will cost: the larger of a count of all it sends, and the size the provider last
+/// reported plus what was added since.
+priv fn next_request_tokens(t: Turn, split: Split) -> i64 needs { sql.Db } fails { sql.Error } {
+    let saved = std.json.Value.parse(nako_agent.db.get_kv(measured_key(t.options.session))? ?? "null") ?? std.json.Value.Null
+    let through = nako_agent.tools.arg_int(saved, "through")
+    let all: Vec<nako_agent.model.ChatMessage> = []
+    let since: Vec<nako_agent.model.ChatMessage> = []
+    for s in split.summaries { all.push(summary_message(s, false)) }
+    for row in split.talk { let m = to_message(row); if row.id > through { since.push(m.clone()) }; all.push(m) }
+    let counted = generous(all, nako_agent.text.units(t.options.system) + spec_chars(offered_tools(t.options)))
+    let measured = if saved.is_object() { nako_agent.tools.arg_int(saved, "tokens") + generous(since, 0) } else { 0 }
+    std.num.max(std.num.max(counted, measured), t.measured) + std.num.min(t.options.max_tokens ?? REPLY_RESERVE, 64_000)
+}
+
+/// The messages the next thread must answer or keep word for word.
+priv fn pending_messages(o: TurnOptions, h: HandoffOptions, talk: Vec<nako_agent.db.Message>) -> Vec<Pending> {
+    let first_open: u64 = 0
+    let human: Option<u64> = .None
+    for i in 0..talk.len() {
+        if talk[i].role == "assistant" { first_open = i + 1 }
+        if o.coworker && talk[i].role == "user" && (talk[i].sender_type ?? "") == "user" { human = .Some(i) }
+    }
+    let out: Vec<Pending> = []
+    for i in 0..talk.len() {
+        let row = talk[i].clone()
+        let kind = row.display_kind ?? ""
+        let body = row.content.clone() ?? ""
+        if row.role != "user" || kind == CONTEXT_KIND || nako_agent.text.is_blank(body) { continue }
+        if human != .Some(i) && !request_input(talk, i) {
+            if h.upgrade && (row.sender_type ?? "") == "agent" && (kind == HANDOFF_KIND || kind == HANDOFF_HIDDEN) { continue }
+            if i < first_open || (!h.literal && is_handoff_command(body)) { continue }
+        }
+        out.push(Pending { text: body, images: row.prompt_images.clone(), sender: nako_agent.db.Sender { kind: row.sender_type.clone() ?? "user", id: row.sender_id.clone() } })
+    }
+    out
+}
+
+/// Asks for the note when the chat is nearly full, or when a handoff was asked for. False when it isn't time.
+priv fn start_note(mut t: Turn) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let .Some(h) = t.options.handoff.clone() else { return false }
+    if t.note_tried || t.routes.len() == 0 { return false }
+    let rows = nako_agent.db.get_messages(t.options.session, true)?
+    let split = split_rows(rows)
+    let window = (t.options.compaction.context_window ?? t.routes[0].context_window).to_f64()
+    let tokens = next_request_tokens(t, split)?.to_f64()
+    let reason = t.note_reason.clone() ?? ""
+    if t.note_reason.is_none() {
+        // Handing off a chat that is one huge message frees nothing.
+        if split.talk.len() < 4 || tokens <= window * t.options.compaction.threshold { return false }
+        reason = nako_agent.prompts.prompt(t.options.prompts, "handoff.reason_full")
+    }
+    t.note_tried = true
+    t.trace.note = open_span(t.trace, "write handoff note")
+    let loading = open_span(t.trace, "load history")
+    let request = note_request(t.options, reason, h.upgrade)
+    // Near the limit the note is written from a copy with long results cut, so it still fits.
+    if tokens > window * 0.9 { for row in mut rows { if row.role == "tool" { row.content = .Some(nako_agent.tools.head_tail(row.content ?? "", 4_000, "")) } } }
+    let messages = conversation(rows, t.options.coworker, t.options.shared)
+    messages.push(nako_agent.model.ChatMessage { role: "user", content: .Text { text: request.clone() } })
+    let own = h.note_routes.len() > 0
+    t.provider_ran = false
+    t.asked = if own { h.note_routes.clone() } else { t.routes.clone() }
+    let tools: Vec<nako_agent.tools.ToolSpec> = if h.upgrade { [] } else { offered_tools(t.options) }
+    t.heard = Heard {}
+    t.answered = .None
+    t.step += 1
+    nako_agent.model.recall_claude(mut t.asked, t.options.session)?
+    let sent = nako_agent.model.Request {
+            session: t.options.session.clone(), source: t.options.platform.clone(), system: t.options.system.clone(), messages, tools,
+            max_tokens: t.options.max_tokens, effort: t.options.effort.clone(),
+            rules: match t.options.rules { .Some(r) if !h.upgrade => .Some(nako_agent.model.HostRules { steerable: false, ..r.clone() }), _ => .None },
+    }
+    end_span(mut t.trace, loading)
+    open_round(mut t, sent)
+    queue(mut t, .Reply { routes: t.asked.clone(), preset: if own || t.left_first { "" } else { t.options.preset.clone() }, request: sent })
+    t.notices.push(.HandoffStarted)
+    t.phase = .Noting { request, pending: pending_messages(t.options, h, split.talk), upgrade: h.upgrade, own_routes: own }
+    true
+}
+
+/// Saves the note and ends the turn, or carries on in this thread when there is none.
+priv fn note_ended(mut t: Turn, request: str, pending: Vec<Pending>, upgrade: bool, failed: bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let noted = std.mem.take(mut t.trace.note)
+    end_span(mut t.trace, noted)
+    let note = if failed || (upgrade && t.heard.calls.len() > 0) { "" } else { nako_agent.text.trim(t.heard.text) }
+    if note == "" {
+        if !upgrade { go_on(mut t)?; return }
+        // An outdated chat must never answer, even without a note.
+        note = "No summary available. Continue from the unanswered request or ask for missing details."
+    }
+    let _ = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "user", content: .Some(request.clone()), display_kind: .Some(HANDOFF_HIDDEN), sender: .Some(nako_agent.db.Sender { kind: "agent", id: .None }),
+    })?
+    let _ = save_row(mut t, nako_agent.db.NewMessage {
+        session_id: t.options.session.clone(), role: "assistant", content: .Some(note.clone()), finish_reason: .Some("handoff"), display_kind: .Some(HANDOFF_HIDDEN),
+    })?
+    t.last_text = note.clone()
+    t.handoff = .Some(Handoff { note, upgrade, pending: pending.clone(), queued: std.mem.take(mut t.waiting), trace: t.trace.clone() })
+    finish(mut t, "handoff")
+}
+
+/// Nako asked for a fresh thread with her tool, so the next round writes the note.
+priv fn hear_handoff_ask(mut t: Turn) {
+    if t.options.handoff.is_none() { return }
+    for i in 0..t.results.len() {
+        let call = t.heard.calls[i].clone()
+        if call.name != HANDOFF_TOOL || failure_of(call.name, t.results[i].clone() ?? std.json.Value.Null) { continue }
+        let goal = nako_agent.text.trim(nako_agent.tools.arg_text(call.arguments, "goal"))
+        t.note_reason = .Some("you chose to move the work to a fresh thread${if goal == "" { "" } else { "; next: $goal" }}")
+        return
+    }
+}
+
+/// The handoff tool does nothing where the chat can't move, so it isn't offered there.
+priv fn offered_tools(o: TurnOptions) -> Vec<nako_agent.tools.ToolSpec> {
+    let tools = o.tools.clone()
+    if o.handoff.is_none() { tools.retain { s => s.name != HANDOFF_TOOL } }
+    if !o.isolated { tools.retain { s => !s.deferred } }
+    tools
+}

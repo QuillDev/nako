@@ -1,0 +1,46 @@
+/// The vault token a hosted desktop's Nakopass uses. It is kept in the desktop's folder and works only while that desktop runs and carries
+/// the owner's mark. It opens what the suggestions on a page need, never lists, raw secrets or changes. Ported from desktops/nakopass.ts and auth/vault-password.ts.
+/// The token never goes into an error or a log.
+namespace nako_server
+
+priv const DESK_TOKEN: str = "desk_"
+priv const TOKEN_FILE: str = "nakopass-token"
+
+/// The only routes such a token opens.
+pub fn takes_desk_token(route: Route) -> bool { route is .VaultSuggestions | .VaultFill | .VaultAssert | .AssertPasskey }
+
+pub fn has_desk_token(req: http.Request) -> bool { (req.header("X-Nako-Vault") ?? "").starts_with(DESK_TOKEN) }
+
+/// Reads which desktops there are before the request leaves the database thread.
+pub fn admit_desk_token(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, request: u64, site: Site) needs { sql.Db, Gateway, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    if vault_client(req, site)? != "chrome" { fail locked() }
+    if !Gateway.online() { fail offline() }
+    let config = model_config()?
+    let on = nako_gateway.json_flag(saved_module(config, "desktops"), "enabled")
+    let ticket = DesktopTicket { root: desktop_root(config, site, nako_agent.tools.ToolState.env()), rows: [], live: Map.new(), scope: .None, refusal: if on { "" } else { "Desktops is off" }, dive: false }
+    realm.with_mutex { mut r => r.desktops.insert(request, ticket.clone()) }
+}
+
+/// Whether the token is that of a running desktop the owner opened. Anything unclear means no.
+priv fn is_desk_token(r: DesktopRoot, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> bool
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, nako_agent.tools.ToolState }
+{
+    if !token.starts_with(DESK_TOKEN) || token.len() == DESK_TOKEN.len() { return false }
+    for d in list_desktops(r) {
+        let saved = nako_agent.text.trim(std.sys.Fs.read_text("${r.root}/${d.name}/$TOKEN_FILE") ?? continue)
+        if !std.crypto.ct_eq(std.bytes.of_str(saved), std.bytes.of_str(token)) { continue }
+        let marked = std.sys.Fs.exists("${r.root}/${d.name}/$OWNER_MARK") ?? false
+        return marked && (match (try desktop_status(r, d, realm)).ok() { .Some(now) => now.state != "stopped", .None => false })
+    }
+    false
+}
+
+/// Runs on a worker, since asking whether the desktop runs starts a program.
+pub fn answer_desk_token(route: Route, req: http.Request, request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, http.HostLookup, nako_agent.tools.ToolState } fails { Refused }
+{
+    let t = realm.with_mutex({ mut r => r.desktops.remove(request) }) ?? fail locked()
+    if t.refusal != "" || !takes_desk_token(route) || !is_desk_token(t.root, req.header("X-Nako-Vault") ?? "", realm) { fail locked() }
+    if route is .VaultAssert { check_assert_site(req, site)? }
+    use_vault(route, req, realm, site.home)?
+}

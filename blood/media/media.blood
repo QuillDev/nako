@@ -1,0 +1,26 @@
+/// One player at a time, over GStreamer. It is given a file's bytes and opens nothing else.
+namespace nako_media
+
+/// Each call names a player by the number it was opened with, and does nothing once another took its place.
+pub shareable extern service C {
+    /// Loads the bytes and stays paused. Returns 0, or less when it can't play.
+    pub fn open(id: u64, data: [u8], video: i32) -> i32 = "nako_media_open";
+    pub fn close(id: u64) -> i32 = "nako_media_close";
+    pub fn play(id: u64, on: i32) -> i32 = "nako_media_play";
+    pub fn seek(id: u64, at_ns: i64, exact: i32) -> i32 = "nako_media_seek";
+    pub fn rate(id: u64, thousandths: i32) -> i32 = "nako_media_rate";
+    pub fn volume(id: u64, thousandths: i32, muted: i32) -> i32 = "nako_media_volume";
+    /// Fills in the state (0 loading, 1 paused, 2 playing, 3 ended, 4 failed), position, length, and the size of a new frame.
+    pub fn look(id: u64, mut into: [i64]) -> i32 = "nako_media_look";
+    /// Copies the frame `look` found, as RGBA.
+    pub fn frame(id: u64, mut into: [u8]) -> i32 = "nako_media_frame";
+    /// Whether this machine can decode a desktop's H.264.
+    pub fn video_ready() -> i32 = "nako_media_video_ready";
+    /// Starts decoding, one stream at a time. Returns 0, or less when it can't.
+    pub fn video_open() -> i32 = "nako_media_video_open";
+    pub fn video_close() -> i32 = "nako_media_video_close";
+    /// Takes one frame. Returns 1 when there is a picture of `size`, 0 when there is none yet, and less when it can't be decoded.
+    pub fn video_take(frame: [u8], mut size: [i32]) -> i32 = "nako_media_video_take";
+    /// Copies the picture `video_take` found, as RGBA.
+    pub fn video_picture(mut into: [u8]) -> i32 = "nako_media_video_picture";
+}

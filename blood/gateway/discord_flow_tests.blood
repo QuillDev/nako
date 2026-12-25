@@ -1,0 +1,343 @@
+namespace nako_gateway
+
+/// What the fake Discord was asked to post. `limit` refuses the next post once, as a rate limit.
+priv struct DiscordRoom { posts: Vec<str> = [], limit: bool = false }
+
+layer DiscordWeb.Room(room: std.sync.Shared<std.sync.Mutex<DiscordRoom>>): DiscordWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn send_files(_path: str, _body: str, _files: Vec<ChatFile>) -> DiscordReply fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(method: str, path: str, body: str) -> DiscordReply fails { Refused } {
+        if method == "GET" { return DiscordReply { status: 200, retry_after: 0, body: parse_json(r#"{"id":"101","type":1,"recipients":[{"id":"202"}]}"#)? } }
+        if path.ends_with("/typing") { return DiscordReply { status: 204, retry_after: 0, body: .Null } }
+        let v = parse_json(body)?
+        let line = "${json_text(json_get(v, "message_reference"), "message_id") ?? "-"}: ${json_text(v, "content") ?? ""}"
+        room.with_mutex { mut r =>
+            if r.limit { r.limit = false; DiscordReply { status: 429, retry_after: 1, body: .Null } } else {
+                r.posts.push(line.clone())
+                DiscordReply { status: 200, retry_after: 0, body: json_object(["id"], [json_str("m${r.posts.len()}")]) }
+            }
+        }
+    }
+}
+
+priv enum DiscordStep { Say { text: str }, Answer { text: str }, Posts { n: u64 }, Block, Pause, Findings, Decline, Blocked }
+
+/// Plays the steps against the real turn runner with one worker. Returns the posts.
+priv fn play_discord(steps: Vec<DiscordStep>) -> Vec<str>
+    needs { sql.Db, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, nako_agent.tools.ToolState }
+    fails { sql.Error, Refused, std.os.Errno, regex.Refused, nako_agent.db.UnknownMember, std.sys.IoError }
+{
+    seed_agent()?
+    nako_agent.db.set_kv("access:default:discord-users", "[\"202\"]")?
+    let room = std.sync.Shared.new_mutex(DiscordRoom { limit: true })
+    defer std.sync.Shared.release_mutex(move room)
+    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move news)
+    let turns = std.sync.Shared.new_mutex(SlackTurns {})
+    defer std.sync.Shared.release_mutex(move turns)
+    let calls: std.sync.Channel<DiscordCall> = std.sync.Channel.unbounded()
+    defer close_discord_calls(move calls)
+    let work: std.sync.Channel<DiscordWork> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move work)
+    let state = DiscordState.new("900", "99999999999999999")
+    let setup = shared_setup()
+    provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, move setup), DiscordWeb.Room(room), DiscordDesk.Remote(calls), ChatImages.Never, ReplyModel.Says([said_attempt("Your poster is ready.")]) } {
+        scope {
+            let crew = fork { work_discord(work) }
+            for step in steps {
+                if step is .Say { text } { let _ = work.send(DiscordWork.Event { event: discord_dm("202", text), edit: false }) }
+                if step is .Block { let _ = try nako_agent.db.set_kv("access:default:discord-users", "[]") }
+                if step is .Findings { let _: Option<()> = try discord_request("accept", "compose"); state.requests_due = true }
+                if step is .Decline { let _: Option<()> = try discord_request("decline", "queued"); state.requests_due = true }
+                for i in 0..1000 {
+                    pump_discord(mut state, calls, work)
+                    let over = match step {
+                        .Answer { text } => match next_job(jobs) { .Some(job) => { model_says(news, job, .Text { text: text.clone() }, "stop"); true }, .None => false },
+                        .Posts { n } => room.with_mutex({ mut r => r.posts.len() }) >= n,
+                        // A running turn is only stopped at the next access check, up to half a second later.
+                        .Blocked => (delivery_of("r1") ?? "") == "blocked",
+                        _ => i > 60,
+                    }
+                    if over { break }
+                    std.sys.Clock.sleep(std.time.millis(2))
+                }
+            }
+            for _ in 0..60 { pump_discord(mut state, calls, work); std.sys.Clock.sleep(std.time.millis(2)) }
+            work.close()
+            calls.close()
+            crew.join_ok()
+        }
+    }
+    room.with_mutex { mut r => r.posts.clone() }
+}
+
+test "a teammate's direct message is answered once, in parts, even after a rate limit" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        let long = "${"a".repeat(1500)}\n${"b".repeat(1500)}"
+        let posts = play_discord([.Say { text: "count orders" }, .Answer { text: long }, .Posts { n: 2 }])?
+        assert posts == ["7001: ${"a".repeat(1500)}", "-: ${"b".repeat(1500)}"]
+        assert sql"SELECT count(*) FROM platform_events WHERE detail = 'replied'".scalar_opt<i64>()? == Option<i64>.Some(2)
+    }
+}
+
+test "someone who loses access while the model works gets no reply" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert play_discord([.Say { text: "count orders" }, .Pause, .Block, .Answer { text: "private total 42" }])?.len() == 0
+    }
+}
+
+test "a teammate's command starts nothing" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert play_discord([.Say { text: "/model fast" }, .Pause])?.len() == 0
+        assert sql"SELECT count(*) FROM sessions WHERE source = 'discord'".scalar_opt<i64>()? == Option<i64>.Some(0)
+    }
+}
+
+/// Says the sender has access for the first `left` checks, and keeps what it was told.
+priv struct DeskRoom { left: u64, told: Vec<str> = [] }
+
+layer DiscordDesk.Room(desk: std.sync.Shared<std.sync.Mutex<DeskRoom>>): DiscordDesk {
+    fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused } {
+        desk.with_mutex { mut d =>
+            match ask {
+                .Current { .. } => if d.left == 0 { DiscordAnswer.No } else { d.left -= 1; DiscordAnswer.Yes },
+                .Failed { job } => { d.told.push("failed: ${job.done.text}"); DiscordAnswer.Yes }
+                .Replied { .. } => { d.told.push("replied"); DiscordAnswer.Yes }
+                _ => DiscordAnswer.Yes,
+            }
+        }
+    }
+}
+
+/// Posts one finished turn and returns the posts, then what the desk was told.
+priv fn post_done(scope: str, outcome: str, text: str, checks: u64, limit: bool) -> (Vec<str>, Vec<str>) needs { std.sys.Clock } {
+    let room = std.sync.Shared.new_mutex(DiscordRoom { limit })
+    defer std.sync.Shared.release_mutex(move room)
+    let desk = std.sync.Shared.new_mutex(DeskRoom { left: checks })
+    defer std.sync.Shared.release_mutex(move desk)
+    let done = SlackDone { id: "t", session: "s", outcome: outcome.clone(), text: text.clone() }
+    provide { DiscordWeb.Room(room), DiscordDesk.Room(desk) } { let _ = try reply_discord(DiscordReplyJob { chat: "101:$scope:202", reply_to: "7001", done }) }
+    (room.with_mutex({ mut r => r.posts.clone() }), desk.with_mutex({ mut d => d.told.clone() }))
+}
+
+test "losing access before a reply, or while it waits out a rate limit, stops it" {
+    provide { std.sys.Clock.Live } {
+        let team = "${"a".repeat(32)}:dm"
+        assert post_done(team, "success", "42", 2, false).0 == ["7001: 42"]
+        assert post_done(team, "success", "42", 2, true).0.len() == 0
+        let gone = post_done(team, "failure", "private reason", 0, false)
+        assert gone.0.len() == 0 && gone.1.len() == 0
+    }
+}
+
+test "only the owner's own DM sees why a turn failed, and no reply shows a file's path" {
+    provide { std.sys.Clock.Live } {
+        let shared = post_done("owner-channel", "failure", "secret reason", 9, false)
+        assert shared.0 == ["7001: $TURN_FAILED_NOTE"] && shared.1 == ["failed: secret reason"]
+        assert post_done("owner", "failure", "secret reason", 9, false).0 == ["7001: secret reason"]
+        assert post_done("owner", "success", "here\nMEDIA:/home/x/a.png", 9, false).0 == ["7001: here\n(a file couldn't be attached here.)"]
+    }
+}
+
+test "a Discord answer saved in another chat is never posted here" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_discord()?
+        let chat = "101:${"a".repeat(32)}:dm:202"
+        let mine = nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some(chat.clone()), chat_type: "dm", user_id: .Some("202") })?.id
+        let other = nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some("102:owner:$D_OWNER"), chat_type: "dm", user_id: .Some(D_OWNER.clone()) })?.id
+        let s = DiscordState.new("900", D_OWNER)
+        for id in ["a", "b"] { s.runs.insert(id.clone(), DiscordRun { chat: chat.clone(), reply_to: "7001" }) }
+        assert finish_discord(mut s, SlackDone { id: "a", session: other, outcome: "success", text: "private" })? is .None
+        assert finish_discord(mut s, SlackDone { id: "b", session: mine, outcome: "success", text: "42" })? is .Some(_)
+    }
+}
+
+/// 202's answered request from their direct message.
+priv fn discord_request(decision: str, delivery: str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession } {
+    let c = get_config()?
+    let chat = "101:${team_discord_token(c, "202", work_identity(c, "discord", "202")?.token)}:dm:202"
+    let session: str = match nako_agent.db.find_by_chat("discord", chat, "default")? {
+        .Some(row) => row.id.clone(),
+        .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "discord", chat_id: .Some(chat.clone()), chat_type: "dm", user_id: .Some("202") })?.id.clone(),
+    }
+    let origin = "{\"source\":\"discord\",\"chat\":\"$chat\",\"user\":\"202\",\"account\":\"default\",\"generation\":null,\"message\":1,\"thread\":null,\"external\":{\"id\":\"6000\",\"workspace\":null,\"bot\":\"900\"}}"
+    let _ = sql"INSERT INTO owner_requests(id, session_id, origin, requester, place, ask, created, decision, answered, handback, delivery) VALUES('r1', $session, $origin, 'Mira Lee', 'Discord', 'check the proof', 1, $decision, 2, '{\"message\":\"print approved\"}', $delivery)".exec()?
+}
+
+test "a Discord decline and returned findings each arrive once, under the message that asked" {
+    for want in ["Owner response: Declined.", "Your poster is ready."] {
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+            let step: DiscordStep = if want.starts_with("Owner") { .Decline } else { .Findings }
+            assert play_discord([step, .Posts { n: 1 }, .Pause])? == ["6000: $want"] && delivery_of("r1")? == "sent"
+        }
+    }
+}
+
+test "Discord findings wait for the running turn, and someone who lost access gets none" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert play_discord([.Say { text: "count orders" }, .Pause, .Findings, .Answer { text: "42" }, .Posts { n: 2 }])? == ["7001: 42", "6000: Your poster is ready."]
+    }
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), std.tasks.Tasks = std.tasks.PoolTasks } {
+        assert play_discord([.Say { text: "count orders" }, .Pause, .Findings, .Block, .Blocked, .Pause])?.len() == 0 && delivery_of("r1")? == "blocked"
+    }
+}
+
+priv fn new_plan(chat: str) -> DiscordPlan fails { Refused } {
+    let m = discord_message(discord_dm("202", "and staging?")) ?? fail Refused { why: "no message" }
+    DiscordPlan { m, chat: chat.clone(), kind: "dm", said: "and staging?", text: "and staging?", owner: false }
+}
+
+test "a Discord reply waits for a running turn, and a new message waits for the reply" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        nako_agent.db.set_kv("access:default:discord-users", "[\"202\"]")?
+        discord_request("accept", "compose")?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let s = DiscordState.new("900", "99999999999999999")
+            let job = due_replies("discord", .None)?[0].clone()
+            let chat = job.origin.chat.clone()
+            s.runs.insert("t0", DiscordRun { chat: chat.clone(), reply_to: "1" })
+            assert answer_discord_ask(mut s, .ClaimReply { job: job.clone() })? is .No && delivery_of("r1")? == "compose"
+            let _ = s.runs.remove("t0")
+            let .Draft { work } = answer_discord_ask(mut s, .ClaimReply { job: job.clone() })? else { fail Refused { why: "nothing to write" } }
+            assert start_discord(mut s, new_plan(chat)?)? is .Yes && next_job(jobs) is .None && s.waiting.len() == 1
+            assert answer_discord_ask(mut s, .FinishReply { job: job.clone(), draft: work.draft.clone(), text: .Some("ready") })? is .Yes
+            // The written reply isn't posted in the middle of a turn either.
+            s.runs.insert("t0", DiscordRun { chat, reply_to: "1" })
+            let post = due_requests("discord", .None, [])?[0].clone()
+            assert answer_discord_ask(mut s, .ClaimRequest { job: post.clone() })? is .No && delivery_of("r1")? == "result"
+            let _ = s.runs.remove("t0")
+            assert answer_discord_ask(mut s, .ClaimRequest { job: post })? is .Yes
+        }
+    }
+}
+
+test "a Discord answer is blocked for a lost sender or another bot, at every step" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_agent()?
+        nako_agent.db.set_kv("access:default:discord-users", "[\"202\"]")?
+        discord_request("accept", "compose")?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            let job = due_replies("discord", .None)?[0].clone()
+            let other = DiscordState.new("901", "99999999999999999")
+            assert answer_discord_ask(mut other, .ClaimReply { job: job.clone() })? is .No && delivery_of("r1")? == "blocked"
+            let _ = sql"UPDATE owner_requests SET delivery = 'compose'".exec()?
+            let s = DiscordState.new("900", "99999999999999999")
+            let .Draft { work } = answer_discord_ask(mut s, .ClaimReply { job: job.clone() })? else { fail Refused { why: "nothing to write" } }
+            nako_agent.db.set_kv("access:default:discord-users", "[]")?
+            assert answer_discord_ask(mut s, .ReplyCurrent { job: job.clone(), draft: work.draft.clone() })? is .No
+            assert answer_discord_ask(mut s, .FinishReply { job: job.clone(), draft: work.draft.clone(), text: .Some("ready") })? is .No && delivery_of("r1")? == "blocked"
+            let _ = sql"UPDATE owner_requests SET delivery = 'queued', decision = 'decline'".exec()?
+            let post = due_requests("discord", .None, [])?[0].clone()
+            assert answer_discord_ask(mut s, .ClaimRequest { job: post })? is .No && delivery_of("r1")? == "blocked"
+        }
+    }
+}
+
+/// Loses the connection on every post.
+layer DiscordWeb.Cut(tries: std.sync.Shared<std.sync.Mutex<u64>>): DiscordWeb {
+    fn attached(text: str) -> Attached { Attached { text: text.clone(), missing: names_file(text) } }
+    fn send_files(_path: str, _body: str, _files: Vec<ChatFile>) -> DiscordReply fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn get_file(_url: str, _most: u64, _ms: u64) -> FetchedFile fails { Refused } { fail Refused { why: "no files in this test" } }
+    fn send(_method: str, _path: str, _body: str) -> DiscordReply fails { Refused } {
+        tries.with_mutex { mut n => n += 1 }
+        fail Refused { why: "the connection dropped" }
+    }
+}
+
+/// Keeps how a claimed post ended.
+layer DiscordDesk.Ends(ends: std.sync.Shared<std.sync.Mutex<Vec<str>>>): DiscordDesk {
+    fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused } {
+        if ask is .FinishRequest { how, .. } { ends.with_mutex { mut e => e.push(match how { .Sent => "sent", .Queued => "queued", .Uncertain => "uncertain" }) } }
+        .Yes
+    }
+}
+
+test "a Discord answer whose post was cut off is never sent again" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null } {
+        seed_agent()?
+        nako_agent.db.set_kv("access:default:discord-users", "[\"202\"]")?
+        discord_request("decline", "queued")?
+        let job = due_requests("discord", .None, [])?[0].clone()
+        let tries = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move tries)
+        let none: Vec<str> = []
+        let ends = std.sync.Shared.new_mutex(none)
+        defer std.sync.Shared.release_mutex(move ends)
+        provide { DiscordWeb.Cut(tries), DiscordDesk.Ends(ends) } { post_discord_request(job)? }
+        assert tries.with_mutex({ mut n => n }) == 1 && ends.with_mutex({ mut e => e.clone() }) == ["uncertain"]
+    }
+}
+
+/// The chat 202's direct message gets a turn in now, and its session.
+priv fn opened_chat() -> (str, str) needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused } {
+    let .AskPlace { m, token, team } = begin_discord("900", D_OWNER, discord_dm("202", "count orders"), false)? else { fail Refused { why: "not checked" } }
+    let plan = turn_of(place_discord("900", D_OWNER, m, token, team, .Private)?) ?? fail Refused { why: "no turn" }
+    (plan.chat.clone(), discord_session(plan)?)
+}
+
+test "replies to an old Discord chat stop when its person is removed or unlinked, and linking them again opens a fresh one" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Process.Test, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]) } {
+        seed_discord()?
+        let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let news: std.sync.Channel<nako_agent.turn.News> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move news)
+        let turns = std.sync.Shared.new_mutex(SlackTurns {})
+        defer std.sync.Shared.release_mutex(move turns)
+        provide { RequestChats.Unused, ConnectorReach.Only(["slack", "discord"]), OwnerRequests.Local("/home", true), SlackAgent.Local(turns, jobs, news, shared_setup()) } {
+            nako_agent.db.set_kv("portal:role:ann", "user")?
+            let who = ChatUser { platform: "discord", user_id: "202" }
+            assert change_links(.Assign { account: "ann", who: who.clone() })?.is_some()
+            let (old, first) = opened_chat()?
+            let s = DiscordState.new("900", D_OWNER)
+            assert answer_discord_ask(mut s, .Current { chat: old.clone() })? is .Yes
+            let _ = access_remove("discord-users", ["202"])?
+            assert answer_discord_ask(mut s, .Current { chat: old.clone() })? is .No
+            let _ = access_add("discord-users", ["202"])?
+            assert answer_discord_ask(mut s, .Current { chat: old.clone() })? is .Yes
+            let _ = change_links(.Clear { account: "ann" })?
+            assert answer_discord_ask(mut s, .Current { chat: old.clone() })? is .No
+            assert change_links(.Assign { account: "ann", who })?.is_some()
+            assert answer_discord_ask(mut s, .Current { chat: old.clone() })? is .No
+            let (fresh, second) = opened_chat()?
+            assert fresh != old && second != first && answer_discord_ask(mut s, .Current { chat: fresh })? is .Yes
+        }
+    }
+}
+
+/// Lets every send start, and says only this chat is still current.
+priv layer DiscordDesk.Only(chat: str): DiscordDesk {
+    fn ask(ask: DiscordAsk) -> DiscordAnswer fails { Refused } {
+        match ask { .Current { chat: asked } => if asked == chat { .Yes } else { .No }, _ => .Yes }
+    }
+}
+
+test "a notification to a Discord chat from before a new link is refused, while the new chat gets its own" {
+    let room = std.sync.Shared.new_mutex(DiscordRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    let old = "101:${"a".repeat(32)}:dm:202"
+    let fresh = "101:${"b".repeat(32)}:dm:202"
+    provide { std.sys.Clock.Live, DiscordWeb.Room(room), DiscordDesk.Only(fresh) } {
+        let send = HostSend { id: "a", turn: "", from_chat: "", chat: old, thread: .None, text: "stale", blocks: [] }
+        let said: str = try { post_host_discord(send)?; "sent" } catch { Refused { why } => why }
+        assert said == "Discord chat unavailable" && room.with_mutex({ mut r => r.posts.len() }) == 0
+        post_host_discord(HostSend { chat: fresh.clone(), text: "new notification", ..send.clone() })?
+        assert room.with_mutex({ mut r => r.posts.clone() }) == ["-: new notification"]
+    }
+}

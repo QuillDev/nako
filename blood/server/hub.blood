@@ -1,0 +1,448 @@
+/// Live chat state: who is watching, what is running, and the frames each client is owed.
+/// Nothing here touches a socket or the database. Callers look up sessions and send the outbox.
+namespace nako_server
+
+pub const WORKING: str = "working"
+pub const NEEDS_YOU: str = "needs you"
+pub const DONE: str = "done"
+pub const FAILED: str = "failed"
+
+/// How long after a message sent outside a turn viewers are told it is complete.
+priv const MIRROR_SETTLE_MS: u64 = 1000
+
+pub struct Viewer { pub watching: Option<str> = .None, pub looking: bool = false }
+
+/// One frame for one client. The client only gets it if it may see every chat in `about`, and members only get frames
+/// marked for them.
+pub struct Owed { pub client: u64, pub frame: str, pub about: Vec<str>, pub members: bool }
+
+/// `elsewhere` marks a question from a turn that another server on a shared home runs.
+pub struct Held { pub session: str, pub request: PortalRequest, pub elsewhere: bool = false }
+
+priv struct Progress { messages: Vec<LiveMessage>, tools: Vec<LiveTool> }
+
+priv struct Settling { at_ms: u64, session: str }
+
+pub struct Hub {
+    pub viewers: Map<u64, Viewer>,
+    pub status: Map<str, str>,
+    pub unread: Set<str>,
+    pub titles: Map<str, str>,
+    pub running: Set<str>,
+    pub queued: Map<str, Vec<QueuedMessage>>,
+    pub requests: Map<str, Held>,
+    pub command_turns: Set<str>,
+    pub owed: Vec<Owed>,
+    pub connected: bool,
+    /// This server's version, for the owner's windows.
+    pub build: Option<AgentBuild>,
+    priv progress: Map<str, Progress>,
+    priv turn_sessions: Map<str, str>,
+    priv started_in: Map<str, str>,
+    priv last_text: Map<str, str>,
+    priv settling: Vec<Settling>,
+    priv sticker: Option<(str, u64, u64)>,
+    priv next_client: u64,
+    /// What people were told about each chat, for phones: the chat, its name and the words.
+    pub phone_alerts: Vec<(str, str, str)>,
+}
+
+pub fn Hub.new() -> Hub {
+    Hub {
+        viewers: Map.new(), status: Map.new(), unread: Set.new(), titles: Map.new(), running: Set.new(), queued: Map.new(),
+        requests: Map.new(), command_turns: Set.new(), owed: [], connected: true, build: .None, progress: Map.new(), turn_sessions: Map.new(),
+        started_in: Map.new(), last_text: Map.new(), settling: [], sticker: .None, next_client: 1, phone_alerts: [],
+    }
+}
+
+/// The kinds of frame a member's window may get. A new kind is owner-only until it is added here.
+priv fn for_members(frame: Frame) -> bool {
+    frame is .HubConnected { .. } | .HubDisconnected | .StatusSynced | .SessionsChanged | .Status { .. } | .Alert { .. } | .Event { .. } | .ModelChanged(_) | .SessionMoved { .. }
+}
+
+priv fn owe(mut h: Hub, clients: Vec<u64>, frame: Frame, about: Vec<str>) {
+    let text = std.json.encode(frame)
+    for client in clients { h.owed.push(Owed { client, frame: text.clone(), about: about.clone(), members: for_members(frame) }) }
+}
+
+/// Sends `frame` to every client.
+pub fn Hub.broadcast(mut h: Hub, frame: Frame) {
+    let about: Vec<str> = match frame {
+        .Status { session, .. } => [session.clone()],
+        .Alert { session, .. } => [session.clone()],
+        .ModelChanged(session) => [session.clone()],
+        .SessionMoved { from, to } => [from.clone(), to.clone()],
+        _ => [],
+    }
+    owe(mut h, h.viewers.keys(), frame, about)
+    if frame is .Status { .. } {
+        let now = h.sticker_counts()
+        if h.sticker != .Some(now.clone()) {
+            h.sticker = .Some(now)
+            let next = h.sticker_frame()
+            h.broadcast(next)
+        }
+    }
+}
+
+/// Sends `frame` to the clients watching `session`.
+priv fn tell_watchers(mut h: Hub, session: str, frame: Frame) {
+    let watching: Vec<u64> = []
+    for client in h.viewers.keys() {
+        let viewer = h.viewers.lookup(client) ?? Viewer {}
+        if viewer.watching == .Some(session.clone()) { watching.push(client) }
+    }
+    owe(mut h, watching, frame, [session.clone()])
+}
+
+priv fn event(mut h: Hub, session: str, kind: str, payload: str) {
+    tell_watchers(mut h, session, Frame.Event { session: session.clone(), r#type: kind.clone(), payload: payload.clone() })
+}
+
+priv fn Hub.sticker_counts(h: Hub) -> (str, u64, u64) {
+    let working: u64 = 0
+    let finished: u64 = 0
+    let asking = false
+    for i in 0..h.status.len() {
+        let state = h.status.values_view()[i]
+        if state == WORKING { working += 1 }
+        if state == NEEDS_YOU { asking = true }
+        if h.unread.contains(h.status.keys_view()[i]) { finished += 1 }
+    }
+    let mood = if asking { "needs-you" } else if working > 0 { "working" } else { "idle" }
+    (mood, working, finished)
+}
+
+pub fn Hub.sticker_frame(h: Hub) -> Frame {
+    let (mood, working, finished) = h.sticker_counts()
+    Frame.Sticker { mood, working, finished }
+}
+
+priv fn Hub.status_frame(h: Hub, session: str) -> Frame {
+    Frame.Status { session: session.clone(), status: h.status.lookup(session), unread: h.unread.contains(session) }
+}
+
+// Clients
+
+/// Adds a client and owes it the current state. Only an owner's window is told the version.
+pub fn Hub.join(mut h: Hub, owner: bool = false) -> u64 {
+    let id = h.next_client
+    h.next_client += 1
+    h.viewers.insert(id, Viewer {})
+    owe(mut h, [id], if h.connected { Frame.HubConnected { hermes: if owner { h.build.clone() } else { .None } } } else { Frame.HubDisconnected }, [])
+    for session in h.status.keys() { owe(mut h, [id], h.status_frame(session), [session.clone()]) }
+    owe(mut h, [id], Frame.StatusSynced, [])
+    owe(mut h, [id], h.sticker_frame(), [])
+    id
+}
+
+pub fn Hub.leave(mut h: Hub, client: u64) {
+    let _ = h.viewers.shift_remove(client)
+    h.owed.retain { o => o.client != client }
+}
+
+pub fn Hub.watch(mut h: Hub, client: u64, session: Option<str>) {
+    if !h.viewers.contains(client) { return }
+    let _ = h.viewers.modify(client) { mut v => v.watching = session.clone() }
+    if session is .Some(id) {
+        h.read(id)
+        // A window that reconnects mid-reply missed whatever was sent before this.
+        if h.live_turn(id) is .Some(live) {
+            let payload = std.json.encode(SyncedTurn { running: true, live: live.clone(), queued: h.queued.lookup(id) ?? [] })
+            owe(mut h, [client], Frame.Event { session: id.clone(), r#type: "turn.synced", payload }, [id.clone()])
+        }
+    }
+}
+
+pub fn Hub.look(mut h: Hub, client: u64, looking: bool) {
+    let _ = h.viewers.modify(client) { mut v => v.looking = looking }
+    if !looking { return }
+    let viewer = h.viewers.lookup(client) ?? return
+    if viewer.watching is .Some(id) { h.read(id) }
+}
+
+/// Whether someone is looking at this chat right now.
+pub fn Hub.seen(h: Hub, session: str) -> bool {
+    for viewer in h.viewers.values_view() {
+        if viewer.looking && viewer.watching == .Some(session.clone()) { return true }
+    }
+    false
+}
+
+priv fn Hub.read(mut h: Hub, session: str) {
+    if !h.unread.contains(session) || !h.seen(session) { return }
+    h.clear_unread(session)
+}
+
+/// Clears a chat's unread dot and tells every client.
+pub fn Hub.clear_unread(mut h: Hub, session: str) {
+    if !h.unread.shift_remove(session) { return }
+    if h.status.contains(session) {
+        let frame = h.status_frame(session)
+        h.broadcast(frame)
+    }
+}
+
+// Status
+
+/// `quiet` chats are archived or snoozed, so finishing doesn't mark them unread.
+pub fn Hub.set_status(mut h: Hub, session: str, status: str, quiet: bool) {
+    let unread = (status == DONE || status == FAILED) && !quiet && !h.seen(session)
+    if h.status.lookup(session) == .Some(status.clone()) && h.unread.contains(session) == unread { return }
+    h.status.insert(session.clone(), status.clone())
+    if unread { let _ = h.unread.insert(session.clone()) } else { let _ = h.unread.shift_remove(session) }
+    let frame = h.status_frame(session)
+    h.broadcast(frame)
+}
+
+priv fn drop_status(mut h: Hub, session: str) {
+    if h.status.shift_remove(session).is_some() {
+        h.broadcast(Frame.Status { session: session.clone(), status: .None, unread: false })
+    }
+}
+
+priv fn Hub.asked(h: Hub, session: str) -> bool {
+    for held in h.requests.values_view() { if held.session == session { return true } }
+    false
+}
+
+/// Tells people about a chat nobody is looking at.
+pub fn Hub.notify(mut h: Hub, session: str, body: str) {
+    if h.seen(session) { return }
+    let title = h.title_of(session)
+    h.phone_alerts.push((session.clone(), title.clone(), body.clone()))
+    h.broadcast(Frame.Alert { title, body: body.clone(), session: session.clone() })
+}
+
+priv fn Hub.title_of(h: Hub, session: str) -> str {
+    let title = h.titles.lookup(session) ?? ""
+    if title == "" { "Nako" } else { title }
+}
+
+// Turns
+
+/// Marks a chat's turn as running because the agent accepted a message for it.
+pub fn Hub.accepted(mut h: Hub, session: str) {
+    let _ = h.running.insert(session.clone())
+    if !h.progress.contains(session) { h.progress.insert(session.clone(), Progress { messages: [], tools: [] }) }
+    h.set_status(session, WORKING, false)
+}
+
+pub fn Hub.queue(mut h: Hub, session: str, message: QueuedMessage) {
+    let pending = h.queued.lookup(session) ?? []
+    if !pending.any({ m => m.id == message.id }) { pending.push(message.clone()) }
+    h.queued.insert(session.clone(), pending)
+    h.accepted(session)
+    event(mut h, session, "message.queued", std.json.encode(message))
+}
+
+priv fn end_turn(mut h: Hub, session: str) {
+    let _ = h.running.shift_remove(session)
+    let _ = h.progress.shift_remove(session)
+    let _ = h.queued.shift_remove(session)
+}
+
+/// Points viewers of `from` at the thread that continues it.
+pub fn Hub.move_viewers(mut h: Hub, from: str, to: str) {
+    for client in h.viewers.keys() {
+        let viewer = h.viewers.lookup(client) ?? Viewer {}
+        if viewer.watching == .Some(from.clone()) { h.watch(client, .Some(to.clone())) }
+    }
+    h.broadcast(Frame.SessionMoved { from: from.clone(), to: to.clone() })
+}
+
+/// The session a chat streams into now. A handoff mid-turn takes the turn's progress with it.
+priv fn follow(mut h: Hub, chat: str, session: str) {
+    let was = h.turn_sessions.lookup(chat) ?? ""
+    if was != "" && was != session && h.running.contains(was) {
+        let _ = h.running.shift_remove(was)
+        let _ = h.running.insert(session.clone())
+        if h.progress.shift_remove(was) is .Some(progress) { h.progress.insert(session.clone(), progress.clone()) }
+        if h.queued.shift_remove(was) is .Some(items) { h.queued.insert(session.clone(), items.clone()) }
+    }
+    if h.running.contains(session) && !h.command_turns.contains(chat) { h.turn_sessions.insert(chat.clone(), session.clone()) }
+}
+
+pub fn Hub.turn_started(mut h: Hub, chat: str, session: str) {
+    let was = h.started_in.lookup(chat) ?? ""
+    h.started_in.insert(chat.clone(), session.clone())
+    if was != "" && was != session && h.running.contains(was) {
+        end_turn(mut h, was)
+        let _ = h.status.shift_remove(was)
+        h.move_viewers(was, session)
+    }
+    if h.command_turns.shift_remove(chat) { let _ = h.turn_sessions.shift_remove(chat) } else { h.turn_sessions.insert(chat.clone(), session.clone()) }
+    let _ = h.running.insert(session.clone())
+    h.progress.insert(session.clone(), Progress { messages: [], tools: [] })
+    h.set_status(session, WORKING, false)
+    event(mut h, session, "message.start", "{}")
+}
+
+/// `session` is where the chat ended up, or none when it is gone. `outcome` is success, failure or cancelled.
+pub fn Hub.turn_finished(mut h: Hub, chat: str, session: Option<str>, outcome: str, quiet: bool) {
+    let before: Vec<str> = [h.turn_sessions.shift_remove(chat) ?? "", h.started_in.shift_remove(chat) ?? ""]
+    for was in before {
+        if was == "" || session == .Some(was.clone()) { continue }
+        end_turn(mut h, was)
+        if h.status.lookup(was) == .Some(WORKING) { drop_status(mut h, was) }
+    }
+    let .Some(id) = session else { return }
+    end_turn(mut h, id)
+    let failed = outcome == "failure"
+    if !h.asked(id) { h.set_status(id, if failed { FAILED } else { DONE }, quiet) }
+    event(mut h, id, "message.complete", std.json.encode(Completed { status: if failed { "error" } else { "complete" } }))
+    let reply = h.last_text.shift_remove(id) ?? ""
+    if quiet { return }
+    if failed { h.notify(id, "hit an error") } else if outcome == "success" {
+        let said = preview(reply)
+        h.notify(id, if said == "" { "done" } else { said })
+    }
+}
+
+priv fn put_tool(mut p: Progress, tool: LiveTool) {
+    let at = p.tools.find_index({ t => t.id == tool.id && t.id != "" })
+    if at is .Some(i) { p.tools[i] = tool.clone() } else { p.tools.push(tool.clone()) }
+}
+
+/// Records a reply so far. `after` counts the tools that came before its latest text.
+priv fn put_message(mut p: Progress, id: str, text: str) {
+    let after: Option<u32> = .Some(p.tools.len().to_u32())
+    let at = p.messages.find_index({ m => m.id == id })
+    if at is .Some(i) {
+        if p.messages[i].text == text { after = p.messages[i].after }
+        p.messages[i] = LiveMessage { id: id.clone(), text: text.clone(), after }
+    } else {
+        p.messages.push(LiveMessage { id: id.clone(), text: text.clone(), after })
+    }
+}
+
+pub fn Hub.tool(mut h: Hub, session: str, tool: LiveTool) {
+    if !h.running.contains(session) { return }
+    let _ = h.progress.modify(session) { mut p => put_tool(mut p, tool) }
+    event(mut h, session, "tool", std.json.encode(tool))
+}
+
+pub fn Hub.steered(mut h: Hub, chat: str, session: str, id: str, row_id: Option<i64>) {
+    follow(mut h, chat, session)
+    if h.queued.shift_remove(session) is .Some(items) {
+        let left: Vec<QueuedMessage> = []
+        for item in items { if item.id != id { left.push(item.clone()) } }
+        if left.len() > 0 { h.queued.insert(session.clone(), left) }
+    }
+    event(mut h, session, "message.steered", std.json.encode(Steered { id: id.clone(), row_id }))
+}
+
+/// Nako's reply so far as message `id`, or a whole message sent outside a turn.
+pub fn Hub.outgoing(mut h: Hub, chat: str, session: str, id: str, text: str, quiet: bool, now_ms: u64) {
+    follow(mut h, chat, session)
+    h.last_text.insert(session.clone(), text.clone())
+    let shown = nako_agent.transcript.split_sign_off(text).text
+    let live = h.running.contains(session)
+    if live {
+        let _ = h.progress.modify(session) { mut p => put_message(mut p, id, shown) }
+    }
+    event(mut h, session, "gateway.message", std.json.encode(LiveMessage { id: id.clone(), text: shown, after: .None }))
+    if live { return }
+    if !quiet {
+        let said = preview(text)
+        h.notify(session, if said == "" { "new message" } else { said })
+    }
+    h.settling.push(Settling { at_ms: now_ms + MIRROR_SETTLE_MS, session: session.clone() })
+}
+
+/// Completes messages sent outside a turn once they have settled.
+pub fn Hub.settle_due(mut h: Hub, now_ms: u64) {
+    let due: Vec<str> = []
+    for s in h.settling { if s.at_ms <= now_ms { due.push(s.session.clone()) } }
+    if due.len() == 0 { return }
+    h.settling.retain { s => s.at_ms > now_ms }
+    for session in due {
+        event(mut h, session, "message.complete", std.json.encode(Completed { status: "complete" }))
+        h.broadcast(Frame.SessionsChanged)
+    }
+}
+
+pub fn Hub.live_turn(h: Hub, session: str) -> Option<LiveTurn> {
+    if !h.running.contains(session) { return .None }
+    let progress = h.progress.lookup(session) ?? return .None
+    .Some(LiveTurn { messages: progress.messages, tools: progress.tools })
+}
+
+// Requests
+
+pub fn Hub.ask(mut h: Hub, chat: str, session: str, request: PortalRequest) {
+    follow(mut h, chat, session)
+    h.requests.insert(request.id.clone(), Held { session: session.clone(), request: request.clone() })
+    h.set_status(session, NEEDS_YOU, false)
+    tell_watchers(mut h, session, Frame.Request { session: session.clone(), request: request.clone() })
+    let what = "needs you"
+    if request.method == "approval" { what = "needs your ok" } else if request.method == "clarify" { what = "has a question" } else if request.method == "secret" {
+        let params = std.json.decode<std.json.Value>(request.params) ?? std.json.Value.Null
+        let name = params.get("name") ?? std.json.Value.Null
+        what = "needs ${name.as_str() ?? "a secret"}"
+    }
+    h.notify(session, what)
+}
+
+pub fn Hub.settle(mut h: Hub, id: str) {
+    let .Some(held) = h.requests.shift_remove(id) else { return }
+    tell_watchers(mut h, held.session, Frame.RequestClosed { session: held.session.clone(), id: id.clone() })
+    if h.asked(held.session) || h.status.lookup(held.session) != .Some(NEEDS_YOU) { return }
+    // This server doesn't follow another one's turn, so it can't tell when "working" would end.
+    if held.elsewhere && !h.running.contains(held.session) { drop_status(mut h, held.session) } else { h.set_status(held.session, WORKING, false) }
+}
+
+/// All questions open on the other servers. Their own server notifies about them.
+pub fn Hub.peer_requests(mut h: Hub, open: Vec<Held>) {
+    for id in h.requests.keys() {
+        if (h.requests.lookup(id) ?? continue).elsewhere && !open.any({ o => o.request.id == id }) { h.settle(id) }
+    }
+    for o in open {
+        if h.requests.contains(o.request.id) { continue }
+        h.requests.insert(o.request.id.clone(), o.clone())
+        h.set_status(o.session, NEEDS_YOU, false)
+        tell_watchers(mut h, o.session, Frame.Request { session: o.session.clone(), request: o.request.clone() })
+    }
+}
+
+pub fn Hub.requests_here(h: Hub) -> Vec<Held> { [held.clone() for held in h.requests.values_view() if !held.elsewhere] }
+
+pub fn Hub.requests_for(h: Hub, session: str) -> Vec<PortalRequest> {
+    [held.request.clone() for held in h.requests.values_view() if held.session == session]
+}
+
+// Edits
+
+/// Remembers a chat's name, and tells clients when it changed.
+pub fn Hub.titled(mut h: Hub, session: str, title: str) {
+    let was = h.titles.lookup(session)
+    h.titles.insert(session.clone(), title.clone())
+    if was is .Some(old) && old != title { h.broadcast(Frame.SessionsChanged) }
+}
+
+/// Drops everything held for a deleted chat's threads.
+pub fn Hub.forget(mut h: Hub, sessions: Vec<str>) {
+    for session in sessions {
+        h.requests.retain { _, held => held.session != session }
+        end_turn(mut h, session)
+        let _ = h.last_text.shift_remove(session)
+        h.turn_sessions.retain { _, s => s != session }
+        h.started_in.retain { _, s => s != session }
+        let _ = h.titles.shift_remove(session)
+        let _ = h.unread.shift_remove(session)
+        drop_status(mut h, session)
+    }
+    h.broadcast(Frame.SessionsChanged)
+}
+
+pub fn Hub.snooze_woke(mut h: Hub, session: str, title: str) {
+    if title != "" { h.titles.insert(session.clone(), title.clone()) }
+    if !h.seen(session) {
+        if !h.status.contains(session) { h.status.insert(session.clone(), DONE.clone()) }
+        let _ = h.unread.insert(session.clone())
+        let frame = h.status_frame(session)
+        h.broadcast(frame)
+    }
+    h.notify(session, "Snooze ended")
+    h.broadcast(Frame.SessionsChanged)
+}

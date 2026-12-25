@@ -1,0 +1,174 @@
+/// Lends a teammate's connected logins to their own turn, one use at a time, and runs the ERP's tools as them.
+/// Ported from delegation/work-accounts.ts, work-erp.ts and `personalErpTools`.
+namespace nako_server
+
+priv const ERP_RECONNECT: str = "ERP access denied. Reconnect the ERP in Portal's connected accounts. Do not retry with another account."
+priv const ERP_LIST_NS: u64 = 4_000_000_000
+priv const CATALOGS: u64 = 32
+
+/// The ERP or the saved login said no.
+priv struct ErpDenied {}
+/// Anything else went wrong. The change may or may not have happened.
+priv struct ErpFailed { why: str }
+
+/// The ERP's tools as one turn saw them.
+pub struct ErpCatalog { turn: str, tools: Vec<nako_agent.mcp.ToolInfo> }
+
+priv fn lend_login(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, service: str, ctx: nako_agent.tools.ToolContext) -> Option<nako_agent.tools.HeldLogin>
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let .Some(w) = ctx.work else { return .None }
+    let revision = if service == "github" { w.github.clone() } else if service == "google" { w.google.clone() } else { "" }
+    if w.account == "" || revision == "" || revision == "blocked" || !nako_gateway.turn_may_work(calls, ctx) { return .None }
+    let login = active_login(site, w.account, service, revision) ?? return .None
+    let scopes: Vec<str> = []
+    if service == "google" { let g = login.google.clone() ?? return .None; scopes = [google_scope(p, g.write ?? false) for p in g.products] }
+    .Some(nako_agent.tools.HeldLogin { access: login.access.clone(), id: login.id.clone(), label: login.label.clone(), expires: login.expires, scopes })
+}
+
+/// Forgets a login its service turned down. A late refusal never touches a newer login or a renewed token.
+priv fn reject_login(site: Site, account: str, service: str, revision: str, token: str) needs { nako_sqlite.C, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { ServiceDown } {
+    if site.read_only { return }
+    in_turn(site.home, account, service) {
+        let state = work_state(site, account, service)?
+        if !state.member || state.revision != Option<str>.Some(revision.clone()) { return }
+        if read_work(state.home, service, revision)? is .Some(login) && login.access == token { write_work(state.home, service, revision, .None)? }
+    }?
+}
+
+/// The status the ERP itself gave a tool, which it can put inside a good answer.
+priv fn inner_status(result: std.json.Value) -> i64 {
+    if !nako_gateway.json_flag(result, "isError") { return 0 }
+    let first = nako_gateway.json_get(result, "content").at(0) ?? return 0
+    nako_gateway.json_get(std.json.Value.parse(nako_gateway.json_text(first, "text") ?? "") ?? return 0, "status").as_i64() ?? 0
+}
+
+/// One request. The login is read and the sender checked again for each. `change` also has Slack confirm the sender.
+priv fn ask_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, mut r: nako_agent.mcp.Remote, id: Option<i64>, method: str, params: std.json.Value, until: u64, change: bool) -> std.json.Value
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+{
+    let w = ctx.work.clone() ?? fail ErpDenied {}
+    let gone = ErpFailed { why: "Action unavailable. Check access before trying again." }
+    if !nako_gateway.turn_may_work(calls, ctx) { fail gone }
+    r.token = (active_login(site, w.account, "erp", w.erp) ?? fail ErpDenied {}).access.clone()
+    if !(if change { nako_gateway.turn_may_write(calls, ctx) } else { nako_gateway.turn_may_work(calls, ctx) }) { fail gone }
+    let now = std.sys.Clock.now()
+    if now >= until { fail ErpFailed { why: "MCP error -32001: Request timed out" } }
+    let got = provide { nako_tls.OpenSsl(site.reach.secure.test_ca) } { nako_agent.mcp.send_over(r, id, method, params, ctx.turn, (until - now) / 1_000_000 + 1) }
+    let inner = inner_status(got.answer.result)
+    if got.status == 401 || inner == 401 { let _ = (try reject_login(site, w.account, "erp", w.erp, r.token)).ok() }
+    if got.status == 401 || got.status == 403 || inner == 401 || inner == 403 { fail ErpDenied {} }
+    // The body of a refusal isn't shown.
+    if got.status != 0 { fail ErpFailed { why: "The ERP answered HTTP ${got.status}" } }
+    if got.answer.error != "" { fail ErpFailed { why: got.answer.error.clone() } }
+    if got.session != "" { r.session = got.session.clone() }
+    got.answer.result.clone()
+}
+
+/// Greets the ERP. Each use has a connection of its own, so nothing of one person's is left for another.
+priv fn greet_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, until: u64) -> nako_agent.mcp.Remote
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+{
+    let h = erp_home(module_config(site, "erp") ?? std.json.Value.Null) ?? fail ErpFailed { why: "The ERP module needs its API URL and session cookie name" }
+    let r = nako_agent.mcp.Remote { url: erp_address(site.reach, h.origin, erp_mcp(h)) ?? fail ErpFailed { why: "The ERP can't be reached from this server" }, stays: true }
+    let hi = ask_erp(site, calls, ctx, mut r, .Some(0), "initialize", nako_agent.mcp.hello(), until, false)?
+    let bad = nako_agent.mcp.greeting_problem(hi)
+    if bad != "" { fail ErpFailed { why: bad } }
+    r.protocol = nako_agent.tools.arg_text(hi, "protocolVersion")
+    let _ = ask_erp(site, calls, ctx, mut r, .None, "notifications/initialized", .Null, until, false)?
+    r
+}
+
+priv fn use_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext, tool: str, args: std.json.Value, change: bool) -> std.json.Value
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+{
+    let r = greet_erp(site, calls, ctx, std.sys.Clock.now() + 30_000_000_000)?
+    let params = nako_gateway.json_object(["name", "arguments"], [nako_agent.tools.text(tool), args.clone()])
+    nako_agent.mcp.read_result(ask_erp(site, calls, ctx, mut r, .Some(1), "tools/call", params, std.sys.Clock.now() + 120_000_000_000, change)?)
+}
+
+priv fn list_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.mcp.ToolInfo>
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState } fails { ErpDenied, ErpFailed }
+{
+    let until = std.sys.Clock.now() + ERP_LIST_NS
+    let r = greet_erp(site, calls, ctx, until)?
+    let out: Vec<nako_agent.mcp.ToolInfo> = []
+    let at: std.json.Value = .Null
+    let id: i64 = 1
+    while true {
+        let page = ask_erp(site, calls, ctx, mut r, .Some(id), "tools/list", at, until, false)?
+        nako_agent.mcp.read_tools(page, mut out)
+        let next = nako_agent.tools.arg_text(page, "nextCursor")
+        if next == "" { break }
+        at = nako_gateway.json_object(["cursor"], [nako_agent.tools.text(next)])
+        id += 1
+    }
+    out
+}
+
+/// The ERP's tools with what each takes, asked for once a turn. They stay listed when the ERP can't say, so the reason is heard on use.
+priv fn erp_specs(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, ctx: nako_agent.tools.ToolContext) -> Vec<nako_agent.tools.ToolSpec>
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let .Some(w) = ctx.work else { return [] }
+    if w.erp == "" || w.erp == "blocked" || w.erp_prefix == "" { return [] }
+    if !nako_gateway.erp_on(module_config(site, "erp") ?? std.json.Value.Null) { return [] }
+    let kept: Option<Vec<nako_agent.mcp.ToolInfo>> = realm.with_mutex { mut r =>
+        let found: Option<Vec<nako_agent.mcp.ToolInfo>> = .None
+        for c in r.work.catalogs { if c.turn == ctx.turn { found = .Some(c.tools.clone()) } }
+        found
+    }
+    let tools = kept.clone() ?? list_erp(site, calls, ctx) ?? []
+    if kept.is_none() {
+        realm.with_mutex { mut r =>
+            if r.work.catalogs.len() >= CATALOGS { let _ = (try r.work.catalogs.remove(0)).ok() }
+            r.work.catalogs.push(ErpCatalog { turn: ctx.turn.clone(), tools: tools.clone() })
+        }
+    }
+    let server = w.erp_name.clone()
+    let out: Vec<nako_agent.tools.ToolSpec> = []
+    for name in nako_agent.tools.ERP_TOOLS {
+        let spec = nako_agent.tools.ToolSpec { name: "${w.erp_prefix}$name", description: "$name in ERP. Check your connection.", schema: "{\"type\":\"object\"}", deferred: true, source: "mcp:$server" }
+        for t in tools { if t.name == name { spec.description = if t.description == "" { "$name from MCP server $server" } else { t.description.clone() }; spec.schema = t.schema.clone() } }
+        out.push(spec)
+    }
+    out
+}
+
+priv fn run_erp(site: Site, calls: std.sync.Channel<nako_gateway.HostCall>, tool: str, args: std.json.Value, ctx: nako_agent.tools.ToolContext) -> std.json.Value
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let change = nako_gateway.is_erp_write(tool, args)
+    let kind = if change { nako_gateway.erp_write_kind(tool, args) } else { "read" }
+    if change && !nako_gateway.turn_may_write(calls, ctx) { return nako_agent.tools.error("Action unavailable. Check access before trying again.") }
+    if kind == "read" {
+        return try { use_erp(site, calls, ctx, tool, args, change)? } catch { ErpDenied {} => nako_agent.tools.error(ERP_RECONNECT), ErpFailed { why } => nako_agent.tools.error(why) }
+    }
+    let w = ctx.work.clone() ?? return nako_agent.tools.error(ERP_RECONNECT)
+    let h = erp_home(module_config(site, "erp") ?? std.json.Value.Null) ?? return nako_agent.tools.error(ERP_RECONNECT)
+    let key = nako_gateway.erp_write_key(h.origin, tool, args)
+    let intent = nako_gateway.erp_intent(w.actor, ctx.session, h.origin, tool, args)
+    let held = intent.encode()
+    let unsure = nako_agent.tools.error(nako_gateway.ERP_UNCERTAIN)
+    if !nako_gateway.ask_hold(calls, key, held, if kind == "save" { w.event } else { "" }) { return unsure }
+    let said = try { use_erp(site, calls, ctx, tool, args, true)? } catch {
+        // A refused login changed nothing, so it holds nobody else back.
+        ErpDenied {} => { nako_gateway.ask_end_hold(calls, key, held, .None); return nako_agent.tools.error(ERP_RECONNECT) }
+        ErpFailed { .. } => return unsure,
+    }
+    let receipt = nako_gateway.erp_receipt(intent, tool, said) ?? return unsure
+    nako_gateway.ask_end_hold(calls, key, held, .Some(receipt))
+    said
+}
+
+/// Before a message goes into a private Google chat: the login it was opened with must still work, renewed first when due.
+priv fn check_google_chat(site: Site, account: str, session: str)
+    needs { nako_sqlite.C, nako_tls.C, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, std.tasks.Tasks } fails { Refused }
+{
+    let closed = Refused { status: 400, message: GOOGLE_READ_ONLY.clone() }
+    let chat = try { provide { nako_sqlite.OpenAs(site.db, true) } { (member_chat(session, account)? ?? return).chat_id ?? "" } } catch { _ => fail Refused { status: 500, message: "The database failed" } }
+    if !nako_gateway.is_google_chat(chat) { return }
+    let revision = (work_state(site, account, "google") ?? fail closed).revision ?? ""
+    if revision == "" || !chat.starts_with("google-private-$revision-") { fail Refused { status: 400, message: GOOGLE_READ_ONLY.clone() } }
+    let _ = active_login(site, account, "google", revision) ?? fail Refused { status: 400, message: GOOGLE_READ_ONLY.clone() }
+}

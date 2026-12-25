@@ -1,0 +1,105 @@
+/// Brings a database up to the current schema, as openDatabase does for SQLite.
+namespace nako_agent.db
+
+@derive(sql.Row)
+priv struct ColumnName { name: str }
+
+priv const LEGACY_ACCOUNT: str = r#"CREATE TRIGGER IF NOT EXISTS legacy_session_account AFTER INSERT ON sessions WHEN NEW.account_id = '' AND ((NEW.profile_name = 'default' AND (NEW.source <> 'portal' OR coalesce(NEW.user_id, '') <> 'member')) OR (NEW.profile_name <> 'default' AND NEW.source = 'portal' AND NEW.user_id = 'member')) BEGIN UPDATE sessions SET account_id = NEW.profile_name WHERE id = NEW.id; END"#
+
+/// A Portal member whose old chats have no account of their own to go to.
+pub struct UnknownMember { pub name: str }
+
+priv fn add_schema() needs { sql.Db } fails { sql.Error } {
+    for statement in SCHEMA { let _ = sql.exec(statement, [])? }
+    for column in ADDED_COLUMNS {
+        let present = sql.query_as<ColumnName>("PRAGMA table_info(${column.0})", [])?
+        if !present.any({ c => c.name == column.1 }) { let _ = sql.exec(column.2, [])? }
+    }
+    for index in [SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX] { let _ = sql.exec(index, [])? }
+    let _ = sql.exec(LEGACY_ACCOUNT, [])?
+}
+
+pub fn migrate() needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, UnknownMember, std.os.Errno, regex.Refused } {
+    // One transaction, so two servers starting together don't both add the same column.
+    sql.tx_write { mut tx => provide { sql.InTx(tx.id()) } { add_schema()? } }?
+    index_missing_messages()?
+    migrate_accounts()?
+    backfill_senders()?
+}
+
+/// The table, index or trigger a `CREATE ... IF NOT EXISTS` statement makes.
+priv fn made_name(statement: str) -> str {
+    let words = nako_agent.text.words(statement)
+    let at = words.find_index({ w => w == "EXISTS" }) ?? return ""
+    words[at + 1].split("(")[0].clone()
+}
+
+/// What of `statements` the open database lacks, for a server that may not add it.
+pub fn missing_parts(statements: [str]) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let names: Set<str> = Set.new()
+    for name in sql.column<str>(sql"SELECT name FROM sqlite_master")? { let _ = names.insert(name.clone()) }
+    [made_name(s) for s in statements if !names.contains(made_name(s))]
+}
+
+/// What `migrate` would still have to change.
+pub fn missing_schema() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out = missing_parts(SCHEMA)?
+    for part in missing_parts([SPOKEN_INDEX, SENDER_INDEX, NAME_INDEX])? { out.push(part.clone()) }
+    for column in ADDED_COLUMNS {
+        let present = sql.query_as<ColumnName>("PRAGMA table_info(${column.0})", [])?
+        if present.len() > 0 && !present.any({ c => c.name == column.1 }) { out.push("${column.0}.${column.1}") }
+    }
+    if out.len() == 0 && sql"SELECT id FROM sessions WHERE account_id = '' LIMIT 1".scalar_opt<str>()?.is_some() { out.push("an account for every chat") }
+    out
+}
+
+/// Adds messages saved without the search triggers to the index. Besides making them findable, this lets
+/// them be edited and deleted: bsqlite fails when a trigger removes an entry that was never indexed.
+priv fn index_missing_messages() needs { sql.Db } fails { sql.Error } {
+    // The ids alone come from an index. Reading every message's text takes half a minute on a large database.
+    let missing = sql.column<i64>(sql"SELECT id FROM messages WHERE id NOT IN (SELECT id FROM messages_fts_docsize)")?
+    if missing.len() == 0 { return }
+    sql.tx_write { mut tx =>
+        for id in missing { let _ = tx.exec(sql"INSERT INTO messages_fts(rowid, content) SELECT id, coalesce(content, '') FROM messages WHERE id = $id AND id NOT IN (SELECT id FROM messages_fts_docsize)")? }
+    }?
+}
+
+@derive(sql.Row)
+priv struct OldChat { source: str, chat_id: str, profile_name: Option<str> }
+
+priv fn random_id() -> str needs { std.sys.Random } fails { std.os.Errno } { std.Uuid.v4()?.text() }
+
+/// Gives every session from the profile era an account. Members keep their own; everything else is the owner's.
+pub fn migrate_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, UnknownMember, std.os.Errno } {
+    if sql"SELECT id FROM sessions WHERE account_id = '' LIMIT 1".scalar_opt<str>()? is .None { return }
+    sql.tx_write { mut tx =>
+        provide { sql.InTx(tx.id()) } { assign_accounts()? }
+    }?
+}
+
+priv fn assign_accounts() needs { sql.Db, std.sys.Random } fails { sql.Error, UnknownMember, std.os.Errno } {
+    let roles = sql.column<str>(sql"SELECT substr(key, length('portal:role:') + 1) AS name FROM kv WHERE key LIKE 'portal:role:%'")?
+    let marked = sql.column<Option<str>>(sql"SELECT DISTINCT profile_name FROM sessions WHERE source = 'portal' AND user_id = 'member'")?
+    let members: Set<str> = Set.new()
+    for name in roles { let _ = members.insert(name.clone()) }
+    for name in marked { let _ = members.insert(name.clone() ?? "") }
+    for name in members.items_view() {
+        // A missing role must not turn a member's old chats into owner data.
+        if name == "" || name == "default" { fail UnknownMember { name: name.clone() } }
+        let _ = sql"UPDATE sessions SET account_id = $name WHERE account_id = '' AND profile_name = $name".exec()?
+    }
+    let _ = sql"UPDATE sessions SET account_id = 'default' WHERE account_id = '' AND coalesce(profile_name, 'default') = 'default'".exec()?
+    // A handoff chain stays together, and an old Slack or Discord address never resumes on another workspace.
+    let chats = sql"SELECT DISTINCT source, chat_id, profile_name FROM sessions WHERE account_id = '' AND chat_id IS NOT NULL ORDER BY profile_name".query_as<OldChat>()?
+    for old in chats {
+        let name = old.profile_name ?? ""
+        if old.chat_id == "" || name == "" { continue }
+        let holder = sql"SELECT coalesce(profile_name, '') FROM sessions WHERE account_id = 'default' AND source = ${old.source} AND chat_id = ${old.chat_id} LIMIT 1".scalar_opt<str>()?
+        if holder is .Some(h) && h == name { continue }
+        let next = old.chat_id.clone()
+        if old.source == "portal" && old.chat_id == "inbox" { next = "legacy-inbox-${random_id()?}" }
+        else if old.source == "slack" || old.source == "discord" || holder.is_some() { next = "legacy-${random_id()?}" }
+        let _ = sql"UPDATE sessions SET account_id = 'default', chat_id = $next WHERE account_id = '' AND source = ${old.source} AND profile_name = $name AND chat_id = ${old.chat_id}".exec()?
+    }
+    let _ = sql"UPDATE sessions SET account_id = 'default' WHERE account_id = ''".exec()?
+}

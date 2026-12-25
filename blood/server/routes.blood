@@ -1,0 +1,798 @@
+/// The HTTP and WebSocket API, and the tick that keeps clients up to date.
+namespace nako_server
+
+@derive(Copy, std.Eq)
+pub enum Route {
+    PeerCall, DriveChanged, ReviewEvent, Health, Sessions, Open, Create, Send, SendNow, Stop, Archive, Delete, Pin, Snooze, Title, Command, Answer, Me, Search, Ws,
+    Groups, NewGroup, Overview, EditGroup, RemoveGroup, Spawn, Broadcast, ArchiveIdle, SetGroup, SetMeta,
+    LoginOptions, LoginFinish, RegisterOptions, RegisterFinish, Logout, DesktopLink, DesktopSession, Passkeys, RemovePasskey, SetName,
+    Errors, Timings, Timeline, Votes, Vote, Inbox, PushSubscribe, Picks, SavePreset, RemovePreset, ToggleFavorite,
+    Location, ReportLocation, ClearLocation, Log, LogFilters, LogMessage, LogContext,
+    MachineLoad, Voice, PutVoice, RemoveVoice, VoiceActive, VoiceSpeed, VoiceClip, Speak, VoiceOptions, File, Docs, DocItem, DocAsset, DocSearch,
+    Requests, RequestCount, RequestLines, AnswerRequest, InstructRequest,
+    Secrets, ReadSecret, PutSecret, CreateSecret, RemoveSecret, Processes, ProcessLog, Environments, StopEnvironment, Commands,
+    GetModel, SetModel, ModelOptions, DefaultModel, SetDefaultModel, RefreshModels, SlackJudge, SetSlackJudge, CommentJudge, SetCommentJudge,
+    StartSignIn, FinishSignIn, SignInState, CancelSignIn, StartDevice, DeviceState,
+    Providers, SaveCustom, SetProviderKey, RemoveProvider, RemoveAccount,
+    ChatDesktops, Desktops, CreateDesktop, StartDesktop, StopDesktop, PurgeDesktop, ViewDesktop, VideoDesktop,
+    Machines, PairMachine, PollMachine, PublishMachine, ReportMachine, StopMachine, ForgetMachine, ViewMachine, VideoMachine,
+    Modules, SetModule, ModuleAccount, Usage, UseReset,
+    Dictation, UpdateDictation, Transcribe,
+    Mcp, McpCatalog, McpInstall, McpAdd, McpEnabled, McpRemove, McpTools, McpTest, McpSignIn, McpFlow, McpCancel, McpCallback,
+    VaultLogins, SaveLogin, LoginSecret, LoginCode, RemoveLogin, ImportLogins, AgentPasskeys, SaveAgentPasskey, AssertPasskey, ProofOptions, ProvenSave, ProvenAssert, RemoveAgentPasskey,
+    MasterStatus, SetMaster, VaultUnlock, VaultLock, VaultSave, VaultAssert, VaultSuggestions, VaultFill,
+    Users, UserPrompt, InviteUser, ChangeRole, RevokeUser, ConnectUser, DisconnectUser, MyConnections, ClaimConnection, DisconnectMe,
+    Services, StartService, StartGoogle, GoogleChat, ConnectGithub, ConnectApplication, DisconnectService, ErpCallback, GoogleCallback,
+    WakeStream, WakeTest, ReportWake, CommentWatches, AddCommentWatch, RemoveCommentWatch, PushKey, Release, StartRelease, RestartState, Restart,
+    LocalPresets, LocalEditPresets, LocalCreate, LocalOpen, LocalSay, LocalAdopt, LocalPulls, LocalAttach, LocalDetach, LocalLocation, LocalMembers, LocalWake, LocalRing,
+}
+
+priv const ROUTES: [(http.Method, str, Route); 210] = [
+    (.Post, "/call", .PeerCall),
+    (.Post, "/modules/drive_comments/changes", .DriveChanged),
+    (.Post, "/modules/review/github", .ReviewEvent),
+    (.Get, "/api/health", .Health),
+    (.Get, "/api/sessions", .Sessions),
+    (.Get, "/api/sessions/{session}", .Open),
+    (.Post, "/api/sessions", .Create),
+    (.Post, "/api/sessions/{session}/messages", .Send),
+    (.Post, "/api/sessions/{session}/send-now", .SendNow),
+    (.Post, "/api/sessions/{session}/stop", .Stop),
+    (.Post, "/api/sessions/{session}/archive", .Archive),
+    (.Post, "/api/sessions/{session}/delete", .Delete),
+    (.Post, "/api/sessions/{session}/pin", .Pin),
+    (.Post, "/api/sessions/{session}/snooze", .Snooze),
+    (.Post, "/api/sessions/{session}/title", .Title),
+    (.Post, "/api/sessions/{session}/command", .Command),
+    (.Post, "/api/requests/{request}", .Answer),
+    (.Get, "/api/me", .Me),
+    (.Get, "/api/search", .Search),
+    (.Get, "/ws", .Ws),
+    (.Get, "/api/groups", .Groups),
+    (.Post, "/api/groups", .NewGroup),
+    (.Get, "/api/groups/{group}", .Overview),
+    (.Get, "/api/groups/{group}/overview", .Overview),
+    (.Post, "/api/groups/{group}", .EditGroup),
+    (.Post, "/api/groups/{group}/remove", .RemoveGroup),
+    (.Post, "/api/groups/{group}/spawn", .Spawn),
+    (.Post, "/api/groups/{group}/broadcast", .Broadcast),
+    (.Post, "/api/groups/{group}/archive-idle", .ArchiveIdle),
+    (.Post, "/api/sessions/{session}/group", .SetGroup),
+    (.Post, "/api/sessions/{session}/meta", .SetMeta),
+    (.Post, "/api/login/options", .LoginOptions),
+    (.Post, "/api/login/finish", .LoginFinish),
+    (.Post, "/api/register/options", .RegisterOptions),
+    (.Post, "/api/register/finish", .RegisterFinish),
+    (.Post, "/api/logout", .Logout),
+    (.Post, "/api/desktop/link", .DesktopLink),
+    (.Get, "/api/desktop/session", .DesktopSession),
+    (.Get, "/api/passkeys", .Passkeys),
+    (.Post, "/api/passkeys/{id}/remove", .RemovePasskey),
+    (.Post, "/api/me/name", .SetName),
+    (.Get, "/api/errors", .Errors),
+    (.Get, "/api/timings", .Timings),
+    (.Get, "/api/timings/{turn}", .Timeline),
+    (.Get, "/api/sessions/{session}/votes", .Votes),
+    (.Post, "/api/sessions/{session}/votes", .Vote),
+    (.Get, "/api/inbox", .Inbox),
+    (.Post, "/api/push/subscribe", .PushSubscribe),
+    (.Get, "/api/model-picks", .Picks),
+    (.Post, "/api/model-picks/presets", .SavePreset),
+    (.Post, "/api/model-picks/presets/{id}/remove", .RemovePreset),
+    (.Post, "/api/model-picks/favorites", .ToggleFavorite),
+    (.Get, "/api/location", .Location),
+    (.Post, "/api/location", .ReportLocation),
+    (.Delete, "/api/location", .ClearLocation),
+    (.Get, "/api/gateway/log", .Log),
+    (.Get, "/api/gateway/filters", .LogFilters),
+    (.Get, "/api/gateway/message", .LogMessage),
+    (.Get, "/api/gateway/context", .LogContext),
+    (.Get, "/api/machine-load", .MachineLoad),
+    (.Get, "/api/voice", .Voice),
+    (.Post, "/api/voice/providers", .PutVoice),
+    (.Post, "/api/voice/providers/{provider}/remove", .RemoveVoice),
+    (.Post, "/api/voice/active", .VoiceActive),
+    (.Post, "/api/voice/speed", .VoiceSpeed),
+    (.Get, "/api/voice/clips/{clip}", .VoiceClip),
+    (.Post, "/api/voice/speak", .Speak),
+    (.Get, "/api/voice/providers/{provider}/options", .VoiceOptions),
+    (.Get, "/api/file", .File),
+    (.Get, "/api/docs", .Docs),
+    (.Get, "/api/docs/item", .DocItem),
+    (.Get, "/api/docs/asset", .DocAsset),
+    (.Get, "/api/docs/search", .DocSearch),
+    (.Get, "/api/owner-requests", .Requests),
+    (.Get, "/api/owner-requests/count", .RequestCount),
+    (.Get, "/api/owner-requests/{id}/conversation", .RequestLines),
+    (.Post, "/api/owner-requests/{id}", .AnswerRequest),
+    (.Post, "/api/owner-requests/{id}/instruction", .InstructRequest),
+    (.Get, "/api/secrets", .Secrets),
+    (.Get, "/api/secrets/{name}", .ReadSecret),
+    (.Post, "/api/secrets/{name}", .PutSecret),
+    (.Post, "/api/secrets/{name}/create", .CreateSecret),
+    (.Post, "/api/secrets/{name}/remove", .RemoveSecret),
+    (.Get, "/api/sessions/{session}/processes", .Processes),
+    (.Get, "/api/sessions/{session}/processes/{process}/log", .ProcessLog),
+    (.Get, "/api/environments", .Environments),
+    (.Get, "/api/commands", .Commands),
+    (.Get, "/api/sessions/{session}/model", .GetModel),
+    (.Post, "/api/sessions/{session}/model", .SetModel),
+    (.Get, "/api/model/options", .ModelOptions),
+    (.Get, "/api/model", .DefaultModel),
+    (.Post, "/api/model", .SetDefaultModel),
+    (.Post, "/api/model/refresh", .RefreshModels),
+    (.Get, "/api/slack-judge", .SlackJudge),
+    (.Post, "/api/slack-judge", .SetSlackJudge),
+    (.Get, "/api/comment-judge", .CommentJudge),
+    (.Post, "/api/comment-judge", .SetCommentJudge),
+    (.Get, "/api/providers", .Providers),
+    (.Post, "/api/providers/custom", .SaveCustom),
+    (.Post, "/api/providers/{slug}/signin", .StartDevice),
+    (.Get, "/api/providers/{slug}/signin/{session}", .DeviceState),
+    (.Post, "/api/providers/{slug}/accounts/signin", .StartSignIn),
+    (.Get, "/api/providers/{slug}/accounts/signin/{attempt}", .SignInState),
+    (.Post, "/api/providers/{slug}/accounts/signin/{attempt}/code", .FinishSignIn),
+    (.Post, "/api/providers/{slug}/accounts/signin/{attempt}/cancel", .CancelSignIn),
+    (.Post, "/api/providers/{slug}/key", .SetProviderKey),
+    (.Post, "/api/providers/{slug}/remove", .RemoveProvider),
+    (.Post, "/api/providers/{slug}/accounts/{account}/remove", .RemoveAccount),
+    (.Get, "/api/sessions/{session}/desktops", .ChatDesktops),
+    (.Get, "/api/desktops", .Desktops),
+    (.Post, "/api/desktops", .CreateDesktop),
+    (.Post, "/api/desktops/{name}/start", .StartDesktop),
+    (.Post, "/api/desktops/{name}/stop", .StopDesktop),
+    (.Post, "/api/desktops/{name}/purge", .PurgeDesktop),
+    (.Post, "/api/desktops/{name}/view", .ViewDesktop),
+    (.Post, "/api/desktops/{name}/video", .VideoDesktop),
+    (.Get, "/api/machines", .Machines),
+    (.Post, "/api/machines/pair", .PairMachine),
+    (.Post, "/api/machines/{id}/poll", .PollMachine),
+    (.Get, "/api/machines/{id}/publish", .PublishMachine),
+    (.Post, "/api/machines/{id}/report", .ReportMachine),
+    (.Post, "/api/machines/{id}/stop", .StopMachine),
+    (.Post, "/api/machines/{id}/forget", .ForgetMachine),
+    (.Post, "/api/machines/{id}/view", .ViewMachine),
+    (.Post, "/api/machines/{id}/video", .VideoMachine),
+    (.Get, "/api/modules", .Modules),
+    (.Post, "/api/modules/{name}", .SetModule),
+    (.Post, "/api/modules/{name}/account", .ModuleAccount),
+    (.Get, "/api/usage", .Usage),
+    (.Post, "/api/usage/reset", .UseReset),
+    (.Get, "/api/dictation", .Dictation),
+    (.Post, "/api/dictation", .UpdateDictation),
+    (.Post, "/api/dictation/transcribe", .Transcribe),
+    (.Post, "/api/environments/{name}/stop", .StopEnvironment),
+    (.Get, "/api/mcp", .Mcp),
+    (.Get, "/api/mcp/catalog", .McpCatalog),
+    (.Post, "/api/mcp/catalog/{name}/install", .McpInstall),
+    (.Post, "/api/mcp/servers", .McpAdd),
+    (.Post, "/api/mcp/servers/{name}/enabled", .McpEnabled),
+    (.Post, "/api/mcp/servers/{name}/remove", .McpRemove),
+    (.Post, "/api/mcp/servers/{name}/tools", .McpTools),
+    (.Post, "/api/mcp/servers/{name}/test", .McpTest),
+    (.Post, "/api/mcp/servers/{name}/signin", .McpSignIn),
+    (.Get, "/api/mcp/signin/{flow}", .McpFlow),
+    (.Post, "/api/mcp/signin/{flow}/cancel", .McpCancel),
+    (.Get, "/api/mcp/oauth/callback/{name}", .McpCallback),
+    (.Get, "/api/vault-logins", .VaultLogins),
+    (.Post, "/api/vault-logins", .SaveLogin),
+    (.Post, "/api/vault-logins/{id}/secret", .LoginSecret),
+    (.Post, "/api/vault-logins/{id}/totp", .LoginCode),
+    (.Post, "/api/vault-logins/{id}/remove", .RemoveLogin),
+    (.Post, "/api/vault-logins/import/bitwarden", .ImportLogins),
+    (.Get, "/api/agent-passkeys", .AgentPasskeys),
+    (.Post, "/api/agent-passkeys", .SaveAgentPasskey),
+    (.Post, "/api/agent-passkeys/assert", .AssertPasskey),
+    (.Post, "/api/agent-passkeys/verify/options", .ProofOptions),
+    (.Post, "/api/agent-passkeys/verify/save", .ProvenSave),
+    (.Post, "/api/agent-passkeys/verify/assert", .ProvenAssert),
+    (.Post, "/api/agent-passkeys/{name}/remove", .RemoveAgentPasskey),
+    (.Get, "/api/nakopass/password", .MasterStatus),
+    (.Post, "/api/nakopass/password", .SetMaster),
+    (.Post, "/api/nakopass/unlock", .VaultUnlock),
+    (.Post, "/api/nakopass/lock", .VaultLock),
+    (.Post, "/api/nakopass/save", .VaultSave),
+    (.Post, "/api/nakopass/assert", .VaultAssert),
+    (.Post, "/api/nakopass/suggestions", .VaultSuggestions),
+    (.Post, "/api/nakopass/fill", .VaultFill),
+    (.Post, "/api/users/invite", .InviteUser),
+    (.Post, "/api/users/{account}/role", .ChangeRole),
+    (.Get, "/api/users", .Users),
+    (.Get, "/api/users/{account}/prompt", .UserPrompt),
+    (.Post, "/api/users/{account}/revoke", .RevokeUser),
+    (.Post, "/api/users/{account}/connect", .ConnectUser),
+    (.Post, "/api/users/{account}/disconnect", .DisconnectUser),
+    (.Get, "/api/me/connections", .MyConnections),
+    (.Post, "/api/me/connections", .ClaimConnection),
+    (.Post, "/api/me/disconnect", .DisconnectMe),
+    (.Get, "/api/me/services", .Services),
+    (.Post, "/api/me/services/start", .StartService),
+    (.Post, "/api/me/services/google/start", .StartGoogle),
+    (.Post, "/api/me/services/google/chat", .GoogleChat),
+    (.Post, "/api/me/services/github", .ConnectGithub),
+    (.Post, "/api/me/services/application", .ConnectApplication),
+    (.Post, "/api/me/services/disconnect", .DisconnectService),
+    (.Get, "/api/me/services/callback/erp", .ErpCallback),
+    (.Get, "/api/me/services/callback/google", .GoogleCallback),
+    (.Get, "/api/wake/stream", .WakeStream),
+    (.Post, "/api/wake/test", .WakeTest),
+    (.Post, "/api/wake/{id}", .ReportWake),
+    (.Get, "/api/comment-watch", .CommentWatches),
+    (.Post, "/api/comment-watch", .AddCommentWatch),
+    (.Delete, "/api/comment-watch/{id}", .RemoveCommentWatch),
+    (.Get, "/api/push/key", .PushKey),
+    (.Get, "/api/release", .Release),
+    (.Post, "/api/release/update", .StartRelease),
+    (.Get, "/api/gateway/restart", .RestartState),
+    (.Post, "/api/gateway/restart", .Restart),
+    (.Get, "/local/presets", .LocalPresets),
+    (.Post, "/local/presets", .LocalEditPresets),
+    (.Post, "/local/sessions", .LocalCreate),
+    (.Get, "/local/sessions/{session}", .LocalOpen),
+    (.Post, "/local/sessions/{session}/messages", .LocalSay),
+    (.Post, "/local/sessions/{session}/handoff", .LocalAdopt),
+    (.Get, "/local/sessions/{session}/prs", .LocalPulls),
+    (.Post, "/local/sessions/{session}/prs", .LocalAttach),
+    (.Delete, "/local/sessions/{session}/prs/{owner}/{repo}/{number}", .LocalDetach),
+    (.Get, "/local/location", .LocalLocation),
+    (.Get, "/local/team-members", .LocalMembers),
+    (.Get, "/local/wake", .LocalWake),
+    (.Post, "/local/wake", .LocalRing),
+]
+
+@derive(std.Json)
+priv struct SessionCommand { text: str }
+
+@derive(std.Json)
+priv struct CommandResult { output: Option<str>, sent: bool }
+
+@derive(std.Json)
+priv struct CreatedDelivery { session: str, @std.Json(flatten: true) sent: DeliveryFields }
+
+@derive(std.Json)
+pub struct DeliveryFields {
+    status: str,
+    @std.Json(omit_empty: true) id: Option<str>,
+    @std.Json(omit_empty: true) row_id: Option<i64>,
+    @std.Json(omit_empty: true) timestamp: Option<f64>,
+}
+
+pub fn json_reply<T: std.Json>(value: T) -> http.Response {
+    http.Response.json(200, value).with_content_type("application/json; charset=utf-8")
+}
+
+pub fn ok_reply() -> http.Response { json_reply(Acknowledged { ok: true }) }
+
+@derive(std.Json)
+priv struct ApiError { error: str }
+
+priv fn reason(status: u16) -> str {
+    match status { 400u16 => "Bad Request", 401u16 => "Unauthorized", 403u16 => "Forbidden", 404u16 => "Not Found", 405u16 => "Method Not Allowed", 409u16 => "Conflict", _ => "Error" }
+}
+
+/// A refusal with a message is JSON. One without is the bare status line.
+pub fn refusal(r: Refused) -> http.Response {
+    if r.message == "" { return http.Response.text(r.status, "${r.status}: ${reason(r.status)}").with_content_type("text/plain; charset=utf-8") }
+    http.Response.json(r.status, ApiError { error: r.message.clone() }).with_content_type("application/json; charset=utf-8")
+}
+
+pub fn query_value(req: http.Request, key: str) -> Option<str> {
+    let query = std.bytes.to_str(req.query()) ?? ""
+    (try std.url.query_param(query, key)).ok()
+}
+
+pub fn position(raw: str) -> i64 fails { Refused } {
+    if raw == "" { fail refuse("bad transcript position") }
+    for i in 0..raw.len() { if raw.byte(i) < '0' || raw.byte(i) > '9' { fail refuse("bad transcript position") } }
+    std.num.parse_i64(raw) ?? 9_007_199_254_740_991
+}
+
+pub fn read_body<T: std.Json>(req: http.Request, message: str) -> T fails { Refused } {
+    let _ = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    std.json.decode_bytes<T>(req.body_bytes()) ?? fail refuse(message)
+}
+
+/// A `{name}` from the path, decoded.
+pub fn path_param(req: http.Request) -> str { param_at(req, 0) }
+
+pub fn param_at(req: http.Request, at: u64) -> str {
+    let raw = req.param(at) ?? ""
+    std.bytes.to_str(std.enc.percent_decode_bytes(std.bytes.of_str(raw)) ?? std.bytes.of_str(raw)) ?? raw
+}
+
+pub fn session_param(req: http.Request) -> str fails { Refused } {
+    let id = path_param(req)
+    if !is_session_id(id) { fail refuse("bad session id") }
+    id
+}
+
+priv fn sessions_reply(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { sql.Db, PortalStore, std.sys.Clock } fails { sql.Error } {
+    if query_value(req, "archived") == .Some("only") { return json_reply(archived_chats()?) }
+    if query_value(req, "snoozed") == .Some("only") { return json_reply(snoozed_chats()?) }
+    json_reply(list_chats(realm, site)?)
+}
+
+pub struct PageBounds { pub before: Option<i64>, pub since: Option<i64> }
+
+/// `since` wins over `before`, and a `since` of 0 is the newest page.
+pub fn page_bounds(req: http.Request) -> PageBounds fails { Refused } {
+    let before: Option<i64> = match query_value(req, "before") { .Some(raw) => .Some(position(raw)?), .None => .None }
+    let raw = query_value(req, "since") ?? return PageBounds { before, since: .None }
+    let from = position(raw)?
+    PageBounds { before: .None, since: if from > 0 { .Some(from) } else { .None } }
+}
+
+priv fn open_reply(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response needs { std.sys.Clock, sql.Db, PortalStore, Gateway } fails { sql.Error, Refused } {
+    let id = session_param(req)?
+    let bounds = page_bounds(req)?
+    json_reply(open_chat(realm, id, bounds.before, bounds.since, site.media)?)
+}
+
+/// `until` may be null, but it has to be there.
+priv fn read_until(req: http.Request) -> Option<f64> fails { Refused } {
+    let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+    if body.get_view("until") is .None { fail refuse("Invalid session update") }
+    read_body<SnoozeSession>(req, "Invalid session update")?.until
+}
+
+pub fn delivery_fields(d: Delivery) -> DeliveryFields {
+    match d {
+        .Queued { id, timestamp } => DeliveryFields { status: "queued", id: .Some(id.clone()), row_id: .None, timestamp: .Some(timestamp) },
+        .Started { id, row_id, timestamp } => DeliveryFields { status: "started", id: .Some(id.clone()), row_id, timestamp },
+        .Stopped => DeliveryFields { status: "stopped", id: .None, row_id: .None, timestamp: .None },
+        .Sent => DeliveryFields { status: "sent", id: .None, row_id: .None, timestamp: .None },
+    }
+}
+
+/// `signed_in` is false for the local token.
+priv fn answer(route: Route, req: http.Request, signed_in: bool, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    if route is .Open { return open_reply(req, realm, site)? }
+    if !Gateway.online() { fail offline() }
+    match route {
+        .Sessions => return sessions_reply(req, realm, site)?,
+        .Create => {
+            let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+            if nako_agent.text.is_blank(form.text) && form.files.len() == 0 { fail refuse("Write something first") }
+            let model = initial_model(form.model)?
+            let (session, sent) = create_chat(realm, form.text, form.files.clone(), NewChat { temporary: form.temporary, model }, site)?
+            return json_reply(CreatedDelivery { session, sent: delivery_fields(sent) })
+        }
+        .Answer => {
+            let body = std.json.decode_bytes<std.json.Value>(req.body_bytes()) ?? fail refuse("Invalid JSON")
+            let result = body.get("result") ?? fail refuse("Answer the request first")
+            let id = path_param(req)
+            let held = realm.with_mutex({ mut r => r.hub.requests.lookup(id) }) ?? fail refuse("That request is no longer open")
+            answer_request(realm, held.request, result)?
+            return ok_reply()
+        }
+        .Groups | .NewGroup | .Overview | .EditGroup | .RemoveGroup | .Spawn | .Broadcast | .ArchiveIdle | .SetGroup | .SetMeta => return answer_group(route, req, realm, site)?,
+        _ => {}
+    }
+    let id = session_param(req)?
+    match route {
+        .Send => {
+            let form = read_form(req.header("Content-Type") ?? "", req.body_bytes())?
+            return json_reply(send_to_chat(realm, id, form.text, form.files.clone(), form.id, .None, signed_in)?)
+        }
+        .Stop => { let _ = send_to_chat(realm, id, "/stop", [], .None, .None, signed_in)? }
+        .Archive => archive_chat(realm, id, read_body<ArchiveSession>(req, "Invalid session update")?.archived)?,
+        .Delete => delete_chat(realm, id, site.home)?,
+        .Pin => pin_chat(realm, id, read_body<PinSession>(req, "Invalid session update")?.pinned)?,
+        .Snooze => snooze_chat(realm, id, read_until(req)?)?,
+        .Title => rename_chat(realm, id, read_body<RenameSession>(req, "Invalid session update")?.title)?,
+        .Command => {
+            let sent = send_to_chat(realm, id, read_body<SessionCommand>(req, "Write a command")?.text, [], .None, .None)?
+            return json_reply(CommandResult { output: .None, sent: !(sent is .Stopped) })
+        }
+        _ => fail Refused { status: 404, message: "" },
+    }
+    ok_reply()
+}
+
+priv struct BadHandshake { why: str }
+
+priv fn socket_head(req: http.Request) -> http.ResponseHead fails { BadHandshake } {
+    if std.text.ascii_lower_str(req.header("Upgrade") ?? "") != "websocket" { fail BadHandshake { why: "Missing WebSocket Upgrade header" } }
+    let version = req.header("Sec-WebSocket-Version") ?? ""
+    if version != "13" { fail BadHandshake { why: "Unsupported WebSocket version: $version" } }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if accept == "" { fail BadHandshake { why: "Invalid Sec-WebSocket-Key" } }
+    let head = http.ResponseHead.new(101)
+    try {
+        head.headers.set("Upgrade", "websocket")?
+        head.headers.set("Connection", "Upgrade")?
+        head.headers.set("Sec-WebSocket-Accept", accept)?
+    } catch { _ => fail BadHandshake { why: "Handshake error" } }
+    head
+}
+
+priv fn upgrade(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Outcome {
+    let head = try { socket_head(req)? } catch { BadHandshake { why } => return .Reply(http.Response.text(400, why)) }
+    let who = SocketLogin { login: by.login.clone(), credential: by.credential.clone(), account: by.account.account_id.clone(), role: by.account.role.clone() }
+    .Upgrade { head, flight: http.FlightId.new(realm.with_mutex { mut r => r.signins.open_socket(who) }) }
+}
+
+priv const HEADERS: [(str, str); 5] = [
+    ("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'"),
+    ("Referrer-Policy", "no-referrer"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Robots-Tag", "noindex, nofollow, noarchive"),
+    ("Cache-Control", "no-store"),
+]
+
+@derive(std.Json)
+priv struct CommandItem { name: str, description: str, skill: bool }
+
+/// The commands a chat takes, in the TypeScript's order, then the skills.
+priv fn commands_reply(home: str) -> http.Response needs { Gateway, std.sys.Fs } fails { Refused } {
+    if !Gateway.online() { fail offline() }
+    let out: Vec<CommandItem> = [
+        CommandItem { name: "stop", description: "Stop the running turn", skill: false },
+        CommandItem { name: "compact", description: "Summarize older turns to free context space", skill: false },
+        CommandItem { name: "handoff", description: "Continue in a fresh thread from a note Nako writes; add a goal or leave it to her", skill: false },
+        CommandItem { name: "status", description: "Show active model and connected MCP servers", skill: false },
+        CommandItem { name: "model", description: "Switch this chat to a named preset (/model preset name or /model reset)", skill: false },
+    ]
+    let skills = nako_agent.skills.list_skills(home) ?? fail Refused { status: 500, message: "The skills couldn't be read" }
+    for s in skills { out.push(CommandItem { name: s.name.clone(), description: s.description.clone(), skill: true }) }
+    json_reply(out)
+}
+
+/// Who is asking, and what this server can do for them. Signed-out clients get the short answer.
+priv fn who_is(caller: Option<Caller>, site: Site) -> Me needs { sql.Db, PortalStore, Gateway } fails { sql.Error } {
+    let me = Me { signed_in: caller.is_some(), has_passkeys: PortalStore.has_credentials()?, connected: Gateway.online(), origin: site.web_origin() }
+    let by = caller ?? return me
+    let owner = by.account.role == "owner"
+    // Only members of the team workspace may send files. Settings that can't be read turn it off.
+    let attaches = !owner && me.connected && (try { nako_gateway.portal_team_workspace(nako_gateway.get_config()?, by.account.account_id) } catch { _ => false })
+    Me {
+        name: .Some(by.account.name.clone()), account_id: .Some(by.account.account_id.clone()), role: .Some(by.account.role.clone()),
+        attachments: .Some(attaches), environments: .Some(owner && site.environments.is_some()), machine_load: .Some(owner), ..me
+    }
+}
+
+/// The chat routes with a handler of their own for members, `answer_member`.
+priv fn member_chats(route: Route) -> bool { route is .Sessions | .Open | .Create | .Send | .Stop | .Archive | .Delete | .Pin | .Title }
+
+/// Members reach their own account settings and chats. A new route is owner-only until it is added here.
+pub fn check_member(route: Route, by: Caller) needs { sql.Db } fails { sql.Error, Refused } {
+    if by.account.role == "owner" { return }
+    let role = nako_agent.db.get_kv("portal:role:${by.account.account_id}")? ?? ""
+    if role != by.account.role { fail Refused { status: 403, message: "Account access changed" } }
+    if !(member_chats(route) || is_work_route(route) || route is .Ws | .File | .Passkeys | .RemovePasskey | .SetName | .DesktopLink | .Picks | .SavePreset | .RemovePreset | .ToggleFavorite | .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .RefreshModels | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .SignInState | .CancelSignIn | .SetProviderKey | .RemoveProvider | .RemoveAccount | .Usage | .Machines | .PairMachine | .PollMachine | .PublishMachine | .ReportMachine | .StopMachine | .ForgetMachine | .ViewMachine | .VideoMachine | .Dictation | .Transcribe | .MyConnections | .ClaimConnection | .DisconnectMe) { fail Refused { status: 403, message: "Owner access required" } }
+}
+
+priv fn respond(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Outcome
+    needs { nako_tls.C, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    if route is .Health { return .Reply(ok_reply()) }
+    if route is .DriveChanged { return .Reply(answer_drive_change(req, realm)?) }
+    if route is .PeerCall { return answer_peer(req, request_id, realm, site.peer_token)? }
+    if is_local_route(route) {
+        if !has_token(req, token) { fail Refused { status: 404, message: "" } }
+        return .Reply(answer_local(route, req, realm, site)?)
+    }
+    let caller = caller_of(req, token, site)?
+    match route {
+        .Me => return .Reply(json_reply(who_is(caller, site)?)),
+        .LoginOptions | .LoginFinish | .RegisterOptions | .RegisterFinish | .DesktopSession | .Logout => return .Reply(answer_public(route, req, caller, realm, site)?),
+        _ => {}
+    }
+    if opens_vault(route) { return .Reply(answer_vault(route, req, .None, realm, site)?) }
+    if takes_vault_session(route) && req.header("X-Nako-Vault").is_some() {
+        let _ = vault_session(req, realm, site)?
+        return .Reply(answer_vault(route, req, .None, realm, site)?)
+    }
+    let by = caller ?? fail Refused { status: 401, message: "sign in" }
+    check_member(route, by)?
+    if by.account.role != "owner" && member_chats(route) { return .Reply(answer_member(route, req, by.account.account_id, realm, site)?) }
+    match route {
+        .Ws => upgrade(req, by, realm),
+        .Passkeys | .RemovePasskey | .SetName | .DesktopLink => .Reply(answer_account(route, req, by, realm)?),
+        .Picks | .SavePreset | .RemovePreset | .ToggleFavorite => .Reply(answer_picks(route, req, site, by.account.account_id)?),
+        .Timings | .Timeline | .Votes | .Vote | .Inbox | .PushSubscribe => .Reply(answer_feed(route, req)?),
+        .Location | .ReportLocation | .ClearLocation => .Reply(answer_location(route, req, realm)?),
+        .Requests | .RequestCount | .RequestLines | .AnswerRequest | .InstructRequest => .Reply(answer_requests(route, req, realm, site)?),
+        .GetModel | .SetModel | .ModelOptions | .DefaultModel | .SetDefaultModel | .SlackJudge | .SetSlackJudge | .CommentJudge | .SetCommentJudge => .Reply(answer_model(route, req, by.account.account_id, realm, site)?),
+        .SignInState | .CancelSignIn | .DeviceState => .Reply(answer_try(route, req, by.account.account_id, realm, site)?),
+        .SetProviderKey | .RemoveProvider | .RemoveAccount => .Reply(answer_provider(route, req, by.account.account_id, realm, site)?),
+        .Mcp | .McpCatalog | .McpInstall | .McpAdd | .McpEnabled | .McpRemove | .McpTools | .McpFlow | .McpCancel => .Reply(answer_mcp(route, req, realm, site)?),
+        .Users | .UserPrompt | .InviteUser | .ChangeRole | .RevokeUser | .ConnectUser | .DisconnectUser | .MyConnections | .ClaimConnection | .DisconnectMe => .Reply(answer_users(route, req, by.account, realm, site)?),
+        .VideoMachine => stream_machine(req, request_id, by, realm)?,
+        .PublishMachine => publish_machine(req, by, realm, site)?,
+        .Machines | .PairMachine | .PollMachine | .ReportMachine | .StopMachine | .ForgetMachine => .Reply(answer_machines(route, req, by, realm, site)?),
+        .WakeStream | .ReportWake => answer_wake(route, req, request_id, realm, site)?,
+        .Modules => .Reply(modules_reply(site, realm)?),
+        .CommentWatches | .RemoveCommentWatch => .Reply(answer_watches(route, req, site)?),
+        .PushKey => .Reply(push_key_reply(site)?),
+        .RestartState | .Restart => .Reply(answer_restart(route, req, realm, site)?),
+        .Commands => .Reply(commands_reply(site.home)?),
+        .Processes | .ProcessLog => .Reply(answer_processes(route, req)?),
+        .VaultLogins | .SaveLogin | .LoginSecret | .LoginCode | .RemoveLogin | .AgentPasskeys | .SaveAgentPasskey | .AssertPasskey | .ProofOptions | .ProvenSave | .ProvenAssert | .RemoveAgentPasskey | .MasterStatus | .VaultSuggestions | .VaultFill => .Reply(answer_vault(route, req, .Some(by), realm, site)?),
+        .Secrets | .ReadSecret | .PutSecret | .CreateSecret | .RemoveSecret => .Reply(answer_secrets(route, req, realm, site.home)?),
+        .MachineLoad => .Reply(machine_load_reply(realm)?),
+        .Voice | .PutVoice | .RemoveVoice | .VoiceActive | .VoiceSpeed => .Reply(answer_voice(route, req, site.home)?),
+        .VoiceClip => send_clip(req, request_id, realm, site)?,
+        .Log | .LogMessage | .LogContext => .Reply(answer_log(route, req, realm)?),
+        _ => .Reply(answer(route, req, by.login != "", realm, site)?),
+    }
+}
+
+/// Answers a vault route for an unlocked extension or the owner's sign-in.
+priv fn answer_owner_vault(route: Route, req: http.Request, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { nako_tls.C, sql.Db, PortalStore, Gateway, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+{
+    if opens_vault(route) { return answer_vault(route, req, .None, realm, site)? }
+    if req.header("X-Nako-Vault").is_some() {
+        let _ = vault_session(req, realm, site)?
+        return answer_vault(route, req, .None, realm, site)?
+    }
+    let by = caller_of(req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
+    check_member(route, by)?
+    answer_vault(route, req, .Some(by), realm, site)?
+}
+
+/// Answers a request that waited for its body and needs no worker.
+pub fn answer_waiting(f: FileWait, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site, token: str) -> http.Outcome
+    needs { nako_tls.C, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, nako_agent.tools.ToolState } fails { sql.Error, Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    if f.route is .File { return file_reply(f.req, f.id, realm, site)? }
+    if takes_desk_token(f.route) { return .Reply(answer_owner_vault(f.route, f.req, token, realm, site)?) }
+    // Access may have been taken away while the body was on its way.
+    let by = caller_of(f.req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
+    check_member(f.route, by)?
+    let account = by.account.account_id.clone()
+    .Reply(if by.account.role == "owner" { answer(f.route, f.req, by.login != "", realm, site)? } else { answer_member(f.route, f.req, account, realm, site)? })
+}
+
+/// Whether a route may change something, here or in another program. These GETs do too.
+priv fn changes(at: u64) -> bool { !(ROUTES[at].0 is .Get) || ROUTES[at].2 is .DesktopSession | .McpCallback | .ErpCallback | .GoogleCallback }
+
+pub fn route_of(meta: http.RequestMeta) -> Route { ROUTES[meta.route_id.to_u64()].2 }
+
+/// On a shared home, sends may have to ask another server, which blocks.
+priv fn on_worker(route: Route, site: Site) -> bool { (site.server != "" && is_shared_route(route)) || is_desktop_route(route) || is_work_route(route) || route is .ReviewEvent | .AddCommentWatch | .WakeTest | .LocalRing | .Release | .StartRelease | .Send | .Create | .File | .SendNow | .RefreshModels | .Search | .Errors | .LogFilters | .LocalLocation | .Providers | .SaveCustom | .StartSignIn | .FinishSignIn | .StartDevice | .SetModule | .ModuleAccount | .Usage | .UseReset | .Speak | .VoiceOptions | .ViewMachine | .Docs | .DocItem | .DocAsset | .DocSearch | .Environments | .StopEnvironment | .Dictation | .UpdateDictation | .Transcribe | .McpTest | .McpSignIn | .McpCallback | .VaultUnlock | .SetMaster | .ImportLogins || takes_desk_token(route) }
+
+/// What a worker route needs settled before it leaves the main thread.
+priv fn admit(route: Route, req: http.Request, request_id: u64, token: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) needs { sql.Db, PortalStore, Gateway, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Fs, nako_agent.tools.ToolState } fails { sql.Error, Refused } {
+    // Another site sends the browser here, so the sign-in's one-time state is the check.
+    if route is .McpCallback | .ErpCallback | .GoogleCallback { return }
+    // GitHub signs what it sends, which the worker checks.
+    if route is .ReviewEvent { return }
+    // Without a desktop's token these are checked and answered on the main thread, see `answer_waiting`.
+    if takes_desk_token(route) { if has_desk_token(req) { admit_desk_token(req, realm, request_id, site)? }; return }
+    if route is .VaultUnlock { return admit_vault(route, req, realm, site)? }
+    if route is .ImportLogins && req.header("X-Nako-Vault").is_some() {
+        let _ = vault_session(req, realm, site)?
+        if !Gateway.online() { fail offline() }
+        return
+    }
+    if is_local_route(route) && !has_token(req, token) { fail Refused { status: 404, message: "" } }
+    if route is .LocalLocation { return admit_locate(realm, request_id, req)? }
+    if route is .LocalRing { return }
+    let by = caller_of(req, token, site)? ?? fail Refused { status: 401, message: "sign in" }
+    check_member(route, by)?
+    if is_work_route(route) { return admit_work(realm, request_id, by, Proof.of(req, site), site)? }
+    if route is .Send | .Create { realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) } }
+    if is_shared_route(route) && by.account.role != "owner" && member_chat(path_param(req), by.account.account_id)?.is_none() { fail Refused { status: 404, message: "" } }
+    if route is .SetMaster { return admit_vault(route, req, realm, site)? }
+    if route is .Dictation | .UpdateDictation | .Transcribe { return admit_speech(realm, route, request_id, by.account.role == "owner")? }
+    if !(route is .Environments | .StopEnvironment | .Release | .StartRelease | .WakeTest) && !Gateway.online() { fail offline() }
+    if route is .File {
+        realm.with_mutex { mut r => r.askers.insert(request_id, by.account.account_id.clone()) }
+        let path = thumb_path(req, by.account.account_id, realm, site)?
+        if path != "" { realm.with_mutex { mut r => r.thumbs.insert(request_id, path.clone()) } }
+    }
+    if route is .Providers { admit_providers(realm, request_id, by.account.account_id, site)? }
+    if route is .StartSignIn | .FinishSignIn | .StartDevice { admit_signin(realm, request_id, by.account.account_id, site)? }
+    if route is .AddCommentWatch { admit_watch(realm, request_id, Proof.of(req, site)) }
+    if route is .RefreshModels { admit_refresh(realm, request_id, by.account.account_id, Proof.of(req, site), site)? }
+    if route is .SaveCustom { admit_custom(realm, request_id, by.account.account_id, Proof.of(req, site), site)? }
+    if is_desktop_route(route) { admit_desktops(route, req, realm, request_id, site)? }
+    if route is .LogFilters { admit_filters(realm, request_id, site)? }
+    if route is .Usage | .UseReset { admit_usage(realm, request_id, by.account.account_id, site)? }
+    if route is .Speak | .VoiceOptions { admit_voice(realm, route, req, request_id, site)? }
+    if route is .ViewMachine { admit_machine(realm, request_id, path_param(req), by, site)? }
+    if route is .SetModule | .ModuleAccount { admit_module(realm, request_id, path_param(req), Proof.of(req, site), site)? }
+}
+
+pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Realm>>): http.Exchange
+    needs { nako_tls.C, sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio, nako_agent.tools.ToolState, nako_agent.tools.Servers, nako_agent.model.ClaudePool }
+{
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        for i in 0..ROUTES.len() {
+            let plan = if on_worker(ROUTES[i].2, site) { http.BodyPlan.Worker { max_bytes: .Some(if ROUTES[i].2 is .Transcribe { MAX_AUDIO } else if ROUTES[i].2 is .ReviewEvent | .ImportLogins | .SetModule | .SaveCustom | .Speak || ROUTES[i].2 is .Create || is_shared_route(ROUTES[i].2) || takes_desk_token(ROUTES[i].2) { MAX_BODY } else if ROUTES[i].0 is .Post { 65_536 } else { 0 }) } } else if ROUTES[i].0 is .Post { http.BodyPlan.Buffer { max_bytes: .Some(MAX_BODY) } } else { http.BodyPlan.Discard }
+            b.add_with_plan(ROUTES[i].0, ROUTES[i].1, i.to_u32(), plan)?
+        }
+    }
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if site.read_only && meta.match_status == 200 && changes(meta.route_id.to_u64()) { return .Reply(refusal(Refused { status: 403, message: "This server is read-only" })) }
+        if meta.match_status != 200 || !on_worker(route_of(meta), site) { return .Proceed }
+        if !(req.method() is .Get | .Head) && !has_token(req, token) && !(route_of(meta) is .ReviewEvent) { if check_origin_header(req, .Some(route_of(meta)), site) is .Some(refused) { return .Reply(refused) } }
+        try { admit(route_of(meta), req, meta.request_id, token, realm, site)?; .Proceed } catch {
+            Refused { status, message } => .Reply(refusal(Refused { status, message })),
+            err => {
+                std.sys.Stdio.eprintln("portal: checking a sign-in failed: ${std.text.show(err)}")
+                .Reply(http.Response.text(500, "500 Internal Server Error\n\nServer got itself in trouble"))
+            }
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let found = meta.match_status == 200
+        let route: Option<Route> = if found { .Some(ROUTES[meta.route_id.to_u64()].2) } else { match spaced_secret(req) { .Some(s) => .Some(s.0), .None => .None } }
+        let reads = (req.method() is .Get | .Head) && route != .Some(.Ws)
+        if site.read_only && !found && !reads && route.is_some() { return .Reply(refusal(Refused { status: 403, message: "This server is read-only" })) }
+        // A page on another site can't send the token, only the cookie.
+        if !reads && !has_token(req, token) && route != .Some(.PeerCall) && route != .Some(.DriveChanged) {
+            if check_origin_header(req, route, site) is .Some(refused) { return .Reply(refused) }
+        }
+        if route.is_none() && meta.match_status == 404 { if web_reply(req, meta.request_id, realm, site.web) is .Some(page) { return page } }
+        let wanted = route ?? return .Reply(refusal(Refused { status: meta.match_status, message: "" }))
+        try { respond(wanted, req, meta.request_id, token, realm, site)? } catch {
+            Refused { status, message } => .Reply(refusal(Refused { status, message })),
+            _ => {
+                std.sys.Stdio.eprintln("portal: ${if found { ROUTES[meta.route_id.to_u64()].1 } else { "/api/secrets/{name}" }} failed")
+                .Reply(http.Response.text(500, "500 Internal Server Error\n\nServer got itself in trouble"))
+            }
+        }
+    }
+
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) {
+        for pair in HEADERS { if !head.headers.contains(pair.0) { head.headers.set(pair.0, pair.1) ?? () } }
+    }
+
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if pull_send(realm, meta.request_id, mut out) is .Some(step) { return step }
+        if send_wake(realm, meta.request_id, token, mut out) is .Some(step) { return step }
+        if send_video(realm, meta.request_id, token, mut out) is .Some(step) { return step }
+        if send_machine_video(realm, meta.request_id, mut out) is .Some(step) { return step }
+        send_more(realm, meta.request_id, mut out)
+    }
+
+    fn on_close(meta: http.RequestMeta, _reason: http.StreamCloseReason) {
+        forget_send(realm, meta.request_id)
+        stop_sending(realm, meta.request_id)
+        stop_video(realm, meta.request_id)
+        stop_machine_video(realm, meta.request_id)
+        realm.with_mutex { mut r => r.files.retain { f => f.id != meta.request_id }; let _ = r.thumbs.remove(meta.request_id); let _ = r.askers.remove(meta.request_id); let _ = r.forms.remove(meta.request_id); let _ = r.providers.remove(meta.request_id); r.modules.forget(meta.request_id); r.usage.forget(meta.request_id); r.custom.forget(meta.request_id); let _ = r.voices.remove(meta.request_id); let _ = r.machines.tickets.remove(meta.request_id); r.refreshes.forget(meta.request_id); r.work.forget(meta.request_id); r.watch.forget(meta.request_id); r.alarm.forget(meta.request_id); r.signs.forget(meta.request_id); r.names.forget(meta.request_id); r.whereabouts.forget(meta.request_id); let _ = r.desktops.remove(meta.request_id) }
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        if realm.with_mutex({ mut r => r.machines.opening.shift_remove(flight.raw()) }) is .Some(machine) {
+            let socket = machine_socket(move conn)
+            realm.with_mutex { mut r => r.machines.arrive(machine, socket) }
+            return .None
+        }
+        let by = realm.with_mutex({ mut r => r.signins.opened(flight.raw()) }) ?? return .Some(move conn)
+        let id = realm.with_mutex { mut r => r.hub.join(by.role == "owner") }
+        let socket = Socket.new(id, by, move conn)
+        realm.with_mutex { mut r => r.sockets.push(socket.clone()) }
+        .None
+    }
+}
+
+/// Applies one client message: which chat it shows, and whether someone is looking.
+pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { sql.Db } fails { sql.Error } {
+    let body = std.json.decode<std.json.Value>(m.text) ?? return
+    let watch = body.get("watch") ?? std.json.Value.Bool { value: false }
+    let looking = body.get("looking") ?? std.json.Value.Null
+    let has_watch = body.get_view("watch").is_some()
+    let id = watch.as_str() ?? ""
+    // One bad field voids the whole message.
+    if has_watch && ((watch is .Str { .. } && id == "") || !(watch is .Str { .. } | .Null)) { return }
+    if body.get_view("looking").is_some() && !(looking is .Bool { .. }) { return }
+    if has_watch {
+        let by = login_of(realm, m.client) ?? return
+        let shown: Option<str> = if is_session_id(id) && may_see(by, id)? { .Some(id.clone()) } else { .None }
+        realm.with_mutex { mut r => r.hub.watch(m.client, shown) }
+    }
+    if looking is .Bool { value } { realm.with_mutex { mut r => r.hub.look(m.client, value) } }
+}
+
+priv fn login_of(realm: std.sync.Shared<std.sync.Mutex<Realm>>, client: u64) -> Option<SocketLogin> {
+    realm.with_mutex { mut r =>
+        for s in r.sockets { if s.client == client { return .Some(s.by.clone()) } }
+        .None
+    }
+}
+
+priv fn poll_sockets(mut r: Realm) -> Vec<Received> needs { std.sys.Net } {
+    let heard: Vec<Received> = []
+    let kept: Vec<Socket> = []
+    for s in r.sockets {
+        let socket = s.clone()
+        if socket.receive(mut heard) { kept.push(socket) } else {
+            r.hub.leave(socket.client)
+            socket.drop()
+        }
+    }
+    r.sockets = kept
+    heard
+}
+
+priv fn flush_sockets(mut r: Realm, frames: Vec<Owed>) needs { std.sys.Net } {
+    let kept: Vec<Socket> = []
+    for s in r.sockets {
+        let socket = s.clone()
+        for f in frames { if f.client == socket.client { socket.send(f.frame) } }
+        if socket.flush() { kept.push(socket) } else {
+            r.hub.leave(socket.client)
+            socket.drop()
+        }
+    }
+    r.sockets = kept
+}
+
+/// The frames owed now, without those the person at each window may not see.
+pub fn take_owed(realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Vec<Owed> needs { sql.Db } fails { sql.Error } {
+    let owed = realm.with_mutex { mut r => std.mem.replace(mut r.hub.owed, []) }
+    // Every owner window shares one answer per chat, and each member has their own.
+    let known: Map<(str, str), bool> = Map.new()
+    let out: Vec<Owed> = []
+    for o in owed {
+        let by = login_of(realm, o.client) ?? continue
+        let visible = by.role == "owner" || o.members
+        for id in o.about {
+            if !visible { break }
+            let key = (by.account.clone(), id.clone())
+            if !known.contains(key) { known.insert(key.clone(), may_see(by, id)?) }
+            visible = known.lookup(key) == .Some(true)
+        }
+        if visible { out.push(o.clone()) }
+    }
+    out
+}
+
+priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, background: bool, site: Site)
+    needs { sql.Db, PortalStore, Gateway, std.sys.Fs, std.sys.Clock, std.sys.Net, nako_agent.tools.ToolState, nako_agent.tools.Servers } fails { sql.Error }
+{
+    if nako_agent.tools.Servers.take_changed() { realm.with_mutex { mut r => r.hub.broadcast(Frame.McpChanged) } }
+    while Gateway.next_event() is .Some(e) {
+        apply_event(realm, e, now_ms)?
+    }
+    for m in realm.with_mutex({ mut r => poll_sockets(mut r) }) { hear(realm, m)? }
+    save_speech(realm)?
+    save_masters(realm)?
+    realm.with_mutex { mut r => r.hub.settle_due(now_ms) }
+    if realm.with_mutex({ mut r => r.wake_at_ms <= now_ms }) {
+        realm.with_mutex { mut r => r.wake_at_ms = now_ms + 1000 }
+        if background { wake_chats(realm)? }
+        close_ended_logins(realm)?
+        notice_other_writes(realm, now_ms)?
+        follow_servers(site)?
+    }
+    let frames = take_owed(realm)?
+    realm.with_mutex { mut r => flush_sockets(mut r, frames) }
+}
+
+pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {
+    fn on_tick(now_ms: u64) -> http.TickAction {
+        note_members(desk, now_ms)
+        answer_owner_calls(desk, news)
+        tick_peers(line, realm, site, token)
+        if (try show_peer_asks(realm, site, now_ms)) is .Err(err) { std.sys.Stdio.eprintln("portal: looking for another server's approvals failed: ${std.text.show(err)}") }
+        save_modules(realm, site, token)
+        check_usage_accounts(realm, site)
+        save_customs(realm, site, token)
+        save_refreshes(realm, site, token)
+        take_work_steps(realm, site, token)
+        save_watches(realm, token)
+        tick_drive(realm, site, now_ms)
+        tick_review(realm, now_ms)
+        tick_own(realm, background, now_ms)
+        tick_wake(realm, site)
+        check_tries(realm, site)
+        save_names(realm)
+        tick_viewers(realm)
+        tick_machines(realm)
+        if background { flush_dives(realm) }
+        tick_restart(realm, site)
+        if background { if (try delete_idle_chats(realm, now_ms, site.home, site.server)) is .Err(err) { std.sys.Stdio.eprintln("portal: deleting idle temporary chats failed: ${std.text.show(err)}") } }
+        if (try tick(realm, now_ms, background, site)) is .Err(err) { std.sys.Stdio.eprintln("portal: updating clients failed: ${std.text.show(err)}") }
+        if realm.with_mutex({ mut r => r.local_failed }) { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}

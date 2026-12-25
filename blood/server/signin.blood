@@ -1,0 +1,435 @@
+/// Passkey sign-in, registration, the login cookie, and handing a login to the desktop app.
+namespace nako_server
+
+priv const CHALLENGE_SECONDS: f64 = 300.0
+priv const HANDOFF_SECONDS: f64 = 120.0
+priv const LABEL_MAX: u64 = 60
+priv const NAME_MAX: u64 = 40
+
+/// Who a request comes from. The bearer token is the owner with no passkey or login of its own.
+pub struct Caller { pub account: Account, pub credential: Vec<u8>, pub login: str }
+
+/// The login a socket was opened with. A revoked login closes it.
+pub struct SocketLogin { pub login: str, pub credential: Vec<u8>, pub account: str, pub role: str }
+
+priv struct Registration { account: str, permit: Permit }
+
+priv struct Ceremony { challenge: Vec<u8>, expires: f64, registration: Option<Registration> }
+
+priv struct Handoff { challenge: str, login: str, expires: f64 }
+
+/// Sign-ins in progress, held in memory. A restart forgets them.
+pub struct SignIns {
+    priv ceremonies: Map<str, Ceremony>,
+    priv handoffs: Map<str, Handoff>,
+    priv opening: Map<u64, SocketLogin>,
+    priv next_opening: u64,
+}
+
+pub fn SignIns.new() -> SignIns { SignIns { ceremonies: Map.new(), handoffs: Map.new(), opening: Map.new(), next_opening: 1 } }
+
+@derive(std.Json)
+priv struct Descriptor { r#type: str, id: str }
+
+@derive(std.Json)
+priv struct RequestOptions {
+    challenge: str,
+    @std.Json(rename: "rpId") rp_id: str,
+    @std.Json(rename: "userVerification") user_verification: str,
+    @std.Json(rename: "allowCredentials") allow_credentials: Vec<Descriptor>,
+    timeout: u64,
+}
+
+@derive(std.Json)
+priv struct LoginOptions { challenge_id: str, @std.Json(rename: "publicKey") public_key: RequestOptions }
+
+@derive(std.Json)
+priv struct RelyingParty { id: str, name: str }
+
+@derive(std.Json)
+priv struct PasskeyUser { id: str, name: str, @std.Json(rename: "displayName") display_name: str }
+
+@derive(std.Json)
+priv struct KeyKind { r#type: str, alg: i64 }
+
+@derive(std.Json)
+priv struct Selection { @std.Json(rename: "residentKey") resident_key: str, @std.Json(rename: "userVerification") user_verification: str }
+
+@derive(std.Json)
+priv struct CreationOptions {
+    challenge: str,
+    rp: RelyingParty,
+    user: PasskeyUser,
+    @std.Json(rename: "pubKeyCredParams") kinds: Vec<KeyKind>,
+    @std.Json(rename: "authenticatorSelection") selection: Selection,
+    attestation: str,
+    @std.Json(rename: "excludeCredentials") exclude: Vec<Descriptor>,
+    timeout: u64,
+}
+
+@derive(std.Json)
+priv struct RegisterOptions { challenge_id: str, @std.Json(rename: "publicKey") public_key: CreationOptions }
+
+@derive(std.Json)
+priv struct GivenAssertion {
+    id: str,
+    @std.Json(rename: "clientDataJSON") client_data: str,
+    @std.Json(rename: "authenticatorData") auth_data: str,
+    signature: str,
+}
+
+@derive(std.Json)
+priv struct LoginFinish { challenge_id: str, credential: GivenAssertion }
+
+@derive(std.Json)
+priv struct RegisterRequest { setup: Option<str> }
+
+@derive(std.Json)
+priv struct GivenAttestation {
+    id: str,
+    @std.Json(rename: "clientDataJSON") client_data: str,
+    @std.Json(rename: "attestationObject") attestation: str,
+}
+
+@derive(std.Json)
+priv struct RegisterFinish { challenge_id: str, label: Option<str>, credential: GivenAttestation }
+
+@derive(std.Json)
+priv struct DesktopLink { challenge: str }
+
+@derive(std.Json)
+priv struct DesktopCode { code: str }
+
+@derive(std.Json)
+priv struct OwnerName { name: str }
+
+@derive(std.Json)
+priv struct Passkey { id: str, label: str, created_at: f64, last_used_at: Option<f64>, current: bool }
+
+@derive(std.Json)
+priv struct Moved { error: str, origin: str }
+
+priv fn sign_in_first() -> Refused { Refused { status: 401, message: "sign in" } }
+priv fn attempt_expired() -> Refused { refuse("That sign-in attempt expired. Try again.") }
+priv fn forbidden() -> Refused { Refused { status: 403, message: "" } }
+
+/// The configured origin as browsers write it.
+pub fn Site.web_origin(s: Site) -> str {
+    let url = std.url.parse(s.origin) ?? return s.origin.clone()
+    url.origin()
+}
+
+priv fn is_https(site: Site) -> bool { site.web_origin().starts_with("https://") }
+
+priv fn cookie_name(site: Site) -> str { if is_https(site) { "__Host-portal" } else { "portal" } }
+
+/// The hash of the login cookie, or "" without one.
+priv fn cookie_login(req: http.Request, site: Site) -> str {
+    let token = http.Cookie.get(req.header("Cookie") ?? "", cookie_name(site)) ?? ""
+    if token == "" { "" } else { nako_gateway.sha256_hex(token) }
+}
+
+priv fn random_token(bytes: u64) -> str needs { std.sys.Random } fails { std.os.Errno } { b64url(std.sys.Random.bytes(bytes)?) }
+
+priv fn with_login(move r: http.Response, site: Site, token: str, seconds: u64) -> http.Response {
+    let options = http.CookieOptions { secure: is_https(site), same_site: .Strict, max_age: .Some(seconds) }
+    let line = http.Cookie.format(cookie_name(site), token, options) ?? ""
+    r.with_added_header("Set-Cookie", line)
+}
+
+pub fn has_token(req: http.Request, token: str) -> bool {
+    token != "" && std.crypto.ct_eq(std.bytes.of_str(req.bearer() ?? ""), std.bytes.of_str(token))
+}
+
+/// What a request showed to say who sent it: the local token, or the hash of a login cookie.
+pub struct Proof { bearer: str, login: str }
+
+pub fn Proof.of(req: http.Request, site: Site) -> Proof { Proof { bearer: req.bearer() ?? "", login: cookie_login(req, site) } }
+
+pub fn caller_of(req: http.Request, token: str, site: Site) -> Option<Caller> needs { PortalStore, std.sys.Clock } fails { sql.Error } { caller_by(Proof.of(req, site), token)? }
+
+pub fn caller_by(proof: Proof, token: str) -> Option<Caller> needs { PortalStore, std.sys.Clock } fails { sql.Error } {
+    if token != "" && std.crypto.ct_eq(std.bytes.of_str(proof.bearer), std.bytes.of_str(token)) {
+        let name = std.json.decode<str>(PortalStore.meta("name")? ?? "\"\"") ?? ""
+        return .Some(Caller { account: Account { account_id: "default", role: "owner", name }, credential: [], login: "" })
+    }
+    let login = proof.login.clone()
+    if login == "" { return .None }
+    let credential = PortalStore.login(login, nako_agent.db.now())? ?? return .None
+    let account = PortalStore.account_of(credential)? ?? return .None
+    .Some(Caller { account, credential, login })
+}
+
+priv fn same_host(req: http.Request, site: Site) -> bool {
+    let theirs = std.url.parse(req.header("Origin") ?? "") ?? return false
+    let scheme = if is_https(site) { "https" } else { "http" }
+    let ours = std.url.parse("$scheme://${req.header("Host") ?? ""}") ?? return false
+    theirs.scheme == scheme && theirs.path == "/" && (theirs.query ?? "") == "" && (theirs.fragment ?? "") == ""
+        && theirs.host == ours.host && theirs.port == ours.port
+}
+
+/// Refuses writes and sockets that another site's page could have started with the login cookie.
+pub fn check_origin_header(req: http.Request, route: Option<Route>, site: Site) -> Option<http.Response> {
+    let origin = site.web_origin()
+    if req.header("Origin") == .Some(origin.clone()) { return .None }
+    if is_extension_write(route, req) { return .None }
+    if !same_host(req, site) { return .Some(refusal(Refused { status: 403, message: "bad origin" })) }
+    if route == .Some(.Logout) { return .None }
+    .Some(http.Response.json(403, Moved { error: "This portal moved to $origin", origin }).with_content_type("application/json; charset=utf-8"))
+}
+
+// Sockets
+
+/// Remembers who is opening a socket until its connection is handed over.
+pub fn SignIns.open_socket(mut s: SignIns, by: SocketLogin) -> u64 {
+    let id = s.next_opening
+    s.next_opening += 1
+    s.opening.insert(id, by.clone())
+    id
+}
+
+/// None when the login was revoked in the meantime.
+pub fn SignIns.opened(mut s: SignIns, id: u64) -> Option<SocketLogin> { s.opening.shift_remove(id) }
+
+priv fn close_login(mut r: Realm, login: str) {
+    if login == "" { return }
+    r.signins.opening.retain { _, o => o.login != login }
+    for i in 0..r.sockets.len() {
+        if r.sockets[i].by.login == login { r.hub.leave(r.sockets[i].client); r.sockets[i].close(1008, "Login revoked") }
+    }
+}
+
+priv fn close_credential(mut r: Realm, credential: Vec<u8>) {
+    r.signins.opening.retain { _, o => o.credential != credential }
+    for i in 0..r.sockets.len() {
+        if r.sockets[i].by.credential == credential { r.hub.leave(r.sockets[i].client); r.sockets[i].close(1008, "Login revoked") }
+    }
+}
+
+/// Closes sockets whose login expired or was ended elsewhere.
+pub fn close_ended_logins(realm: std.sync.Shared<std.sync.Mutex<Realm>>) needs { PortalStore, std.sys.Clock } fails { sql.Error } {
+    let logins: Set<str> = Set.new()
+    for login in realm.with_mutex({ mut r => [s.by.login.clone() for s in r.sockets] }) { if login != "" { let _ = logins.insert(login.clone()) } }
+    for login in logins.items_view() {
+        if PortalStore.login(login, nako_agent.db.now())? is .None { realm.with_mutex { mut r => close_login(mut r, login) } }
+    }
+}
+
+// Ceremonies
+
+priv fn start_ceremony(realm: std.sync.Shared<std.sync.Mutex<Realm>>, registration: Option<Registration>) -> (str, str)
+    needs { std.sys.Clock, std.sys.Random } fails { std.os.Errno }
+{
+    let id = random_token(16)?
+    let challenge = std.sys.Random.bytes(32)?
+    let now = nako_agent.db.now()
+    let shown = b64url(challenge)
+    let entry = Ceremony { challenge, expires: now + CHALLENGE_SECONDS, registration: registration.clone() }
+    realm.with_mutex { mut r =>
+        r.signins.ceremonies.retain { _, c => c.expires >= now }
+        r.signins.ceremonies.insert(id.clone(), entry.clone())
+    }
+    (id, shown)
+}
+
+/// Each ceremony can be finished once, and only as the kind it was started as.
+priv fn take(realm: std.sync.Shared<std.sync.Mutex<Realm>>, id: str, registering: bool) -> Ceremony needs { std.sys.Clock } fails { Refused } {
+    let pending: Option<Ceremony> = realm.with_mutex { mut r => r.signins.ceremonies.shift_remove(id) }
+    let found = pending ?? fail attempt_expired()
+    if found.registration.is_some() != registering || found.expires < nako_agent.db.now() { fail attempt_expired() }
+    found
+}
+
+/// Answers with a new login, ending the one the browser had.
+priv fn signed_in(move reply: http.Response, token: str, req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore } fails { sql.Error }
+{
+    let old = cookie_login(req, site)
+    if old != "" {
+        PortalStore.end_login(old)?
+        realm.with_mutex { mut r => close_login(mut r, old) }
+    }
+    with_login(move reply, site, token, LOGIN_SECONDS)
+}
+
+priv fn finish_login(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let body = read_body<LoginFinish>(req, "Invalid request body")?
+    let started = take(realm, body.challenge_id, false)?
+    let id = unb64url(body.credential.id)?
+    let stored = PortalStore.passkey(id)? ?? fail Refused { status: 403, message: "This passkey isn't registered here." }
+    let given = Assertion {
+        client_data: unb64url(body.credential.client_data)?, auth_data: unb64url(body.credential.auth_data)?, signature: unb64url(body.credential.signature)?,
+    }
+    let want = Expected { challenge: started.challenge.clone(), origin: site.web_origin(), host: site.own_host.clone() }
+    let count = verify_assertion(given, want, stored.cose_key, stored.sign_count)?
+    let token = random_token(32)?
+    if !PortalStore.start_login(id, stored.sign_count, count, nako_gateway.sha256_hex(token), nako_agent.db.now())? { fail attempt_expired() }
+    signed_in(ok_reply(), token, req, realm, site)?
+}
+
+/// A passkey is added with a setup link, or by someone already signed in with one.
+priv fn register_options(req: http.Request, caller: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let body = read_body<RegisterRequest>(req, "Invalid request body")?
+    let registration = match body.setup {
+        .Some(setup) => {
+            let link = nako_gateway.sha256_hex(setup)
+            let account = PortalStore.setup_account(link, nako_agent.db.now())? ?? fail Refused { status: 403, message: "This setup link is invalid or used up." }
+            Registration { account, permit: Permit.Setup(link) }
+        }
+        .None => {
+            let by = caller ?? fail sign_in_first()
+            if by.login == "" { fail sign_in_first() }
+            Registration { account: by.account.account_id.clone(), permit: Permit.Login(by.login.clone()) }
+        }
+    }
+    let account = registration.account.clone()
+    let key = if account == "default" { "user_id" } else { "user_id:$account" }
+    let user = std.json.decode<str>(PortalStore.meta(key)? ?? "\"\"") ?? ""
+    if user == "" {
+        user = random_token(16)?
+        PortalStore.set_meta(key, std.json.encode(user))?
+    }
+    let name = PortalStore.account_label(account)?
+    let exclude = [Descriptor { r#type: "public-key", id: b64url(p.id) } for p in PortalStore.passkeys(account)?]
+    let (challenge_id, challenge) = start_ceremony(realm, .Some(registration))?
+    json_reply(RegisterOptions { challenge_id, public_key: CreationOptions {
+        challenge,
+        rp: RelyingParty { id: site.own_host.clone(), name: "Nako" },
+        user: PasskeyUser { id: user, name: name.clone(), display_name: if account == "default" { "Nako" } else { "Nako ($name)" } },
+        kinds: [KeyKind { r#type: "public-key", alg: -7 }, KeyKind { r#type: "public-key", alg: -257 }],
+        selection: Selection { resident_key: "required", user_verification: "required" },
+        attestation: "none", exclude, timeout: 300_000,
+    } })
+}
+
+priv fn finish_registration(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { sql.Db, PortalStore, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+{
+    let body = read_body<RegisterFinish>(req, "Invalid request body")?
+    let started = take(realm, body.challenge_id, true)?
+    let registration = started.registration ?? fail forbidden()
+    let want = Expected { challenge: started.challenge.clone(), origin: site.web_origin(), host: site.own_host.clone() }
+    let key = verify_registration(unb64url(body.credential.client_data)?, unb64url(body.credential.attestation)?, want)?
+    if registration.permit is .Login(from) && cookie_login(req, site) != from { fail forbidden() }
+    let given = body.label ?? ""
+    let label = nako_agent.text.head_chars(if given == "" { "passkey" } else { given }, LABEL_MAX)
+    let token = random_token(32)?
+    let new = NewPasskey { account: registration.account.clone(), key, label }
+    let invited: Option<nako_gateway.ChatUser> = if registration.permit is .Setup(_) && registration.account != "default" { invited_contact(registration.account)? } else { .None }
+    match PortalStore.add_passkey(new, registration.permit, nako_gateway.sha256_hex(token), nako_agent.db.now())? {
+        .Yes => {}
+        .Duplicate => fail refuse("Invalid or duplicate passkey"),
+        .Refused => fail if registration.permit is .Setup(_) { Refused { status: 403, message: "This setup link is invalid or used up." } } else { forbidden() },
+    }
+    // The passkey is saved by now. A contact someone else linked meanwhile stays theirs, and must not stop the sign-in.
+    if invited is .Some(who) {
+        let linked = try { nako_gateway.change_links(.Assign { account: registration.account.clone(), who })?.is_some() } catch { _ => false }
+        if !linked { std.sys.Stdio.eprintln("portal: an invited account's chat contact couldn't be linked") }
+    }
+    signed_in(ok_reply(), token, req, realm, site)?
+}
+
+/// Until the owner has a passkey, each start leaves a fresh link for adding one in a file only they can read.
+/// It has its own name, because the TypeScript server may have left a link of its own in `setup-link`.
+pub fn write_setup_link(site: Site, dir: str) needs { PortalStore, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.sys.IoError, std.os.Errno } {
+    if PortalStore.has_credentials()? { return }
+    let token = random_token(32)?
+    PortalStore.add_setup_link(nako_gateway.sha256_hex(token), nako_agent.db.now())?
+    let path = std.path.join(dir, "setup-link-blood")
+    nako_gateway.write_private(path, "${site.web_origin()}/#setup=$token\n")?
+    std.sys.Stdio.eprintln("portal: no passkey yet; a setup link is in $path")
+}
+
+// Desktop handoff
+
+priv fn is_proof(s: str) -> bool {
+    if s.len() != 43 { return false }
+    for i in 0..s.len() { let b = s.byte(i); if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' { return false } }
+    true
+}
+
+priv fn link_desktop(req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
+    needs { std.sys.Clock, std.sys.Random } fails { Refused, std.os.Errno }
+{
+    let challenge = read_body<DesktopLink>(req, "That sign-in request is malformed")?.challenge
+    if by.login == "" { fail sign_in_first() }
+    if !is_proof(challenge) { fail refuse("That sign-in request is malformed") }
+    let code = random_token(32)?
+    let now = nako_agent.db.now()
+    let entry = Handoff { challenge, login: by.login.clone(), expires: now + HANDOFF_SECONDS }
+    realm.with_mutex { mut r =>
+        r.signins.handoffs.retain { _, h => h.expires >= now }
+        r.signins.handoffs.insert(code.clone(), entry.clone())
+    }
+    json_reply(DesktopCode { code })
+}
+
+/// Only the desktop app may redeem a code, so a link can't sign a browser in as someone else.
+priv fn desktop_session(req: http.Request, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    if req.header("Sec-Fetch-Mode").is_some() || !(req.header("User-Agent") ?? "").starts_with("NakoDesktop/") { fail forbidden() }
+    let code = query_value(req, "code") ?? ""
+    let proof = b64url(std.crypto.sha256(std.bytes.of_str(query_value(req, "verifier") ?? "")))
+    let failed = http.Response.empty(303).with_header("Location", "/#signin=failed")
+    let found = realm.with_mutex({ mut r => r.signins.handoffs.shift_remove(code) }) ?? return failed
+    let now = nako_agent.db.now()
+    if found.expires < now || !std.crypto.ct_eq(std.bytes.of_str(proof), std.bytes.of_str(found.challenge)) { return failed }
+    let token = random_token(32)?
+    if !PortalStore.copy_login(found.login, nako_gateway.sha256_hex(token), now)? { return failed }
+    signed_in(http.Response.empty(303).with_header("Location", "/"), token, req, realm, site)?
+}
+
+/// Routes that decide for themselves who may call them.
+pub fn answer_public(route: Route, req: http.Request, caller: Option<Caller>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random, sql.Db, std.sys.Stdio } fails { sql.Error, Refused, std.os.Errno }
+{
+    match route {
+        .LoginOptions => {
+            let (challenge_id, challenge) = start_ceremony(realm, .None)?
+            json_reply(LoginOptions { challenge_id, public_key: RequestOptions { challenge, rp_id: site.own_host.clone(), user_verification: "required", allow_credentials: [], timeout: 300_000 } })
+        }
+        .LoginFinish => finish_login(req, realm, site)?,
+        .RegisterOptions => register_options(req, caller, realm, site)?,
+        .RegisterFinish => finish_registration(req, realm, site)?,
+        .DesktopSession => desktop_session(req, realm, site)?,
+        .Logout => {
+            let login = cookie_login(req, site)
+            PortalStore.end_login(login)?
+            realm.with_mutex { mut r => close_login(mut r, login) }
+            with_login(ok_reply(), site, "", 0)
+        }
+        _ => fail Refused { status: 404, message: "" },
+    }
+}
+
+/// Routes about the caller's own account, for the owner and members alike.
+pub fn answer_account(route: Route, req: http.Request, by: Caller, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> http.Response
+    needs { PortalStore, std.sys.Clock, std.sys.Random } fails { sql.Error, Refused, std.os.Errno }
+{
+    let account = by.account.account_id.clone()
+    match route {
+        .Passkeys => json_reply([Passkey {
+            id: b64url(p.id), label: p.label.clone(), created_at: p.created_at, last_used_at: p.last_used_at, current: p.id == by.credential,
+        } for p in PortalStore.passkeys(account)?]),
+        .RemovePasskey => {
+            if by.login == "" { fail sign_in_first() }
+            let id = unb64url(path_param(req))?
+            if id == by.credential { fail refuse("Sign in with another passkey to remove this one") }
+            if !PortalStore.remove_passkey(id, account)? { fail Refused { status: 404, message: "" } }
+            realm.with_mutex { mut r => close_credential(mut r, id) }
+            ok_reply()
+        }
+        .SetName => {
+            let name = nako_agent.text.head_chars(nako_agent.text.squash(read_body<OwnerName>(req, "Invalid request body")?.name), NAME_MAX)
+            PortalStore.set_name(account, name)?
+            json_reply(OwnerName { name })
+        }
+        .DesktopLink => link_desktop(req, by, realm)?,
+        _ => fail Refused { status: 404, message: "" },
+    }
+}

@@ -1,0 +1,112 @@
+/// Skills: folders with a SKILL.md under <home>/skills, one level of categories allowed.
+namespace nako_agent.skills
+
+pub struct Skill { pub name: str, pub description: str, pub category: Option<str>, pub dir: str }
+
+pub struct SkillPage { pub skill: Skill, pub content: str, pub linked: Vec<str> }
+
+pub struct Refused { pub why: str }
+
+priv struct Header { name: Option<str>, description: Option<str> }
+
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).ok() is .Some(st) && st.kind is .File
+}
+
+pub fn read_lossy(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
+
+/// A field's text, or none when YAML reads it as a number, true, false or null.
+priv fn text_field(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<str> {
+    let .Some(found) = doc.get(root, key) else { return .None }
+    let id = doc.resolve(found) ?? found
+    if !(doc.kind(id) is .Scalar) { return .None }
+    if doc.scalar_style(id) is .Plain && (doc.is_null(id) || doc.as_bool(id).is_some() || doc.as_i64(id).is_some() || doc.as_f64(id).is_some()) { return .None }
+    doc.as_str(id)
+}
+
+priv fn read_header(content: str) -> Header {
+    let none = Header { name: .None, description: .None }
+    let start: u64 = if content.starts_with("---\n") { 4 } else if content.starts_with("---\r\n") { 5 } else { return none }
+    let end = content.find_from("\n---", start) ?? return none
+    if end > start && content.byte(end - 1) == '\r' { end -= 1 }
+    // The last line keeps its break, which a block of text ends with.
+    let doc = yaml.parse_with("${content[start..end]}\n", yaml.Options { allow_duplicate_keys: false }) ?? return none
+    let .Some(root) = doc.root_id() else { return none }
+    if !(doc.kind(root) is .Map) { return none }
+    Header { name: text_field(doc, root, "name"), description: text_field(doc, root, "description") }
+}
+
+priv fn rank(c: u8) -> u32 {
+    if c == '_' { 1 } else if c == '-' { 2 } else if std.text.is_ascii_alnum(c) { 256 + std.text.ascii_lower(c).to_u32() } else { 3 + c.to_u32() }
+}
+
+/// The order localeCompare gives names: _ and - first, then digits, then letters with a before A.
+pub fn compare_names(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        let order = rank(a.byte(i)).cmp(rank(b.byte(i)))
+        if !(order is .Equal) { return order }
+    }
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    // Lowercase sorts first here, the reverse of byte order.
+    std.text.cmp(b, a)
+}
+
+priv fn walk(root: str, dir: str, category: Option<str>, mut out: Vec<Skill>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") || !(entry.kind is .Dir) { continue }
+        let full = "$dir/${entry.name}"
+        if is_file("$full/SKILL.md") {
+            let header = read_header(read_lossy("$full/SKILL.md")?)
+            out.push(Skill { name: header.name ?? entry.name.clone(), description: header.description ?? "", category: category.clone(), dir: full })
+        } else { walk(root, full, .Some(category.clone() ?? entry.name.clone()), mut out)? }
+    }
+}
+
+/// Every skill by name.
+pub fn list_skills(root_home: str) -> Vec<Skill> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<Skill> = []
+    let root = "$root_home/skills"
+    if !std.sys.Fs.exists(root)? { return out }
+    walk(root, root, .None, mut out)?
+    out.sort_by { a, b => compare_names(a.name, b.name) }
+    out
+}
+
+pub fn find_skill(root_home: str, name: str) -> Option<Skill> needs { std.sys.Fs } fails { std.sys.IoError } {
+    for skill in list_skills(root_home)? { if skill.name == name { return .Some(skill.clone()) } }
+    .None
+}
+
+pub fn need_skill(root_home: str, name: str) -> Skill needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    find_skill(root_home, name)? ?? fail Refused { why: "Skill \"$name\" not found" }
+}
+
+priv fn linked_files(dir: str, under: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for entry in std.sys.Fs.list(dir)? {
+        if entry.name.starts_with(".") { continue }
+        if entry.kind is .Dir { linked_files("$dir/${entry.name}", "$under${entry.name}/", mut out)? }
+        else if entry.kind is .File && entry.name != "SKILL.md" { out.push("$under${entry.name}") }
+    }
+}
+
+/// `rel` as a path inside the skill, or none when it leaves the folder.
+pub fn inside(dir: str, rel: str) -> Option<str> {
+    let root = std.path.normalize(dir)
+    let target = std.path.normalize(if rel.starts_with("/") { rel.clone() } else { "$root/$rel" })
+    if target.starts_with("$root/") { .Some(target) } else { .None }
+}
+
+/// A skill's SKILL.md, or the linked file at `path`.
+pub fn view_skill(root_home: str, name: str, path: str) -> SkillPage needs { std.sys.Fs } fails { std.sys.IoError, Refused } {
+    let skill = need_skill(root_home, name)?
+    let file = "${skill.dir}/SKILL.md"
+    if path != "" {
+        file = inside(skill.dir, path) ?? fail Refused { why: "Invalid linked file path" }
+        if !is_file(file) { fail Refused { why: "Linked file \"$path\" not found in skill \"$name\"" } }
+    }
+    let linked: Vec<str> = []
+    linked_files(skill.dir, "", mut linked)?
+    linked.sort_by { a, b => std.text.cmp(a, b) }
+    SkillPage { content: read_lossy(file)?, skill, linked }
+}

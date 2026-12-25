@@ -1,0 +1,67 @@
+/// The SQLite schema and the column additions older databases need. Postgres is not ported.
+namespace nako_agent.db
+
+pub const SCHEMA: [str; 35] = [
+    r#"CREATE TABLE IF NOT EXISTS portal_cache_usage ( profile_name TEXT NOT NULL, provider TEXT NOT NULL, recorded_at DOUBLE PRECISION NOT NULL, input_tokens BIGINT NOT NULL, cache_read_tokens BIGINT NOT NULL )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_portal_cache_window ON portal_cache_usage(profile_name, recorded_at)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_portal_cache_expiry ON portal_cache_usage(recorded_at)"#,
+    r#"CREATE TABLE IF NOT EXISTS owner_requests ( id TEXT PRIMARY KEY, session_id TEXT NOT NULL, origin TEXT NOT NULL, requester TEXT NOT NULL, place TEXT NOT NULL, ask TEXT NOT NULL, created DOUBLE PRECISION NOT NULL, expires DOUBLE PRECISION, decision TEXT, response TEXT, answered DOUBLE PRECISION, delivery TEXT, attempt DOUBLE PRECISION, handback TEXT )"#,
+    r#"CREATE INDEX IF NOT EXISTS owner_requests_pending ON owner_requests(decision, expires)"#,
+    r#"CREATE INDEX IF NOT EXISTS owner_requests_outbox ON owner_requests(delivery, attempt)"#,
+    r#"CREATE TABLE IF NOT EXISTS chat_groups ( id TEXT PRIMARY KEY, name TEXT NOT NULL, color TEXT NOT NULL, goal TEXT NOT NULL DEFAULT '', lead_session TEXT, created_at DOUBLE PRECISION NOT NULL )"#,
+    r#"CREATE TABLE IF NOT EXISTS chat_group_members ( chat TEXT PRIMARY KEY, group_id TEXT NOT NULL )"#,
+    r#"CREATE TABLE IF NOT EXISTS chat_thread_meta ( chat TEXT PRIMARY KEY, task_state TEXT, summary TEXT NOT NULL DEFAULT '', links_json TEXT NOT NULL DEFAULT '[]', updated_at DOUBLE PRECISION NOT NULL )"#,
+    r#"CREATE TABLE IF NOT EXISTS session_prs ( session TEXT NOT NULL, repo TEXT NOT NULL, number INTEGER NOT NULL, url TEXT NOT NULL, title TEXT NOT NULL DEFAULT '', branch TEXT NOT NULL DEFAULT '', base TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'open', linked_at DOUBLE PRECISION NOT NULL, PRIMARY KEY (session, repo, number) )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_chat_group_members_group ON chat_group_members(group_id)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_session_prs_pr ON session_prs(repo, number)"#,
+    r#"CREATE TABLE IF NOT EXISTS sessions ( id TEXT PRIMARY KEY, source TEXT NOT NULL, user_id TEXT, chat_id TEXT, chat_type TEXT, thread_id TEXT, display_name TEXT, model TEXT, provider TEXT, system_prompt TEXT, parent_session_id TEXT, started_at REAL NOT NULL, ended_at REAL, end_reason TEXT, message_count INTEGER NOT NULL DEFAULT 0, tool_call_count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, cwd TEXT, title TEXT, last_activity_at REAL, last_activity_description TEXT, git_branch TEXT, profile_name TEXT DEFAULT 'default', archived INTEGER NOT NULL DEFAULT 0, auto_archived INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0, hidden INTEGER NOT NULL DEFAULT 0, temporary INTEGER NOT NULL DEFAULT 0, snoozed_until REAL, woke_at REAL )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_sessions_source_activity ON sessions(source, archived, last_activity_at DESC)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_sessions_chat_id ON sessions(source, chat_id)"#,
+    r#"CREATE TABLE IF NOT EXISTS messages ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, role TEXT NOT NULL, content TEXT, tool_call_id TEXT, tool_calls TEXT, tool_name TEXT, timestamp REAL NOT NULL, token_count INTEGER, finish_reason TEXT, reasoning TEXT, reasoning_signature TEXT, prompt_images TEXT, display_kind TEXT, sender_type TEXT, sender_id TEXT, compacted INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1, observed INTEGER NOT NULL DEFAULT 0 )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, id)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_messages_session_time ON messages(session_id, timestamp)"#,
+    r#"CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(content, content='messages', content_rowid='id')"#,
+    r#"CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, '')); END"#,
+    r#"CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, COALESCE(old.content, '')); END"#,
+    r#"CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE ON messages BEGIN INSERT INTO messages_fts(messages_fts, rowid, content) VALUES ('delete', old.id, COALESCE(old.content, '')); INSERT INTO messages_fts(rowid, content) VALUES (new.id, COALESCE(new.content, '')); END"#,
+    r#"CREATE TABLE IF NOT EXISTS session_model_usage ( session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, model TEXT NOT NULL, provider TEXT NOT NULL DEFAULT '', api_call_count INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, reasoning_tokens INTEGER NOT NULL DEFAULT 0, estimated_cost_usd REAL NOT NULL DEFAULT 0, first_seen REAL, last_seen REAL, PRIMARY KEY (session_id, model, provider) )"#,
+    r#"CREATE TABLE IF NOT EXISTS kv ( key TEXT PRIMARY KEY, value TEXT NOT NULL )"#,
+    r#"CREATE TABLE IF NOT EXISTS turn_traces ( id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, profile TEXT NOT NULL, source TEXT NOT NULL, started_at REAL NOT NULL, duration_ms REAL NOT NULL, outcome TEXT NOT NULL, status TEXT, provider TEXT, model TEXT, rounds INTEGER NOT NULL DEFAULT 0, history_messages INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0, max_loop_lag_ms REAL NOT NULL DEFAULT 0, version TEXT, error TEXT )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_turn_traces_started ON turn_traces(started_at)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_turn_traces_session ON turn_traces(session_id, started_at)"#,
+    r#"CREATE TABLE IF NOT EXISTS turn_spans ( turn_id INTEGER NOT NULL REFERENCES turn_traces(id) ON DELETE CASCADE, seq INTEGER NOT NULL, round INTEGER NOT NULL, name TEXT NOT NULL, start_ms REAL NOT NULL, duration_ms REAL NOT NULL, count INTEGER NOT NULL DEFAULT 1, max_ms REAL, attrs TEXT, PRIMARY KEY (turn_id, seq) )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_turn_spans_name ON turn_spans(name)"#,
+    r#"CREATE TABLE IF NOT EXISTS reply_messages ( platform TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL, session_id TEXT NOT NULL, row_id INTEGER, PRIMARY KEY (platform, channel, message_id) )"#,
+    r#"CREATE TABLE IF NOT EXISTS reply_votes ( platform TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT NOT NULL, voter TEXT NOT NULL, voter_name TEXT, profile TEXT NOT NULL, vote INTEGER NOT NULL, session_id TEXT, row_id INTEGER, text TEXT, voted_at REAL NOT NULL, PRIMARY KEY (platform, channel, message_id, voter) )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_reply_votes_at ON reply_votes(voted_at)"#,
+    r#"CREATE TABLE IF NOT EXISTS platform_events ( id INTEGER PRIMARY KEY AUTOINCREMENT, at REAL NOT NULL, profile TEXT NOT NULL, platform TEXT NOT NULL, kind TEXT NOT NULL, channel TEXT NOT NULL, message_id TEXT, thread_id TEXT, user_id TEXT, user_name TEXT, text TEXT, detail TEXT, reason TEXT, target_id TEXT, session_id TEXT, raw TEXT, backfilled INTEGER NOT NULL DEFAULT 0 )"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_platform_events_at ON platform_events(at)"#,
+    r#"CREATE INDEX IF NOT EXISTS idx_platform_events_message ON platform_events(platform, channel, message_id)"#,
+]
+
+/// Finds what people and Nako said, newest first. Made after the added columns, two of which it reads, and used only by a query that repeats its condition.
+pub const SPOKEN_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_messages_spoken ON messages(timestamp, id) WHERE display_kind IS NULL AND ((role = 'user' AND (sender_type IS NULL OR sender_type = 'user')) OR (role = 'assistant' AND tool_calls IS NULL AND content <> ''))"#
+
+/// Who wrote in each chat, and the names people went by, for the Users page. Without them it reads every Slack and Discord message.
+pub const SENDER_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_messages_senders ON messages(session_id, sender_type, sender_id) WHERE role = 'user'"#
+pub const NAME_INDEX: str = r#"CREATE INDEX IF NOT EXISTS idx_platform_events_names ON platform_events(platform, user_id, at, id, user_name, profile) WHERE kind = 'message'"#
+
+/// Table, column and definition of each column added after the first release.
+pub const ADDED_COLUMNS: [(str, str, str); 16] = [
+    ("owner_requests", "handback", r#"ALTER TABLE owner_requests ADD COLUMN handback TEXT"#),
+    ("sessions", "account_id", r#"ALTER TABLE sessions ADD COLUMN account_id TEXT NOT NULL DEFAULT ''"#),
+    ("sessions", "auto_archived", r#"ALTER TABLE sessions ADD COLUMN auto_archived INTEGER NOT NULL DEFAULT 0"#),
+    ("sessions", "temporary", r#"ALTER TABLE sessions ADD COLUMN temporary INTEGER NOT NULL DEFAULT 0"#),
+    ("sessions", "snoozed_until", r#"ALTER TABLE sessions ADD COLUMN snoozed_until REAL"#),
+    ("sessions", "woke_at", r#"ALTER TABLE sessions ADD COLUMN woke_at REAL"#),
+    ("sessions", "last_activity_description", r#"ALTER TABLE sessions ADD COLUMN last_activity_description TEXT"#),
+    ("sessions", "git_branch", r#"ALTER TABLE sessions ADD COLUMN git_branch TEXT"#),
+    ("messages", "observed", r#"ALTER TABLE messages ADD COLUMN observed INTEGER NOT NULL DEFAULT 0"#),
+    ("messages", "reasoning_signature", r#"ALTER TABLE messages ADD COLUMN reasoning_signature TEXT"#),
+    ("messages", "prompt_images", r#"ALTER TABLE messages ADD COLUMN prompt_images TEXT"#),
+    ("messages", "display_kind", r#"ALTER TABLE messages ADD COLUMN display_kind TEXT"#),
+    ("messages", "sender_type", r#"ALTER TABLE messages ADD COLUMN sender_type TEXT"#),
+    ("messages", "sender_id", r#"ALTER TABLE messages ADD COLUMN sender_id TEXT"#),
+    ("turn_traces", "started_by", r#"ALTER TABLE turn_traces ADD COLUMN started_by TEXT"#),
+    ("platform_events", "backfilled", r#"ALTER TABLE platform_events ADD COLUMN backfilled INTEGER NOT NULL DEFAULT 0"#),
+]

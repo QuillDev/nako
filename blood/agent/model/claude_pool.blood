@@ -1,0 +1,220 @@
+/// Which Claude or ChatGPT login answers next: the one with the most room left for the model, skipping those that just failed.
+namespace nako_agent.model
+
+/// One login. `source` is its .credentials.json, or "env:..." with the token itself. A Portal `member`'s runs without anything of the owner's.
+/// With `chatgpt` it is a ChatGPT login instead.
+pub struct ClaudeLogin { pub source: str, pub token: str = "", pub member: bool = false, pub chatgpt: Option<CodexLook> = .None }
+
+/// `resets_at` is the time as Claude wrote it.
+pub struct UsageWindow { pub percent: f64, pub scope: str = "", pub resets_ms: i64 = 0, pub label: str = "", pub resets_at: Option<str> = .None }
+
+pub enum UsageState {
+    Known { windows: Vec<UsageWindow> },
+    /// Usable now, but the caller should look again meanwhile.
+    Old { windows: Vec<UsageWindow> },
+    /// The caller must look now.
+    Unknown,
+    /// Another turn is looking.
+    Looking,
+}
+
+/// `look` tells one look from the next, so a late answer can't land in a newer one.
+priv struct Snapshot { until: i64, look: u64, looking: bool, seen: bool, windows: Vec<UsageWindow>, usable_until: i64 }
+
+priv struct PoolMemory { usage: Map<str, Snapshot>, rests: Map<str, i64>, used: Map<str, u64>, count: u64, looks: Vec<ClaudeLogin>, holds: Map<str, i64>, shared: bool }
+
+/// What every turn remembers about the Claude and ChatGPT logins. Times are wall-clock milliseconds.
+pub shareable service ClaudePool {
+    fn usage(source: str, now: i64) -> UsageState;
+    /// The same, but never with limits a look is about to replace.
+    fn newest_usage(source: str, now: i64) -> UsageState;
+    /// The look now due for a login, which `learned` takes back.
+    fn look_of(source: str) -> u64;
+    fn learned(source: str, look: u64, windows: Vec<UsageWindow>, now: i64);
+    /// Forgets a login's usage and failures.
+    fn forget(source: str);
+    /// Marks a member's login folder as in use by a program. False while it is being removed.
+    fn hold(folder: str) -> bool;
+    /// Marks it as being removed. False while a program uses it.
+    fn hold_alone(folder: str) -> bool;
+    fn let_go(folder: str);
+    /// Whether another server may run on this home, so member logins are also locked by a file.
+    fn shared_logins() -> bool;
+    /// Says so, once, before anything uses a login.
+    fn share_logins();
+    fn resting(key: str, now: i64) -> bool;
+    fn last_used(source: str) -> u64;
+    fn use_next(source: str);
+    /// Rests `key` for a minute and forgets the login's usage.
+    fn failed(source: str, key: str, now: i64);
+    /// Queues a login whose limits the lookers should ask for.
+    fn want_look(login: ClaudeLogin);
+    fn next_look() -> Option<ClaudeLogin>;
+    fn looks_waiting() -> u64;
+}
+
+priv fn look_up(mut m: PoolMemory, source: str, now: i64) -> UsageState {
+    let kept = m.usage.lookup(source)
+    let s = kept.clone() ?? Snapshot { until: 0, look: 0, looking: false, seen: false, windows: [], usable_until: 0 }
+    let usable = s.seen && s.usable_until > now
+    if s.until > now {
+        if usable || !s.looking { return .Known { windows: s.windows.clone() } }
+        return .Looking
+    }
+    start_look(mut m, source, s, now)
+    if usable { .Old { windows: s.windows.clone() } } else { .Unknown }
+}
+
+priv fn start_look(mut m: PoolMemory, source: str, s: Snapshot, now: i64) {
+    m.count += 1
+    m.usage.insert(source.clone(), Snapshot { until: now + 60_000, look: m.count, looking: true, ..s.clone() })
+}
+
+priv fn look_newest(mut m: PoolMemory, source: str, now: i64) -> UsageState {
+    let s = m.usage.lookup(source) ?? Snapshot { until: 0, look: 0, looking: false, seen: false, windows: [], usable_until: 0 }
+    if s.until > now { return if s.looking { .Looking } else { .Known { windows: s.windows.clone() } } }
+    start_look(mut m, source, s, now)
+    .Unknown
+}
+
+priv fn forget_login(mut m: PoolMemory, source: str) {
+    let _ = m.usage.remove(source)
+    m.rests.retain { key, _ => key != source && !key.starts_with("$source:") }
+}
+
+/// Below zero means the folder is being removed.
+priv fn hold_folder(mut m: PoolMemory, folder: str, alone: bool) -> bool {
+    let now = m.holds.lookup(folder) ?? 0
+    if now < 0 || (alone && now > 0) { return false }
+    m.holds.insert(folder.clone(), if alone { -1 } else { now + 1 })
+    true
+}
+
+priv fn release_folder(mut m: PoolMemory, folder: str) {
+    let now = m.holds.lookup(folder) ?? 0
+    if now > 1 { m.holds.insert(folder.clone(), now - 1) } else { let _ = m.holds.remove(folder) }
+}
+
+priv fn keep_usage(mut m: PoolMemory, source: str, look: u64, windows: Vec<UsageWindow>, now: i64) {
+    // A login that failed or was reset meanwhile is looked at afresh.
+    let .Some(s) = m.usage.lookup(source) else { return }
+    if s.look != look { return }
+    s.looking = false
+    s.seen = true
+    s.windows = windows.clone()
+    s.usable_until = now + 600_000
+    for w in windows { if w.resets_ms > now { s.until = std.num.min(s.until, w.resets_ms); s.usable_until = std.num.min(s.usable_until, w.resets_ms) } }
+    m.usage.insert(source.clone(), s)
+}
+
+priv fn pull_look(mut m: PoolMemory) -> Option<ClaudeLogin> {
+    if m.looks.len() == 0 { return .None }
+    (try m.looks.remove(0)).ok()
+}
+
+pub layer ClaudePool.Memory: ClaudePool {
+    let held: std.sync.Mutex<PoolMemory> = std.sync.Mutex.new(PoolMemory { usage: Map.new(), rests: Map.new(), used: Map.new(), count: 0, looks: [], holds: Map.new(), shared: false })
+
+    fn usage(source: str, now: i64) -> UsageState { held.with { mut m => look_up(mut m, source, now) } }
+    fn newest_usage(source: str, now: i64) -> UsageState { held.with { mut m => look_newest(mut m, source, now) } }
+    fn look_of(source: str) -> u64 { held.with { mut m => match m.usage.lookup(source) { .Some(s) => s.look, .None => 0 } } }
+    fn learned(source: str, look: u64, windows: Vec<UsageWindow>, now: i64) { held.with { mut m => keep_usage(mut m, source, look, windows, now) } }
+    fn forget(source: str) { held.with { mut m => forget_login(mut m, source) } }
+    fn hold(folder: str) -> bool { held.with { mut m => hold_folder(mut m, folder, false) } }
+    fn hold_alone(folder: str) -> bool { held.with { mut m => hold_folder(mut m, folder, true) } }
+    fn let_go(folder: str) { held.with { mut m => release_folder(mut m, folder) } }
+    fn shared_logins() -> bool { held.with { mut m => m.shared } }
+    fn share_logins() { held.with { mut m => m.shared = true } }
+    fn resting(key: str, now: i64) -> bool { held.with { mut m => (m.rests.lookup(key) ?? 0) > now } }
+    fn last_used(source: str) -> u64 { held.with { mut m => m.used.lookup(source) ?? 0 } }
+    fn use_next(source: str) { held.with { mut m => m.count += 1; m.used.insert(source.clone(), m.count) } }
+    fn want_look(login: ClaudeLogin) { held.with { mut m => m.looks.push(login.clone()) } }
+    fn looks_waiting() -> u64 { held.with { mut m => m.looks.len() } }
+    fn next_look() -> Option<ClaudeLogin> { held.with { mut m => pull_look(mut m) } }
+    fn failed(source: str, key: str, now: i64) { held.with { mut m => m.rests.insert(key.clone(), now + 60_000); let _ = m.usage.remove(source) } }
+}
+
+/// The names the usage page shows, or "" for a limit that keeps its own.
+priv fn limit_label(kind: str) -> str {
+    match kind {
+        "session" | "five_hour" => "Current session",
+        "weekly_all" | "weekly_scoped" | "seven_day" | "seven_day_opus" | "seven_day_sonnet" => "Current week",
+        _ => "",
+    }
+}
+
+/// The plan's limits as Claude Code reports them.
+pub fn usage_windows(raw: std.json.Value) -> Vec<UsageWindow> {
+    let out: Vec<UsageWindow> = []
+    let limits = at(raw, "limits")
+    for i in 0..limits.len() {
+        let row = limits.at(i) ?? std.json.Value.Null
+        let percent = at(row, "percent").as_f64() ?? continue
+        let model = at(at(row, "scope"), "model")
+        let scope = field(model, "id")
+        if scope == "" { scope = field(model, "display_name") }
+        let label = limit_label(field(row, "kind"))
+        if label == "" { label = field(row, "kind").replace("_", " ") }
+        if label == "" { label = "Plan usage" }
+        out.push(UsageWindow { percent, scope, resets_ms: moment(field(row, "resets_at")), label, resets_at: at(row, "resets_at").as_str() })
+    }
+    if out.len() > 0 { return out }
+    for pair in [("five_hour", ""), ("seven_day", ""), ("seven_day_opus", "opus"), ("seven_day_sonnet", "sonnet")] {
+        let row = at(raw, pair.0)
+        let percent = at(row, "utilization").as_f64() ?? continue
+        out.push(UsageWindow { percent, scope: pair.1.clone(), resets_ms: moment(field(row, "resets_at")), label: limit_label(pair.0), resets_at: at(row, "resets_at").as_str() })
+    }
+    out
+}
+
+priv fn moment(text: str) -> i64 {
+    let t = std.time.parse_rfc3339(text) ?? return 0
+    t.ns / 1_000_000
+}
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn plain_model(model: str) -> str {
+    let lower = std.text.lower(model)
+    if lower.ends_with("[1m]") { lower[..lower.len() - 4].clone() } else { lower }
+}
+
+/// Whether a limit counts for `target`. One without a scope counts for every model.
+priv fn covers(scope: str, target: str) -> bool {
+    if scope == "" { return true }
+    let name = std.text.lower(scope).replace(".", " ")
+    name = std.text.join(nako_agent.text.words(name), "-")
+    if name.starts_with("claude-") { name = name[7..].clone() }
+    target == "claude-$name" || target.starts_with("claude-$name-")
+}
+
+priv struct Ranked { login: ClaudeLogin, score: f64, used: u64 }
+
+/// The logins that can take `model` now, best first. The first is marked as used, so equal logins take turns.
+pub fn rank_logins(logins: Vec<ClaudeLogin>, usage: Vec<Vec<UsageWindow>>, model: str) -> Vec<ClaudeLogin> needs { std.sys.Clock, ClaudePool } {
+    let target = plain_model(model)
+    let now = now_ms()
+    let rows: Vec<Ranked> = []
+    for i in 0..logins.len() {
+        let source = logins[i].source.clone()
+        // A login whose usage is unknown still counts, after the known ones.
+        let score: f64 = -1.0
+        for w in usage[i] { if covers(w.scope, target) { score = std.num.max(score, w.percent) } }
+        if score >= 100.0 || ClaudePool.resting(source, now) || ClaudePool.resting("$source:$target", now) { continue }
+        rows.push(Ranked { login: logins[i].clone(), score: if score < 0.0 { 1e18 } else { score }, used: ClaudePool.last_used(source) })
+    }
+    let out: Vec<ClaudeLogin> = []
+    while rows.len() > 0 {
+        let best: u64 = 0
+        for i in 1..rows.len() { if rows[i].score < rows[best].score || (rows[i].score == rows[best].score && rows[i].used < rows[best].used) { best = i } }
+        out.push(rows[best].login.clone())
+        let _ = (try rows.remove(best)).ok()
+    }
+    if out.len() > 0 { ClaudePool.use_next(out[0].source) }
+    out
+}
+
+priv fn rest_login(login: ClaudeLogin, model: str, status: i64) needs { std.sys.Clock, ClaudePool } {
+    let key = if status == 401 { login.source.clone() } else { "${login.source}:${plain_model(model)}" }
+    ClaudePool.failed(login.source, key, now_ms())
+}

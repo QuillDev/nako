@@ -1,0 +1,49 @@
+/// A Dive message beside another server that retries the shared outbox every minute.
+namespace nako_server
+
+/// Takes or refuses every message, and notes what the other server would find in the outbox at that very moment.
+priv layer Gateway.Watched(takes: bool, seen: std.sync.Shared<std.sync.Mutex<Vec<u64>>>): Gateway needs { sql.Db, std.sys.Clock } {
+    fn online() -> bool { true }
+    fn is_running(_session: str) -> bool { false }
+    fn may_drive(_session: str) -> bool { false }
+    fn inbound(message: Inbound) -> Ack fails { Refused, sql.Error } {
+        let rows = waiting_messages(DIVE_CHANNEL)?.len()
+        seen.with_mutex { mut s => s.push(rows) }
+        if !takes { fail refuse("Another Nako is working in this chat. Try again when it's done.") }
+        let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: message.session.clone(), role: "user", content: .Some(message.text.clone()), sender: .Some(message.sender.clone()) })?
+        Ack.Started { id: "${row.id}", row_id: row.id, timestamp: row.timestamp }
+    }
+    fn send_now(_session: str, _id: str, _timestamp: f64) -> Option<u64> { .None }
+    fn send_result(_ticket: u64) -> Option<bool> { .None }
+    fn resolve(_request: PortalRequest, _result: str) fails { Refused } {}
+    fn abandon(_session: str) {}
+    fn session_jobs(_session: str) -> Vec<nako_agent.tools.Job> { [] }
+    fn job_log(_session: str, _job: str, _lines: u64) -> Option<nako_agent.tools.JobLog> fails { Refused } { .None }
+    fn next_event() -> Option<AgentEvent> { .None }
+    fn busy() -> Vec<nako_gateway.BusyWork> { [] }
+}
+
+priv fn briefs(session: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT count(*) FROM messages WHERE session_id = $session AND content LIKE 'brief%'".scalar_opt<i64>()? ?? 0 }
+
+test "a brief sent beside the server that retries is never in the outbox while it is being sent, so only one of them sends it" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let seen: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex([])
+    defer std.sync.Shared.release_mutex(move seen)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        let worker = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("dive-work-a") })?.id
+        provide { Gateway.Watched(true, seen) } { send_to_worker(realm, worker, "a", "brief a")? }
+        // Refused here, so it is the other server's from then on, and this one doesn't try it again.
+        provide { Gateway.Watched(false, seen) } { send_to_worker(realm, worker, "b", "brief b")?; send_to_worker(realm, worker, "b", "brief b")? }
+        assert seen.with_mutex { mut s => s.clone() } == [0, 0] && briefs(worker)? == 1
+        let left = waiting_messages(DIVE_CHANNEL)?
+        assert left == [message_id(DIVE_CHANNEL, "b")]
+        // Both read that row. The other server delivers it, and what this one does with its own copy sends nothing.
+        let posted: Vec<nako_gateway.PortalPost> = []
+        let .Turn { session, text } = send_waiting(left[0], mut posted)? else { fail refuse("nothing to send") }
+        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some(text.clone()) })?
+        provide { Gateway.Watched(true, seen) } { send_to_worker(realm, worker, "b", "brief b")? }
+        assert briefs(worker)? == 2 && seen.with_mutex { mut s => s.len() } == 2
+    }
+}

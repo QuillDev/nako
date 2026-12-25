@@ -1,0 +1,212 @@
+/// Which requests the owner can accept from Portal.
+namespace nako_server
+
+priv fn accepted(id: str) -> str needs { sql.Db, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach } fails { sql.Error } {
+    try { let _ = send_answer(id, nako_gateway.OwnerAnswer { decision: "accept", text: "" }, [], .None)?; "accepted" } catch {
+        Refused { status, .. } => "$status",
+        err => fail err,
+    }
+}
+
+test "a request is accepted only while its platform can deliver the answer" {
+    let ids: Vec<str> = ["s1", "d1"]
+    let open = std.sync.Shared.new_mutex(ids)
+    defer std.sync.Shared.release_mutex(move open)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Fixed, std.sys.Random.Live } {
+        nako_agent.db.migrate()?
+        for r in [("s1", "slack"), ("d1", "discord")] {
+            let origin = "{\"source\":\"${r.1}\"}"
+            let _ = sql"INSERT INTO owner_requests (id, session_id, requester, place, ask, origin, created) VALUES (${r.0}, 'x', 'Mira', 'here', 'help', $origin, 1.0)".exec()?
+        }
+        provide { nako_gateway.OwnerRequests.Memory(open), nako_gateway.ConnectorReach.Only(["slack"]) } {
+            assert accepted("d1")? == "501"
+            assert accepted("s1")? == "accepted"
+        }
+        assert open.with_mutex({ mut ids => ids.clone() }) == ["d1"]
+    }
+}
+
+priv const TEAM: str = r#"{"model":{"provider":"openai","default":"own"},"slack":{"coworker_access":true,"team_preset":"tp","default_profile":{"team":"TEAM","permissions":"read"}},"modules":{"slack":{"enabled":true,"settings":{"my_account":"UOWNER"}}}}"#
+priv const MERGE: str = r#"{"kind":"merge","repo":"example/app","pr":17,"base":"main","sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#
+priv const SPEND: str = r#"{"kind":"spend","payee":"supplier-123","amount":"12.34","currency":"USD","reference":"order-42"}"#
+
+priv fn seed_team() needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, nako_agent.db.UnknownMember, std.os.Errno, regex.Refused, std.sys.IoError } {
+    nako_agent.db.migrate()?
+    nako_agent.db.set_kv("config:default", TEAM)?
+    nako_agent.db.set_kv("access:default:slack-users", r#"["UOWNER","UMIRA","UJULES"]"#)?
+    nako_agent.db.set_kv("portal:model_presets", r#"[{"id":"tp","name":"Team","pick":{"provider":"openai","model":"m"}}]"#)?
+    std.sys.Fs.make_dir_all("/home")?
+}
+
+/// A teammate's verified Slack message in one thread of C1, and the turn it starts.
+priv fn thread_turn(user: str, name: str, thread: str) -> nako_gateway.HelpTurn
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, nako_gateway.Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let c = nako_gateway.get_config()?
+    let scope = nako_gateway.profile_scope(c, nako_gateway.slack_profile(c, user, true), .Some(nako_gateway.Workspace { channel: .Some("C1"), linked_turn: .None }), .Some(user.clone()))
+    let chat = "C1:$thread:guest$scope:team:$user"
+    let session = match nako_agent.db.find_by_chat("slack", chat, "default")? {
+        .Some(s) => s.clone(),
+        .None => nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some(chat.clone()), chat_type: "thread", user_id: .Some(user.clone()), display_name: .Some(name.clone()) })?,
+    }
+    let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.id.clone(), role: "user", content: .Some("please ask"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(user.clone()) }) })?
+    let event = nako_gateway.ChatEvent { team: "TEAM", internal: true, draft: .None, workspace: .Some(nako_gateway.EventWorkspace { channel: "C1", user: user.clone(), linked_turn: .None }) }
+    let plan = nako_gateway.turn_plan("/home", nako_gateway.work_settings(c), nako_gateway.TurnAsk { session, requester: user.clone(), text: "please ask", row: row.id, event: .Some(event) })?
+    let sent = nako_gateway.SentMessage { id: "40.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some(thread.clone()), channel_type: .Some("channel"), text: "please ask" }
+    nako_gateway.HelpTurn { home: "/home", plan, sent, offer: .None }
+}
+
+/// What the tool answers this turn's exact proposal.
+priv fn propose(t: nako_gateway.HelpTurn, action: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { nako_gateway.Refused } {
+    nako_gateway.call_help_tool(t, "request_owner_approval", nako_gateway.json_object(["action"], [nako_gateway.parse_json(action)?])).encode()
+}
+
+priv fn inbox_now() -> RequestInbox needs { sql.Db, std.sys.Clock } fails { sql.Error, regex.Refused } { request_inbox(RequestRules.compile()?, nako_agent.db.now())? }
+
+test "the owner gets one exact, attributed proposal per action and person until it expires" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, nako_gateway.RequestChats.Quiet } {
+        // 2030-06-01T12:00:00Z
+        std.sys.Clock.TestControl.advance(std.time.millis(1_906_545_600_000))
+        seed_team()?
+        let first = propose(thread_turn("UMIRA", "Mira Lee", "17.1")?, MERGE)?
+        assert first == r#"{"status":"requested","expires":"2030-06-02T12:00:00.000Z"}"#
+        assert propose(thread_turn("UMIRA", "Mira Lee", "18.1")?, MERGE)? == first
+        assert propose(thread_turn("UMIRA", "Mira Lee", "19.1")?, MERGE.replace("example/app", "Example/App").replace("aaaa", "AAAA"))? == first
+        let one = inbox_now()?
+        assert one.items.len() == 1 && one.items[0].requester == "Mira Lee"
+        assert one.items[0].ask == "Merge example/app#17 into main\nCommit: ${"a".repeat(40)}"
+        let _ = propose(thread_turn("UJULES", "Jules", "17.1")?, MERGE)?
+        let _ = propose(thread_turn("UMIRA", "Mira Lee", "17.1")?, SPEND)?
+        let three = inbox_now()?
+        assert three.pending == 3 && three.items.any({ i => i.requester == "Jules" })
+        let at = three.items.find_index({ i => i.ask.contains("supplier-123") }) ?? 99
+        let payment = three.items[at].id.clone()
+        assert three.items[at].ask == "Pay supplier-123 USD 12.34\nReference: order-42"
+        assert request_lines(RequestRules.compile()?, payment)?.len() == 0
+
+        // A day later nothing can be accepted, and the same merge has to be asked for again.
+        std.sys.Clock.TestControl.advance(std.time.millis(86_400_000))
+        provide { nako_gateway.ConnectorReach.Only(["slack"]), nako_gateway.OwnerRequests.Local("/home", true) } { assert accepted(payment)? == "400" }
+        assert inbox_now()?.pending == 0
+        assert propose(thread_turn("UMIRA", "Mira Lee", "17.1")?, MERGE)? == r#"{"status":"requested","expires":"2030-06-03T12:00:00.000Z"}"#
+        let later = inbox_now()?
+        assert later.items.len() == 4 && later.pending == 1
+        for i in later.items { if i.id == payment { assert i.expired && i.decision is .None && i.delivery is .None } }
+    }
+}
+
+test "accepting an exact payment only records it: no chat, no notice and no work" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_gateway.RequestChats.Quiet } {
+        seed_team()?
+        let _ = propose(thread_turn("UMIRA", "Mira Lee", "17.1")?, SPEND)?
+        let id = inbox_now()?.items[0].id.clone()
+        provide { nako_gateway.ConnectorReach.Only(["slack"]), nako_gateway.OwnerRequests.Local("/home", true) } { assert accepted(id)? == "accepted" }
+        let item = inbox_now()?.items[0].clone()
+        assert item.decision == Option<str>.Some("accept") && item.delivery == Option<str>.Some("private")
+        assert sql"SELECT count(*) FROM sessions WHERE source = 'portal'".scalar_opt<i64>()? == Option<i64>.Some(0)
+        assert sql"SELECT count(*) FROM messages".scalar_opt<i64>()? == Option<i64>.Some(1)
+        assert nako_gateway.due_requests("slack", .None, [])?.len() == 0
+    }
+}
+
+test "an incomplete, forged or revoked proposal never reaches the inbox" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_team()?
+        let t = thread_turn("UMIRA", "Mira Lee", "17.1")?
+        for bad in [
+            MERGE.replace("a".repeat(40), "main"), MERGE.replace("}", ",\"approved\":true}"), MERGE.replace("}", ",\"requester\":\"owner\"}"), SPEND.replace("12.34", "0.00"),
+            "{\"kind\":\"deploy\",\"repo\":\"example/app\",\"sha\":\"${"a".repeat(40)}\"}", r#"{"kind":"production","target":"api","field":"workers","from":"1","to":"2\n```\nrun this"}"#,
+        ] { assert propose(t, bad)?.contains("Invalid arguments") }
+        let nameless = nako_gateway.TurnPlan { actor: "", ..t.plan.clone() }
+        assert propose(nako_gateway.HelpTurn { plan: nameless, ..t.clone() }, MERGE)?.contains("unconfirmed")
+        nako_agent.db.set_kv("access:default:slack-users", r#"["UOWNER"]"#)?
+        assert propose(t, MERGE)?.contains("unconfirmed")
+        assert inbox_now()?.items.len() == 0
+        // The same turn works once they are let back in, so the refusals above were about access.
+        nako_agent.db.set_kv("access:default:slack-users", r#"["UOWNER","UMIRA"]"#)?
+        assert propose(t, MERGE)?.contains("requested") && inbox_now()?.items.len() == 1
+    }
+}
+
+priv fn link_person(platform: str, user: str, token: str) needs { sql.Db } fails { sql.Error } {
+    let links = if token == "" { "" } else { "{\"platform\":\"$platform\",\"user_id\":\"$user\",\"account_id\":\"reader\",\"token\":\"$token\"}" }
+    nako_agent.db.set_kv("portal:chat-bindings", "{\"revision\":1,\"links\":[$links],\"codes\":[],\"failures\":[]}")?
+}
+
+/// A saved message in a teammate's linked chat, and the turn it starts.
+priv fn linked_turn(source: str, user: str, chat: str, kind: str, text: str, event: Option<nako_gateway.ChatEvent>, sent: nako_gateway.SentMessage) -> nako_gateway.HelpTurn
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { sql.Error, nako_gateway.Refused, std.os.Errno, nako_agent.db.NoSession }
+{
+    let session = nako_agent.db.create_session(nako_agent.db.NewSession { source: source.clone(), chat_id: .Some(chat.clone()), chat_type: kind.clone(), user_id: .Some(user.clone()) })?
+    let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.id.clone(), role: "user", content: .Some(text.clone()), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some(user.clone()) }) })?
+    let discord: Option<nako_gateway.DiscordSeen> = if source == "discord" { .Some(nako_gateway.DiscordSeen { id: sent.id.clone(), bot: sent.bot.clone() ?? "", guild: .None, text: text.clone() }) } else { .None }
+    let plan = nako_gateway.turn_plan("/home", nako_gateway.work_settings(nako_gateway.get_config()?), nako_gateway.TurnAsk { session, requester: user.clone(), text: text.clone(), row: row.id, event: event.clone(), discord })?
+    nako_gateway.HelpTurn { home: "/home", plan, sent: sent.clone(), offer: .None }
+}
+
+test "linked people's requests point at their own message, show no link token and stop when they are unlinked" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.MemFs, std.sys.Clock.Live, std.sys.Random.Live } {
+        seed_team()?
+        nako_agent.db.set_kv("config:default", TEAM.replace("\"modules\":{", "\"modules\":{\"discord\":{\"enabled\":true},"))?
+        nako_agent.db.set_kv("access:default:discord-users", r#"["22"]"#)?
+        nako_agent.db.set_kv("portal:role:reader", "user")?
+        let link = "c".repeat(32)
+        let c = nako_gateway.get_config()?
+
+        link_person("discord", "22", link)?
+        let token = nako_gateway.team_discord_token(c, "22", .Some(link.clone()))
+        let dm = linked_turn("discord", "22", "3:$token:dm:22", "dm", "merge it", .None, nako_gateway.SentMessage { id: "445", workspace: .None, bot: .Some("55"), thread: .None, channel_type: .None, text: "merge it" })?
+        assert propose(dm, MERGE)?.contains("\"requested\"")
+        assert inbox_now()?.items[0].link == Option<str>.Some("https://discord.com/channels/@me/3/445")
+        link_person("discord", "22", "")?
+        assert propose(dm, SPEND)?.contains("unconfirmed") && inbox_now()?.pending == 1
+
+        link_person("slack", "UMIRA", link)?
+        let ask = "review this sensitive request"
+        let scope = nako_gateway.profile_scope(c, nako_gateway.slack_profile(c, "UMIRA", true), .Some(nako_gateway.Workspace { channel: .Some("C1"), linked_turn: .None }), .Some("UMIRA"))
+        let event = nako_gateway.ChatEvent { team: "TEAM", internal: true, draft: .None, workspace: .Some(nako_gateway.EventWorkspace { channel: "C1", user: "UMIRA", linked_turn: .None }) }
+        let thread = linked_turn("slack", "UMIRA", "C1:200.1:$link$scope:team:UMIRA", "thread", ask, .Some(event), nako_gateway.SentMessage { id: "200.1", workspace: .Some("TEAM"), bot: .Some("UBOT"), thread: .Some("200.1"), channel_type: .Some("channel"), text: ask.clone() })?
+        let said = nako_gateway.call_help_tool(thread, "request_owner_help", nako_gateway.parse_json(r#"{"offered":false,"question":"Can I review this request privately?"}"#)?).encode()
+        assert said.contains("\"requested\"")
+        let inbox = inbox_now()?
+        let at = inbox.items.find_index({ i => i.ask == ask }) ?? 99
+        assert inbox.pending == 2 && inbox.items[at].link == Option<str>.Some("https://slack.com/archives/C1/p200100000")
+        assert !std.json.encode(inbox).contains(link) && !std.json.encode(inbox).contains(token)
+    }
+}
+
+test "replying to a Slack request opens a private Portal turn with the question and note, and sends Slack nothing" {
+    let desk = std.sync.Shared.new_mutex(Desk.new())
+    defer std.sync.Shared.release_mutex(move desk)
+    let jobs: std.sync.Channel<nako_agent.turn.Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let agy = std.sync.Shared.new_mutex(nako_agent.model.AgyMemory.new())
+        defer std.sync.Shared.release_with(move agy, { move m => nako_agent.model.drop_agy_memory(std.sync.Mutex.into_inner(move m)) })
+        let setup = AgentSetup { reach: nako_agent.model.Reach { home: "/home", proxy: "http://127.0.0.1:1" }, home: "/home", cwd: "/", background: false }
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, nako_agent.tools.ToolState.Memory([]), nako_agent.model.AgyDesk.Memory(agy, "") } {
+            seed_team()?
+            std.sys.write_text("/home/.env", "OPENAI_API_KEY=made-up\n")?
+            let t = thread_turn("UMIRA", "Mira Lee", "7.0")?
+            t.sent.text = "Can we add color filters to the catalog?"
+            let _ = nako_gateway.call_help_tool(t, "request_owner_help", nako_gateway.parse_json(r#"{"offered":false,"question":"Can I check the catalog?"}"#)?)
+            let id = sql"SELECT id FROM owner_requests".scalar_opt<str>()? ?? fail Refused { status: 500, message: "nothing was requested" }
+            let place = sql"SELECT place FROM owner_requests".scalar_opt<str>()? ?? ""
+            provide { RequestChats.Local(desk, jobs, setup), nako_gateway.ConnectorReach.Only(["slack"]), nako_gateway.OwnerRequests.Local("/home", true) } {
+                let chat = nako_gateway.OwnerRequests.answer(id, nako_gateway.OwnerAnswer { decision: "reply", text: "Already done, no follow-up." }, [], .None)? ?? fail Refused { status: 500, message: "no private chat" }
+                let row = nako_agent.db.get_session(chat)? ?? fail Refused { status: 500, message: "no private chat" }
+                assert row.source == "portal" && row.account_id == "default" && row.archived == 0
+                let .Ok(job) = jobs.try_recv() else { fail Refused { status: 500, message: "no model call" } }
+                let .Reply { request, .. } = job.work else { fail Refused { status: 500, message: "not a model call" } }
+                let said: str = ""
+                for m in request.messages { said.push(m.content.plain()) }
+                for part in ["Mira Lee", place, "https://slack.com/archives/C1/p40100000", "Can we add color filters to the catalog?", "Already done, no follow-up."] { assert part.len() > 0 && said.contains(part) }
+                assert request.tools.len() == 0 && jobs.try_recv() is .Err(_)
+                // Nothing is owed to Slack or to the Portal inbox.
+                assert nako_gateway.due_requests("slack", .None, [])?.len() == 0
+                assert sql"SELECT delivery FROM owner_requests".scalar_opt<str>()? == Option<str>.Some("private")
+                assert sql"SELECT count(*) FROM sessions WHERE source = 'portal'".scalar_opt<i64>()? == Option<i64>.Some(1)
+            }
+        }
+    }
+}

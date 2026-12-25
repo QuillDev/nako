@@ -1,0 +1,8 @@
+namespace nako_agent.prompts
+
+test "the owner's wording still applies once it is taken out of the settings" {
+    let config = std.json.Value.parse(r#"{"model":{"default":"m"},"prompts":{"agent":{"summarize":"Short."}}}"#)?
+    assert own_prompts(config).encode() == r#"{"prompts":{"agent":{"summarize":"Short."}}}"#
+    assert prompt(own_prompts(config), "agent.summarize") == "Short."
+    assert own_prompts(std.json.Value.Null).encode() == "{}"
+}

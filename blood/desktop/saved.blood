@@ -1,0 +1,126 @@
+/// What the window remembers between runs: panel sizes, the last chat and unsent drafts.
+namespace nako_desktop
+
+@derive(std.Json)
+pub struct Prefs {
+    pub side_open: bool = true,
+    pub side_width: f64 = 260.0,
+    pub files_open: bool = false,
+    pub files_width: f64 = 314.0,
+    pub width: f64 = 1100.0,
+    pub height: f64 = 760.0,
+    pub last_chat: str = "",
+    pub alerts: bool = true,
+    pub nest_chats: bool = true,
+    /// "system", "light" or "dark".
+    pub theme: str = "system",
+    /// The desktop run whose live picture was dismissed, by chat.
+    pub dismissed: Map<str, str> = Map.new(),
+    pub origin: str = "",
+    /// The login, as `name=value`.
+    pub cookie: str = "",
+}
+
+/// The panel being resized.
+@derive(Copy, std.Eq)
+pub enum Divider { Side, Files }
+
+priv const LEAST_SIDE: f32 = 200.0
+priv const LEAST_FILES: f32 = 264.0
+priv const MOST_PANEL: f32 = 480.0
+priv const LEAST_CHAT: f32 = 480.0
+/// Below this width the chat list makes way for the files panel.
+pub const BOTH_W: f32 = 1024.0
+
+priv fn between(x: f32, least: f32, most: f32) -> f32 { std.num.max(std.num.min(x, most), least) }
+
+pub fn side_shown(s: State, w: f32) -> bool { s.prefs.side_open && (!files_shown(s) || w >= BOTH_W) }
+
+/// How wide the files panel is in a window `w` points wide, or zero while it's hidden.
+pub fn files_width(s: State, w: f32) -> f32 {
+    if !files_shown(s) { return 0.0 }
+    let chats = if s.prefs.side_open && w >= BOTH_W { LEAST_SIDE } else { 0.0 }
+    between(s.prefs.files_width.to_f32(), LEAST_FILES, between(w - chats - LEAST_CHAT, LEAST_FILES, MOST_PANEL))
+}
+
+/// How wide the chat list is, or zero while it's hidden.
+pub fn side_width(s: State, w: f32) -> f32 {
+    if !side_shown(s, w) { return 0.0 }
+    between(s.prefs.side_width.to_f32(), LEAST_SIDE, between(w - files_width(s, w) - LEAST_CHAT, LEAST_SIDE, MOST_PANEL))
+}
+
+/// In a narrow window the two panels take turns.
+pub fn toggle_side(mut s: State) {
+    if s.files_docked && s.window_w < BOTH_W {
+        s.files_docked = false
+        if s.prefs.side_open { return }
+    }
+    s.prefs.side_open = !s.prefs.side_open
+}
+
+pub fn drag_divider(mut s: State, which: Divider, x: f32) {
+    if which == .Side { s.prefs.side_width = between(x, LEAST_SIDE, MOST_PANEL).round().to_f64() } else { s.prefs.files_width = between(s.window_w - x, LEAST_FILES, MOST_PANEL).round().to_f64() }
+}
+
+/// Eight points at a time from the keyboard. `by` counts to the right.
+pub fn step_divider(mut s: State, which: Divider, by: f32) {
+    let x = if which == .Side { side_width(s, s.window_w) } else { s.window_w - files_width(s, s.window_w) }
+    drag_divider(mut s, which, x + by * 8.0)
+}
+
+priv fn divider_reply(which: Divider, e: ui.InputEvent, held: bool) -> ui.Reply<Msg> {
+    match e.kind {
+        .Down { button, clicks } => if !(button is .Left) { .Pass } else if clicks == 2 { .Send(.ResetDivider(which)) } else { .Send(.HoldDivider(.Some(which))) },
+        .Key { key, .. } => if key is .Left { .Send(.StepDivider { which, by: -1.0 }) } else if key is .Right { .Send(.StepDivider { which, by: 1.0 }) } else { .Pass },
+        .Move => if held { .Send(.DragDivider { which, x: e.rect.x + e.x }) } else { .Pass },
+        .Up { .. } | .Cancel => .Send(.HoldDivider(.None)),
+        _ => .Pass,
+    }
+}
+
+priv fn draw_divider_at(s: State, mut v: ui.View<Msg>, key: str, which: Divider, x: f32) needs { Theme } {
+    let held = s.held == .Some(which)
+    v.row(key, ui.Box { w: .Hug, h: .Fill, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let lit = v.hover_within(v.scope_id().child("grip"))
+        v.row("grip", ui.Box { w: .Fixed(11.0), h: .Fill, justify: .Center, style: v.style(ui.Style { tab_stop: .Stop, focus_look: .Edge }) }) { mut v =>
+            v.rect("line", ui.Box { w: .Fixed(if held { 3.0 } else { 1.0 }), h: .Fill, style: v.style(ui.Style { bg: if held { ink(PRIMARY) } else if lit { ink(FAINT) } else { .None } }) })
+        }
+        v.on_input { move e => divider_reply(which, e, held) }
+    }
+}
+
+pub fn draw_dividers(s: State, mut v: ui.View<Msg>) needs { Theme } {
+    let w = v.width()
+    if side_shown(s, w) { draw_divider_at(s, mut v, "side-divider", .Side, side_width(s, w) - 5.0) }
+    if files_shown(s) { draw_divider_at(s, mut v, "files-divider", .Files, w - files_width(s, w) - 6.0) }
+}
+
+priv fn draft_key(s: State) -> str { let to = answering(s); if to.len() == 0 { "new" } else { to } }
+
+pub fn keep_draft(mut s: State) {
+    // The chat's own text was kept when the reply opened.
+    if s.replying.len() > 0 { return }
+    let key = draft_key(s)
+    if s.draft.trim().len() == 0 { let _ = s.drafts.remove(key) } else { s.drafts.insert(key, s.draft.clone()) }
+}
+
+pub fn restore_draft(mut s: State) { let text = s.drafts.lookup(draft_key(s)) ?? ""; if s.replying.len() > 0 { s.aside.text = text.clone() } else { set_draft(mut s, text.clone()) } }
+
+pub fn load_saved(mut s: State) needs { Place } {
+    let prefs = Place.kept("config.json")
+    if prefs is .Some(raw) && (try std.json.decode<Prefs>(raw)).ok() is .Some(p) { s.prefs = p.clone() }
+    let drafts = Place.kept("drafts.json")
+    if drafts is .Some(raw) && (try std.json.decode<Map<str, str>>(raw)).ok() is .Some(d) { s.drafts = d.clone() }
+    restore_draft(mut s)
+}
+
+/// What was last written, so an unchanged file is left alone.
+pub struct Written { pub prefs: str = "", pub drafts: str = "" }
+
+pub fn write_saved(mut s: State, mut last: Written) needs { Place } {
+    keep_draft(mut s)
+    let prefs = std.json.encode(s.prefs)
+    if prefs != last.prefs && Place.keep("config.json", prefs) { last.prefs = prefs }
+    let drafts = std.json.encode(s.drafts)
+    if drafts != last.drafts && Place.keep("drafts.json", drafts) { last.drafts = drafts }
+}

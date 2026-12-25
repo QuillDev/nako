@@ -1,0 +1,86 @@
+namespace nako_server
+
+/// 300 ms at one loudness.
+priv fn loud(level: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..14_400 { out.push((level & 255).to_u8()); out.push((level >> 8).to_u8()) }
+    out
+}
+
+/// Hears those stretches and transcribes each clip at once, taking its text from `lines`. Answers what was sent.
+priv fn hear_levels(mut h: DiveHearing, levels: Vec<u64>, texts: Vec<str>) -> Vec<str> {
+    let lines = texts.clone()
+    for n in levels {
+        h.listen(loud(n))
+        for c in std.mem.replace(mut h.clips, []) { h.transcribed(c.id, .Some(if lines.len() > 0 { lines.remove(0) ?? "" } else { "" })) }
+    }
+    sent_by(mut h)
+}
+
+priv fn sent_by(mut h: DiveHearing) -> Vec<str> { let out: Vec<str> = []; for n in std.mem.replace(mut h.news, []) { if n is .Said { text } { out.push(text.clone()) } }; out }
+
+test "a sentence is sent once and whole, on mute too, and dropped when something is typed" {
+    let h = DiveHearing {}
+    // A short gap isn't its end, nor is a longer one after "and".
+    assert hear_levels(mut h, [3000, 0, 3000, 0, 0], ["Open the", "Open the report"]) == ["Open the report"]
+    assert hear_levels(mut h, [3000, 0, 0], ["Send it to Sam and"]).len() == 0
+    assert hear_levels(mut h, [3000, 0, 0, 0], ["copy Alex"]) == ["Send it to Sam and copy Alex"]
+    assert hear_levels(mut h, [3000, 0, 0], ["Archive it and"]).len() == 0
+    h.mute()
+    assert sent_by(mut h) == ["Archive it and"]
+    assert hear_levels(mut h, [3000, 0, 0], ["Delete it and"]).len() == 0
+    h.reset()
+    assert hear_levels(mut h, [0, 0, 0, 0, 0, 0], []).len() == 0 && !h.is_busy()
+}
+
+test "what is said during a slow transcription keeps its order, and a failed one says so" {
+    let h = DiveHearing {}
+    let ids: Vec<u64> = []
+    for _ in 0..2 { for n in [3000u64, 0, 0] { h.listen(loud(n)) }; for c in std.mem.replace(mut h.clips, []) { ids.push(c.id) } }
+    assert ids.len() == 2 && h.notice == "Transcribing…"
+    h.transcribed(ids[1], .Some("Second"))
+    assert sent_by(mut h).len() == 0
+    h.transcribed(ids[0], .Some("First"))
+    assert sent_by(mut h) == ["First", "Second"]
+    for n in [3000u64, 0, 0] { h.listen(loud(n)) }
+    for c in std.mem.replace(mut h.clips, []) { h.transcribed(c.id, .None) }
+    assert h.notice.starts_with("Couldn’t") && !h.is_busy()
+}
+
+test "a steady fan isn't speech, talking over it is, and an endless sentence is refused" {
+    let h = DiveHearing {}
+    for i in 0..75 { h.listen(loud(if i % 2 == 0 { 700 } else { 800 })); assert h.notice != TOO_LONG }
+    assert h.clips.len() == 0 && h.notice == ""
+    assert hear_levels(mut h, [3000, 750, 750], ["Sign in"]) == ["Sign in"]
+    let warned = false
+    for i in 0..75 { h.listen(loud(if i % 2 == 0 { 3500 } else { 750 })); if h.notice == TOO_LONG { warned = true; break } }
+    assert warned
+    h.listen(loud(750))
+    h.listen(loud(750))
+    assert h.notice == ""
+}
+
+/// 60 ms of a buzz at the pitch of a voice.
+priv fn buzz(high: i64, low: i64, every: u64, from: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..2880 { let n = (if (from + i) % every < every / 8 { high } else { low }) & 0xffff; out.push((n & 255).to_u8()); out.push((n >> 8).to_u8()) }
+    out
+}
+
+test "nako's own echo isn't the owner, and the owner is heard over it" {
+    let e = DiveEar.new()
+    let quiet: Vec<u8> = [0u8 for _ in 0..5760]
+    for _ in 0..5 { let _ = e.hears_owner(quiet) }
+    for i in 0..40 {
+        let hers = buzz(6000, -857, 400, i * 2880)
+        e.played(hers, 0.0)
+        // It comes back at a third of the loudness.
+        assert !e.hears_owner(buzz(2000, -286, 400, i * 2880))
+    }
+    let caught = false
+    for i in 40..50 {
+        e.played(buzz(6000, -857, 400, i * 2880), 0.0)
+        if e.hears_owner(buzz(12000, -1714, 320, i * 2880)) { caught = true }
+    }
+    assert caught
+}

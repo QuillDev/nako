@@ -1,0 +1,104 @@
+/// The slow picture the owner gets of a desktop while Nako signs in on it. It goes only to viewers that were already open and stream
+/// video, and is kept nowhere but in memory: no file, log or tool result. Ported from `ownerFrame` in desktops/video.ts and `watch` in desktops/viewer.ts.
+namespace nako_server
+
+priv const PICTURE_NS: u64 = 2_000_000_000
+priv const MOST_PNG: u64 = 33_554_432
+
+/// Whether the desktop is still private under the hold that `generation` names.
+pub fn is_held(r: DesktopRoot, d: HostedDesktop, generation: str) -> bool needs { std.sys.Fs } {
+    let now = read_desktop(r, d.name) ?? return false
+    let state = (seat_privacy(r, now) ?? return false) ?? return false
+    now.instance == d.instance && !state.shared && state.blocked && state.generation == generation
+}
+
+/// Runs `work` while open viewers get their preview. Without a free thread there is none, and they are told what goes on instead.
+pub fn run_watched<R>(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, generation: str, turn: str, mut h: PrivateHold, work: |mut PrivateHold| -> R) -> R
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    let open = realm.with_mutex { mut all => all.viewers.any({ v => v.paused && v.shows(r, d) }) }
+    if !open || !nako_agent.tools.ToolState.take_thread() { return work(mut h) }
+    realm.with_mutex { mut all => for v in mut all.viewers { if v.paused && v.shows(r, d) { v.watched = generation.clone() } } }
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    let result = scope {
+        let painter = fork { keep_picture(realm, r, d, generation, turn, over.token()) }
+        let made = work(mut h)
+        over.cancel()
+        painter.join_ok()
+        move made
+    }
+    // After the painter ended, so nothing it made late stays behind.
+    realm.with_mutex { mut all => for v in mut all.viewers { if v.watched == generation { v.watched = ""; v.signing = ""; v.picture = [] } } }
+    nako_agent.tools.ToolState.give_thread()
+    move result
+}
+
+/// A few pictures a second, and none while nobody looks.
+priv fn keep_picture(realm: std.sync.Shared<std.sync.Mutex<Realm>>, r: DesktopRoot, d: HostedDesktop, generation: str, turn: str, over: std.tasks.CancelToken)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState }
+{
+    while !over.is_cancelled() && !nako_agent.tools.ToolState.stopped(turn) {
+        std.sys.Clock.sleep(std.time.millis(150))
+        let looking = realm.with_mutex { mut all => all.viewers.any({ v => v.is_watching(generation) }) }
+        if !looking || !is_held(r, d, generation) { continue }
+        let .Some(picture) = paint(r, d, generation, over) else { continue }
+        if over.is_cancelled() || nako_agent.tools.ToolState.stopped(turn) || !is_held(r, d, generation) { continue }
+        realm.with_mutex { mut all => for v in mut all.viewers { if v.is_watching(generation) { v.picture = [picture.clone()] } } }
+    }
+}
+
+/// The private screen as one H.264 keyframe, or none on any trouble.
+priv fn paint(r: DesktopRoot, d: HostedDesktop, generation: str, over: std.tasks.CancelToken) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, nako_agent.tools.ToolState } {
+    let env = private_display(r, d) ?? return .None
+    let grim = nako_agent.tools.which("grim")
+    let ffmpeg = nako_agent.tools.which("ffmpeg")
+    if grim == "" || ffmpeg == "" { return .None }
+    let png = pipe_through([grim, "-c", "-t", "png", "-l", "0", "-"], env, [], MOST_PNG, over) ?? return .None
+    if !is_held(r, d, generation) { return .None }
+    let words: Vec<str> = [
+        ffmpeg, "-nostdin", "-protocol_whitelist", "pipe", "-f", "png_pipe", "-i", "pipe:0", "-frames:v", "1", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-threads", "2",
+        "-preset", "ultrafast", "-profile:v", "baseline", "-f", "h264", "pipe:1",
+    ]
+    pipe_through(words, [], png, MAX_PACKET, over)
+}
+
+/// The desktop's own display, read past the sharing that is off now. Only its own socket will do, so the person's screen is never taken.
+priv fn private_display(r: DesktopRoot, d: HostedDesktop) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if r.runtime_dir == "" || d.stream_port == 0 { return .None }
+    let own = "${r.runtime_dir}/nako-waydesk-${d.name}"
+    let socket = nako_agent.text.trim(std.sys.Fs.read_text("$own/display") ?? return .None)
+    if !nako_gateway.text_matches("[a-zA-Z0-9_-]+", socket) { return .None }
+    let dir = "${r.runtime_dir}/w${d.stream_port}"
+    if (std.sys.Fs.resolve("$dir/$socket") ?? return .None) != "$own/$socket" { return .None }
+    let st = std.sys.Fs.stat("$own/$socket") ?? return .None
+    // The type bits of a socket.
+    if (st.mode & 0o170000) != 0o140000 { return .None }
+    .Some(["PATH=/usr/bin:/bin", "XDG_RUNTIME_DIR=$dir", "WAYLAND_DISPLAY=$socket"])
+}
+
+/// Runs a program on `input` and answers what it printed. It is killed after two seconds, past `most` bytes, or once `over`.
+priv fn pipe_through(words: Vec<str>, env: Vec<str>, input: Vec<u8>, most: u64, over: std.tasks.CancelToken) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { std.sys.arg(mut cmd, words[i]) }
+    cmd.env = .Some(env.clone())
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Capture
+    options.stderr = .Null
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    defer std.sys.IoChild.abort(move child)
+    let until = std.sys.Clock.now() + PICTURE_NS
+    let out = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let fed = false
+    let open = true
+    while open {
+        if over.is_cancelled() || std.sys.Clock.now() >= until || out.len() > most { return .None }
+        if sent < input.len() { try { sent += child.write_some(input.view_of()[sent..])? } catch { std.sys.IoError { kind, .. } => if !(kind is .WouldBlock) { return .None } } }
+        if sent == input.len() && !fed { child.close_stdin(); fed = true }
+        open = try { child.read_stdout_within(mut out, if fed { 20_000_000 } else { 1_000_000 })? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    }
+    let exit: Option<std.sys.Exit> = child.wait_within(200_000_000) ?? .None
+    if !(exit is .Some(.Code { code: 0 })) || out.len() == 0 || out.len() > most { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

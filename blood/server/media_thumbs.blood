@@ -1,0 +1,132 @@
+/// Small previews of pictures, videos and sounds, made on a worker with ImageMagick and ffmpeg. Without those there are none, and clients show
+/// the file itself.
+namespace nako_server
+
+priv const THUMB_NS: u64 = 5_000_000_000
+priv const MAX_SOUND: u64 = 1_048_576
+priv const MAX_FRAME: u64 = 8_388_608
+priv const WAVE_BARS: u64 = 256
+priv const PREVIEW_PIXELS: u64 = 33_554_432
+priv const MAX_PREVIEW_IMAGE: u64 = 262_144
+priv const KEPT_PICTURES: u64 = 128
+
+/// A request answered on the main thread, once its body is here.
+pub struct FileWait { conn: http.ConnId, id: u64, route: Route, req: http.Request }
+
+priv fn is_film(kind: str) -> bool { kind == "video/mp4" || kind == "video/quicktime" }
+
+priv fn is_picture(kind: str) -> bool { kind == "image/png" || kind == "image/jpeg" || kind == "image/webp" || kind == "image/bmp" }
+
+/// Moving pictures are left to the client, which would otherwise show one still frame.
+pub fn is_moving(b: Vec<u8>) -> bool {
+    let kind = nako_agent.tools.sniff_image(b)
+    if kind == "image/webp" { return b.len() > 20 && b[12] == 'V' && b[13] == 'P' && b[14] == '8' && b[15] == 'X' && b[20] & 2 != 0 }
+    if kind != "image/png" { return kind == "image/gif" }
+    let at: u64 = 8
+    while at + 8 <= b.len() {
+        if b[at + 4] == 'a' && b[at + 5] == 'c' && b[at + 6] == 'T' && b[at + 7] == 'L' { return true }
+        if b[at + 4] == 'I' && b[at + 5] == 'D' { return false }
+        at += 12 + b[at].to_u64() * 16_777_216 + b[at + 1].to_u64() * 65_536 + b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+    }
+    false
+}
+
+/// At most 512 pixels a side. The file itself never reaches ImageMagick, only the picture read from it here.
+priv fn picture_preview(path: str, st: std.sys.Stat, home: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Random, nako_agent.tools.ToolState } {
+    let key = "${st.dev}:${st.inode}:${st.len}:${st.modified.ns}:${st.changed.ns}"
+    if realm.with_mutex({ mut r => r.previews.find({ p => p.0 == key }) }) is .Some(hit) { return .Some(hit.1.clone()) }
+    let raw = std.sys.Fs.read(path) ?? return .None
+    if is_moving(raw) { return .None }
+    let art = image.decode(raw, image.Caps { max_pixels: PREVIEW_PIXELS }) ?? return .None
+    let (w, h) = fit_inside(art.w, art.h, 512)
+    if w != art.w || h != art.h { art = image.resize(art, w, h) ?? return .None }
+    if nako_agent.tools.sniff_image(raw) == "image/jpeg" { art = turn_photo(art, photo_turn(raw)) }
+    let made = nako_agent.tools.to_webp(image.png_encode(art) ?? return .None, home) ?? return .None
+    if made.len() == 0 || made.len() > MAX_PREVIEW_IMAGE { return .None }
+    realm.with_mutex { mut r =>
+        if r.previews.len() >= KEPT_PICTURES { let _ = (try r.previews.remove(0)).ok() }
+        r.previews.push((key.clone(), made.clone()))
+    }
+    .Some(made)
+}
+
+/// The checked file a preview request is about, or "" when the request isn't for a preview made here.
+pub fn thumb_path(req: http.Request, account: str, realm: std.sync.Shared<std.sync.Mutex<Realm>>, site: Site) -> str needs { sql.Db, Gateway, std.sys.Fs, std.sys.Clock } fails { sql.Error, Refused } {
+    if query_value(req, "thumbnail") != .Some("1") || query_value(req, "download") == .Some("1") { return "" }
+    let kind = guess_type(shown_name(query_value(req, "path") ?? "")) ?? ""
+    if !is_film(kind) && !kind.starts_with("audio/") && !is_picture(kind) { return "" }
+    asked_path(req, account, realm, site)?
+}
+
+/// Runs ffmpeg with the file as its open input, so nothing the file names can make it read another file or address. None on any trouble.
+priv fn run_ffmpeg(path: str, args: Vec<str>, most: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, nako_agent.tools.ToolState } {
+    let program = nako_agent.tools.which("ffmpeg")
+    if program == "" { return .None }
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", r#"exec "$@" < "$NAKO_FILE""#, "sh", program] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.env = .Some(["PATH=/usr/bin:/bin", "NAKO_FILE=$path"])
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Capture
+    options.stderr = .Null
+    options.detached = true
+    options.own_group = true
+    let child = std.sys.spawn_io(cmd, options) ?? return .None
+    let deadline = std.sys.Clock.now() + THUMB_NS
+    let out = std.bytes.Bytes.new()
+    let open = true
+    while open && out.len() <= most && std.sys.Clock.now() < deadline {
+        open = try { child.read_stdout_within(mut out, 20_000_000)? > 0 } catch { std.sys.IoError { kind, .. } => kind is .TimedOut }
+    }
+    let now = std.sys.Clock.now()
+    let ended: Option<std.sys.Exit> = if open || now >= deadline { .None } else { child.wait_within(deadline - now) ?? .None }
+    std.sys.IoChild.abort(move child)
+    if !(ended is .Some(exit) && exit is .Code { code } && code == 0) || out.len() == 0 || out.len() > most { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// How loud each of 256 equal parts is, the loudest being 255, from 16-bit samples.
+priv fn wave_bars(sound: Vec<u8>) -> Vec<u8> {
+    let count = sound.len() / 2
+    let levels: Vec<f64> = []
+    let peak = 1.0
+    for i in 0..WAVE_BARS {
+        let start = i * count / WAVE_BARS
+        let end = std.num.max<u64>(start + 1, (i + 1) * count / WAVE_BARS)
+        let energy = 0.0
+        for j in start..std.num.min<u64>(end, count) {
+            let raw = sound[j * 2].to_i64() + sound[j * 2 + 1].to_i64() * 256
+            let sample = (if raw >= 32_768 { raw - 65_536 } else { raw }).to_f64()
+            energy += sample * sample
+        }
+        let level = (energy / (end - start).to_f64()).sqrt()
+        if level > peak { peak = level }
+        levels.push(level)
+    }
+    [(255.0 * l / peak + 0.5).floor().to_u8() for l in levels]
+}
+
+/// Answers a preview on a worker. The main thread has checked that the chat shows this file.
+pub fn answer_thumb(request: u64, realm: std.sync.Shared<std.sync.Mutex<Realm>>, home: str) -> http.Response needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, nako_agent.tools.ToolState } fails { Refused } {
+    let path = realm.with_mutex({ mut r => r.thumbs.remove(request) }) ?? fail no_file()
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? fail no_file()
+    if !(st.kind is .File) || st.len > MAX_PREVIEW { fail no_file() }
+    let kind = guess_type(path) ?? ""
+    if is_picture(kind) {
+        return http.Response.bytes(200, picture_preview(path, st, home, realm) ?? fail no_file()).with_content_type("image/webp")
+            .with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
+    }
+    let film = is_film(kind)
+    let before: Vec<str> = ["-nostdin", "-protocol_whitelist", "fd"]
+    let more: Vec<str> = if film {
+        ["-f", "mov", "-threads", "1", "-max_pixels", "33554432", "-i", "fd:", "-map", "0:v:0", "-frames:v", "1", "-vf", "scale=440:300:force_original_aspect_ratio=decrease", "-threads", "1", "-f", "mjpeg", "pipe:1"]
+    } else {
+        ["-format_whitelist", "mp3,wav,mov,flac,aac,ogg,aiff", "-threads", "1", "-i", "fd:", "-map", "0:a:0", "-filter_threads", "1", "-af", "aeval=abs(val(ch)):c=same,aformat=channel_layouts=mono,aresample=100", "-fs", "$MAX_SOUND", "-f", "s16le", "pipe:1"]
+    }
+    before.append_move(move more)
+    let made = run_ffmpeg(path, before, if film { MAX_FRAME } else { MAX_SOUND - 1 }) ?? fail no_file()
+    if !film && made.len() < 2 { fail no_file() }
+    http.Response.bytes(200, if film { made } else { wave_bars(made) }).with_content_type(if film { "image/jpeg" } else { "application/octet-stream" })
+        .with_header("Cache-Control", "private, no-store").with_header("X-Content-Type-Options", "nosniff")
+}

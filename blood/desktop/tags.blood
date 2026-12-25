@@ -1,0 +1,257 @@
+/// Chat and group mentions shown as pills, and portal addresses that open inside the window.
+namespace nako_desktop
+
+/// The names behind the ids in a message.
+pub struct Refs {
+    pub origin: str = "",
+    pub titles: Map<str, str> = Map.new(),
+    pub groups: Map<str, ChatGroup> = Map.new(),
+    /// All of the above in one string, to tell when a name changed.
+    pub seen: str = "",
+}
+
+pub enum Target { Chat(str), Group(str), New, Page(str), Doc { id: str, tab: str } }
+
+/// The room a pill takes on each side of its label: padding, and its icon at the left.
+pub const TAG_LEFT: f32 = 24.5
+pub const TAG_RIGHT: f32 = 8.5
+
+pub fn make_refs(s: State) -> Refs {
+    let refs = Refs { origin: s.origin.clone() }
+    for g in s.groups { refs.groups.insert(g.id.clone(), g.clone()) }
+    for list in [s.chats.clone(), s.snoozed.clone(), s.archived.clone()] {
+        for c in list {
+            refs.seen.push("${c.id} ${c.title}\n")
+            refs.titles.insert(c.id.clone(), c.title.clone())
+            if c.group is .Some(g) { refs.groups.insert(g.id.clone(), g.clone()) }
+        }
+    }
+    for g in refs.groups.values_view() { refs.seen.push("${g.id} ${g.name} ${g.color}\n") }
+    refs
+}
+
+/// Whether a message may hold something `tag_runs` turns into a pill.
+pub fn may_tag(text: str) -> bool { text.contains("@session:") || text.contains("@group:") || text.contains("#/c/") || text.contains("#/g/") }
+
+priv fn is_id_byte(c: u8) -> bool { is_alnum(c) || c == '_' || c == '.' || c == '-' }
+
+priv fn is_id(id: str) -> bool {
+    for i in 0..id.len() { if !is_id_byte(id.byte(i)) { return false } }
+    id.len() > 0
+}
+
+priv fn short_id(id: str) -> str { if id.len() > 10 && is_id(id) { "${cut(id, 0, 8)}…" } else { id.clone() } }
+
+/// The `#/…` part of an address of this portal.
+priv fn hash_of(url: str, origin: str) -> Option<str> {
+    if url.starts_with("#/") { return .Some(url.clone()) }
+    if url.starts_with("/#/") { return .Some(cut(url, 1, url.len())) }
+    if origin.len() == 0 || !lower(url).starts_with(lower(origin)) { return .None }
+    let rest = cut(url, origin.len(), url.len())
+    if !rest.starts_with("/") && !rest.starts_with("#") { return .None }
+    let at = rest.find("#/") ?? return .None
+    .Some(cut(rest, at, rest.len()))
+}
+
+/// The page of this window for a settings address, or empty when it has none.
+priv fn page_of(slug: str) -> str {
+    match slug {
+        "nako" => "models",
+        "logs" | "gateway-log" => "context",
+        "general" | "notifications" | "account" | "models" | "errors" | "performance" | "usage" | "context" | "providers" | "secrets" | "mcp" | "modules" | "environments" => slug.clone(),
+        _ => "",
+    }
+}
+
+pub fn target_of(url: str, origin: str) -> Option<Target> {
+    let hash = hash_of(url.trim(), origin) ?? return .None
+    if hash.starts_with("#/c/") { let id = after(hash, "#/c/"); return if is_id(id) { .Some(.Chat(id)) } else { .None } }
+    if hash.starts_with("#/g/") { let id = after(hash, "#/g/"); return if is_id(id) { .Some(.Group(id)) } else { .None } }
+    if hash == "#/new" { return .Some(.New) }
+    if hash == "#/desktops" || hash == "#/settings/desktops" { return .Some(.Page("desktops")) }
+    if hash == "#/requests" { return .Some(.Page("requests")) }
+    if hash == "#/environments" { return .Some(.Page("environments")) }
+    if hash == "#/settings" { return .Some(.Page("general")) }
+    if hash == "#/docs" { return .Some(.Page("context")) }
+    if hash.starts_with("#/settings/") {
+        let page = page_of(after(hash, "#/settings/"))
+        return if page.len() > 0 { .Some(.Page(page)) } else { .None }
+    }
+    if hash.starts_with("#/docs/") {
+        let rest = after(hash, "#/docs/")
+        let mark = rest.find("?") ?? rest.len()
+        let tab: str = ""
+        if mark < rest.len() {
+            for pair in cut(rest, mark + 1, rest.len()).split("&") { if pair.starts_with("tab=") { tab = decoded(cut(pair, 4, pair.len()).replace("+", " ")) } }
+        }
+        return .Some(.Doc { id: decoded(cut(rest, 0, mark)), tab })
+    }
+    .None
+}
+
+priv fn after(text: str, lead: str) -> str { cut(text, lead.len(), text.len()) }
+
+pub fn decoded(text: str) -> str {
+    let out: str = ""
+    if (try std.url.decode_component(text, mut out)).ok() is .None { return text.clone() }
+    out
+}
+
+priv fn pill_for(refs: Refs, group: bool, id: str) -> Run {
+    if group {
+        let known = refs.groups.lookup(id)
+        let name: str = if known is .Some(g) { g.name.trim() } else { "" }
+        return Run { text: if name.len() > 0 { name } else { short_id(id) }, tag: "group ${if known is .Some(g) { g.color.clone() } else { "" }}", link: "#/g/$id" }
+    }
+    let title: str = if refs.titles.lookup(id) is .Some(t) { t.replace("\n", " ").trim() } else { "" }
+    Run { text: if title.len() > 0 { title } else { short_id(id) }, tag: "chat", link: "#/c/$id" }
+}
+
+priv fn pill_of_url(refs: Refs, url: str) -> Option<Run> {
+    match target_of(url, refs.origin) {
+        .Some(.Chat(id)) => .Some(pill_for(refs, false, id)),
+        .Some(.Group(id)) => .Some(pill_for(refs, true, id)),
+        _ => .None,
+    }
+}
+
+/// The mention starting at `at`, and where it ends.
+priv fn mention_at(refs: Refs, text: str, at: u64) -> Option<(Run, u64)> {
+    if at > 0 && (is_alnum(text.byte(at - 1)) || text.byte(at - 1) == '_' || text.byte(at - 1) == '/') { return .None }
+    let rest = cut(text, at, text.len())
+    if rest.starts_with("#/c/") || rest.starts_with("#/g/") {
+        let end: u64 = 4
+        while end < rest.len() && is_id_byte(rest.byte(end)) { end += 1 }
+        while end > 4 && rest.byte(end - 1) == '.' { end -= 1 }
+        if end == 4 { return .None }
+        return .Some((pill_for(refs, rest.starts_with("#/g/"), cut(rest, 4, end)), at + end))
+    }
+    let group = rest.starts_with("@group:")
+    if !group && !rest.starts_with("@session:") { return .None }
+    let from: u64 = if group { 7 } else { 9 }
+    if from >= rest.len() { return .None }
+    let quote = rest.byte(from)
+    let to = from
+    let end = from
+    if quote == '`' || quote == '"' || quote == '\'' {
+        from += 1
+        to = from
+        while to < rest.len() && rest.byte(to) != quote && rest.byte(to) != '\n' { to += 1 }
+        if to == rest.len() || rest.byte(to) != quote { return .None }
+        end = to + 1
+    } else {
+        while to < rest.len() && rest.byte(to) > ' ' && rest.byte(to) < 127 { to += 1 }
+        while to > from && !is_alnum(rest.byte(to - 1)) && rest.byte(to - 1) != '_' && rest.byte(to - 1) != '-' { to -= 1 }
+        end = to
+    }
+    let id = cut(rest, from, to)
+    // Older mentions put a profile name before the id.
+    let slash = id.find("/") ?? id.len()
+    if slash < id.len() { id = cut(id, slash + 1, id.len()) }
+    if !is_id(id) { return .None }
+    .Some((pill_for(refs, group, id), at + end))
+}
+
+/// A mention in a draft, over the bytes that name it. It reads, moves and deletes as one character.
+/// `run` holds as much of `name` as fits on a line.
+pub struct Pill { pub from: u64, pub to: u64, pub name: str, pub run: Run, pub wide: f32 = 0.0 }
+
+/// The mentions in a draft whose names are known.
+pub fn mentions_in(refs: Refs, text: str) -> Vec<Pill> {
+    let out: Vec<Pill> = []
+    if !text.contains("@session:") && !text.contains("@group:") { return out }
+    let at: u64 = 0
+    while at < text.len() {
+        let linked = at > 1 && text.byte(at - 1) == '(' && text.byte(at - 2) == ']'
+        if text.byte(at) == '@' && !linked && mention_at(refs, text, at) is .Some(found) {
+            let id = cut(found.0.link, 4, found.0.link.len())
+            let name: str = if found.0.tag == "chat" { refs.titles.lookup(id) ?? "" } else if refs.groups.lookup(id) is .Some(g) { g.name.clone() } else { "" }
+            if name.trim().len() > 0 { out.push(Pill { from: at, to: found.1, name: found.0.text.clone(), run: found.0.clone() }) }
+            at = found.1
+        } else { at += 1 }
+    }
+    out
+}
+
+/// Turns the mentions and chat addresses in `runs` into pills.
+pub fn tag_runs(refs: Refs, runs: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let last: str = ""
+    for run in runs {
+        if run.link.len() > 0 {
+            let pill = pill_of_url(refs, run.link)
+            // A link's label may be several runs, which make one pill.
+            if pill is .Some(p) { if last != run.link { out.push(p.clone()) } } else { out.push(run.clone()) }
+            last = run.link.clone()
+            continue
+        }
+        last = ""
+        if run.code || !may_tag(run.text) { out.push(run.clone()); continue }
+        let from: u64 = 0
+        let at: u64 = 0
+        while at < run.text.len() {
+            let c = run.text.byte(at)
+            if (c == '@' || c == '#') && mention_at(refs, run.text, at) is .Some(found) {
+                if at > from { out.push(Run { text: cut(run.text, from, at), ..run.clone() }) }
+                out.push(found.0.clone())
+                at = found.1
+                from = at
+            } else { at += 1 }
+        }
+        if from < run.text.len() { out.push(Run { text: cut(run.text, from, run.text.len()), ..run.clone() }) }
+    }
+    out
+}
+
+pub fn open_target(mut s: State, target: Target) -> Vec<Ask> needs { std.sys.Clock } {
+    // Groups, requests and documents are the owner's.
+    let owners = match target { .Group(_) | .Doc { .. } => true, .Page(tab) => tab == "requests", _ => false }
+    if owners && has_connections(s) { return [] }
+    match target {
+        .Chat(id) => return act(mut s, .Pick(id.clone())),
+        .Group(id) => {
+            for list in [s.groups.clone(), [g.clone() for c in s.chats if c.group is .Some(g)]] {
+                for g in list { if g.id == id && g.lead_session is .Some(lead) && lead.len() > 0 { return act(mut s, .Pick(lead.clone())) } }
+            }
+        },
+        .New => return act(mut s, .NewChat),
+        .Page(tab) => return act(mut s, .Tab(tab.clone())),
+        .Doc { id, tab } => {
+            let asks = act(mut s, .Tab("context"))
+            if id.len() > 0 { asks.append_move(act(mut s, .OpenDoc { id: id.clone(), tab: tab.clone() })) }
+            return asks
+        },
+    }
+    []
+}
+
+pub fn draw_tag(s: State, mut v: ui.View<Msg>, ix: u64, run: Run, size: f32, plain: bool, on: u32) needs { Theme } {
+    let st = v.style(ui.Style { radius: 10.0, bg: if plain { .None } else { edge_on(on, 0.11) }, hover_bg: edge_on(on, 0.17) })
+    v.row_ix(ix, ui.Box { w: .Hug, pad: ui.Insets.xy(1.0, 0.0) }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: st, pad: ui.Insets.xy(7.5, 0.0) }) { mut v =>
+            v.on_click(.OpenLink(run.link.clone()))
+            v.row("mark", ui.Box { w: .Fixed(16.0), h: .Fixed(13.0), align: .Center }) { mut v =>
+                if run.tag == "chat" { icon_in(s, mut v, "icon", "message_square", 11.0, 0.56) } else {
+                    v.rect("swatch", ui.Box { w: .Fixed(8.4), h: .Fixed(8.4), style: v.style(ui.Style { bg: ink(group_ink(cut(run.tag, "group ".len(), run.tag.len()))), radius: 2.5 }) })
+                }
+            }
+            words_in(mut v, "name", run.text, size, SANS_MEDIUM, TEXT)
+        }
+    }
+}
+
+/// The room before a pill's label in the message box: its margin, its padding and its icon.
+pub const BOX_TAG_LEFT: f32 = 23.4
+
+pub fn draw_box_tag(s: State, mut v: ui.View<Msg>, ix: u64, run: Run, chosen: bool) needs { Theme } {
+    v.row_ix(ix, ui.Box { w: .Hug, h: .Fill, pad: ui.Insets.xy(1.0, 0.0) }) { mut v =>
+        v.row("pill", ui.Box { w: .Hug, h: .Fill, align: .Center, style: v.style(ui.Style { radius: 8.75, bg: if chosen { chosen_ink(.Some(0.11)) } else { edge_on(CARD, 0.11) } }), pad: ui.Insets.xy(7.5, 0.0) }) { mut v =>
+            v.row("mark", ui.Box { w: .Fixed(14.9), h: .Fixed(12.0), align: .Center, pad: ui.Insets { left: 1.6, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                if run.tag == "chat" { icon_in(s, mut v, "icon", "message_square", 9.6, 0.56) } else {
+                    v.rect("swatch", ui.Box { w: .Fixed(7.8), h: .Fixed(7.8), style: v.style(ui.Style { bg: ink(group_ink(cut(run.tag, "group ".len(), run.tag.len()))), radius: 2.3 }) })
+                }
+            }
+            words_in(mut v, "name", run.text, EDIT_PT, SANS_MEDIUM, TEXT)
+        }
+    }
+}

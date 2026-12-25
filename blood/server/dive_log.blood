@@ -1,0 +1,28 @@
+/// One private file per call to the owner's own computer, kept only while they save call logs. Each line is a JSON object.
+namespace nako_server
+
+pub struct DiveLog { priv folder: str, priv file: str, priv failed: bool = false }
+
+pub fn DiveLog.new(home: str, started_ms: i64) -> DiveLog needs { std.sys.Random } {
+    let folder = "$home/dive-calls"
+    let at = nako_gateway.iso_time(started_ms).replace("+00:00", "Z").replace(":", "-")
+    DiveLog { file: "$folder/$at-${nako_agent.text.head(nako_agent.tools.random_name(), 8)}.jsonl", folder }
+}
+
+/// Keeps nothing.
+pub fn DiveLog.off() -> DiveLog { DiveLog { folder: "", file: "", failed: true } }
+
+/// A full disk must not end the call, so the first failure only stops the log.
+pub fn DiveLog.add(mut l: DiveLog, kind: str, data: Option<std.json.Value>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if l.failed { return }
+    let line = std.json.object()
+    line.push("at", nako_gateway.json_str(nako_gateway.iso_time(std.sys.Clock.wall().ns / 1_000_000).replace("+00:00", "Z")))
+    line.push("kind", nako_gateway.json_str(kind))
+    if data is .Some(d) { line.push("data", d.clone()) }
+    try {
+        if !std.sys.Fs.exists(l.folder)? { std.sys.Fs.create_dir_mode(l.folder, 0o700)? }
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(l.file), .Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "${line.finish().encode()}\n")?
+    } catch { _ => { l.failed = true; std.sys.Stdio.eprintln("Couldn't save the Dive call log.") } }
+}

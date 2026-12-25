@@ -1,0 +1,15 @@
+/// The real SQLite library behind `sql.Db`. Run fetch.sh once to get its source.
+Package {
+    name: "nako_sqlite"
+    version: "0.1.0"
+    deps: [Dep { name: "sql", source: .Blood, caps: [.Clock] }]
+    ffi: Ffi {
+        symbols: ["nsq_*"]
+        linux: Link {
+            c_sources: ["shim.c"]
+            c_flags: ["-O2", "-DSQLITE_THREADSAFE=1", "-DSQLITE_ENABLE_COLUMN_METADATA"]
+            lib_dirs: ["."]
+            libs: ["nako_sqlite3", "m"]
+        }
+    }
+}

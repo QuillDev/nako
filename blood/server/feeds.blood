@@ -1,0 +1,115 @@
+/// Reads and small writes that need only the databases: errors, timings, votes, the inbox and push subscriptions.
+namespace nako_server
+
+@derive(std.Json)
+priv struct ReplyVote { row_id: i64, vote: i32 }
+
+@derive(sql.Row)
+priv struct VoteRow { message_id: str, vote: i32 }
+
+@derive(std.Json)
+priv struct PushKeys { p256dh: str, auth: str }
+
+@derive(std.Json)
+priv struct PushSubscription { endpoint: str, @std.Json(rename: "expirationTime") expires: Option<f64>, keys: PushKeys }
+
+/// A JavaScript-safe positive whole number, or none.
+pub fn whole(raw: str) -> Option<i64> {
+    if raw.len() == 0 || raw.len() > 16 { return .None }
+    for i in 0..raw.len() { if raw.byte(i) < '0' || raw.byte(i) > '9' { return .None } }
+    let n = std.num.parse_i64(raw) ?? return .None
+    if n >= 9_007_199_254_740_992 { .None } else { .Some(n) }
+}
+
+priv fn errors_reply(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+    let before: Option<i64> = match query_value(req, "before") {
+        .Some(raw) => {
+            let n = whole(raw) ?? 0
+            if n == 0 { fail refuse("Invalid error cursor") }
+            .Some(n)
+        }
+        .None => .None,
+    }
+    json_reply(nako_agent.db.agent_errors("default", before, query_value(req, "shell") != .Some("0"))?)
+}
+
+/// Searches and error pages can read the whole database, so they run on workers, each with a connection of its own.
+pub fn answer_long_read(route: Route, req: http.Request, site: Site) -> http.Response needs { nako_sqlite.C, std.sys.Stdio } fails { Refused } {
+    try {
+        provide { nako_sqlite.OpenAs(site.db, true) } {
+            if route is .Errors { errors_reply(req)? } else { json_reply(nako_agent.db.search_portal_sessions(query_value(req, "q") ?? "", "default", 20)?) }
+        }
+    } catch {
+        Refused { status, message } => fail Refused { status, message },
+        err => {
+            std.sys.Stdio.eprintln("portal: ${if route is .Errors { "/api/errors" } else { "/api/search" }} failed: ${std.text.show(err)}")
+            http.Response.text(500, "500 Internal Server Error\n\nServer got itself in trouble")
+        }
+    }
+}
+
+/// The `before` time to page back from.
+pub fn time_cursor(req: http.Request, wrong: str) -> Option<f64> fails { Refused } {
+    let raw = query_value(req, "before") ?? ""
+    if raw == "" { return .None }
+    let at = std.num.parse_f64(nako_agent.text.trim(raw)) ?? 0.0
+    if !(at > 0.0 && at < 9_007_199_254_740_992.0) { fail refuse(wrong) }
+    .Some(at)
+}
+
+priv fn timings_reply(req: http.Request) -> http.Response needs { sql.Db } fails { sql.Error, Refused } {
+    let session = query_value(req, "session") ?? ""
+    let before = time_cursor(req, "Invalid timings request")?
+    if nako_agent.text.count_chars(session) > 200 { fail refuse("Invalid timings request") }
+    json_reply(turn_timings(if session == "" { .None } else { .Some(session) }, before)?)
+}
+
+priv fn cast_vote(session: str, req: http.Request) needs { sql.Db, std.sys.Clock } fails { sql.Error, Refused } {
+    let body = read_body<ReplyVote>(req, "Give a reply and a vote")?
+    if body.vote < -1 || body.vote > 1 { fail refuse("Give a reply and a vote") }
+    if owner_session(session)? is .None { fail refuse("No chat with that id") }
+    let row = body.row_id
+    if sql"SELECT id FROM messages WHERE id = $row AND session_id = $session AND role = 'assistant'".scalar_opt<i64>()? is .None { fail refuse("No reply with that id in this chat") }
+    let message = "$row"
+    if body.vote == 0 {
+        let _ = sql"DELETE FROM reply_votes WHERE platform = 'portal' AND channel = $session AND message_id = $message AND voter = 'owner'".exec()?
+        return
+    }
+    let now = nako_agent.db.now()
+    let _ = sql"INSERT INTO reply_votes (platform, channel, message_id, voter, voter_name, profile, vote, session_id, row_id, text, voted_at) SELECT 'portal', $session, $message, 'owner', 'You', 'default', ${body.vote}, $session, id, content, $now FROM messages WHERE id = $row ON CONFLICT(platform, channel, message_id, voter) DO UPDATE SET vote = excluded.vote, voted_at = excluded.voted_at, voter_name = excluded.voter_name".exec()?
+}
+
+priv fn votes_reply(session: str) -> http.Response needs { sql.Db } fails { sql.Error } {
+    let out: Map<str, i32> = Map.new()
+    if owner_session(session)?.is_some() {
+        for v in sql"SELECT message_id, vote FROM reply_votes WHERE platform = 'portal' AND channel = $session".query_as<VoteRow>()? { out.insert(v.message_id.clone(), v.vote) }
+    }
+    json_reply(out)
+}
+
+priv fn subscribe_push(req: http.Request) needs { PortalStore, std.sys.Clock } fails { sql.Error, Refused } {
+    let wrong = "That isn't a push subscription"
+    let given = read_body<PushSubscription>(req, wrong)?
+    let url = std.url.parse(given.endpoint) ?? fail refuse(wrong)
+    if url.scheme != "https" || given.keys.p256dh == "" || given.keys.auth == "" { fail refuse(wrong) }
+    PortalStore.add_push(given.endpoint, std.json.encode(given.keys), nako_agent.db.now())?
+}
+
+pub fn answer_feed(route: Route, req: http.Request) -> http.Response needs { sql.Db, PortalStore, Gateway, std.sys.Clock } fails { sql.Error, Refused } {
+    match route {
+        .Inbox => return json_reply(PortalStore.inbox()?),
+        .PushSubscribe => { subscribe_push(req)?; return ok_reply() }
+        _ => {}
+    }
+    if !Gateway.online() { fail offline() }
+    match route {
+        .Timings => timings_reply(req)?,
+        .Timeline => {
+            let id = whole(path_param(req)) ?? fail refuse("Invalid turn")
+            json_reply(turn_timeline(id)? ?? fail Refused { status: 404, message: "No timing saved for that turn" })
+        }
+        .Votes => votes_reply(session_param(req)?)?,
+        .Vote => { cast_vote(session_param(req)?, req)?; ok_reply() }
+        _ => fail Refused { status: 404, message: "" },
+    }
+}

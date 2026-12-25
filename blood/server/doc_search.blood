@@ -1,0 +1,115 @@
+/// Search over synced documents.
+namespace nako_server
+
+@derive(std.Json)
+priv struct DocHit {
+    doc_id: str, name: str, doc_type: str, folder_path: str, location: str, heading: str, tab: str,
+    row_start: Option<i64>, row_end: Option<i64>, snippet: str,
+}
+
+@derive(std.Json)
+pub struct DocHits { query: str, results: Vec<DocHit> }
+
+pub struct DocRules {
+    priv tab: regex.PcreMatcher, priv heading: regex.PcreMatcher, priv part: regex.PcreMatcher, priv escaped: regex.PcreMatcher,
+    priv formula: regex.PcreMatcher, priv quote: regex.PcreMatcher, priv hashes: regex.PcreMatcher,
+}
+
+pub fn DocRules.compile() -> DocRules fails { regex.Refused } {
+    DocRules {
+        tab: regex.compile_pcre(r#"(?i)^Tab:\s*(.+?),\s*Rows?\s*(\d+)(?:\s*-\s*(\d+))?$"#)?,
+        heading: regex.compile_pcre(r#"(?i)^Heading:\s*(.+)$"#)?,
+        part: regex.compile_pcre(r#"(?i)\s*\(part \d+\)\s*$"#)?,
+        escaped: regex.compile_pcre(r##"\\([\\`*_{}\[\]()#+\-.!$])"##)?,
+        formula: regex.compile_pcre(r#"\s*\[=[^\]]*\]"#)?,
+        quote: regex.compile_pcre(r#"(?m)^\s*>\s?"#)?,
+        hashes: regex.compile_pcre(r##"(?m)^#+\s*"##)?,
+    }
+}
+
+// Results
+
+/// `text` with every match replaced by its first group, or removed when `keep` is false.
+pub fn replaced(m: regex.PcreMatcher, text: str, keep: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while m.captures_at(text, at) is .Some(groups) {
+        let .Some(hit) = groups[0] else { break }
+        if hit.hi <= at { break }
+        out.push(text[at..hit.lo])
+        if keep { if groups[1] is .Some(g) { out.push(text[g.lo..g.hi]) } }
+        at = hit.hi
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn plain_location(rules: DocRules, raw: str) -> str {
+    nako_agent.text.trim(replaced(rules.part, replaced(rules.escaped, raw, true).replace("**", ""), false))
+}
+
+priv fn clean_doc_snippet(rules: DocRules, raw: str) -> str {
+    let text = replaced(rules.escaped, replaced(rules.formula, raw, false), true).replace("**", "")
+    nako_agent.text.squash(replaced(rules.hashes, replaced(rules.quote, text, false), false))
+}
+
+priv fn place_hit(rules: DocRules, raw: str, mut hit: DocHit) {
+    let text = nako_agent.text.trim(raw)
+    if rules.tab.captures_at(text, 0) is .Some(g) {
+        let part = [if s is .Some(x) { text[x.lo..x.hi].clone() } else { "" } for s in g]
+        let start = std.num.parse_i64(part[2]) ?? 0
+        let end = if part[3] == "" { start } else { std.num.parse_i64(part[3]) ?? start }
+        hit.tab = nako_agent.text.trim(part[1])
+        hit.location = "${hit.tab} · rows $start-$end"
+        hit.row_start = .Some(start)
+        hit.row_end = .Some(end)
+        return
+    }
+    if rules.heading.captures_at(text, 0) is .Some(g) {
+        if g[1] is .Some(x) { hit.heading = plain_location(rules, text[x.lo..x.hi]) }
+        hit.location = hit.heading.clone()
+        return
+    }
+    hit.location = plain_location(rules, text)
+}
+
+@derive(sql.Row)
+priv struct MatchRow { doc_id: str, location: str, name: str, doc_type: str, folder_path: str, snippet: str }
+
+@derive(sql.Row)
+priv struct TitleRow { doc_id: str, name: str, doc_type: str, folder_path: str }
+
+pub fn search_docs(store: str, rules: DocRules, query: str, limit: u64) -> DocHits needs { nako_sqlite.C, std.sys.Fs } fails { sql.Error } {
+    let path = "$store/index.sqlite"
+    if query == "" || !is_there(path) { return DocHits { query: query.clone(), results: [] } }
+    provide { nako_sqlite.OpenAs(path, true) } { DocHits { query: query.clone(), results: find_docs(rules, query, limit)? } }
+}
+
+/// The best matches first, then documents whose name holds the query.
+priv fn find_docs(rules: DocRules, query: str, limit: u64) -> Vec<DocHit> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<DocHit> = []
+    let seen: Set<str> = Set.new()
+    let wanted = nako_agent.text.fts_match(query)
+    let most = limit.to_i64()
+    if wanted != "" {
+        for row in sql"SELECT c.doc_id AS doc_id, c.location AS location, d.name AS name, d.doc_type AS doc_type, d.folder_path AS folder_path, snippet(chunks_fts, 3, '<<', '>>', '...', 24) AS snippet FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid JOIN docs d ON d.doc_id = c.doc_id WHERE chunks_fts MATCH $wanted AND d.trashed = 0 ORDER BY bm25(chunks_fts, 4.0, 2.0, 3.0, 1.0) LIMIT $most".query_as<MatchRow>()? {
+            let _ = seen.insert(row.doc_id.clone())
+            let hit = DocHit {
+                doc_id: row.doc_id.clone(), name: row.name.clone(), doc_type: row.doc_type.clone(), folder_path: row.folder_path.clone(),
+                location: "", heading: "", tab: "", row_start: .None, row_end: .None, snippet: clean_doc_snippet(rules, row.snippet),
+            }
+            place_hit(rules, row.location, mut hit)
+            out.push(hit)
+        }
+    }
+    if out.len() >= limit { return out }
+    let named = "%${std.text.lower(query).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%"
+    for row in sql"SELECT doc_id, name, doc_type, folder_path FROM docs WHERE trashed = 0 AND lower(name) LIKE $named ESCAPE '\\' ORDER BY name LIMIT $most".query_as<TitleRow>()? {
+        if out.len() >= limit || !seen.insert(row.doc_id.clone()) { continue }
+        out.push(DocHit {
+            doc_id: row.doc_id.clone(), name: row.name.clone(), doc_type: row.doc_type.clone(), folder_path: row.folder_path.clone(),
+            location: "", heading: "", tab: "", row_start: .None, row_end: .None, snippet: "",
+        })
+    }
+    out
+}

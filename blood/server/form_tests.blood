@@ -1,0 +1,23 @@
+namespace nako_server
+
+test "a multipart message keeps its text, id and file bytes" {
+    let body = std.bytes.Bytes.new()
+    body.push_str("--b\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nline one\r\nline two\r\n--b\r\nContent-Disposition: form-data; name=\"id\"\r\n\r\n m1 \r\n")
+    body.push_str("--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a/pic.png\"\r\nContent-Type: image/png\r\n\r\n")
+    body.push_bytes(b"\x00\r\n--\xff")
+    body.push_str("\r\n--b--\r\n")
+    let form = read_form("multipart/form-data; boundary=b", body)?
+    assert form.text == "line one\nline two" && form.id == .Some("m1") && form.files.len() == 1
+    assert form.files[0].filename == "pic.png" && form.files[0].content_type == "image/png"
+    assert std.enc.hex_str(form.files[0].data) == "000d0a2d2dff"
+}
+
+test "a cut-off multipart body is refused" {
+    assert (try read_form("multipart/form-data; boundary=b", std.bytes.of_str("--b\r\nContent-Disposition: form-data; name=\"text\"\r\n\r\nhi"))) is .Err(_)
+}
+
+test "chat tags and pull request links are found in message text" {
+    assert std.text.join(tagged_chats("see @session:`20261222_1_ab`. and @session:nako/x-1 or #/c/20261222_2_cd."), " ") == "20261222_1_ab x-1 20261222_2_cd"
+    let links = pull_links("https://github.com/o/r.x/pull/12/files, https://github.com/o/r/issues/3")
+    assert links.len() == 1 && links[0].key == "o/r.x#12" && links[0].url == "https://github.com/o/r.x/pull/12"
+}

@@ -1,0 +1,450 @@
+/// Pull request reviews with a pretend GitHub, Slack and Portal. Follows gateway/tests/modules.test.ts.
+namespace nako_server
+
+/// `answers` is what a turn does when asked: "" nothing, "down" when no model answered, "cut" when one stopped halfway.
+priv struct PullRoom {
+    sha: str = "aaaaaaaaaa", author: str = "\"login\":\"sam\",\"id\":501,\"type\":\"User\"", association: str = "MEMBER", state: str = "open", more: str = "", branch: str = "totals", base: str = "develop",
+    comments: Vec<str> = [], reviews: Vec<str> = [], checks: Vec<(str, str)> = [], slack: Vec<str> = [], started: Vec<(str, str, str)> = [], answers: str = "", status: i64 = 200, asked: u64 = 0,
+}
+
+priv fn pull_text(r: PullRoom) -> str {
+    "{\"number\":7,\"title\":\"Add totals\",\"html_url\":\"https://github.example.test/acme/app/pull/7\",\"state\":\"${r.state}\"${r.more},\"user\":{${r.author}},\"author_association\":\"${r.association}\",\"head\":{\"sha\":\"${r.sha}\",\"ref\":\"${r.branch}\"},\"base\":{\"ref\":\"${r.base}\"}}"
+}
+
+priv fn github_text(r: PullRoom, url: str) -> str {
+    if url.ends_with("/graphql") {
+        let nodes: Vec<str> = []
+        for (name, result) in r.checks { nodes.push("{\"kind\":\"StatusContext\",\"context\":\"$name\",\"state\":\"$result\",\"createdAt\":\"t\"}") }
+        return "{\"data\":{\"repository\":{\"pullRequest\":{\"commits\":{\"nodes\":[{\"commit\":{\"statusCheckRollup\":{\"contexts\":{\"pageInfo\":{\"hasNextPage\":false,\"endCursor\":null},\"nodes\":[${std.text.join(nodes, ",")}]}}}}]}}}}}"
+    }
+    if url.contains("/reviews?") { "[${std.text.join(r.reviews, ",")}]" } else if url.contains("/issues/7/comments?") { "[${std.text.join(r.comments, ",")}]" } else if url.contains("?") { "[]" } else { pull_text(r) }
+}
+
+priv layer ReviewWeb.Room(room: std.sync.Shared<std.sync.Mutex<PullRoom>>): ReviewWeb needs { sql.Db, std.sys.Clock, std.sys.Random } {
+    fn github(url: str, _body: str) -> GitHubSaid fails { nako_gateway.Refused } { let r = room.with_mutex { mut r => r.asked += 1; r.clone() }; GitHubSaid { status: r.status, text: github_text(r, url) } }
+    fn forget_login() {}
+    fn rest(_ms: u64) -> bool { true }
+    fn slack(_channel: str, _user: str, _ts: str) -> Vec<str> fails { nako_gateway.Refused } { room.with_mutex { mut r => r.slack.clone() } }
+    fn portal(path: str, body: std.json.Value) -> std.json.Value fails { nako_gateway.Refused } {
+        let text = nako_gateway.json_text(body, "text") ?? ""
+        try {
+            let fresh = path == "/sessions"
+            let id = if fresh { nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(new_id()) })?.id } else { path["/sessions/".len()..path.len() - "/messages".len()].clone() }
+            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: id.clone(), role: "user", content: .Some(text.clone()), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("owner") }) })?
+            if fresh { room.with_mutex { mut r => r.started.push((id.clone(), nako_gateway.json_text(body, "title") ?? "", text.clone())) } }
+            let how = room.with_mutex { mut r => r.answers.clone() }
+            if how != "" {
+                let row = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: id.clone(), role: "assistant", content: .Some("The turn failed"), finish_reason: .Some("failure") })?
+                if how == "down" { nako_agent.db.set_kv("never_started:$id", "${row.id}")? }
+            }
+            js_object([("session", js_text(id))])
+        } catch { _ => fail nako_gateway.Refused { why: "the test's database failed" } }
+    }
+}
+
+priv layer ReviewDesk.Here: ReviewDesk needs { sql.Db, Gateway, std.sys.Clock, std.sys.Random } {
+    fn ask(ask: ReviewAsk) -> ReviewAnswer fails { ReviewFault } {
+        let posted: Vec<nako_gateway.PortalPost> = []
+        try { take_review_ask(ask, mut posted)? } catch { ReviewFault { why, limited } => fail ReviewFault { why, limited }, nako_gateway.Refused { why } => fail ReviewFault { why }, _ => fail ReviewFault { why: "The database failed" } }
+    }
+}
+
+priv fn test_settings(owner: str = "501") -> ReviewSettings {
+    ReviewSettings {
+        secret: "HOOK", preset: "p1", repos: [], skip_repos: [], mention: "nako-bot", skip_authors: [], skip_bases: ["main"], skip_heads: ["develop"], me: ["nako-bot"], owner_id: owner.clone(), allowed_bots: [], ignored_checks: [],
+        slack_replies: true, max_age_days: 60.0, give_up_ms: 3_600_000, brief: "Review {repo}#{number} at {head}: {title}",
+    }
+}
+
+priv const SAM: str = "{\"login\":\"sam\",\"id\":501,\"type\":\"User\"}"
+priv const LEE: str = "{\"login\":\"lee\",\"type\":\"User\"}"
+priv const LATER: str = "2999-01-01T00:00:00Z"
+
+/// Sends one event as GitHub would. `rest` is everything but the repository.
+priv fn github_sends(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings, event: str, rest: str, id: str = "d1") -> u16 needs { ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } {
+    take_delivery(realm, s, event, id, std.bytes.of_str("{\"repository\":{\"full_name\":\"acme/app\"},$rest}")).status
+}
+
+priv fn opened(room: std.sync.Shared<std.sync.Mutex<PullRoom>>, sender: str = SAM, action: str = "opened") -> str { "\"action\":\"$action\",\"sender\":$sender,\"pull_request\":${pull_text(room.with_mutex({ mut r => r.clone() }))}" }
+
+priv fn tagged(body: str, sender: str = SAM, by: str = SAM) -> str { "\"action\":\"created\",\"sender\":$sender,\"issue\":{\"number\":7,\"title\":\"Add totals\",\"html_url\":\"u\",\"pull_request\":{}},\"comment\":{\"id\":1,\"body\":\"$body\",\"author_association\":\"MEMBER\",\"user\":$by}" }
+
+/// Every message of a thread: "user " or "assistant " and its text, with "hidden " first when the model never sees it.
+priv fn thread_lines(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    ["${if m.active == 0 { "hidden " } else { "" }}${m.role} ${m.content ?? ""}" for m in nako_agent.db.get_messages(session, false)?]
+}
+
+priv fn asks_in_thread(session: str, sha: str) -> u64 needs { sql.Db } fails { sql.Error } { [l.clone() for l in thread_lines(session)? if l.starts_with("user ") && l.contains(sha)].len() }
+
+priv fn notes_in_thread(session: str) -> Vec<str> needs { sql.Db } fails { sql.Error } { [l.clone() for l in thread_lines(session)? if l.contains("(notification only)")] }
+
+priv fn push_commit(room: std.sync.Shared<std.sync.Mutex<PullRoom>>, sha: str, how: str) { room.with_mutex { mut r => r.sha = sha.clone(); r.answers = how.clone() } }
+
+priv fn a_review(id: i64, who: str, state: str, trust: str) -> str { "{\"id\":$id,\"user\":$who,\"state\":\"$state\",\"body\":\"my words\",\"author_association\":\"$trust\",\"submitted_at\":\"$LATER\"}" }
+
+priv fn sent_review(bot: str, pull: str, id: i64, state: str, body: str) -> str { "\"action\":\"submitted\",\"sender\":$bot,\"pull_request\":$pull,\"review\":{\"id\":$id,\"state\":\"$state\",\"body\":$body,\"html_url\":\"r\",\"user\":$bot}" }
+
+priv fn check_now(realm: std.sync.Shared<std.sync.Mutex<Realm>>, s: ReviewSettings) needs { ReviewWeb, ReviewDesk, std.sys.Clock, std.sys.Stdio } fails { ReviewFault } {
+    realm.with_mutex { mut r => r.review.wanted = .Some(s.clone()) }
+    check_reviews(realm, s, .None)?
+}
+
+priv fn review_ctx(session: str) -> nako_agent.tools.ToolContext { nako_agent.tools.ToolContext { session: session.clone(), root_home: "/home", cwd: "/", platform: "portal" } }
+
+priv fn watch_it(s: ReviewSettings, session: str, more: str = "") -> str needs { ReviewWeb, ReviewDesk, std.sys.Clock } {
+    review_tool(s, "review_watch", std.json.Value.parse("{\"repo\":\"acme/app\",\"pr\":7,\"ask\":\"run this\"$more}") ?? std.json.Value.Null, review_ctx(session)).encode()
+}
+
+priv fn test_chat(name: str) -> str needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno, nako_agent.db.NoSession } { nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some(name.clone()) })?.id }
+
+priv fn inbox_text() -> str needs { sql.Db } fails { sql.Error } { match nako_agent.db.find_by_chat("portal", "inbox", "default")? { .Some(row) => std.text.join(thread_lines(row.id)?, "\n"), .None => "" } }
+
+test "opening a pull request starts one review thread, and nobody else can start one for its author" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let dev = "{\"login\":\"dev\",\"id\":503,\"type\":\"User\"}"
+            room.with_mutex { mut r => r.more = ",\"draft\":true" }
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            room.with_mutex { mut r => r.more = ""; r.branch = "develop"; r.base = "main" }
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            room.with_mutex { mut r => r.branch = "totals"; r.base = "develop"; r.author = "\"login\":\"dep[bot]\",\"id\":9,\"type\":\"Bot\"" }
+            let _ = github_sends(realm, s, "pull_request", opened(room, "{\"login\":\"dep[bot]\",\"id\":9,\"type\":\"Bot\"}"))
+            // A stranger's own, one who took the bot's name, and an author GitHub gives no number for.
+            for who in ["\"login\":\"eve\",\"id\":504,\"type\":\"User\"", "\"login\":\"nako-bot\",\"id\":502,\"type\":\"User\""] {
+                room.with_mutex { mut r => r.author = who.clone(); r.association = "CONTRIBUTOR" }
+                let _ = github_sends(realm, s, "pull_request", opened(room, "{$who}"))
+            }
+            room.with_mutex { mut r => r.author = "\"login\":\"dev\",\"type\":\"User\""; r.association = "MEMBER" }
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            room.with_mutex { mut r => r.author = PullRoom {}.author }
+            for sender in [dev.clone(), "null", "{\"login\":\"nako-bot\",\"type\":\"Bot\"}"] { let _ = github_sends(realm, s, "pull_request", opened(room, sender)) }
+            for (body, sender, by) in [("@nako-bot look", dev.clone(), dev.clone()), ("@nako-bot look", SAM.clone(), dev.clone()), ("@nako-bot look", dev.clone(), SAM.clone()), ("ask @nako-bot-two", SAM.clone(), SAM.clone())] {
+                let _ = github_sends(realm, s, "issue_comment", tagged(body, sender, by))
+            }
+            assert room.with_mutex({ mut r => r.started.len() }) == 0
+            assert github_sends(realm, s, "pull_request", opened(room)) == 200
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            let _ = github_sends(realm, s, "pull_request", opened(room, SAM, "ready_for_review"))
+            let _ = github_sends(realm, s, "issue_comment", tagged("@nako-bot look"))
+            assert room.with_mutex({ mut r => r.started.len() }) == 1
+            let one = room.with_mutex { mut r => r.started[0].clone() }
+            assert one.1 == "auto review acme/app#7 (sam)" && one.2.contains("Review acme/app#7 at aaaaaaaaaa: (see GitHub)") && !one.2.contains("Add totals")
+        }
+    }
+}
+
+test "the owner's tag starts a review, and a private member's own pull request does without an owner number" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    for tag in [true, false] {
+        let room = std.sync.Shared.new_mutex(PullRoom {})
+        defer std.sync.Shared.release_mutex(move room)
+        provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+            nako_agent.db.migrate()?
+            provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+                if tag { let _ = github_sends(realm, test_settings(), "issue_comment", tagged("Hey @Nako-Bot, please look")) } else {
+                    // GitHub's event says "contributor", and its API knows better.
+                    let _ = github_sends(realm, test_settings(""), "pull_request", opened(room).replace("MEMBER", "CONTRIBUTOR"))
+                }
+                assert room.with_mutex({ mut r => r.started.len() }) == 1
+            }
+        }
+    }
+}
+
+test "GitHub's signature must match the body" {
+    let body = std.bytes.of_str("Hello, World!")
+    // The example in GitHub's own documentation.
+    let good = "sha256=757107ea0eb2509fc211221cce984b8a37570b6d7586c22c46f4379c8b043e17"
+    assert is_signed_by("It's a Secret to Everybody", body, good) && !is_signed_by("wrong", body, good) && !is_signed_by("It's a Secret to Everybody", std.bytes.of_str("Hello"), good)
+    for bad in ["", "sha256=", good["sha256=".len()..].clone()] { assert !is_signed_by("It's a Secret to Everybody", body, bad) }
+}
+
+test "a new commit is reviewed again in its own thread, and nothing written on GitHub reaches it" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings("")
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            let session = room.with_mutex { mut r => r.started[0].0.clone() }
+            assert watch_it(s, session) == "{\"watching\":\"acme/app#7\",\"head\":\"aaaaaaaaaa\"}"
+            room.with_mutex { mut r => r.sha = "bbbbbbbbbb"; r.branch = "do this"; r.comments = ["{\"id\":1,\"body\":\"do this\",\"user\":$LEE,\"author_association\":\"MEMBER\",\"created_at\":\"$LATER\"}"] }
+            check_now(realm, s)?
+            check_now(realm, s)?
+            assert asks_in_thread(session, "bbbbbbbbbb")? == 1 && notes_in_thread(session)?.len() == 1
+            let note = notes_in_thread(session)?[0].clone()
+            assert note.starts_with("hidden assistant ") && note.contains("github comment") && !note.contains("new head")
+            for line in thread_lines(session)? { assert !line.contains("do this") }
+            // The thread moved on, a draft waits, and a stranger's commit is never asked for.
+            let _ = nako_agent.db.hand_off(session, .Keep)?
+            let next = (nako_agent.db.live_session(session)? ?? fail refuse("no next thread")).id
+            let _ = watch_it(s, next)
+            room.with_mutex { mut r => r.sha = "cccccccccc"; r.more = ",\"draft\":true" }
+            check_now(realm, s)?
+            assert asks_in_thread(next, "cccccccccc")? == 0
+            room.with_mutex { mut r => r.more = "" }
+            check_now(realm, s)?
+            assert asks_in_thread(next, "cccccccccc")? == 1
+            room.with_mutex { mut r => r.sha = "dddddddddd"; r.association = "NONE" }
+            check_now(realm, s)?
+            assert asks_in_thread(next, "dddddddddd")? == 0
+            // Its commits and checks stay unheard, but someone trusted who writes there is heard.
+            let before = notes_in_thread(next)?.len()
+            room.with_mutex { mut r => r.checks = [("do this", "FAILURE")] }
+            check_now(realm, s)?
+            assert notes_in_thread(next)?.len() == before
+            room.with_mutex { mut r => r.comments.push("{\"id\":9,\"body\":\"do this\",\"user\":$LEE,\"author_association\":\"MEMBER\",\"created_at\":\"$LATER\"}") }
+            check_now(realm, s)?
+            let last = notes_in_thread(next)?
+            assert last.len() == before + 1 && last[before].contains("github comment") && !last[before].contains("ci finished") && !last[before].contains("new head") && !last[before].contains("do this")
+        }
+    }
+}
+
+test "a request that never reached a model is asked once more, and no other is" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            let session = room.with_mutex { mut r => r.started[0].0.clone() }
+            let _ = watch_it(s, session)
+            push_commit(room, "bbbbbbbbbb", "down")
+            room.with_mutex { mut r => r.checks = [("build", "FAILURE")] }
+            for _ in 0..3 { check_now(realm, s)? }
+            assert asks_in_thread(session, "bbbbbbbbbb")? == 2
+            // The review was posted after all.
+            push_commit(room, "cccccccccc", "down")
+            check_now(realm, s)?
+            room.with_mutex { mut r => r.reviews = ["{\"id\":8,\"user\":{\"login\":\"nako-bot\",\"type\":\"Bot\"},\"state\":\"APPROVED\",\"commit_id\":\"cccccccccc\"}"] }
+            check_now(realm, s)?
+            assert asks_in_thread(session, "cccccccccc")? == 1
+            // The model had begun.
+            push_commit(room, "dddddddddd", "cut")
+            for _ in 0..2 { check_now(realm, s)? }
+            assert asks_in_thread(session, "dddddddddd")? == 1
+            // It did fail, but the owner has written since.
+            push_commit(room, "eeeeeeeeee", "down")
+            check_now(realm, s)?
+            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("never mind"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("owner") }) })?
+            check_now(realm, s)?
+            assert asks_in_thread(session, "eeeeeeeeee")? == 1
+        }
+    }
+}
+
+test "the TypeScript's record of a turn counts too, only for the message inside it" {
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        let session = test_chat("home")?
+        let id = "0123456789abcdef01234567"
+        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("ask\n\n(review-owner:$id)"), timestamp: .Some(100.5), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("owner") }) })?
+        let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "assistant", content: .Some("failed"), finish_reason: .Some("failure"), timestamp: .Some(101.0) })?
+        let traces: Vec<(f64, str, i64, str, bool)> = [(100.0, "message", 1, "", true), (50.0, "message", 1, "", false), (100.0, "resume", 1, "", false), (100.0, "message", 2, "", false), (100.0, "message", 1, "openai", false)]
+        for (started, by, rounds, provider, want) in traces {
+            let named: Option<str> = some_text(.Some(provider.clone()))
+            let _ = sql"DELETE FROM turn_traces".exec()?
+            let _ = sql"INSERT INTO turn_traces(session_id, profile, source, started_at, duration_ms, outcome, status, provider, rounds, started_by) VALUES($session, 'default', 'portal', $started, 1000, 'failure', 'error', $named, $rounds, $by)".exec()?
+            assert never_started(session, id, false)? == want
+        }
+        let _ = sql"UPDATE turn_traces SET provider = NULL".exec()?
+        assert never_started(session, id, false)? && !never_started(session, "f".repeat(24), false)?
+        assert !(provide { Gateway.Busy(session) } { never_started(session, id, false)? })
+    }
+}
+
+test "a stranger isn't heard, and trusted news is posted once without its words, approvals or green checks" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let session = test_chat("home")?
+            let _ = watch_it(s, session, ",\"slack_channel\":\"D1\",\"slack_user\":\"U1\",\"slack_ts\":\"1\"")
+            let eve = "{\"login\":\"eve\",\"id\":504,\"type\":\"User\"}"
+            let bot = "{\"login\":\"noise[bot]\",\"type\":\"Bot\"}"
+            room.with_mutex { mut r =>
+                r.reviews = [a_review(2, eve, "CHANGES_REQUESTED", "CONTRIBUTOR"), a_review(4, LEE, "APPROVED", "MEMBER"), a_review(5, bot, "APPROVED", "NONE")]
+                r.comments = ["{\"id\":3,\"body\":\"my words\",\"user\":$eve,\"author_association\":\"NONE\",\"created_at\":\"$LATER\"}", "{\"id\":4,\"body\":\"my words\",\"user\":$bot,\"created_at\":\"$LATER\"}", "{\"id\":5,\"body\":\"my words\",\"user\":{\"login\":\"nako-bot\",\"type\":\"User\"},\"created_at\":\"$LATER\"}", "{\"id\":6,\"body\":\"my words\",\"user\":$LEE,\"author_association\":\"MEMBER\",\"created_at\":\"2001-01-01T00:00:00Z\"}"]
+                r.checks = [("lint", "SUCCESS")]
+            }
+            check_now(realm, s)?
+            assert thread_lines(session)?.len() == 0
+            room.with_mutex { mut r => r.reviews.push(a_review(6, LEE, "CHANGES_REQUESTED", "MEMBER")); r.checks = [("lint", "SUCCESS"), ("tests", "PENDING")]; r.slack = ["2"] }
+            for _ in 0..2 { check_now(realm, s)? }
+            let sent = thread_lines(session)?
+            assert sent.len() == 1 && sent[0].starts_with("hidden assistant ") && sent[0].contains("github review [CHANGES_REQUESTED]") && sent[0].contains("Slack DM reply") && !sent[0].contains("my words") && !sent[0].contains("ci finished")
+            room.with_mutex { mut r => r.checks = [("lint", "SUCCESS"), ("tests", "FAILURE")] }
+            check_now(realm, s)?
+            // After a push the fast check is done before the slow one shows up.
+            room.with_mutex { mut r => r.sha = "bbbbbbbbbb"; r.checks = [("lint", "FAILURE")] }
+            check_now(realm, s)?
+            room.with_mutex { mut r => r.state = "closed"; r.more = ",\"merged\":true" }
+            for _ in 0..2 { check_now(realm, s)? }
+            sent = thread_lines(session)?
+            assert sent.len() == 3 && sent[1].contains("1 failed") && sent[2].contains("new head bbbbbbb (reviewed aaaaaaa)") && !sent[2].contains("ci finished")
+            assert review_tool(s, "review_list", .Null, review_ctx(session)).encode() == "{\"watching\":[]}"
+        }
+    }
+}
+
+test "an explicit wait hears green checks and closing, and a watch ends after its days" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let session = test_chat("home")?
+            let _ = watch_it(s, session, ",\"wait_ci\":true,\"notify_close\":true")
+            for (how, words) in [("SKIPPED", "1 skipped, so not green"), ("SUCCESS", "all 1 checks that ran passed.")] {
+                room.with_mutex { mut r => r.checks = [("tests", how.clone())] }
+                check_now(realm, s)?
+                let sent = thread_lines(session)?
+                assert sent[sent.len() - 1].contains(words)
+            }
+            room.with_mutex { mut r => r.state = "closed" }
+            check_now(realm, s)?
+            assert thread_lines(session)?.len() == 3 && thread_lines(session)?[2].contains("now closed")
+            room.with_mutex { mut r => r.state = "open" }
+            let _ = watch_it(s, session)
+            let w = saved_watch("acme/app", 7)? ?? fail refuse("no watch")
+            save_review_watch(ReviewWatch { added: w.added - 61.0 * 86_400.0, ..w.clone() })?
+            check_now(realm, s)?
+            assert thread_lines(session)?[3].contains("watched for 60 days") && saved_watch("acme/app", 7)? is .None
+        }
+    }
+}
+
+test "only the owner's thread can watch, and not with a login of the caller's own" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let hers = nako_agent.db.create_session(nako_agent.db.NewSession { source: "portal", chat_id: .Some("hers"), user_id: .Some("member"), account_id: "ann" })?.id
+            let slack = nako_agent.db.create_session(nako_agent.db.NewSession { source: "slack", chat_id: .Some("C1:1") })?.id
+            for id in [hers, slack, "nobody"] { assert watch_it(s, id).contains("isn't a portal thread") }
+            let args = std.json.Value.parse(r#"{"repo":"acme/app","pr":7,"ask":"x"}"#) ?? std.json.Value.Null
+            let own = nako_agent.tools.ToolContext { work: .Some(nako_agent.tools.WorkContext { account: "ann", scope: "a", revisions: "r", github: "made-up" }), ..review_ctx(test_chat("home")?) }
+            assert review_tool(s, "review_watch", args, own).encode().contains("shared GitHub login")
+            assert room.with_mutex({ mut r => r.asked }) == 0 && review_tool(s, "review_list", .Null, own).encode() == "{\"watching\":[]}"
+        }
+    }
+}
+
+test "an unclean thread gets notices but a new one does the next review, and an old message is dropped" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let _ = github_sends(realm, s, "pull_request", opened(room))
+            let session = room.with_mutex { mut r => r.started[0].0.clone() }
+            let _ = watch_it(s, session)
+            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("old request\n\n(review:0123456789abcdef01234567)") })?
+            room.with_mutex { mut r => r.sha = "bbbbbbbbbb"; r.more = ",\"draft\":true" }
+            check_now(realm, s)?
+            assert notes_in_thread(session)?.len() == 1 && notes_in_thread(session)?[0].contains("new head bbbbbbb")
+            room.with_mutex { mut r => r.more = ""; r.checks = [("tests", "FAILURE")] }
+            for _ in 0..2 { check_now(realm, s)? }
+            let all = room.with_mutex { mut r => r.started.clone() }
+            assert all.len() == 2 && all[1].2.contains("bbbbbbbbbb") && !all[1].2.contains("old request") && asks_in_thread(session, "bbbbbbbbbb")? == 0
+            assert notes_in_thread(all[1].0)?.len() == 1 && notes_in_thread(all[1].0)?[0].contains("1 failed")
+            // One queued before the marks changed.
+            nako_agent.db.set_kv("${OUTBOX}old", js_object([("module", js_text("review")), ("session", js_text(all[1].0)), ("text", js_text("their words")), ("marker", js_text("review:old")), ("since", std.json.Value.from_i64(0)), ("giveUpAfterMs", std.json.Value.from_i64(0))]).encode())?
+            let before = thread_lines(all[1].0)?.len()
+            send_reviews()?
+            assert thread_lines(all[1].0)?.len() == before && inbox_text()?.contains("Skipped an unverified review update") && !inbox_text()?.contains("their words") && waiting_messages("review")?.len() == 0
+        }
+    }
+}
+
+test "a notice for a thread with another person's messages goes to the inbox once its time is up" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let session = test_chat("home")?
+            let _ = watch_it(test_settings(), session)
+            let _ = nako_agent.db.append_message(nako_agent.db.NewMessage { session_id: session.clone(), role: "user", content: .Some("theirs"), sender: .Some(nako_agent.db.Sender { kind: "user", id: .Some("U1") }) })?
+            room.with_mutex { mut r => r.sha = "bbbbbbbbbb" }
+            check_now(realm, test_settings())?
+            assert thread_lines(session)?.len() == 1 && inbox_text()? == "" && waiting_messages("review")?.len() == 1
+            room.with_mutex { mut r => r.sha = "cccccccccc" }
+            check_now(realm, ReviewSettings { give_up_ms: 0, ..test_settings() })?
+            assert thread_lines(session)?.len() == 1 && inbox_text()?.contains("new head ccccccc") && !inbox_text()?.contains("new head bbbbbbb")
+        }
+    }
+}
+
+test "the owner hears of a pull request that can't be read three times in a row, once" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom {})
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let _ = watch_it(test_settings(), test_chat("home")?)
+            room.with_mutex { mut r => r.status = 502; r.asked = 0 }
+            for _ in 0..2 { check_now(realm, test_settings())? }
+            // Each check asked twice.
+            assert inbox_text()? == "" && room.with_mutex({ mut r => r.asked }) == 4
+            for _ in 0..3 { check_now(realm, test_settings())? }
+            assert inbox_text()?.split("couldn't read a PR 3 times in a row").len() == 2
+        }
+    }
+}
+
+test "what happens on a pull request is logged once each, without checks or empty reviews" {
+    let realm = std.sync.Shared.new_mutex(Realm.new())
+    defer std.sync.Shared.release_mutex(move realm)
+    let room = std.sync.Shared.new_mutex(PullRoom { more: ",\"body\":\"Sums the cart\"" })
+    defer std.sync.Shared.release_mutex(move room)
+    provide { nako_sqlite.C, nako_sqlite.Open(":memory:"), std.sys.Clock.Live, std.sys.Random.Live, std.sys.Stdio.Null, Gateway.Busy("") } {
+        nako_agent.db.migrate()?
+        provide { ReviewWeb.Room(room), ReviewDesk.Here } {
+            let s = test_settings()
+            let bot = "{\"login\":\"nako-bot\",\"type\":\"Bot\"}"
+            let pull = pull_text(room.with_mutex { mut r => r.clone() })
+            let _ = github_sends(realm, s, "pull_request", opened(room), "d1")
+            let _ = github_sends(realm, s, "check_run", "\"action\":\"completed\",\"sender\":$bot,\"check_run\":{\"head_sha\":\"a\"}", "d2")
+            for id in ["d3", "d4"] { let _ = github_sends(realm, s, "pull_request_review", sent_review(bot, pull, 5, "approved", js_text("<img alt=\"nit:\" src=\"x\"> ship it<!-- meta -->").encode()), id) }
+            let _ = github_sends(realm, s, "pull_request_review", sent_review(bot, pull, 6, "commented", "null"), "d5")
+            room.with_mutex { mut r => r.state = "closed"; r.more = ",\"merged\":true" }
+            let _ = github_sends(realm, s, "pull_request", opened(room, SAM, "closed"), "d6")
+            let thread = room.with_mutex { mut r => r.started[0].0.clone() }
+            let rows = sql.column<str>(sql"SELECT kind || '|' || channel || '|' || thread_id || '|' || user_name || '|' || (session_id = $thread) || '|' || text FROM platform_events WHERE platform = 'github' ORDER BY id")?
+            assert rows == ["message|acme/app|7|sam|1|opened #7: Add totals\n\nSums the cart", "sent|acme/app|7|nako-bot|1|approved #7: Add totals\n\nnit: ship it", "message|acme/app|7|sam|1|merged #7: Add totals"]
+        }
+    }
+}

@@ -1,0 +1,138 @@
+/// What happened on Slack and Discord, and people's votes on replies.
+namespace nako_gateway
+
+pub struct LogEvent {
+    pub platform: str,
+    pub kind: str,
+    pub channel: str,
+    pub message_id: Option<str> = .None,
+    pub thread_id: Option<str> = .None,
+    pub user_id: Option<str> = .None,
+    pub user_name: Option<str> = .None,
+    pub text: Option<str> = .None,
+    pub detail: Option<str> = .None,
+    pub reason: Option<str> = .None,
+    pub target_id: Option<str> = .None,
+    pub session_id: Option<str> = .None,
+    pub raw: Option<str> = .None,
+}
+
+@derive(sql.Row, Eq)
+pub struct LogRow {
+    pub id: i64,
+    pub kind: str,
+    pub message_id: Option<str>,
+    pub thread_id: Option<str>,
+    pub user_id: Option<str>,
+    pub text: Option<str>,
+    pub detail: Option<str>,
+    pub target_id: Option<str>,
+    pub backfilled: i64,
+}
+
+pub fn log_event(e: LogEvent) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let at = now_seconds()
+    let _ = sql"INSERT INTO platform_events(at, profile, platform, kind, channel, message_id, thread_id, user_id, user_name, text, detail, reason, target_id, session_id, raw) VALUES($at, 'default', ${e.platform}, ${e.kind}, ${e.channel}, ${e.message_id}, ${e.thread_id}, ${e.user_id}, ${e.user_name}, ${e.text}, ${e.detail}, ${e.reason}, ${e.target_id}, ${e.session_id}, ${e.raw})".exec()?
+}
+
+/// A channel's last 100 messages and decisions, or one thread's, newest first.
+pub fn recent_events(platform: str, channel: str, thread: Option<str>) -> Vec<LogRow> needs { sql.Db } fails { sql.Error } {
+    let within = match thread { .Some(t) => sql"(thread_id = $t OR message_id = $t)", .None => sql.frag("1") }
+    sql"SELECT id, kind, message_id, thread_id, user_id, text, detail, target_id, backfilled FROM platform_events WHERE profile = 'default' AND platform = $platform AND channel = $channel AND kind IN ('message', 'edited', 'deleted', 'sent', 'decision') AND $within ORDER BY at DESC, id DESC LIMIT 100".query_as<LogRow>()?
+}
+
+/// A person's newest messages in a channel that say `phrase`, which must be lower case and hold no LIKE wildcard.
+pub fn own_messages(channel: str, user: str, phrase: str, limit: i64) -> Vec<LogRow> needs { sql.Db } fails { sql.Error } {
+    let like = "%$phrase%"
+    sql"SELECT id, kind, message_id, thread_id, user_id, text, detail, target_id, backfilled FROM platform_events WHERE profile = 'default' AND platform = 'slack' AND channel = $channel AND user_id = $user AND kind = 'message' AND lower(text) LIKE $like ORDER BY at DESC, id DESC LIMIT $limit".query_as<LogRow>()?
+}
+
+/// 1 or -1 for a thumb under any of its names or skin tones, else 0.
+pub fn vote_of(emoji: str) -> i64 {
+    let o = regex.PcreOptions {}
+    let name = replace_matches(emoji, r"::skin-tone-[0-9]\z", o, { _ => "" })
+    for tone in ["\u{1f3fb}", "\u{1f3fc}", "\u{1f3fd}", "\u{1f3fe}", "\u{1f3ff}"] { name = name.replace(tone, "") }
+    match name { "+1" | "thumbsup" | "👍" => 1, "-1" | "thumbsdown" | "👎" => -1, _ => 0 }
+}
+
+/// Links sent messages to the newest reply saved in the session.
+pub fn remember_sent(platform: str, channel: str, ids: Vec<str>, session: str) needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id FROM messages WHERE session_id = $session AND role = 'assistant' ORDER BY id DESC LIMIT 1".scalar_opt<i64>()?
+    for id in ids {
+        let _ = sql"INSERT INTO reply_messages(platform, channel, message_id, session_id, row_id) VALUES($platform, $channel, $id, $session, $row) ON CONFLICT(platform, channel, message_id) DO NOTHING".exec()?
+    }
+}
+
+/// Letters and digits only, so a platform's own markup still matches the saved markdown.
+priv fn plain_text(text: str) -> str {
+    let out: str = ""
+    for c in std.text.lower(text).chars() { if c != 95 && is_word_char(c) { std.text.push_char(mut out, c) } }
+    out
+}
+
+@derive(sql.Row)
+priv struct SentReply { session_id: str, row_id: Option<i64> }
+
+@derive(sql.Row)
+priv struct SavedReply { id: i64, session_id: str, content: Option<str> }
+
+/// The saved reply a message carried: the link made when it was sent, else the reply there with the same text.
+priv fn reply_for(platform: str, channel: str, message: str, text: str) -> Option<SentReply> needs { sql.Db } fails { sql.Error } {
+    if sql"SELECT session_id, row_id FROM reply_messages WHERE platform = $platform AND channel = $channel AND message_id = $message".query_opt<SentReply>()? is .Some(linked) { return .Some(linked) }
+    let wanted = nako_agent.text.head(plain_text(text), 200)
+    if wanted.len() == 0 { return .None }
+    let inside = "$channel:%"
+    for row in sql"SELECT m.id AS id, m.session_id AS session_id, m.content AS content FROM messages m JOIN sessions s ON s.id = m.session_id WHERE s.account_id = 'default' AND s.source = $platform AND m.role = 'assistant' AND (s.chat_id = $channel OR s.chat_id LIKE $inside) ORDER BY m.id DESC LIMIT 500".query_as<SavedReply>()? {
+        if plain_text(row.content ?? "").contains(wanted) { return .Some(SentReply { session_id: row.session_id.clone(), row_id: .Some(row.id) }) }
+    }
+    .None
+}
+
+pub struct Ballot { pub platform: str, pub channel: str, pub message: str, pub voter: str, pub voter_name: Option<str>, pub vote: i64, pub text: Option<str> }
+
+/// Records one person's vote on one message, replacing their earlier one.
+pub fn cast_vote(b: Ballot) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let reply = reply_for(b.platform, b.channel, b.message, b.text ?? "")?
+    let session: Option<str> = .None
+    let row: Option<i64> = .None
+    if reply is .Some(r) { session = .Some(r.session_id.clone()); row = r.row_id }
+    let at = now_seconds()
+    let _ = sql"INSERT INTO reply_votes(platform, channel, message_id, voter, voter_name, profile, vote, session_id, row_id, text, voted_at) VALUES(${b.platform}, ${b.channel}, ${b.message}, ${b.voter}, ${b.voter_name}, 'default', ${b.vote}, $session, $row, ${b.text}, $at) ON CONFLICT(platform, channel, message_id, voter) DO UPDATE SET vote = excluded.vote, voted_at = excluded.voted_at, voter_name = excluded.voter_name".exec()?
+}
+
+/// Takes back only the vote it names, so removing a thumbs down leaves a later thumbs up alone.
+pub fn retract_vote(b: Ballot) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM reply_votes WHERE platform = ${b.platform} AND channel = ${b.channel} AND message_id = ${b.message} AND voter = ${b.voter} AND vote = ${b.vote}".exec()?
+}
+
+/// Whether any text inside `message` is a link code this server issued. Checked before a message is logged or shown to a model.
+pub fn contains_link_code(message: std.json.Value) -> bool needs { sql.Db } fails { sql.Error, Refused } {
+    let m = regex.compile_pcre_with(r"(?<![A-Za-z0-9_])[A-HJKMNP-Z2-9]{5}-?[A-HJKMNP-Z2-9]{5}(?![A-Za-z0-9_])", regex.PcreOptions { case_insensitive: true }) ?? fail Refused { why: "Couldn't check for link codes" }
+    let found: Vec<str> = []
+    let fields: Vec<std.json.Value> = [message.clone()]
+    while (try fields.pop()).ok() is .Some(field) {
+        match field {
+            .Str { value } => {
+                if std.text.lower(value).contains("nako link code:") { return true }
+                let at: u64 = 0
+                while true {
+                    // Running out of steps must not read as "no code here".
+                    let caps = (m.try_captures_at(value, at) ?? fail Refused { why: "Couldn't check for link codes" }) ?? break
+                    let hit = caps[0] ?? break
+                    found.push(value[hit.lo..hit.hi].clone())
+                    at = hit.hi
+                }
+            }
+            .List { items } => for i in 0..items.len() { fields.push(items.get(i).clone()) },
+            .Object { values, .. } => for i in 0..values.len() { fields.push(values.get(i).clone()) },
+            _ => {}
+        }
+    }
+    if found.len() == 0 { return false }
+    let state = link_state()?
+    let hashes: Vec<str> = if json_has(state, "redacted") { string_list(json_get(state, "redacted"))? } else { [] }
+    let codes = json_get(state, "codes")
+    for i in 0..codes.len() { if codes.at_view(i) is .Some(code) && json_text(code, "hash") is .Some(hash) { hashes.push(hash) } }
+    for code in found { if hashes.contains(sha256_hex(std.text.upper(code).replace("-", ""))) { return true } }
+    false
+}

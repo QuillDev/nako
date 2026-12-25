@@ -1,0 +1,20 @@
+/// Deletes every third chat with the Blood store, printing what delete.ts prints.
+namespace nako_compare
+
+fn sorted(items: Vec<str>) -> std.json.Value {
+    let all = items.clone()
+    all.sort()
+    let out: buf<std.json.Value> = std.buf.new()
+    for item in all { out.push(t(item)) }
+    .List { items: move out }
+}
+
+fn delete_some(root_home: str) needs { sql.Db, std.sys.Stdio } fails { sql.Error, std.sys.IoError } {
+    let ids = sql.column<str>(sql"SELECT id FROM sessions ORDER BY id")?
+    for i in 0..ids.len() {
+        if i % 3 != 0 { continue }
+        let .Some(s) = nako_agent.db.get_session(ids[i])? else { continue }
+        let done = nako_agent.db.delete_chat(s, root_home)?
+        line([t(ids[i]), sorted(done.ids), sorted(done.files)])?
+    }
+}

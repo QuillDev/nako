@@ -1,0 +1,40 @@
+/** Runs one turn with the TypeScript loop: turn.ts <db> <model url> <home> <cwd> <stop after ms> [handoff: "on", "now" or "upgrade", or "-"] [routes] [chat file: saved rows, layers, who shares it and the window]. Prints the result, saved rows, usage and errors. */
+import "./offline.ts";
+import { createContextTools } from "../../portal/server/gateway/context.ts";
+import { SkillsStore } from "../../agent/src/skills/store.ts";
+import { createSkillTools } from "../../agent/src/tools/skills.ts";
+import { runAgentTurn } from "../../agent/src/agent/loop.ts";
+import { openDatabase } from "../../agent/src/db/database.ts";
+import { SessionStore } from "../../agent/src/db/sessions.ts";
+import { OpenAIChatClient } from "../../agent/src/providers/openai.ts";
+import { registerBuiltinTools } from "../../agent/src/tools/core.ts";
+import { createFileTools } from "../../agent/src/tools/files.ts";
+import { ToolRegistry } from "../../agent/src/tools/registry.ts";
+import { TerminalManager, createTerminalTools } from "../../agent/src/tools/terminal.ts";
+import { createSecretTools } from "../../agent/src/tools/secrets.ts";
+import { createVisionTools } from "../../agent/src/tools/vision.ts";
+import { createExecuteCodeTools } from "../../agent/src/tools/execute_code.ts";
+import { createBrowserTools } from "../../portal/server/gateway/tools/browser.ts";
+import { createComputerUseTools } from "../../portal/server/gateway/tools/computer_use.ts";
+import { createWebTools } from "../../agent/src/tools/web.ts";
+import { createTodoTools } from "../../agent/src/tools/todo.ts";
+const [path, url, home, cwd, stop, asked, via, chatFile] = process.argv.slice(2) as [string, string, string, string, string, string | undefined, string | undefined, string | undefined], move = asked === "-" ? undefined : asked;
+const db = await openDatabase(path);
+const store = new SessionStore(db);
+const s = await store.createSession({ source: "portal" });
+const registry = new ToolRegistry();
+registerBuiltinTools(registry, [...createFileTools(), ...createTerminalTools(new TerminalManager({ rootHome: home })), ...createTodoTools(), ...createVisionTools(), ...createWebTools({ rootHome: home }), ...createExecuteCodeTools({ registry: registry, rootHome: home }), ...createSecretTools({} as any), ...createSkillTools(new SkillsStore(home)), ...createContextTools({ rootHome: home })]);
+registerBuiltinTools(registry, [...createBrowserTools({ rootHome: home }), ...createComputerUseTools({ rootHome: home })], new Set(["browser_vault", "computer_use"]));
+const credentials = { get: async () => ({ kind: "api-key" as const, apiKey: "k", source: "test" }) };
+const routes = (via ?? "down,up").split(",").map(p => ({ provider: p, model: "fake", client: new OpenAIChatClient({ id: p, baseUrl: `${url}/${p}`, credentials }) }));
+const controller = new AbortController();
+if (Number(stop)) setTimeout(() => controller.abort(), Number(stop));
+const chat = chatFile ? await Bun.file(chatFile).json() : undefined;
+for (const r of chat?.rows ?? []) await store.appendMessage({ sessionId: s.id, role: r.role, content: r.content, sender: { type: r.type, id: r.id }, displayKind: r.kind ?? undefined });
+const started = Date.now();
+const r = await runAgentTurn({ store, sessionId: s.id, routes, systemPrompt: "sys", ...(chat ? { config: { prompts: chat.prompts } as any, turnContext: { layers: chat.layers }, coworker: chat.coworker, shared: { owner: chat.owner }, compaction: { contextWindow: chat.window } } : { userMessage: "go" }), tools: move ? registry.specs() : registry.specs().filter(t => t.name !== "thread_handoff"), signal: controller.signal,
+  handoff: move ? { ...(move === "on" ? {} : { now: "asked" }), promptUpgrade: move === "upgrade" } : false,
+  executor: { execute: (c, ctx) => registry.call(c.name, c.arguments, ctx) }, toolContext: { accountId: "default", rootHome: home, cwd } });
+const rows = (await store.getMessages(s.id)).map(m => [m.role, m.content, m.tool_call_id, m.tool_name, m.finish_reason, m.tool_calls && JSON.parse(m.tool_calls), m.active]);
+console.log(JSON.stringify([[r.status, r.text, r.rounds, r.usage.inputTokens, r.usage.outputTokens, r.route?.provider ?? "", r.error ?? "", r.handoff ? [r.handoff.note, r.handoff.pending.map(p => p.content)] : null], rows, Date.now() - started, (await store.getUsageSummary()).map(u => [u.provider, u.model, u.api_call_count, u.input_tokens, u.output_tokens]), (await store.agentErrors("default")).errors.map(e => [e.kind, e.tool, e.detail]), (await store.getSession(s.id))!.message_count]));
+process.exit(0);

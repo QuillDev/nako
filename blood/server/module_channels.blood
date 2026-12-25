@@ -1,0 +1,65 @@
+/// Messages between a module's program here and its programs on the owner's computers. Nako carries them without reading them.
+/// One that can't be delivered now is dropped, never kept.
+namespace nako_server
+
+priv const MOST_DATA: u64 = 65_536
+priv const MOST_WAITING: u64 = 1000
+/// A window this far behind misses messages, so a busy module can't cost it its connection.
+priv const BEHIND: u64 = 1_048_576
+
+/// A message for the windows that run the module. `to` is one window, or 0 for all of them.
+priv struct WindowMail { module: str, channel: str, data: str, to: u64 }
+
+priv fn is_channel(s: str) -> bool { s.len() <= 64 && is_asset_name(s) }
+
+/// Takes a program's `nako/send`. Answers why it can't be sent, or "".
+pub fn ModuleBoard.send_mail(mut b: ModuleBoard, module: str, params: std.json.Value) -> str {
+    let channel = nako_gateway.json_text(params, "channel") ?? ""
+    let data = nako_gateway.json_text(params, "data") ?? return "\"data\" must be text"
+    if !is_channel(channel) { return "\"channel\" must be 1 to 64 letters, numbers, dots, dashes or underscores" }
+    if data.len() > MOST_DATA { return "\"data\" is over $MOST_DATA bytes" }
+    if b.mail.len() >= MOST_WAITING { return "Too many messages at once. This one was dropped" }
+    let to = nako_gateway.json_get(params, "to")
+    let window = if to.is_null() { 0 } else { to.as_i64() ?? 0 }
+    if !to.is_null() && window < 1 { return "\"to\" must be a window's number" }
+    b.mail.push(WindowMail { module: module.clone(), channel, data, to: window.to_u64() })
+    ""
+}
+
+/// Hands waiting messages to the windows that run their module.
+pub fn deliver_mail(mut r: Realm) {
+    for m in std.mem.replace(mut r.own.mail, []) {
+        let frame = std.json.encode(Frame.Module { module: m.module.clone(), channel: m.channel.clone(), data: m.data.clone() })
+        for i in 0..r.sockets.len() {
+            let s = r.sockets[i]
+            if s.by.role == "owner" && s.modules.contains(m.module) && (m.to == 0 || m.to == s.client) && s.backlog() < BEHIND { r.sockets[i].send(frame) }
+        }
+    }
+}
+
+/// Takes what a window says about modules: which ones it runs, or a message for one. False when it said something else.
+pub fn hear_modules(mut r: Realm, client: u64, body: std.json.Value) -> bool {
+    let running = nako_gateway.json_has(body, "modules")
+    if !running && !nako_gateway.json_has(body, "module") { return false }
+    let at = r.sockets.find_index({ s => s.client == client }) ?? return true
+    if r.sockets[at].by.role != "owner" { return true }
+    if running {
+        let names = nako_gateway.string_list(nako_gateway.json_get(body, "modules")) ?? []
+        if names.len() <= MOST_WAITING { r.sockets[at].modules = names }
+        return true
+    }
+    let i = r.own.row(nako_gateway.json_text(body, "module") ?? "") ?? return true
+    let channel = nako_gateway.json_text(body, "channel") ?? ""
+    let data = nako_gateway.json_text(body, "data") ?? return true
+    if !is_channel(channel) || data.len() > MOST_DATA { return true }
+    r.own.post_mail(i, own_text([("channel", nako_agent.tools.text(channel)), ("data", nako_agent.tools.text(data)), ("from", nako_agent.tools.int(client.to_i64()))]))
+    true
+}
+
+/// Queues a message for a program that runs now and may use channels.
+priv fn ModuleBoard.post_mail(mut b: ModuleBoard, i: u64, params: std.json.Value) {
+    let row = b.rows[i].clone()
+    if !row.offered || !row.m.can.contains("channels") { return }
+    if b.replies.filter({ one => one.module == row.m.name }).len() >= MOST_WAITING { return }
+    b.replies.push(OwnReply { module: row.m.name.clone(), run: row.run, line: own_line(.None, "nako/message", params) })
+}

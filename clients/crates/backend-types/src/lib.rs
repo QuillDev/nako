@@ -78,6 +78,23 @@ pub type DownloadTarget = String;
 #[cfg(not(target_arch = "wasm32"))]
 pub type DownloadTarget = rune::FileHandle;
 
+/// A channel message as a module's program on this computer writes and reads it.
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub struct ProgramMessage {
+    pub channel: String,
+    pub data: String,
+}
+
+/// A chat as a module's program on this computer hears of it.
+#[derive(Debug, serde::Serialize)]
+pub struct ProgramChat<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub status: Option<contracts::ChatStatus>,
+    /// The chat in the module's own panel.
+    pub own: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ClientStart {
     pub name: String,
@@ -90,6 +107,8 @@ pub struct ClientStart {
 pub enum ClientModuleEvent {
     Clicked,
     Moved(i32, i32),
+    /// It has a message, as JSON, for the module's program on the server.
+    Send(String),
     /// It couldn't start, or closed by itself.
     Ended(String),
     /// The chat a message went to.
@@ -251,6 +270,15 @@ pub enum BackendCmd {
     /// Installs a module's client part and runs it.
     StartClientModule(ClientStart),
     StopClientModule(String),
+    /// A line for a module's program on this computer.
+    ToClientModule {
+        name: String,
+        line: String,
+    },
+    /// Tells the server which modules have a program here.
+    ListClientModules(Vec<String>),
+    /// A message for a module's program on the server.
+    SendModuleMessage(contracts::ModuleSend),
     /// Says something in the chat of a module's client part, or starts that chat.
     TellClientModule {
         name: String,
@@ -695,6 +723,8 @@ pub enum BackendEvent {
         name: String,
         event: ClientModuleEvent,
     },
+    /// From a module's program on the server.
+    ModuleMessage(contracts::ModuleSend),
     MiniThreadLoaded {
         session: String,
         opened: Box<OpenSession>,

@@ -2,7 +2,8 @@
 //! program does the work. One that may use `chat` gets a panel beside it with a chat of its own.
 
 use crate::AppState;
-use nako_client_backend_types::{BackendCmd, ClientStart};
+use nako_client_backend_types::{BackendCmd, ClientStart, ProgramChat, ProgramMessage};
+use nako_client_contracts::{ChatStatus, ModuleSend};
 use nako_client_config::ClientModule;
 use nako_client_model::{HistoryMessage, ModuleInfo};
 use rune::{TextEdit, Tx};
@@ -46,6 +47,8 @@ pub struct ClientModules {
     pub draft: TextEdit,
     pub unsent: HashMap<String, Unsent>,
     running: HashSet<String>,
+    /// The chats each program was told about.
+    told: HashMap<String, HashMap<String, (String, Option<ChatStatus>)>>,
     focused: bool,
     left: Option<rune::time::Instant>,
 }
@@ -102,6 +105,7 @@ impl AppState {
         let modules = self.settings.modules.iter().flatten();
         let wanted: Vec<ClientStart> =
             modules.filter(|m| self.client_on(&m.name)).filter_map(|m| self.client_part(&m.name)).collect();
+        let before = self.client.running.clone();
         let stopped: Vec<String> =
             self.client.running.iter().filter(|name| !wanted.iter().any(|w| w.name == **name)).cloned().collect();
         for name in stopped {
@@ -114,13 +118,95 @@ impl AppState {
         for start in wanted {
             if self.client.running.insert(start.name.clone()) {
                 self.client.errors.remove(&start.name);
-                self.send_cmd(BackendCmd::StartClientModule(start));
+                self.client.told.remove(&start.name);
+                self.send_cmd(BackendCmd::StartClientModule(start.clone()));
+                if self.linked {
+                    self.tell_linked(&start.name);
+                }
+            }
+        }
+        if self.client.running != before {
+            self.list_client_modules();
+            self.tell_client_chats();
+        }
+    }
+
+    fn client_can(&self, name: &str, ability: &str) -> bool {
+        let client = self.module(name).and_then(|m| m.client.as_ref());
+        client.is_some_and(|client| client.can.iter().any(|can| can == ability))
+    }
+
+    fn running_with(&self, ability: &str) -> Vec<String> {
+        self.client.running.iter().filter(|name| self.client_can(name, ability)).cloned().collect()
+    }
+
+    fn to_client(&self, name: &str, line: String) {
+        self.send_cmd(BackendCmd::ToClientModule { name: name.to_owned(), line });
+    }
+
+    fn json_to_client(&self, name: &str, word: &str, body: &impl serde::Serialize) {
+        let body = serde_json::to_string(body).expect("line serializes as JSON");
+        self.to_client(name, format!("{word} {body}"));
+    }
+
+    fn list_client_modules(&self) {
+        if self.linked {
+            self.send_cmd(BackendCmd::ListClientModules(self.running_with("channels")));
+        }
+    }
+
+    fn tell_linked(&self, name: &str) {
+        if self.client_can(name, "channels") {
+            self.to_client(name, if self.linked { "linked" } else { "unlinked" }.to_owned());
+        }
+    }
+
+    /// The live connection to the server opened or closed.
+    pub fn client_link_changed(&self) {
+        self.list_client_modules();
+        for name in &self.client.running {
+            self.tell_linked(name);
+        }
+    }
+
+    /// Passes a program's message on. While there is no connection it is dropped.
+    pub fn send_from_client(&self, name: &str, message: &str) {
+        if let Ok(ProgramMessage { channel, data }) = serde_json::from_str(message)
+            && self.linked
+            && self.client_can(name, "channels")
+        {
+            self.send_cmd(BackendCmd::SendModuleMessage(ModuleSend { module: name.to_owned(), channel, data }));
+        }
+    }
+
+    pub fn message_to_client(&self, message: ModuleSend) {
+        if self.client.running.contains(&message.module) && self.client_can(&message.module, "channels") {
+            let ModuleSend { module, channel, data } = message;
+            self.json_to_client(&module, "message", &ProgramMessage { channel, data });
+        }
+    }
+
+    /// Tells programs that may use `chats` what changed since they last heard.
+    pub fn tell_client_chats(&mut self) {
+        if !self.sessions_loaded {
+            return;
+        }
+        for name in self.running_with("chats") {
+            let own = self.client_module(&name).and_then(|module| module.session.clone());
+            let now: HashMap<_, _> =
+                self.sessions.iter().map(|row| (row.id.clone(), (row.title.clone(), row.status))).collect();
+            let before = self.client.told.insert(name.clone(), now.clone()).unwrap_or_default();
+            let gone = before.iter().filter(|(id, _)| !now.contains_key(*id)).map(|(id, (title, _))| (id, title, None));
+            let changed = now.iter().filter(|(id, chat)| before.get(*id) != Some(*chat));
+            for (id, title, status) in gone.chain(changed.map(|(id, (title, status))| (id, title, *status))) {
+                self.json_to_client(&name, "chat", &ProgramChat { id, title, status, own: own.as_ref() == Some(id) });
             }
         }
     }
 
     pub fn client_ended(&mut self, name: &str, error: String) {
         self.client.running.remove(name);
+        self.list_client_modules();
         self.client.errors.insert(name.to_owned(), error);
         if self.client.open.as_deref() == Some(name) {
             self.hide_client_chat();
@@ -128,10 +214,7 @@ impl AppState {
     }
 
     pub fn client_clicked(&mut self, name: &str) {
-        let may_chat = self
-            .module(name)
-            .and_then(|m| m.client.as_ref())
-            .is_some_and(|client| client.can.iter().any(|can| can == "chat"));
+        let may_chat = self.client_can(name, "chat");
         if self.client.open.is_some() {
             self.hide_client_chat();
         } else if may_chat && self.client.left.is_none_or(|left| left.elapsed() > SAME_CLICK) {

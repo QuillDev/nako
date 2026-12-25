@@ -17,6 +17,8 @@ pub struct Socket {
     priv most: u64 = MAX_MESSAGE,
     /// Whether the message being read is text.
     priv is_text: bool = true,
+    /// The modules this window runs a program of.
+    pub modules: Vec<str> = [],
 }
 
 /// One whole message.
@@ -51,6 +53,9 @@ pub fn Socket.send(mut s: Socket, text: str) {
     http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .None)
     if s.tx.len() > MAX_BACKLOG { s.close(1013, "Fell behind") }
 }
+
+/// How much waits to be sent.
+pub fn Socket.backlog(s: Socket) -> u64 { s.tx.len() }
 
 pub fn Socket.close(mut s: Socket, code: u16, reason: str) {
     if s.closing { return }

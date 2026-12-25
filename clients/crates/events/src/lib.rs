@@ -155,6 +155,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if linked {
                     s.refresh_viewer_chat();
                 }
+                s.client_link_changed();
                 s.machines.refresh_at = 0.0;
             }
             BackendEvent::HubConnected(build) => {
@@ -192,6 +193,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     tx.set_title(format!("{} - Nako", row.title));
                 }
                 s.sessions_loaded = true;
+                s.tell_client_chats();
                 s.connection_settled = true;
                 if first_load
                     && !s.demo_mode
@@ -416,6 +418,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if needs_group_refresh {
                     s.send_cmd(BackendCmd::RefreshSessions);
                 }
+                s.tell_client_chats();
                 if s.shows_client_chat(&session) {
                     s.load_client_chat();
                 }
@@ -733,6 +736,7 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                 if let Some(row) = s.sessions.iter_mut().find(|r| r.id == session) {
                     row.title = title.clone();
                 }
+                s.tell_client_chats();
                 if let Some(ref mut cur) = s.current
                     && cur.session == session
                 {
@@ -809,9 +813,11 @@ pub fn apply_event(s: &mut AppState, event: BackendEvent, tx: &mut Tx) {
                     }
                 }
             }
+            BackendEvent::ModuleMessage(message) => s.message_to_client(message),
             BackendEvent::ClientModule { name, event } => match event {
                 ClientModuleEvent::Clicked => s.client_clicked(&name),
                 ClientModuleEvent::Moved(x, y) => s.edit_client_module(&name, |module| module.at = Some((x, y))),
+                ClientModuleEvent::Send(message) => s.send_from_client(&name, &message),
                 ClientModuleEvent::Ended(error) => s.client_ended(&name, error),
                 ClientModuleEvent::Told(result) => s.client_told(&name, result),
             },

@@ -682,6 +682,7 @@ pub layer Api(token: str, site: Site, realm: std.sync.Shared<std.sync.Mutex<Real
 /// Applies one client message: which chat it shows, and whether someone is looking.
 pub fn hear(realm: std.sync.Shared<std.sync.Mutex<Realm>>, m: Received) needs { sql.Db } fails { sql.Error } {
     let body = std.json.decode<std.json.Value>(m.text) ?? return
+    if realm.with_mutex({ mut r => hear_modules(mut r, m.client, body) }) { return }
     let watch = body.get("watch") ?? std.json.Value.Bool { value: false }
     let looking = body.get("looking") ?? std.json.Value.Null
     let has_watch = body.get_view("watch").is_some()
@@ -770,7 +771,7 @@ priv fn tick(realm: std.sync.Shared<std.sync.Mutex<Realm>>, now_ms: u64, backgro
         follow_servers(site)?
     }
     let frames = take_owed(realm)?
-    realm.with_mutex { mut r => flush_sockets(mut r, frames) }
+    realm.with_mutex { mut r => deliver_mail(mut r); flush_sockets(mut r, frames) }
 }
 
 pub layer Pump(desk: std.sync.Shared<std.sync.Mutex<Desk>>, news: std.sync.Channel<nako_agent.turn.News>, realm: std.sync.Shared<std.sync.Mutex<Realm>>, background: bool, line: std.sync.Channel<PeerWork>, site: Site, token: str): http.Ticker needs { sql.Db, PortalStore, Gateway, nako_gateway.OwnerRequests, nako_gateway.ConnectorReach, nako_agent.tools.ToolState, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Stdio, nako_agent.tools.Servers } {

@@ -29,7 +29,7 @@ priv struct OwnCall { id: u64, module: str, setup: str, method: str = "tools/cal
 /// Work only the database thread may do.
 priv enum OwnJob { TurnOff { name: str, why: str }, Agree { name: str, asks: str } }
 
-pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0 }
+pub struct ModuleBoard { priv rows: Vec<OwnRow> = [], priv calls: Vec<OwnCall> = [], priv count: u64 = 0, priv look: u64 = 0, priv jobs: Vec<OwnJob> = [], priv asks: Vec<OwnAsk> = [], priv replies: Vec<OwnReply> = [], priv send: Option<OwnSend> = .None, priv post_at: i64 = 0, priv mail: Vec<WindowMail> = [] }
 
 pub fn ModuleBoard.row(b: ModuleBoard, name: str) -> Option<u64> {
     for i in 0..b.rows.len() { if b.rows[i].m.name == name { return .Some(i) } }

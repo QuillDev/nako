@@ -1233,6 +1233,14 @@ pub enum Frame {
     },
     #[serde(rename = "location.request")]
     LocationRequest,
+    #[serde(rename = "module")]
+    Module {
+        #[serde(deserialize_with = "nonempty")]
+        module: String,
+        #[serde(deserialize_with = "nonempty")]
+        channel: String,
+        data: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -2546,9 +2554,23 @@ pub struct ModuleInfo {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleList {
+    pub modules: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct ModuleProgram {
     pub platform: String,
     pub file: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ModuleSend {
+    #[serde(deserialize_with = "nonempty")]
+    pub module: String,
+    #[serde(deserialize_with = "nonempty")]
+    pub channel: String,
+    pub data: String,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]

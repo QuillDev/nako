@@ -4,7 +4,7 @@ namespace nako_server
 /// The interface version modules are written for. It changes only when existing modules would break.
 priv const MODULE_VERSION: i64 = 1
 /// What a module may ask Nako for, by the names it lists in `can`.
-priv const MODULE_CAN: [str; 6] = ["images", "store", "timers", "notify", "post", "log"]
+priv const MODULE_CAN: [str; 7] = ["images", "store", "timers", "notify", "post", "log", "channels"]
 priv const SETTING_KINDS: [str; 7] = ["text", "longtext", "number", "switch", "list", "secret", "preset"]
 
 /// Which field of a tool's answer holds the file it made, and which argument says where the file goes.
@@ -26,7 +26,7 @@ pub struct ClientProgram { pub platform: str, pub file: str }
 
 priv const CLIENT_PLATFORMS: [str; 3] = ["windows-x64", "macos-arm64", "linux-x64"]
 /// What a client part may ask the app for.
-priv const CLIENT_CAN: [str; 1] = ["chat"]
+priv const CLIENT_CAN: [str; 3] = ["chat", "chats", "channels"]
 
 pub struct Manifest { pub name: str, pub title: str, pub version: str, pub run: Vec<str>, pub can: Vec<str>, pub fields: Vec<FieldSpec>, pub tools: Vec<ModuleTool>, pub timers: Vec<ModuleTimer>, pub service: Option<ModuleService> = .None, pub client: Option<ModuleClient> = .None }
 
@@ -155,6 +155,8 @@ pub fn read_manifest(name: str, raw: str) -> Manifest fails { BadManifest } {
     if (run.len() == 0 && client.is_none()) || (run.len() > 0 && run[0] == "") { fail bad_manifest("module.json needs \"run\"") }
     let can = words_of(v, "can")?
     for one in can { if !MODULE_CAN.any({ c => c == one }) { fail bad_manifest("it asks for \"$one\", which this version of Nako doesn't have") } }
+    let there = if client is .Some(c) { c.can.contains("channels") } else { false }
+    if there != can.contains("channels") { fail bad_manifest("\"channels\" must be in both \"can\" and the client's \"can\"") }
     let fields = [read_setting(one)? for one in rows_of(v, "settings")?]
     let tools = [read_tool(name, one)? for one in rows_of(v, "tools")?]
     let timers = [read_timer(one)? for one in rows_of(v, "timers")?]

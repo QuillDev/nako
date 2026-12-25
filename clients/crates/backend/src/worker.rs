@@ -194,14 +194,20 @@ impl WsStop {
     }
 }
 
+/// What goes out over the live socket. Only the watch is said again after a reconnect.
+enum Said {
+    Watch(String),
+    Once(String),
+}
+
 /// Starts the live socket, telling the portal `watch` first.
 fn start_ws(
     creds: std::sync::Arc<SessionCreds>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
     watch: String,
-) -> (WsStop, mpsc::UnboundedSender<String>) {
+) -> (WsStop, mpsc::UnboundedSender<Said>) {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
-    let _ = out_tx.send(watch);
+    let _ = out_tx.send(Said::Watch(watch));
     #[cfg(not(target_arch = "wasm32"))]
     let stop = WsStop(tokio::spawn(run_ws_loop(creds, out_rx, emit)).abort_handle());
     #[cfg(target_arch = "wasm32")]
@@ -255,7 +261,7 @@ async fn run_worker(
     let mut creds: Option<std::sync::Arc<SessionCreds>> = None;
     let mut machines = local_machines::Machines::default();
     let mut ws_abort: Option<WsStop> = None;
-    let mut ws_out: Option<mpsc::UnboundedSender<String>> = None;
+    let mut ws_out: Option<mpsc::UnboundedSender<Said>> = None;
     #[cfg(not(target_arch = "wasm32"))]
     let mut signin_abort: Option<tokio::task::AbortHandle> = None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -273,7 +279,7 @@ async fn run_worker(
     let release_update_gen = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let mut watched_session: Option<String> = None;
     // Dropping one closes that program.
-    let mut client_modules: std::collections::HashMap<String, tokio::sync::oneshot::Sender<()>> = Default::default();
+    let mut client_modules: std::collections::HashMap<String, (tokio::sync::oneshot::Sender<()>, mpsc::UnboundedSender<String>)> = Default::default();
     let mut is_looking = true;
     let looking_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     let mut load_poll_stop: Option<tokio::sync::oneshot::Sender<()>> = None;
@@ -758,7 +764,7 @@ async fn run_worker(
                 is_looking = looking;
                 looking_flag.store(looking, std::sync::atomic::Ordering::Release);
                 if let Some(ref tx) = ws_out {
-                    let _ = tx.send(watch_frame(session, looking));
+                    let _ = tx.send(Said::Watch(watch_frame(session, looking)));
                 }
             }
 
@@ -1296,13 +1302,30 @@ async fn run_worker(
             BackendCmd::StartClientModule(start) => {
                 if let Some(c) = creds.clone() {
                     let (tx, rx) = tokio::sync::oneshot::channel();
-                    client_modules.insert(start.name.clone(), tx);
-                    spawn_task(crate::client_module::run(c, start, rx, emit.clone()));
+                    let (line_tx, lines) = mpsc::unbounded_channel();
+                    client_modules.insert(start.name.clone(), (tx, line_tx));
+                    spawn_task(crate::client_module::run(c, start, rx, lines, emit.clone()));
                 }
             }
             #[cfg(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))]
             BackendCmd::StartClientModule(_) => {}
             BackendCmd::StopClientModule(name) => drop(client_modules.remove(&name)),
+            BackendCmd::ToClientModule { name, line } => {
+                if let Some((_, lines)) = client_modules.get(&name) {
+                    let _ = lines.send(line);
+                }
+            }
+            BackendCmd::ListClientModules(modules) => {
+                if let Some(ref tx) = ws_out {
+                    let list = contracts::ModuleList { modules };
+                    let _ = tx.send(Said::Once(serde_json::to_string(&list).expect("list serializes as JSON")));
+                }
+            }
+            BackendCmd::SendModuleMessage(message) => {
+                if let Some(ref tx) = ws_out {
+                    let _ = tx.send(Said::Once(serde_json::to_string(&message).expect("message serializes as JSON")));
+                }
+            }
 
             BackendCmd::TellClientModule { name, session, text } => {
                 if let Some(c) = creds.clone() {
@@ -3108,7 +3131,7 @@ async fn sleep_or_cancel(ms: u64, cancel_rx: &mut tokio::sync::oneshot::Receiver
 #[cfg(not(target_arch = "wasm32"))]
 async fn run_ws_loop(
     creds: std::sync::Arc<SessionCreds>,
-    mut out_rx: mpsc::UnboundedReceiver<String>,
+    mut out_rx: mpsc::UnboundedReceiver<Said>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
 ) {
     let mut backoff_ms: u64 = 1000;
@@ -3116,7 +3139,9 @@ async fn run_ws_loop(
 
     loop {
         while let Ok(msg) = out_rx.try_recv() {
-            last_watch = Some(msg);
+            if let Said::Watch(msg) = msg {
+                last_watch = Some(msg);
+            }
         }
 
         let ws_url = creds.socket_url(api::SOCKET);
@@ -3155,7 +3180,13 @@ async fn run_ws_loop(
                 loop {
                     tokio::select! {
                         Some(msg) = out_rx.recv() => {
-                            last_watch = Some(msg.clone());
+                            let msg = match msg {
+                                Said::Watch(msg) => {
+                                    last_watch = Some(msg.clone());
+                                    msg
+                                }
+                                Said::Once(msg) => msg,
+                            };
                             if sink.send(WsMessage::Text(msg.into())).await.is_err() {
                                 break;
                             }
@@ -3245,7 +3276,7 @@ async fn sleep_or_cancel(ms: u64, cancel_rx: &mut tokio::sync::oneshot::Receiver
 #[cfg(target_arch = "wasm32")]
 async fn run_ws_loop(
     creds: std::sync::Arc<SessionCreds>,
-    mut out_rx: mpsc::UnboundedReceiver<String>,
+    mut out_rx: mpsc::UnboundedReceiver<Said>,
     mut cancel_rx: tokio::sync::oneshot::Receiver<()>,
     emit: std::sync::Arc<dyn Fn(BackendEvent) + Send + Sync>,
 ) {
@@ -3272,7 +3303,9 @@ async fn run_ws_loop(
             return;
         }
         while let Ok(msg) = out_rx.try_recv() {
-            last_watch = Some(msg);
+            if let Said::Watch(msg) = msg {
+                last_watch = Some(msg);
+            }
         }
 
         let ws_url = creds.socket_url(api::SOCKET);
@@ -3352,7 +3385,13 @@ async fn run_ws_loop(
                 },
                 Either::Left((Either::Right((msg, _)), _)) => match msg {
                     Some(msg) => {
-                        last_watch = Some(msg.clone());
+                        let msg = match msg {
+                            Said::Watch(msg) => {
+                                last_watch = Some(msg.clone());
+                                msg
+                            }
+                            Said::Once(msg) => msg,
+                        };
                         if connected && ws.send_with_str(&msg).is_err() {
                             break;
                         }
@@ -3414,6 +3453,9 @@ fn handle_ws_frame(raw: &str, emit: &std::sync::Arc<dyn Fn(BackendEvent) + Send 
             title,
             body,
         },
+        Frame::Module { module, channel, data } => {
+            BackendEvent::ModuleMessage(contracts::ModuleSend { module, channel, data })
+        }
         Frame::SessionMoved { from, to } => BackendEvent::SessionMoved { from, to },
         Frame::Event(event) => match event {
             SessionEvent::MessageStart { session, .. } => BackendEvent::TurnStarted { session },

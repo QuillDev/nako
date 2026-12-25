@@ -7,14 +7,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 type Emit = Arc<dyn Fn(BackendEvent) + Send + Sync>;
 
 /// Runs the program until `stop` is dropped or it closes.
-pub async fn run(creds: Arc<SessionCreds>, start: ClientStart, mut stop: oneshot::Receiver<()>, emit: Emit) {
+pub async fn run(creds: Arc<SessionCreds>, start: ClientStart, mut stop: oneshot::Receiver<()>, said: mpsc::UnboundedReceiver<String>, emit: Emit) {
     let name = start.name.clone();
     let tell = move |event| emit(BackendEvent::ClientModule { name: name.clone(), event });
     let ready = tokio::select! {
@@ -22,7 +22,7 @@ pub async fn run(creds: Arc<SessionCreds>, start: ClientStart, mut stop: oneshot
         ready = install(&creds, &start) => ready,
     };
     let result = match ready {
-        Ok(folder) => serve(&folder, &start, stop, &tell).await,
+        Ok(folder) => serve(&folder, &start, stop, said, &tell).await,
         Err(error) => Err(error),
     };
     if let Err(error) = result {
@@ -96,6 +96,7 @@ async fn serve(
     folder: &Path,
     start: &ClientStart,
     mut stop: oneshot::Receiver<()>,
+    mut said: mpsc::UnboundedReceiver<String>,
     tell: &impl Fn(ClientModuleEvent),
 ) -> Result<(), String> {
     let mut command = Command::new(folder.join(&start.program));
@@ -112,7 +113,15 @@ async fn serve(
         .spawn()
         .map_err(|e| format!("Couldn't start it: {e}"))?;
     // It closes when this pipe does, also when this app dies.
-    let input = child.stdin.take();
+    let mut input = child.stdin.take().ok_or("Couldn't start it.")?;
+    // On a task of its own, so a program that doesn't read can't hold up what it says.
+    let writer = tokio::spawn(async move {
+        while let Some(line) = said.recv().await {
+            if input.write_all(format!("{line}\n").as_bytes()).await.is_err() {
+                break;
+            }
+        }
+    });
     let mut lines = BufReader::new(child.stdout.take().ok_or("Couldn't start it.")?).lines();
     let stopped = loop {
         let line = tokio::select! {
@@ -120,6 +129,10 @@ async fn serve(
             line = lines.next_line() => line,
         };
         let Ok(Some(line)) = line else { break false };
+        if let Some(message) = line.strip_prefix("send ") {
+            tell(ClientModuleEvent::Send(message.to_owned()));
+            continue;
+        }
         let words: Vec<&str> = line.split_whitespace().collect();
         match words[..] {
             ["click"] => tell(ClientModuleEvent::Clicked),
@@ -132,7 +145,8 @@ async fn serve(
             _ => {}
         }
     };
-    drop(input);
+    writer.abort();
+    let _ = writer.await;
     if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
         let _ = child.kill().await;
     }

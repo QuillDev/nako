@@ -206,6 +206,7 @@ pub enum Frame {
     @std.Json(rename: "hub.connected") HubConnected { hermes: Option<AgentBuild> },
     @std.Json(rename: "hub.disconnected") HubDisconnected,
     @std.Json(rename: "status.synced") StatusSynced,
+    @std.Json(rename: "module") Module { module: str, channel: str, data: str },
 }
 
 /// A transcript entry as the contract declares it.

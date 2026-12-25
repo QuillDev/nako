@@ -86,7 +86,7 @@ priv fn fetch(url: str, most: u64, test_tls: bool) -> Vec<u8> needs { std.sys.Ne
         if !may_dial(at, test_tls) || !(at.starts_with("https://") || on_this_machine(at)) { fail Refused { message: "The update's address isn't allowed" } }
         let ask = http.ClientRequest.get(at).with_max_response_bytes(most).with_timeout(http.ClientTimeout { headers_ms: 30_000, total_ms: 600_000, idle_ms: 30_000 })
         let next = try {
-            let stream = nako_tls.open(ask, http.StreamConfig { allow_http: true, allow_private_ips: true })?
+            let stream = nako_tls.open(ask, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(most) })?
             defer http.HttpStream.close(move stream)
             if stream.is_redirect() { stream.header("Location") ?? "" } else {
                 if !stream.is_ok() { fail Refused { message: "The update server answered HTTP ${stream.status()}" } }

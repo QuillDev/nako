@@ -428,13 +428,14 @@ pub fn draw_update(s: State, mut v: ui.View<Msg>) needs { Theme } {
     }
     let both = labels.len() > 1
     let about = if both { std.text.join(["${l.0} ${l.1}" for l in labels], " · ") } else { labels[0].1.clone() }
+    let room = std.num.min(380.0, v.width() - 72.0)
     module_frame(s, mut v, if both { "Updates ready" } else { "Update ready" }, about, 420.0, false, true, { mut v =>
         v.col("notes", ui.Box { gap: 10.0, pad: ui.Insets { left: 0.0, top: 2.0, right: 0.0, bottom: 0.0 } }) { mut v =>
             if changes.len() > 0 {
-                v.scroll("changes", ui.Box { h: .Hug, max_h: 224.0, gap: 4.0 }) { mut v => for i in 0..changes.len() { v.col_ix(i, ui.Box {}) { mut v => small_in(mut v, "text", "• ${changes[i]}", SANS, MUTED, 380.0) } } }
+                v.scroll("changes", ui.Box { h: .Hug, max_h: 224.0, gap: 4.0 }) { mut v => for i in 0..changes.len() { v.col_ix(i, ui.Box {}) { mut v => small_in(mut v, "text", "• ${changes[i]}", SANS, MUTED, room) } } }
             }
             let error = release_error(s)
-            if error.len() > 0 { small_in(mut v, "error", "Last try: $error", SANS, DANGER, 380.0) }
+            if error.len() > 0 { small_in(mut v, "error", "Last try: $error", SANS, DANGER, room) }
         }
     }) { mut v =>
         bare_button(s, mut v, "cancel", "", "Cancel", true, .CloseModal)

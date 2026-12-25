@@ -540,7 +540,7 @@ pub fn module_frame(s: State, mut v: ui.View<Msg>, title: str, note: str, w: f32
         v.on_click(.CloseModal)
         v.decorative()
         v.col("place", ui.Box { h: .Fill, align: .Center, justify: .Center, pad: ui.Insets.all(16.0) }) { mut v =>
-            v.col("panel", ui.Box { w: .Fixed(w), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(std.num.min(w, v.width() - 32.0)), style: v.style(ui.Style { overlay: true, bg: ink(CARD), radius: 20.0, shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: 0.4 }) }) { mut v =>
                 v.key(.Escape, ui.Mods {}, .CloseModal)
                 v.row("head", ui.Box { gap: if back { 8.0 } else { 12.0 }, align: if note.len() > 0 { .Start } else { .Center }, pad: ui.Insets { left: if back { 18.0 } else { 20.0 }, top: 17.0, right: if back { 20.0 } else { 18.0 }, bottom: 13.0 } }) { mut v =>
                     if back { icon_button(s, mut v, "back", "arrow_left", "Back", .CloseModal) }
